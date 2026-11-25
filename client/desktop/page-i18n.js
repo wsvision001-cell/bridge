@@ -400,6 +400,9 @@
       'Claude runs on a server. After you sign in, this computer registers as one of your devices, so Claude on the server can see the screen and use it when you allow it.',
     '连接我的服务器': 'Connect to my server',
     '服务器在 VPS 或别的电脑上。': 'Your server is on a VPS or another computer.',
+    'Claude 跑在服务器上；这台 Mac 只负责连上去用，登录后会登记成你的一台设备。':
+      'Claude runs on a server. This Mac just connects to it, and registers as one of your devices after you sign in.',
+    '服务器在局域网里的另一台电脑或 VPS 上。': 'Your server is on another computer on your network, or on a VPS.',
     '服务器地址': 'Server address',
     '连接': 'Connect',
     '公网地址用 https；局域网 IP、localhost 用 http——不写会自动补上。':

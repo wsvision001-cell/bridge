@@ -8,8 +8,9 @@ const enterListeners = new Set();
 ipcRenderer.on('tray-menu:model', (_event, payload) => {
   for (const fn of modelListeners) { try { fn(payload); } catch { /* page callback */ } }
 });
-ipcRenderer.on('tray-menu:enter', () => {
-  for (const fn of enterListeners) { try { fn(); } catch { /* page callback */ } }
+ipcRenderer.on('tray-menu:enter', (_event, info) => {
+  // info.from = 'top'：macOS 面板挂在菜单栏下面，入场动画改成从上往下
+  for (const fn of enterListeners) { try { fn(info || {}); } catch { /* page callback */ } }
 });
 
 contextBridge.exposeInMainWorld('TrayMenu', Object.freeze({

@@ -491,4 +491,37 @@ module.exports = Object.freeze({
 
   // —— 独立分页窗口（page-windows.cjs） ——
   '工作空间': 'Workspace',
+
+  // —— macOS 应用菜单（platform/mac-shell.cjs）：照 Mac 系统菜单的叫法用 Title Case，和别的 Mac 应用一个口径 ——
+  'mac-menu::关于 {name}': 'About {name}',
+  'mac-menu::服务': 'Services',
+  'mac-menu::隐藏 {name}': 'Hide {name}',
+  'mac-menu::隐藏其他': 'Hide Others',
+  'mac-menu::全部显示': 'Show All',
+  'mac-menu::退出 {name}': 'Quit {name}',
+  'mac-menu::编辑': 'Edit',
+  'mac-menu::撤销': 'Undo',
+  'mac-menu::重做': 'Redo',
+  'mac-menu::剪切': 'Cut',
+  'mac-menu::拷贝': 'Copy',
+  'mac-menu::粘贴': 'Paste',
+  'mac-menu::粘贴并匹配样式': 'Paste and Match Style',
+  'mac-menu::删除': 'Delete',
+  'mac-menu::全选': 'Select All',
+  'mac-menu::显示': 'View',
+  'mac-menu::切换全屏幕': 'Toggle Full Screen',
+  'mac-menu::窗口': 'Window',
+  'mac-menu::最小化': 'Minimize',
+  'mac-menu::缩放': 'Zoom',
+  'mac-menu::关闭窗口': 'Close Window',
+  'mac-menu::前置全部窗口': 'Bring All to Front',
+  'mac-menu::帮助': 'Help',
+  'mac-menu::在访达中显示日志': 'Show Logs in Finder',
+
+  // —— macOS 新版提示（platform/mac-shell.cjs）：自签版不自动更新，只说清楚怎么手动换 ——
+  'Bridge {version} 现已推出。这台 Mac 不能自动更新，请手动替换新版应用：把新版 Bridge 拖到“应用程序”文件夹，替换旧版即可。': 'Bridge {version} is available. This Mac can’t update automatically, so replace the app by hand: drag the new Bridge into your Applications folder and replace the old one.',
+  '这台 Mac 不能自动更新，请手动替换新版应用：把新版 Bridge 拖到“应用程序”文件夹，替换旧版即可。': 'This Mac can’t update automatically, so replace the app by hand: drag the new Bridge into your Applications folder and replace the old one.',
+  'Bridge {version} 现已推出': 'Bridge {version} is available',
+  '请手动替换新版应用：把新版 Bridge 拖到“应用程序”文件夹，替换旧版即可。': 'To update, drag the new Bridge into your Applications folder and replace the old one.',
+  '这台 Mac 不支持远程更新，请在这台 Mac 上手动替换新版应用。': 'Remote updates aren’t supported on this Mac. Replace the app on the Mac itself.',
 });
