@@ -1,0 +1,2 @@
+# Electron darwin-arm64 发行包的 SHA-256（取自官方发行页 SHASUMS256.txt）；升级 fetch-electron.ps1 里的版本时一起更新。
+07bb5205c7e6c94cc1b254e0f71b9f924add59307cfe20efd5dac8e50a1a360e  electron-v42.11.18-darwin-arm64.zip
