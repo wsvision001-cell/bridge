@@ -230,6 +230,10 @@ const {
 } = require('./agent-watch.cjs');
 const { badgeIcon } = require('./badge-icon.cjs');
 const shortcutSpec = require('./shortcuts.cjs');
+// 设备能力在各平台上的差异（终端体检、桌面操控的按平台实现、可接管的浏览器）都在 platform/ 下
+const platformPty = require('./platform/pty-support.cjs');
+const desktopControl = require('./platform/desktop-control.cjs');
+const webBridgeBrowserList = require('./platform/web-bridge-browsers.cjs');
 const serverProcess = require('./server-process.cjs');
 const keepOnline = require('./keep-online.cjs');
 const autostartLib = require('./autostart.cjs');
@@ -586,10 +590,7 @@ function persistLocalPcMode(mode) {
 }
 
 function shortcutDisplay(accelerator) {
-  return String(accelerator || '')
-    .replace(/\bCommandOrControl\b/g, process.platform === 'darwin' ? 'Cmd' : 'Ctrl')
-    .replace(/\bControl\b/g, 'Ctrl')
-    .replace(/\bCommand\b/g, 'Cmd');
+  return shortcutSpec.display(accelerator);
 }
 
 function registeredShortcut(id) {
@@ -662,13 +663,14 @@ function deviceRuntimeRoot() {
 // 设备终端（pty.open）要 node-pty——N-API 原生模块，Electron 直接能载。安装包里它在 app\node_modules，
 // 开发直跑 / 连本机工程时用那份工程的。都载不到就不报 'pty' 能力，终端面板那边会说明原因。
 let nodePtyMemo;
+let nodePtyDir = '';
 function loadNodePty() {
   if (nodePtyMemo !== undefined) return nodePtyMemo;
   nodePtyMemo = null;
   for (const root of [...new Set([deviceRuntimeRoot(), platformLayout.deviceRuntimeDir(INSTALL_ROOT)])]) {
     const dir = path.join(root, 'node_modules', 'node-pty');
     if (!fs.existsSync(path.join(dir, 'package.json'))) continue;
-    try { nodePtyMemo = require(dir); break; } catch (error) { log('[device] node-pty 载入失败：' + (error?.message || error)); }
+    try { nodePtyMemo = require(dir); nodePtyDir = dir; platformPty.reportAtLoad(dir, log); break; } catch (error) { log('[device] node-pty 载入失败：' + (error?.message || error)); }
   }
   if (!nodePtyMemo) { try { nodePtyMemo = require('node-pty'); } catch {} }
   return nodePtyMemo;
@@ -677,7 +679,10 @@ function loadNodePty() {
 function loadLocalPcModule() {
   if (!localPcModulePromise) {
     const { pathToFileURL } = require('node:url');
-    const file = path.join(deviceRuntimeRoot(), 'src', 'runtime', 'remote-control-desktop.mjs');
+    // 桌面操控按平台取实现（platform/desktop-control.cjs）；这个平台没有就直接拒，不去 import 一个包里不存在的文件
+    const impl = desktopControl.implFor();
+    if (!impl.supported) return Promise.reject(new Error(impl.message));
+    const file = path.join(deviceRuntimeRoot(), 'src', 'runtime', impl.file);
     localPcModulePromise = import(pathToFileURL(file).href);
     localPcModulePromise.catch(() => { localPcModulePromise = null; });
   }
@@ -1101,7 +1106,9 @@ function createDevice() {
     listBrowsers: () => listDeviceBrowsers(),
     consent: askDeviceConsent,
     trash: (p) => shell.trashItem(p),
-    spawnPty: loadNodePty() ? (file, args, opts) => loadNodePty().spawn(file, args, opts) : undefined,
+    spawnPty: loadNodePty() ? (file, args, opts) => {
+      try { return loadNodePty().spawn(file, args, opts); } catch (error) { throw platformPty.explainSpawnError(error, nodePtyDir); }
+    } : undefined,
     update: () => remoteUpdate(),
     // 设备通道每条 op 都会报一次状态（分块的端口转发 / 读写文件已在 device-agent 里节流到 1 秒一次）：合并着发
     onState: () => scheduleLocalPcState(),
@@ -4038,12 +4045,7 @@ const WEB_BRIDGE_INSTALL_HINT = () => {
 // 浏览器不让命令行打开 edge:// / chrome:// 内部页（实测都落成新标签页），能代劳的就这三样：
 // 资源管理器里选中扩展文件夹（可直接拖进扩展页）、扩展页地址进剪贴板、把浏览器拉起来。
 function webBridgeBrowsers() {
-  const roots = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean);
-  const find = (rel) => roots.map((root) => path.join(root, rel)).find((f) => fs.existsSync(f)) || '';
-  return [
-    { name: 'Edge', exe: find('Microsoft\\Edge\\Application\\msedge.exe'), page: 'edge://extensions', devMode: t('左侧栏底部') },
-    { name: 'Chrome', exe: find('Google\\Chrome\\Application\\chrome.exe'), page: 'chrome://extensions', devMode: t('右上角') },
-  ].filter((b) => b.exe);
+  return webBridgeBrowserList.installedBrowsers();
 }
 
 function webBridgeTrayItem() {
@@ -4071,8 +4073,7 @@ async function guideWebBridgeInstall() {
     type: 'info', title: 'Web Bridge', noLink: true, buttons, defaultId: 0, cancelId: buttons.length - 1,
     message: t('把 Web Bridge 扩展装进你的浏览器'),
     detail: [
-      t('点下面的按钮后，客户端会打开浏览器、复制好扩展页地址，并在资源管理器里选中扩展文件夹。接着：'),
-      t('1. 在浏览器地址栏按 Ctrl+V 粘贴扩展页地址，回车'),
+      ...webBridgeBrowserList.guideSteps(),
       t('2. 打开「开发人员模式」（Edge 在左侧栏底部，Chrome 在右上角）'),
       t('3. 把选中的 web-bridge 文件夹拖进扩展页（或点「加载解压缩的扩展」选它）'),
       '',
@@ -4085,7 +4086,7 @@ async function guideWebBridgeInstall() {
   shell.showItemInFolder(WEB_BRIDGE_DIR);
   if (!browser) { clipboard.writeText(WEB_BRIDGE_DIR); return; }
   clipboard.writeText(browser.page);
-  try { spawn(browser.exe, [], { detached: true, stdio: 'ignore' }).unref(); }
+  try { spawn(browser.exe, browser.args || [], { detached: true, stdio: 'ignore' }).unref(); }
   catch (error) { log('[web-bridge] 拉起浏览器失败：' + (error?.message || error)); }
   try {
     if (Notification.isSupported()) new Notification({

@@ -14,6 +14,7 @@
 //   · 窗口标题固定 bridge-local-pc-*：执行层按这个前缀把它们排除在窗口列表和「打开/关闭了窗口」之外。
 
 const path = require('node:path');
+const indicatorWindow = require('./platform/indicator-window.cjs');
 
 const PILL_W = 680, PILL_H = 64;   // 状态条窗口（DIP）：胶囊居中、四周留阴影；透明处鼠标穿透
 
@@ -57,11 +58,11 @@ function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log =
     const win = new BrowserWindow({
       ...b, useContentSize: true, transparent: true, backgroundColor: '#00000000', frame: false, thickFrame: false, hasShadow: false,
       resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
-      skipTaskbar: true, alwaysOnTop: true, focusable: false, show: false,
+      skipTaskbar: true, alwaysOnTop: true, focusable: false, show: false, ...indicatorWindow.extraOptions(),
       title: variant === 'remote' ? 'bridge-local-pc-banner-remote' : 'bridge-local-pc-banner',
       webPreferences: { preload, contextIsolation: true, nodeIntegration: false },
     });
-    win.setAlwaysOnTop(true, 'screen-saver');
+    indicatorWindow.pinOnTop(win);
     win.setIgnoreMouseEvents(true, { forward: true });
     protect(win);
     entry = { win, ready: false, queue: [], state: null, variant };
@@ -105,10 +106,10 @@ function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log =
       const win = new BrowserWindow({
         ...d.bounds, transparent: true, backgroundColor: '#00000000', frame: false, thickFrame: false, hasShadow: false, roundedCorners: false,
         resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false, enableLargerThanScreen: true,
-        skipTaskbar: true, alwaysOnTop: true, focusable: false, show: false, title: 'bridge-local-pc-overlay',
+        skipTaskbar: true, alwaysOnTop: true, focusable: false, show: false, title: 'bridge-local-pc-overlay', ...indicatorWindow.extraOptions(),
         webPreferences: { preload, contextIsolation: true, nodeIntegration: false },
       });
-      win.setAlwaysOnTop(true, 'screen-saver');
+      indicatorWindow.pinOnTop(win);
       win.setIgnoreMouseEvents(true);
       protect(win);
       entry = { win, ready: false, queue: [], bounds: { ...d.bounds }, id: d.id };
@@ -243,8 +244,7 @@ function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log =
     try {
       const b = entry.win.getContentBounds();
       const phys = process.platform === 'win32' ? screen.dipToScreenRect(entry.win, b) : b;
-      const buf = entry.win.getNativeWindowHandle();
-      return { rect: [phys.x, phys.y, phys.width, phys.height], hwnd: Number(buf.length >= 8 ? buf.readBigUInt64LE(0) : buf.readUInt32LE(0)) };
+      return { rect: [phys.x, phys.y, phys.width, phys.height], hwnd: indicatorWindow.windowHandle(entry.win) };
     } catch { return null; }
   }
 

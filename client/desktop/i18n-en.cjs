@@ -410,6 +410,8 @@ module.exports = Object.freeze({
   '把 Web Bridge 扩展装进你的浏览器': 'Add the Web Bridge extension to your browser',
   '点下面的按钮后，客户端会打开浏览器、复制好扩展页地址，并在资源管理器里选中扩展文件夹。接着：': 'After you pick a button below, the client opens the browser, copies the extensions page address and selects the extension folder in File Explorer. Then:',
   '1. 在浏览器地址栏按 Ctrl+V 粘贴扩展页地址，回车': '1. Press Ctrl+V in the browser’s address bar to paste the extensions page address, then Enter',
+  '点下面的按钮后，客户端会打开浏览器、复制好扩展页地址，并在 Finder 里选中扩展文件夹。接着：': 'After you pick a button below, the client opens the browser, copies the extensions page address and selects the extension folder in Finder. Then:',
+  '1. 在浏览器地址栏按 ⌘V 粘贴扩展页地址，回车': '1. Press ⌘V in the browser’s address bar to paste the extensions page address, then Enter',
   '2. 打开「开发人员模式」（Edge 在左侧栏底部，Chrome 在右上角）': '2. Turn on “Developer mode” (bottom of the left sidebar in Edge, top right in Chrome)',
   '3. 把选中的 web-bridge 文件夹拖进扩展页（或点「加载解压缩的扩展」选它）': '3. Drag the selected web-bridge folder onto the extensions page (or click “Load unpacked” and pick it)',
   '扩展图标显示「已连接 bridge」就装好了；以后客户端更新，扩展会自动跟着更新。': 'You’re done when the extension shows “Connected to bridge”. It updates itself whenever the client updates.',

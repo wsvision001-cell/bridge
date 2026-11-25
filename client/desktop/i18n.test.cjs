@@ -51,8 +51,13 @@ test('英文：查字典、填占位、按 n 取单复数；未收录的键回�
 // —— 字典完整性：源码里每个 t('字面量') 都要有英文，且占位符两边一致 ——
 function sourceKeys() {
   const keys = new Map();
-  const files = fs.readdirSync(__dirname)
+  const top = fs.readdirSync(__dirname)
     .filter((f) => f.endsWith('.cjs') && !f.endsWith('.test.cjs') && !f.startsWith('i18n'));
+  // platform/ 下的模块也会写面向用户的 t('…')，一并扫
+  const sub = fs.readdirSync(path.join(__dirname, 'platform'))
+    .filter((f) => f.endsWith('.cjs') && !f.endsWith('.test.cjs'))
+    .map((f) => path.join('platform', f));
+  const files = [...top, ...sub];
   const keyRe = /\bt\(\s*(['`])((?:\\.|(?!\1)[^\\])*)\1/g;
   for (const f of files) {
     const src = fs.readFileSync(path.join(__dirname, f), 'utf8')
