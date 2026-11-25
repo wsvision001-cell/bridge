@@ -75,6 +75,59 @@ node build\publish-github.mjs               # 发到公开仓库的 GitHub Relea
 - 急停：`Ctrl+Alt+Shift+F11`（agent 正在用这台电脑时，屏幕顶部状态条上也有「立即停止」）。
 - 主机侧命令行驱动设备（不在 bridge 会话里的 agent 用）：`node tools\rc.mjs devices | <设备> <op> …`。
 
+## macOS 客户端
+
+只有瘦客户端：窗口里是你的 bridge 服务端（局域网里别的机器 / VPS）的网页，这台 Mac 登记成一台设备。
+包里没有服务端、没有 agent 运行时、没有便携 Node；所有模型请求都只从服务端发出，Mac 上的程序不直连任何模型或媒体接口。
+这一期的设备能力是内置浏览器与终端；看屏幕、键鼠控制还没做。
+
+**前提**：Apple Silicon（arm64）、macOS 15 或更新；构建机同样是这台 Mac，只用系统自带的工具（bash、curl、ditto、codesign、sips、iconutil 等），
+不需要 Node、npm、Homebrew、Xcode。构建要联网下两个文件：Electron（约 120 MB）和 node-pty（约 15 MB）。
+
+```bash
+bash client/build/stage-mac.sh                              # 出 client/dist/mac/Bridge.app（临时签名）
+BRIDGE_MAC_ZIP=1 bash client/build/stage-mac.sh             # 同上，再打一个 zip（ditto 打的，保留签名）
+bash client/build/make-signing-cert-mac.sh                  # 可选，只做一次：在登录钥匙串建一张固定的自签名证书，要在 Mac 终端里手动运行
+BRIDGE_MAC_SIGN_IDENTITY="Bridge Local Signing" bash client/build/stage-mac.sh   # 用那张证书签
+```
+
+只靠 `git archive` 拷到 Mac 上构建也行：脚本要 `client/`、`src/`（设备运行时的 28 个源文件与版本号）和根 `package-lock.json`；
+没有 `.git` 时用 `BRIDGE_COMMIT=<提交号>` 补上写进 `version.json` 的提交号。
+
+环境变量（都可选）：
+
+| 变量 | 作用 |
+|---|---|
+| `BRIDGE_ELECTRON_ZIP` | 已下好的 `electron-v<版本>-darwin-arm64.zip`；下不动时在别处下好再拷来，照样校验 SHA-256 |
+| `BRIDGE_ELECTRON_MIRROR` | Electron 镜像根（目录结构同官方发行页），默认 GitHub Releases |
+| `BRIDGE_NODE_PTY_TGZ` | 已下好的 node-pty npm 包；按根 `package-lock.json` 里的 integrity 校验 |
+| `BRIDGE_NPM_REGISTRY` | npm 源，默认 `https://registry.npmjs.org` |
+| `BRIDGE_MAC_SIGN_IDENTITY` | 签名身份；不设 = 临时签名（ad-hoc） |
+| `BRIDGE_MAC_OUT` / `BRIDGE_MAC_CACHE` | 产物目录（默认 `client/dist/mac`）/ 下载缓存（默认 `client/build/.cache`） |
+
+产物：`client/dist/mac/Bridge.app`（约 300 MB，大头是 Electron 框架）。Electron 版本只认 `build/fetch-electron.ps1` 里的那一个，
+SHA-256 钉在 `build/mac-electron.sha256`，升级 Electron 时一起改。脚本重复运行是安全的：下载有缓存，出错时上一次的产物不动；
+最后会检查包里没有服务端、agent 运行时、便携 Node，并跑 `codesign --verify --deep --strict`。
+
+**第一次打开（自用，没有 Apple 开发者账号）**：包没有公证，Gatekeeper 会拦。把 `Bridge.app` 拖进「应用程序」，然后：
+
+1. 双击打开，系统提示「无法验证开发者」时点「完成」；
+2. 打开「系统设置 → 隐私与安全性」，拉到底，点 Bridge 旁边的「仍要打开」，再输一次登录密码；
+3. 或者在终端里一条命令去掉隔离标记：`xattr -dr com.apple.quarantine /Applications/Bridge.app`（自己构建的包通常本来就没有这个标记）。
+
+之后和普通应用一样用。用自签名证书签的包，升级时覆盖安装后「本地网络」「麦克风」的授权还在；临时签名每次构建身份都变，授权要重新给。
+
+已知限制：
+
+- 更新靠「新版本提示 + 手动替换」，没有自动安装；
+- 不公证、不开 hardened runtime；
+- 只支持 arm64，不出 Intel 包；
+- 这一期没有屏幕、键鼠控制，也就不申请「屏幕录制」「辅助功能」权限；
+- 设备运行时来自服务端源码里的一小批零依赖文件，清单在 `build/mac-device-runtime.txt`（`node build/mac-device-runtime.mjs` 重新生成，
+  `build/*.test.mjs` 会核对清单没过期）；清单里的 `runtime/claude-browser.mjs` 是浏览器实例池，不是 Claude Code。
+
+日志：`~/Library/Application Support/bridge-client/data/logs/desktop.log`。
+
 ## 排障
 
 | 症状 | 多半是 |
@@ -95,7 +148,7 @@ client/
 │              （boot 启动页 / connect 连接页 / server-setup 本机服务端设置向导 / console 服务控制台 / 托盘面板；
 │               共用视觉 ink.css + ink.js，字典 page-i18n.js）
 ├─ agent/      本机服务端的 Node 侧：server-setup.mjs（向导与命令行共用的初始化）、server-run.mjs（起服务）
-├─ build/      打包管线：stage / pack-modules / make-installer / publish-github / publish-mirror
+├─ build/      打包管线：stage / pack-modules / make-installer / publish-github / publish-mirror；macOS：stage-mac.sh / make-signing-cert-mac.sh
 ├─ installer/  Inno Setup 脚本（安装类型、组件、装前清场、卸载时可选删数据）
 ├─ tools/      主机侧小工具（rc.mjs：命令行驱动已登记的设备）
 ├─ docs/       本机服务端手册等

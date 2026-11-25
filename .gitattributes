@@ -10,3 +10,6 @@ docker/** text eol=lf
 scripts/git-hooks/* text eol=lf
 # Codex 分页里原字节保存的第三方样式：别让 git 改换行（来源哈希要对得上；编译模块的规则在 web/vendor/chatgpt-work/.gitattributes）
 web/public/chatgpt/work-slider.official.css -text
+# macOS 打包脚本读的清单 / 校验值：在 Mac 上被 bash 逐行读取，CRLF 会混进值里
+client/build/mac-device-runtime.txt text eol=lf
+client/build/mac-electron.sha256 text eol=lf

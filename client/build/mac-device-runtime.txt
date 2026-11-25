@@ -1,0 +1,31 @@
+# macOS 设备运行时清单：相对 src/ 的文件，由 client/build/mac-device-runtime.mjs 生成，请勿手改。
+# 服务端源码的 import 关系变了之后，重新执行 node client/build/mac-device-runtime.mjs 并提交；
+# client/build/mac-device-runtime.test.mjs 会核对它与现算的闭包是否一致。
+config/capabilities.mjs
+config/deploy-profile.mjs
+config/index.mjs
+runtime/browser-actions.mjs
+runtime/browser-dprprobe.mjs
+runtime/browser-extra.mjs
+runtime/browser-tabs.mjs
+runtime/browser-verify.mjs
+runtime/bus.mjs
+runtime/cdp-ax.mjs
+runtime/cdp-events.mjs
+runtime/cdp-input.mjs
+runtime/cdp-page-text.mjs
+runtime/cdp.mjs
+runtime/cdp/connect.mjs
+runtime/cdp/input.mjs
+runtime/cdp/page.mjs
+runtime/cdp/shared.mjs
+runtime/cdp/view.mjs
+runtime/claude-browser.mjs
+runtime/desktop-host.mjs
+runtime/headless-host.mjs
+runtime/page-layers.mjs
+runtime/paths.mjs
+runtime/png-scale.mjs
+runtime/principal.mjs
+runtime/sse.mjs
+runtime/web-bridge.mjs
