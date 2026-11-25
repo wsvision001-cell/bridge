@@ -489,7 +489,7 @@ const layered = (() => {
 })();
 
 contextBridge.exposeInMainWorld('BridgeDesktop', Object.freeze({
-  platform: 'win32',
+  platform: process.platform,
   // 界面语言：网页端 lib/i18n.js 每次启动与切换时调 setLang('zh'|'en')，托盘/系统通知/原生对话框跟着走。
   setLang: setUiLang,
   // 本地页面用：lang() 同步读当前语言；set 同 setLang；onChange 在别处（网页设置页、别的窗口）改了语言时回调 { lang }。

@@ -82,3 +82,27 @@ test('readDeviceId 只读设备 id、不碰解密（同步 connection:sync 用�
   assert.equal(link.readDeviceId(home, 'https://b.example.com'), '');
   assert.equal(link.readDeviceId(tmpHome(), 'https://a.example.com'), '');
 });
+
+test('只有瘦客户端的平台（macOS）：本机服务端形态一律不成立，只认 remote', () => {
+  const home = tmpHome();
+  const cfg = path.join(home, 'config', 'client.json');
+  for (const server of [{ kind: 'managed' }, { kind: 'attach', root: home }]) {
+    writeJson(cfg, { server });
+    assert.equal(link.resolve({ clientHome: home, installRoot: home, env: {}, platform: 'darwin' }).kind, '');
+    assert.notEqual(link.resolve({ clientHome: home, installRoot: home, env: {}, platform: 'win32' }).kind, '');
+  }
+  fs.rmSync(cfg);
+  writeJson(path.join(home, 'config', 'role.json'), { role: 'server' });
+  assert.equal(link.resolve({ clientHome: home, installRoot: home, env: {}, platform: 'darwin' }).kind, '');
+  writeJson(cfg, { server: { kind: 'remote', origin: 'http://192.168.1.20:8787' } });
+  const spec = link.resolve({ clientHome: home, installRoot: home, env: {}, platform: 'darwin' });
+  assert.deepEqual([spec.kind, spec.origin, spec.local], ['remote', 'http://192.168.1.20:8787', false]);
+});
+
+test('hasServerComponent：瘦客户端平台恒为 false，哪怕文件都在', () => {
+  const root = tmpHome();
+  writeJson(path.join(root, 'app', 'src', 'server.mjs'), {});
+  writeJson(path.join(root, 'runtime', 'node.exe'), {});
+  assert.equal(link.hasServerComponent(root, 'win32'), true);
+  assert.equal(link.hasServerComponent(root, 'darwin'), false);
+});

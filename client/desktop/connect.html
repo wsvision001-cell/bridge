@@ -128,7 +128,7 @@ html.wco .wrap { padding-top: 52px; }
     if (s.serverComponent) {
       $('cardLocal').hidden = false;
       if (s.kind === 'managed') L.text($('useLocal'), s.initialized ? L.N('继续用这台电脑') : L.N('继续设置'));
-    } else {
+    } else if (!s.thinClientOnly) {
       $('noLocal').hidden = false;
     }
     if (s.kind === 'remote' && s.origin) input.value = s.origin;

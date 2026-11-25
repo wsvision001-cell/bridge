@@ -12,6 +12,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { thinClientOnly } = require('./platform/layout.cjs');
 
 const KINDS = new Set(['remote', 'attach', 'managed']);
 
@@ -47,7 +48,7 @@ function isPrivateHost(host) {
  * 解析出当前的服务端。
  * @returns {{kind:''|'remote'|'attach'|'managed', origin:string, local:boolean, root:string, configPath:string, migratedFrom?:string}}
  */
-function resolve({ clientHome, installRoot, env = process.env }) {
+function resolve({ clientHome, installRoot, env = process.env, platform = process.platform }) {
   const clientCfg = loadJson(path.join(clientHome, 'config', 'client.json'), {});
   let s = clientCfg.server && typeof clientCfg.server === 'object' ? clientCfg.server : null;
   let migratedFrom = '';
@@ -57,6 +58,9 @@ function resolve({ clientHome, installRoot, env = process.env }) {
     else if (role.role === 'server') { s = { kind: 'managed' }; migratedFrom = 'role.server'; }
     else s = null;
   }
+  // 只有瘦客户端的平台：配置里写着本机服务端（比如从 Windows 拷来的 client.json）也当作没选过，回连接页——
+  // 这个平台上的壳永远不拉起、不接管任何本机服务端。
+  if (s && s.kind !== 'remote' && thinClientOnly(platform)) s = null;
   if (!s) return { kind: '', origin: '', local: false, root: '', configPath: '' };
   if (s.kind === 'remote') {
     const origin = normalizeOrigin(env.BRIDGE_SERVER_ORIGIN || s.origin);
@@ -78,7 +82,8 @@ function resolve({ clientHome, installRoot, env = process.env }) {
 }
 
 /** 本安装包带没带服务端组件（安装时勾了「同时在本机装服务端」）。 */
-function hasServerComponent(installRoot) {
+function hasServerComponent(installRoot, platform = process.platform) {
+  if (thinClientOnly(platform)) return false;
   return fs.existsSync(path.join(installRoot, 'app', 'src', 'server.mjs'))
     && fs.existsSync(path.join(installRoot, 'runtime', 'node.exe'));
 }

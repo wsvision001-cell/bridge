@@ -43,17 +43,13 @@ protocol.registerSchemesAsPrivileged([{
   privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true },
 }]);
 
-const INSTALL_ROOT = app.isPackaged
-  ? path.resolve(process.resourcesPath, '..', '..')
-  : path.resolve(__dirname, '..');
+// 安装布局与机器身份按平台分（platform/layout.cjs）：macOS 的 .app 布局、数据目录都和 Windows 不同。
+const platformLayout = require('./platform/layout.cjs');
+const INSTALL_ROOT = platformLayout.installRoot({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, dirname: __dirname });
 const configStore = require(path.join(INSTALL_ROOT, 'agent', 'config-store.cjs'));
 // 与 agent/client-config.mjs 的 baseDir() 保持一致：便携模式（exe 同级 portable.flag）
 // 数据跟着程序走，否则落 %LOCALAPPDATA%\bridge-client。两边算岔了配对信息就对不上。
-const CLIENT_HOME = process.env.BRIDGE_CLIENT_HOME
-  ? path.resolve(process.env.BRIDGE_CLIENT_HOME)
-  : fs.existsSync(path.join(INSTALL_ROOT, 'portable.flag'))
-    ? path.join(INSTALL_ROOT, 'data')
-    : path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'bridge-client');
+const CLIENT_HOME = platformLayout.clientHome({ installRoot: INSTALL_ROOT, homedir: os.homedir(), exists: fs.existsSync });
 // 本机服务端的 agent ESM 模块（server-setup.mjs / server-run.mjs）自己也算一遍 HOME；显式钉住，保证两边一致。
 if (!process.env.BRIDGE_CLIENT_HOME) process.env.BRIDGE_CLIENT_HOME = CLIENT_HOME;
 const CONFIG_PATH = path.join(CLIENT_HOME, 'config', 'client.json');
@@ -336,6 +332,8 @@ function localSetupSender(e) {
   let url = '';
   try { url = e.senderFrame?.url || e.sender?.getURL?.() || ''; } catch {}
   if (!/^file:/i.test(url) || !trustedPageUrl(url)) return false;
+  // 只有瘦客户端的平台没有本机服务端可设置：整条通道关死（其中的凭据校验会从这台电脑直连模型接口）
+  if (platformLayout.thinClientOnly()) return false;
   const kind = serverSpec().kind;
   return kind === 'managed' || kind === '';
 }
@@ -362,6 +360,8 @@ function connectionPublicState() {
     // 本机服务端设置好了没有（连接页的「返回」据此决定回向导还是回主页）
     initialized: spec.kind === 'managed' ? isServerInitialized() : Boolean(spec.kind),
     serverComponent: serverLink.hasServerComponent(INSTALL_ROOT),
+    // 这个平台只有瘦客户端（macOS）：连接页不提「在这台电脑上装服务端」
+    thinClientOnly: platformLayout.thinClientOnly(),
     hostname: os.hostname(),
     version: currentVersion().version,
   };
@@ -649,11 +649,14 @@ function scheduleLocalPcState() {
 function deviceRuntimeRoot() {
   const candidates = [
     isAttach() ? attachRoot() : '',
-    path.join(INSTALL_ROOT, 'app'),
+    platformLayout.deviceRuntimeDir(INSTALL_ROOT),
     process.env.BRIDGE_DEVICE_RUNTIME_ROOT || '',
     path.resolve(INSTALL_ROOT, '..', '..', 'claude-bridge'),
+    // 源码直跑：本仓库根（client 的上一级）就带着 src/runtime
+    app.isPackaged ? '' : path.resolve(INSTALL_ROOT, '..'),
   ].filter(Boolean);
-  return candidates.find((root) => fs.existsSync(path.join(root, 'src', 'runtime', 'remote-control-desktop.mjs'))) || candidates[0];
+  const probe = platformLayout.deviceRuntimeProbe();
+  return candidates.find((root) => fs.existsSync(path.join(root, probe))) || candidates[0];
 }
 
 // 设备终端（pty.open）要 node-pty——N-API 原生模块，Electron 直接能载。安装包里它在 app\node_modules，
@@ -662,7 +665,7 @@ let nodePtyMemo;
 function loadNodePty() {
   if (nodePtyMemo !== undefined) return nodePtyMemo;
   nodePtyMemo = null;
-  for (const root of [...new Set([deviceRuntimeRoot(), path.join(INSTALL_ROOT, 'app')])]) {
+  for (const root of [...new Set([deviceRuntimeRoot(), platformLayout.deviceRuntimeDir(INSTALL_ROOT)])]) {
     const dir = path.join(root, 'node_modules', 'node-pty');
     if (!fs.existsSync(path.join(dir, 'package.json'))) continue;
     try { nodePtyMemo = require(dir); break; } catch (error) { log('[device] node-pty 载入失败：' + (error?.message || error)); }
@@ -906,15 +909,10 @@ async function runDesktopOp(action, args, who = {}) {
 let machineIdMemo = null;
 function machineId() {
   if (machineIdMemo !== null) return machineIdMemo;
-  let raw = '';
-  try {
-    if (process.platform === 'win32') {
-      const out = execFileSync('reg', ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
-      raw = (/MachineGuid\s+REG_SZ\s+(\S+)/i.exec(out) || [])[1] || '';
-    } else {
-      for (const f of ['/etc/machine-id', '/var/lib/dbus/machine-id']) { try { raw = fs.readFileSync(f, 'utf8').trim(); if (raw) break; } catch {} }
-    }
-  } catch {}
+  let raw = platformLayout.machineGuid({
+    exec: (file, args) => execFileSync(file, args, { encoding: 'utf8', timeout: 3000, windowsHide: true }),
+    readFile: (file) => fs.readFileSync(file, 'utf8'),
+  });
   if (!raw) raw = 'host:' + os.hostname();
   machineIdMemo = require('node:crypto').createHash('sha256').update('bridge-machine:' + raw.trim().toLowerCase()).digest('hex').slice(0, 32);
   return machineIdMemo;
