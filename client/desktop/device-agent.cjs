@@ -23,6 +23,8 @@ const fsp = require('node:fs/promises');
 const { spawn } = require('node:child_process');
 const { StringDecoder } = require('node:string_decoder');
 const { decide, isUserBrowser } = require('./local-pc-policy.cjs');
+const deviceShell = require('./platform/device-shell.cjs');
+const desktopControl = require('./platform/desktop-control.cjs');
 
 const SHELL_MAX_OUT = 200 * 1024;
 // Windows PowerShell 5.1 按 [Console]::OutputEncoding 写输出——中文系统默认是 OEM 码页 936（GBK），这边按 UTF-8 解就全成乱码。
@@ -102,15 +104,15 @@ function wildcardRe(glob) {
   return new RegExp('^' + re + '$', 'i');
 }
 
-function absPath(p, label = 'path') {
+function resolveAbs(p, label = 'path', platform = process.platform) {
   const raw = expandHome(String(p || '').trim());
   if (!raw) throw new Error(`缺 ${label}`);
-  if (!path.isAbsolute(raw)) throw new Error(`${label} 要用这台电脑上的绝对路径（例如 C:\\Users\\...）：${raw}`);
+  if (!path.isAbsolute(raw)) throw new Error(`${label} 要用这台电脑上的绝对路径（例如 ${deviceShell.absPathExample(platform)}）：${raw}`);
   return path.resolve(raw);
 }
 
 // 给弹窗与状态条用的人话：这一步要在电脑上做什么
-function describeOp(op, args = {}) {
+function describeOp(op, args = {}, platform = process.platform) {
   switch (op) {
     case 'shell': return `执行命令「${clip(args.command, 60)}」`;
     case 'fs.read': return `读取文件 ${clip(args.path, 80)}`;
@@ -121,7 +123,7 @@ function describeOp(op, args = {}) {
     case 'fs.stat': return `查看文件信息 ${clip(args.path, 80)}`;
     case 'fs.mkdir': return `新建文件夹 ${clip(args.path, 80)}`;
     case 'fs.move': return `移动 ${clip(args.path, 50)} → ${clip(args.to, 50)}`;
-    case 'fs.delete': return `把 ${clip(args.path, 80)} 移到回收站`;
+    case 'fs.delete': return `把 ${clip(args.path, 80)} 移到${deviceShell.trashName(platform)}`;
     case 'desktop': return `操作桌面（${args.action || '?'}）`;
     case 'browser': return isUserBrowser(args) ? `用你自己的浏览器「${clip(args.browser, 30)}」（${args.action || '?'}）` : `使用内置浏览器（${args.action || '?'}）`;
     case 'browsers': return '列出这台电脑上装了 Web Bridge 的浏览器';
@@ -155,7 +157,11 @@ function createDeviceAgent(deps) {
   const state = { connected: false, since: 0, lastOp: '', lastOpAt: 0, error: '', attempts: 0 };
   const sessionGrants = new Map();   // 会话 id → 允许 control 级 op 到何时（本次运行内有效）
   const ptys = new Map();            // 终端 key → 见 ptyOpen
-  const caps = [...BASE_CAPS, ...(deps.spawnPty ? ['pty'] : []), ...(deps.listBrowsers ? ['webbridge'] : [])];
+  const platform = deps.platform || process.platform;   // 注入只为单测在别的平台上验证分支；真正起子进程的地方仍按宿主平台
+  const desktopOk = desktopControl.desktopSupported(platform);
+  const absPath = (p, label = 'path') => resolveAbs(p, label, platform);
+  // 没有桌面操控的平台（macOS）不自报 desktop，服务端据此不把桌面类动作当成可用
+  const caps = [...BASE_CAPS.filter((c) => c !== 'desktop' || desktopOk), ...(deps.spawnPty ? ['pty'] : []), ...(deps.listBrowsers ? ['webbridge'] : [])];
   // 时间参数可注入（测试用小数值跑完整个退避过程）
   const backoffMin = deps.backoffMinMs || BACKOFF_MIN_MS;
   const backoffMax = deps.backoffMaxMs || BACKOFF_MAX_MS;
@@ -207,24 +213,35 @@ function createDeviceAgent(deps) {
     return Buffer.from(JSON.stringify({
       version: info.version || '', hostname: os.hostname(), user: (() => { try { return os.userInfo().username; } catch { return ''; } })(),
       os: `${os.type()} ${os.release()}`, arch: process.arch, machineId: info.machineId || '',
-      remote: true, desktop: tier !== 'off', update: Boolean(deps.update), tier, caps, shell: 'desktop',
+      remote: true, desktop: desktopOk && tier !== 'off', update: Boolean(deps.update), tier, caps, shell: 'desktop',
     }), 'utf8').toString('base64url');
   }
 
   // ── op 执行 ────────────────────────────────────────────────────────────
 
+  // 正在跑的命令子进程（只登记自成进程组的非 Windows 子进程）：急停 / 断开 / 退出时整组收掉，
+  // 否则它们脱离了客户端的进程组，客户端一走就成了没人管的孤儿
+  const shells = new Set();
+  function killAllShells(reason) {
+    const n = shells.size;
+    for (const child of [...shells]) { deviceShell.killProcessGroup(child); shells.delete(child); }
+    if (n && reason) log(`[device] 收掉 ${n} 条正在执行的命令：${reason}`);
+  }
+
   function runShell(args) {
     return new Promise((resolve) => {
       const isWin = process.platform === 'win32';
-      const file = isWin ? 'powershell.exe' : (process.env.SHELL || 'bash');
+      const posix = isWin ? null : deviceShell.commandShell();   // 非 Windows：登录 shell + 自成进程组 + 补全 PATH / locale
+      const file = isWin ? 'powershell.exe' : posix.file;
       const command = String(args.command || '');
       const cwd = args.cwd ? absPath(args.cwd, 'cwd') : os.homedir();
       const timeoutMs = Math.min(300_000, Math.max(1000, Number(args.timeoutMs) || 120_000));
-      const argv = isWin ? ['-NoProfile', '-NoLogo', '-NonInteractive', '-Command', psCommand(command)] : ['-lc', command];
+      const argv = isWin ? ['-NoProfile', '-NoLogo', '-NonInteractive', '-Command', psCommand(command)] : posix.argsFor(command);
       let out = '', err = '', clipped = false, done = false, timedOut = false;
       let child;
-      try { child = spawn(file, argv, { cwd, windowsHide: true }); }
+      try { child = spawn(file, argv, { cwd, windowsHide: true, ...(posix ? posix.spawnOptions : {}) }); }
       catch (e) { resolve({ exitCode: -1, stdout: '', stderr: '无法启动 shell：' + e.message, clipped: false, cwd }); return; }
+      if (posix) shells.add(child);
       // 一个汉字的三个字节可能被拆在两块里：按流解码，别每块各自 toString
       const dec = { out: new StringDecoder('utf8'), err: new StringDecoder('utf8') };
       const add = (s, which) => {
@@ -239,11 +256,11 @@ function createDeviceAgent(deps) {
       const timer = setTimeout(() => {
         timedOut = true;
         if (isWin) { try { spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {} }
-        else { try { child.kill('SIGKILL'); } catch {} }
+        else deviceShell.killProcessGroup(child);
       }, Math.max(1000, timeoutMs - 4000));
-      child.on('error', (e) => { if (!done) { done = true; clearTimeout(timer); resolve({ exitCode: -1, stdout: out, stderr: '无法启动 shell：' + e.message, clipped, cwd }); } });
+      child.on('error', (e) => { if (!done) { done = true; clearTimeout(timer); shells.delete(child); resolve({ exitCode: -1, stdout: out, stderr: '无法启动 shell：' + e.message, clipped, cwd }); } });
       child.on('close', (code) => {
-        if (done) return; done = true; clearTimeout(timer);
+        if (done) return; done = true; clearTimeout(timer); shells.delete(child);
         add(dec.out.end(), 'out'); add(dec.err.end(), 'err');
         resolve({ exitCode: code, stdout: out.slice(0, SHELL_MAX_OUT), stderr: err.slice(0, SHELL_MAX_OUT), clipped, cwd, ...(timedOut ? { timedOut: true } : {}) });
       });
@@ -289,7 +306,7 @@ function createDeviceAgent(deps) {
     if (op === 'fs.glob') {
       const cwd = args.cwd ? absPath(args.cwd, 'cwd') : os.homedir();
       const pattern = String(args.pattern || '**/*');
-      if (typeof fsp.glob !== 'function') throw new Error('这台电脑的运行时不支持 glob，请改用 shell（Get-ChildItem -Recurse）');
+      if (typeof fsp.glob !== 'function') throw new Error('这台电脑的运行时不支持 glob，请改用 shell（' + deviceShell.globFallbackHint(platform) + '）');
       const matches = [];
       for await (const m of fsp.glob(pattern, { cwd })) { matches.push(m); if (matches.length >= 2000) break; }
       return { cwd, pattern, matches };
@@ -391,15 +408,20 @@ function createDeviceAgent(deps) {
   // 服务端重启 / 换了一条流时会对同一个 key 再发 pty.open：不重开 shell，旧流以 {replaced:true} 结束，
   // 新流先补一份快照（设备侧滚回缓冲）再接着推——终端里跑着的东西不受影响。
 
+  // 终端的 shell、参数与环境（env 缺省 = 沿用 process.env）；非 Windows 的细节（zsh 回退、LANG / TERM / PATH 兜底）见 platform/device-shell.cjs
   function ptyShell() {
-    if (process.platform === 'win32') return { file: 'powershell.exe', args: ['-NoLogo'] };
-    return { file: process.env.SHELL || 'bash', args: ['-l'] };
+    return deviceShell.terminalShell();
   }
 
   // node-pty 的 kill 在 Windows 上会列出挂在这个伪控制台上的全部进程逐个杀掉（shell 里起的 dev server 也在内），
   // 跟关掉一个终端窗口一样。故意不用 taskkill /T：从终端里打开的 GUI 程序（code . 之类）不该跟着终端一起没。
   function killTree(t) {
     try { t.pty.kill(); } catch {}
+    // 非 Windows 上 kill 只是给 shell 发 SIGHUP：它忽略 / 卡住时终端就关不掉，急停就白按了。留 2 秒让它自己收尾，不行就硬杀
+    if (process.platform !== 'win32') {
+      const hard = setTimeout(() => { if (!t.exited) { try { t.pty.kill('SIGKILL'); } catch {} } }, 2000);
+      hard.unref?.();
+    }
   }
 
   function pumpPty(t) {
@@ -440,9 +462,9 @@ function createDeviceAgent(deps) {
       if (ptys.size >= PTY_MAX) { reject(new Error(`这台电脑上已开着 ${PTY_MAX} 个终端，先关掉一个`)); return; }
       let cwd;
       try { cwd = args.cwd ? absPath(args.cwd, 'cwd') : os.homedir(); } catch (e) { reject(e); return; }
-      const { file, args: argv } = ptyShell();
+      const { file, args: argv, env: ptyEnv } = ptyShell();
       let pty;
-      try { pty = deps.spawnPty(file, argv, { name: 'xterm-256color', cols, rows, cwd, env: process.env }); }
+      try { pty = deps.spawnPty(file, argv, { name: 'xterm-256color', cols, rows, cwd, env: ptyEnv || process.env }); }
       catch (e) { reject(new Error('无法启动终端：' + (e?.message || e))); return; }
       const t = { key, pty, sink, cols, rows, chunks: [], bytes: 0, pending: '', timer: null, sending: false, exited: false, orphanSince: 0, lastInput: Date.now() };
       ptys.set(key, t);
@@ -548,17 +570,19 @@ function createDeviceAgent(deps) {
     if (verdict === 'deny') throw new Error('这台电脑已关闭 agent 操作（设备档位为「关闭」）。');
     const key = who.session || who.by || 'agent';
     if ((sessionGrants.get(key) || 0) > Date.now()) return;
-    const ask = () => deps.consent({ op, args, label: describeOp(op, args), who });
+    const ask = () => deps.consent({ op, args, label: describeOp(op, args, platform), who });
     const answer = await (consentChain = consentChain.then(async () => {
       if ((sessionGrants.get(key) || 0) > Date.now()) return 'session';
       return ask();
     }, ask));
     if (answer === 'always') { deps.setTier('control'); return; }
     if (answer === 'session') { sessionGrants.set(key, Date.now() + 3600_000); return; }
-    throw new Error(`用户拒绝了这一步（${describeOp(op, args)}）。这台电脑目前只允许观察——需要操作时请用户在提示里点「允许」，或在客户端把档位改成「控制」。`);
+    throw new Error(`用户拒绝了这一步（${describeOp(op, args, platform)}）。这台电脑目前只允许观察——需要操作时请用户在提示里点「允许」，或在客户端把档位改成「控制」。`);
   }
 
   async function execOp(op, args, who, stream = nullStream) {
+    // 这个平台没有桌面操控：直接说清楚，别先弹一个「是否允许」的窗再失败
+    if (op === 'desktop' && !desktopOk) throw new Error(desktopControl.implFor(platform).message);
     await ensureAllowed(op, args, who);
     if (op === 'sysinfo' || op === 'state') return sysinfo();
     if (op === 'client.update') {
@@ -587,19 +611,19 @@ function createDeviceAgent(deps) {
       if (Date.now() - (forwardActivityAt.get(key) || 0) >= forwardActivityMs) {
         forwardActivityAt.set(key, Date.now());
         if (forwardActivityAt.size > 64) forwardActivityAt.delete(forwardActivityAt.keys().next().value);
-        try { deps.onActivity?.(who, describeOp(op, args)); } catch {}
+        try { deps.onActivity?.(who, describeOp(op, args, platform)); } catch {}
       }
     } else if (op !== 'desktop') {
       const chunky = isChunkyOp(op, args);
       if (!chunky || Date.now() - chunkyActivityAt >= chunkyMs) {
         if (chunky) chunkyActivityAt = Date.now();
-        try { deps.onActivity?.(who, describeOp(op, args)); } catch {}
+        try { deps.onActivity?.(who, describeOp(op, args, platform)); } catch {}
       }
     }
     if (op === 'pty.open') return ptyOpen(args, stream);
     if (op === 'http.request') return httpRequest(args, stream);
     if (op === 'shell') return runShell(args);
-    if (op.startsWith('fs.')) return runFs(op, args);
+    if (op.startsWith('fs.')) return runFs(op, args).catch((e) => { throw deviceShell.explainFsError(e, platform); });
     if (op === 'desktop') {
       const action = String(args.action || '');
       // uia_action 的子动作在执行层也叫 action，服务端把它放在 uiaAction 里传来，这里换回去
@@ -779,6 +803,7 @@ function createDeviceAgent(deps) {
       try { abort?.abort(); } catch {}
       wake?.();
       killAllPtys(reason || '断开设备通道');
+      killAllShells(reason || '断开设备通道');
       if (reason) log('[device] 断开设备通道：' + reason);
       emit();
     },
@@ -792,7 +817,7 @@ function createDeviceAgent(deps) {
     },
     forgetGrants() { sessionGrants.clear(); },
     /** 退出前：收掉终端、停掉巡检定时器。 */
-    dispose() { killAllPtys('客户端退出'); clearInterval(ptyReaper); clearTimeout(chunkyEmitTimer); chunkyEmitTimer = null; },
+    dispose() { killAllPtys('客户端退出'); killAllShells('客户端退出'); clearInterval(ptyReaper); clearTimeout(chunkyEmitTimer); chunkyEmitTimer = null; },
     terminals: () => ptys.size,
     // 测试用
     _execOp: execOp,

@@ -649,3 +649,102 @@ test('高频小 op（端口转发、分块读写）：状态广播节流到一�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('macOS（注入 platform）：不自报 desktop 能力，桌面类 op 直接说明不支持、不弹窗；其余能力照常', async () => {
+  const srv = fakeServer();
+  const origin = await srv.listen();
+  const { agent, calls } = makeAgent(srv, origin, { tier: 'control', deps: { platform: 'darwin' } });
+  try {
+    agent.start();
+    assert.ok(await until(() => srv.connected()));
+    assert.ok(!srv.info.caps.includes('desktop'), 'Mac 上不该自报 desktop');
+    assert.equal(srv.info.desktop, false);
+    for (const cap of ['shell', 'fs.chunk']) assert.ok(srv.info.caps.includes(cap), cap);
+    const r = await srv.send('desktop', { action: 'screenshot' });
+    assert.equal(r.ok, false);
+    assert.match(r.error, /这台 Mac 暂不支持桌面操控/);
+    assert.equal(calls.desktop.length, 0, '不该调到桌面实现');
+    assert.equal(calls.consent.length, 0, '不支持的事不该先弹授权窗');
+  } finally { agent.stop(); srv.close(); }
+});
+
+test('Windows（注入 platform）：仍自报 desktop，桌面 op 照常转给实现', async () => {
+  const srv = fakeServer();
+  const origin = await srv.listen();
+  const { agent, calls } = makeAgent(srv, origin, { tier: 'control', deps: { platform: 'win32' } });
+  try {
+    agent.start();
+    assert.ok(await until(() => srv.connected()));
+    assert.ok(srv.info.caps.includes('desktop'));
+    assert.equal(srv.info.desktop, true);
+    const r = await srv.send('desktop', { action: 'screenshot' });
+    assert.equal(r.ok, true);
+    assert.equal(calls.desktop.length, 1);
+  } finally { agent.stop(); srv.close(); }
+});
+
+test('macOS 文案：删除说「废纸篓」，相对路径的示例是 /Users/…，不出现 Windows 的 C:\\ 与回收站', async () => {
+  const srv = fakeServer();
+  const origin = await srv.listen();
+  const { agent, calls, setTier } = makeAgent(srv, origin, { tier: 'observe', deps: { platform: 'darwin' }, answer: () => 'deny' });
+  try {
+    agent.start();
+    assert.ok(await until(() => srv.connected()));
+    const del = await srv.send('fs.delete', { path: '/Users/tester/old.txt' });
+    assert.equal(del.ok, false);
+    assert.match(calls.consent[0].label, /废纸篓/);
+    assert.doesNotMatch(calls.consent[0].label + del.error, /回收站/);
+    setTier('control');   // 读文件在观察档也要问，换到控制档才能走到路径校验
+    const rel = await srv.send('fs.read', { path: 'relative/file.txt' });
+    assert.equal(rel.ok, false);
+    assert.match(rel.error, /\/Users\//);
+    assert.doesNotMatch(rel.error, /C:\\/);
+  } finally { agent.stop(); srv.close(); }
+});
+
+test('shell（POSIX）：超时收掉整个进程组，不留下命令派生出的孤儿进程', async (t) => {
+  if (process.platform === 'win32') { t.skip('进程组只在 macOS / Linux 上有'); return; }
+  const srv = fakeServer();
+  const origin = await srv.listen();
+  const { agent } = makeAgent(srv, origin, { tier: 'control' });
+  let grandchild = 0;
+  try {
+    agent.start();
+    assert.ok(await until(() => srv.connected()));
+    // 后台起一个长睡眠孙进程并打印它的 pid，shell 本身再等着：只杀 shell 的话孙进程会留下
+    const r = await srv.send('shell', { command: 'sleep 60 & echo $!; wait', timeoutMs: 1000 }, undefined, { timeoutMs: 20_000 });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.result.timedOut, true);
+    grandchild = Number(String(r.result.stdout).trim().split(/\s+/)[0]);
+    assert.ok(grandchild > 1);
+    const gone = await until(() => { try { process.kill(grandchild, 0); return false; } catch (e) { return e.code === 'ESRCH'; } }, 3000);
+    assert.ok(gone, '孙进程应随进程组一起被收掉');
+  } finally {
+    if (grandchild > 1) { try { process.kill(grandchild, 'SIGKILL'); } catch {} }
+    agent.stop(); srv.close();
+  }
+});
+
+test('shell（POSIX）：急停（stop）收掉正在跑的命令与它派生的进程', async (t) => {
+  if (process.platform === 'win32') { t.skip('进程组只在 macOS / Linux 上有'); return; }
+  const srv = fakeServer();
+  const origin = await srv.listen();
+  const { agent } = makeAgent(srv, origin, { tier: 'control' });
+  const pidFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-estop-')), 'pid');
+  let pid = 0;
+  try {
+    agent.start();
+    assert.ok(await until(() => srv.connected()));
+    srv.send('shell', { command: `sleep 60 & echo $! > '${pidFile}'; wait`, timeoutMs: 120_000 }, undefined, { timeoutMs: 20_000 }).catch(() => {});
+    assert.ok(await until(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim()), '命令应已开始执行');
+    pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.doesNotThrow(() => process.kill(pid, 0), '急停前它还活着');
+    agent.stop('急停');
+    const gone = await until(() => { try { process.kill(pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; } }, 4000);
+    assert.ok(gone, '急停后派生的进程应被整组收掉');
+  } finally {
+    if (pid > 1) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    agent.stop(); srv.close();
+    try { fs.rmSync(path.dirname(pidFile), { recursive: true, force: true }); } catch {}
+  }
+});

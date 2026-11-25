@@ -49,6 +49,10 @@ const GROUPS = Object.freeze([
 ]);
 
 // 有序：设置页按这个顺序显示。danger=改坏了会让安全网失效，设置页要额外提示。
+// default 是 Windows / Linux 的默认键；macOS 另有 defaultMac（缺省就沿用 default）。
+// macOS 的全局热键要避开：系统占着的（⌘Space 聚焦搜索、⌃Space / ⌃⌥Space 切输入法、⌥⌘Space、⌃⌘Space 表情、⌥⌘Esc 强制退出、
+// ⌘Tab、⌘⇧3/4/5 截屏、F11 / F12 默认被「显示桌面 / 调度中心」或媒体键占着）和常见应用的 ⌥⌘+字母（浏览器的 ⌥⌘B 书签管理器、⌥⌘I 开发者工具……）。
+// 能稳妥让的是 ⌃⌥+字母（应用几乎不用）和 ⌃⌥⌘+字母（三个修饰键，误触与撞车都极少）。
 const ACTIONS = Object.freeze([
   {
     id: 'quick-ask', group: 'ask', label: '快速提问',
@@ -62,30 +66,42 @@ const ACTIONS = Object.freeze([
     id: 'toggle-window', group: 'nav', label: '显示 / 隐藏主窗',
     hint: '再按一次收回托盘',
     default: 'CommandOrControl+Alt+B',
+    defaultMac: 'Control+Alt+B',
   },
   {
     id: 'focus-pending', group: 'nav', label: '跳到在等你回答的那一轮',
     hint: '多个在等时逐个轮换；没有在等的就只亮出主窗',
     default: 'CommandOrControl+Alt+Q',
+    defaultMac: 'Control+Alt+Q',
   },
   {
     id: 'new-session', group: 'nav', label: '新建会话',
     hint: '亮出主窗并开一轮新的',
     default: 'CommandOrControl+Alt+N',
+    defaultMac: 'Control+Alt+N',
   },
   {
     id: 'stop-local-pc', group: 'safety', label: '本机 Agent 急停',
     hint: 'agent 正抢着鼠标时也能切断它的桌面能力',
     default: 'CommandOrControl+Alt+Shift+F11', danger: true,
+    // 左手一把按得住：⌃⌥⌘ 加一个字母键（S = Stop）
+    defaultMac: 'Control+Alt+Command+S',
   },
   {
     id: 'stop-remote-control', group: 'safety', label: '远程被控急停',
     hint: '切断主机对本机的远程操作',
     default: 'CommandOrControl+Alt+Shift+F12', danger: true,
+    defaultMac: 'Control+Alt+Command+R',
   },
 ]);
 
 const ACTION_BY_ID = new Map(ACTIONS.map((action) => [action.id, action]));
+
+/** 这个平台上这个动作的出厂键位。 */
+const defaultFor = (action, platform = process.platform) => {
+  const raw = (platform === 'darwin' && action.defaultMac) || action.default;
+  return normalize(raw) || raw;   // 与用户配置同一种写法，比较与回显才不会因修饰键顺序不同而对不上
+};
 
 // "Ctrl++" 里末尾那个 + 是主键本身，不是分隔符——不能直接 split('+')。
 function splitAccelerator(raw) {
@@ -167,17 +183,19 @@ function resolve(saved, platform = process.platform) {
   const raw = saved && typeof saved === 'object' ? saved : {};
   const items = ACTIONS.map((action) => {
     const has = Object.prototype.hasOwnProperty.call(raw, action.id);
-    const value = has ? raw[action.id] : action.default;
+    const fallback = defaultFor(action, platform);
+    const value = has ? raw[action.id] : fallback;
     if (has && (value === '' || value === null)) {
-      return { ...action, accelerator: '', enabled: false, isDefault: false, invalid: '' };
+      return { ...action, default: fallback, accelerator: '', enabled: false, isDefault: false, invalid: '' };
     }
     const accel = normalize(value);
-    const resolved = accel || normalize(action.default);
+    const resolved = accel || normalize(fallback);
     return {
       ...action,
+      default: fallback,
       accelerator: resolved,
       enabled: true,
-      isDefault: conflictKey(resolved, platform) === conflictKey(action.default, platform),
+      isDefault: conflictKey(resolved, platform) === conflictKey(fallback, platform),
       invalid: accel ? '' : String(value == null ? '' : value),
     };
   });
@@ -207,19 +225,39 @@ function patch(saved, id, accelerator, platform = process.platform) {
   const action = ACTION_BY_ID.get(String(id || ''));
   if (!action) return { ok: false, error: t('没有这个动作：{id}', { id: String(id) }) };
   const next = { ...(saved && typeof saved === 'object' ? saved : {}) };
-  if (accelerator == null) { delete next[action.id]; return { ok: true, saved: next, accelerator: action.default }; }
+  const fallback = defaultFor(action, platform);
+  if (accelerator == null) { delete next[action.id]; return { ok: true, saved: next, accelerator: fallback }; }
   const wanted = String(accelerator);
   if (!wanted.trim()) { next[action.id] = ''; return { ok: true, saved: next, accelerator: '' }; }
   const accel = normalize(wanted);
   if (!accel) return { ok: false, error: t('认不出这个组合键（至少要带一个 Ctrl / Alt / Shift）') };
   // 与默认值等价就别存了，保持配置文件干净。
-  if (conflictKey(accel, platform) === conflictKey(action.default, platform)) delete next[action.id];
+  if (conflictKey(accel, platform) === conflictKey(fallback, platform)) delete next[action.id];
   else next[action.id] = accel;
   return { ok: true, saved: next, accelerator: accel };
 }
 
+// 给人看的写法：Windows / Linux 是 Ctrl+Alt+K；macOS 按系统惯例用符号并按 ⌃⌥⇧⌘ 的顺序排，如 ⌃⌥⌘S
+function display(accelerator, platform = process.platform) {
+  if (platform !== 'darwin') {
+    return String(accelerator || '')
+      .replace(/\bCommandOrControl\b/g, 'Ctrl')
+      .replace(/\bControl\b/g, 'Ctrl')
+      .replace(/\bCommand\b/g, 'Cmd');
+  }
+  const accel = normalize(accelerator);
+  if (!accel) return String(accelerator || '');
+  const parts = splitAccelerator(accel);
+  const key = parts.pop();
+  const mods = new Set(parts.map((m) => (m === 'CommandOrControl' ? 'Command' : m)));
+  const glyphs = [['Control', '⌃'], ['Alt', '⌥'], ['AltGr', '⌥'], ['Shift', '⇧'], ['Command', '⌘'], ['Super', '⌘']];
+  return glyphs.filter(([m]) => mods.has(m)).map(([, g]) => g).join('') + (key === 'Plus' ? '+' : key);
+}
+
 module.exports = Object.freeze({
   ACTIONS,
+  defaultFor,
+  display,
   GROUPS,
   normalize,
   conflictKey,

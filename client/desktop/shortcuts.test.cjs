@@ -140,3 +140,79 @@ test('patch：不改动传入的配置对象（调用方还要用它兜底）', 
   patch(saved, 'quick-ask', 'Ctrl+Alt+J', 'win32');
   assert.deepEqual(saved, frozen);
 });
+
+// —— macOS 默认键位 ——
+
+// macOS 上被系统或常见应用占着的全局组合（归一后的写法）。默认键位一个都不许落进来：
+// 注册失败时全局热键会静默失效，急停键尤其不能这样。
+const MAC_RESERVED = [
+  'Command+Space',                 // 聚焦搜索
+  'Control+Space', 'Control+Alt+Space', // 切换输入法
+  'Alt+Command+Space',             // Finder 搜索
+  'Command+Control+Space',         // 表情与符号
+  'Alt+Command+Escape',            // 强制退出
+  'Command+Tab', 'Command+Shift+Tab', 'Command+Backquote',
+  'Command+Shift+3', 'Command+Shift+4', 'Command+Shift+5',
+  'Control+Command+Q',             // 锁屏
+  'Alt+Command+B', 'Alt+Command+I', 'Alt+Command+N', 'Alt+Command+Q', // 浏览器 / 常见应用的 ⌥⌘+字母
+];
+
+test('macOS 默认键位：避开系统与常见应用占用的组合，彼此不撞，不依赖 F11 / F12', () => {
+  const { items, duplicates } = resolve({}, 'darwin');
+  assert.deepEqual(duplicates, []);
+  const reserved = new Set(MAC_RESERVED.map((k) => conflictKey(k, 'darwin')));
+  for (const item of items) {
+    const key = conflictKey(item.accelerator, 'darwin');
+    assert.ok(!reserved.has(key), `${item.id} 的默认键 ${item.accelerator} 与系统 / 应用占用的组合冲突`);
+    assert.ok(!/F(11|12)$/.test(item.accelerator), `${item.id} 不该默认用 F11 / F12（macOS 上被显示桌面 / 媒体键占着）`);
+    assert.ok(item.isDefault && item.default === item.accelerator);
+  }
+});
+
+test('macOS 急停键：⌃⌥⌘ 三个修饰键加字母，两条急停键都有且不与别的动作重复', () => {
+  const byId = Object.fromEntries(resolve({}, 'darwin').items.map((i) => [i.id, i]));
+  assert.equal(byId['stop-local-pc'].accelerator, 'Command+Control+Alt+S');
+  assert.equal(byId['stop-remote-control'].accelerator, 'Command+Control+Alt+R');
+  for (const id of ['stop-local-pc', 'stop-remote-control']) {
+    assert.ok(byId[id].enabled && !byId[id].invalid && !byId[id].duplicate);
+    assert.ok(byId[id].danger, '急停键保持 danger 标记，设置页要额外提示');
+  }
+});
+
+test('Windows 默认键位逐条不变', () => {
+  const got = Object.fromEntries(resolve({}, 'win32').items.map((i) => [i.id, i.accelerator]));
+  assert.deepEqual(got, {
+    'quick-ask': 'CommandOrControl+Shift+Space',
+    'toggle-window': 'CommandOrControl+Alt+B',
+    'focus-pending': 'CommandOrControl+Alt+Q',
+    'new-session': 'CommandOrControl+Alt+N',
+    'stop-local-pc': 'CommandOrControl+Alt+Shift+F11',
+    'stop-remote-control': 'CommandOrControl+Alt+Shift+F12',
+  });
+});
+
+test('patch：「恢复默认」与「与默认等价就不存」按各平台自己的默认值算', () => {
+  const mac = patch({ 'stop-local-pc': 'Control+Alt+Shift+K' }, 'stop-local-pc', null, 'darwin');
+  assert.equal(mac.accelerator, 'Command+Control+Alt+S');
+  assert.ok(!('stop-local-pc' in mac.saved));
+  const same = patch({}, 'stop-local-pc', 'Ctrl+Alt+Cmd+S', 'darwin');
+  assert.deepEqual(same.saved, {}, '与 macOS 默认等价，配置里不留');
+  const win = patch({}, 'stop-local-pc', null, 'win32');
+  assert.equal(win.accelerator, 'CommandOrControl+Alt+Shift+F11');
+});
+
+test('用户存过的键位在 macOS 上照用，不被新默认值覆盖', () => {
+  const { items } = resolve({ 'toggle-window': 'CommandOrControl+Alt+B' }, 'darwin');
+  const item = items.find((i) => i.id === 'toggle-window');
+  assert.equal(item.accelerator, 'CommandOrControl+Alt+B');
+  assert.equal(item.isDefault, false);
+});
+
+test('display：Windows 写 Ctrl+Alt+K；macOS 用 ⌃⌥⇧⌘ 符号并按系统顺序排', () => {
+  assert.equal(shortcuts.display('CommandOrControl+Shift+Space', 'win32'), 'Ctrl+Shift+Space');
+  assert.equal(shortcuts.display('Command+Control+Alt+S', 'win32'), 'Cmd+Ctrl+Alt+S');
+  assert.equal(shortcuts.display('CommandOrControl+Shift+Space', 'darwin'), '⇧⌘Space');
+  assert.equal(shortcuts.display('Command+Control+Alt+S', 'darwin'), '⌃⌥⌘S');
+  assert.equal(shortcuts.display('Control+Alt+Shift+F11', 'darwin'), '⌃⌥⇧F11');
+  assert.equal(shortcuts.display('', 'darwin'), '');
+});
