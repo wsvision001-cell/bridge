@@ -48,13 +48,13 @@ html.wco .wrap { padding-top: 52px; }
   <div class="hero">
     <span class="mark" data-mark></span>
     <h1 class="title" style="margin-top:18px" data-i18n>连接 bridge</h1>
-    <p class="lead" data-i18n>Claude 跑在服务器上；这台电脑登录后会登记成你的一台设备，你允许时服务器上的 Claude 能看屏幕、操作它。</p>
+    <p class="lead" id="lead" data-i18n>Claude 跑在服务器上；这台电脑登录后会登记成你的一台设备，你允许时服务器上的 Claude 能看屏幕、操作它。</p>
   </div>
 
   <div class="cards">
     <section class="card" id="cardRemote">
       <div class="card-hd"><span class="ic" data-ic="globe"></span><h2 data-i18n>连接我的服务器</h2></div>
-      <p data-i18n>服务器在 VPS 或别的电脑上。</p>
+      <p id="remoteHint" data-i18n>服务器在 VPS 或别的电脑上。</p>
       <input id="origin" class="field" type="url" inputmode="url" spellcheck="false" autocomplete="url"
         placeholder="bridge.example.com" data-i18n-attr="aria-label" aria-label="服务器地址">
       <div class="cap" data-i18n>公网地址用 https；局域网 IP、localhost 用 http——不写会自动补上。</div>
@@ -101,6 +101,11 @@ html.wco .wrap { padding-top: 52px; }
 
   const input = $('origin');
   const connectBtn = $('connect');
+  // macOS 版只是瘦客户端：不提在本机装服务端；桌面操控这一期没有，也不承诺「能看屏幕、操作它」
+  if (D?.platform === 'darwin') {
+    L.text($('lead'), 'Claude 跑在服务器上；这台 Mac 只负责连上去用，登录后会登记成你的一台设备。');
+    L.text($('remoteHint'), '服务器在局域网里的另一台电脑或 VPS 上。');
+  }
   const showError = (msg) => { L.textTr($('errText'), String(msg || '')); $('errBanner').hidden = false; };
   const clearError = () => { $('errBanner').hidden = true; };
 

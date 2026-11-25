@@ -45,6 +45,9 @@ protocol.registerSchemesAsPrivileged([{
 
 // 安装布局与机器身份按平台分（platform/layout.cjs）：macOS 的 .app 布局、数据目录都和 Windows 不同。
 const platformLayout = require('./platform/layout.cjs');
+// macOS 壳层（应用菜单、菜单栏图标、程序坞、关窗、新版提示）：非 macOS 上每个入口都回原值 / 空操作，调用点不分平台。
+const macShell = require('./platform/mac-shell.cjs');
+const macApp = require('./platform/mac-app.cjs');
 const INSTALL_ROOT = platformLayout.installRoot({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, dirname: __dirname });
 const configStore = require(path.join(INSTALL_ROOT, 'agent', 'config-store.cjs'));
 // 与 agent/client-config.mjs 的 baseDir() 保持一致：便携模式（exe 同级 portable.flag）
@@ -100,25 +103,26 @@ let silentStart = false;
 // 系统「贴靠布局」悬停菜单等原生行为全部保留，标题栏区域交给页面自绘/拖拽。
 // 批4.5 全站走查通过后默认开启（前端全局 no-drag 兜底 + 各页右上避让已部署
 // public/app）；BRIDGE_WCO=0 可退回系统边框（前端 feature-detect 自动回落）。
-const WCO_ENABLED = process.env.BRIDGE_WCO !== '0';
+const WCO_ENABLED = process.env.BRIDGE_WCO !== '0' && macShell.allowWco();
 const WCO_HEIGHT = 40;
 // 主窗口这一只到底是不是 frameless：还要看服务端前端会不会自绘标题栏（caps.wco，Muse 现行版等不会）。建窗时定，见 createWindow。
 let winWco = false;
 
-app.setName('bridge-client');
+app.setName(macShell.appName());
 app.setPath('userData', NATIVE_PROFILE);
 // S10（#89 方案 2）：不再开 remote-debugging-port——那是个不鉴权的端口，本机任何进程（包括 agent 的 Bash）找到它就能
 // 驱动带 admin 身份的主窗口。agent 浏览器的 CDP 改走 broker 转发（cdp-proxy.cjs：webContents.debugger + secret + 方法白名单）。
 // 旧版留下的 DevToolsActivePort 顺手删掉，别让人以为端口还在。
 try { fs.rmSync(path.join(NATIVE_PROFILE, 'DevToolsActivePort'), { force: true }); } catch {}
-app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+if (macShell.windowsSwitches()) app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
 // 视频不走 DirectComposition 硬件叠加层（MPO）：NVIDIA 高刷 / 带鱼屏上窗口内放视频时，叠加层切换会让整块屏幕闪黑
 // （Edge 有驱动侧应用配置兜着不闪，我们的 exe 没有）。代价只是视频多一次合成拷贝；BRIDGE_VIDEO_OVERLAY=1 可恢复。
-if (process.env.BRIDGE_VIDEO_OVERLAY !== '1') app.commandLine.appendSwitch('disable-direct-composition-video-overlays');
+if (macShell.windowsSwitches() && process.env.BRIDGE_VIDEO_OVERLAY !== '1') app.commandLine.appendSwitch('disable-direct-composition-video-overlays');
 
 let win = null;
 let setupWin = null;   // 本机服务端「访问信息」小窗（server-setup.html?mode=access），见 openServerSetup
 let tray = null;
+const dock = macApp.createDock({ app, BrowserWindow, log });   // 非 macOS 是一组空操作
 let bridgeProc = null;
 const ownedBridgePids = new Set();
 const bridgeWatchdogs = new Map();
@@ -1102,7 +1106,7 @@ function createDevice() {
     consent: askDeviceConsent,
     trash: (p) => shell.trashItem(p),
     spawnPty: loadNodePty() ? (file, args, opts) => loadNodePty().spawn(file, args, opts) : undefined,
-    update: () => remoteUpdate(),
+    update: macShell.selfUpdates() ? () => remoteUpdate() : undefined,   // macOS 只能手动换新版：能力表里如实报「不支持远程更新」
     // 设备通道每条 op 都会报一次状态（分块的端口转发 / 读写文件已在 device-agent 里节流到 1 秒一次）：合并着发
     onState: () => scheduleLocalPcState(),
     onActivity: (who, label) => { noteLocalPcAction('device', who.by, { acting: true }); indicator().setAction(clipText(label, 40)); },
@@ -1143,6 +1147,7 @@ function createDevice() {
 // 快速隧道就换地址，发起更新的人在外面就再也连不回来（update-gate.cjs 的 remoteDecision）。
 let remoteUpdateBusy = false;
 async function remoteUpdate() {
+  if (!macShell.selfUpdates()) return { status: 'unsupported', reason: macShell.remoteUpdateRefusal() };
   if (isAttach()) return { status: 'unsupported', reason: t('这台电脑的客户端连着本机工程，更新随工程走') };
   // 已在下载 / 等对话跑完 / 交接安装：回原因（控制台原样显示，别只剩一个英文 busy）
   if (remoteUpdateBusy || pendingInstall || installLaunching || ['waiting-idle', 'handing-off'].includes(updateState.state)) {
@@ -4188,6 +4193,14 @@ function notifyUpdated(version, hosting) {
   } catch (error) { log('[update] 更新完成通知失败：' + error.message); }
 }
 
+// macOS 有新版时的系统通知（同一版只发一次，见 mac-app.cjs 的 manualUpdate）
+function notifyManualUpdate({ title, body }) {
+  if (!Notification.isSupported()) return;
+  const note = new Notification({ title, body });
+  note.on('click', () => { win?.show(); win?.focus(); });
+  note.show();
+}
+
 async function checkUpdate() {
   const base = capabilityBase();
   if (!base) throw new Error(t('客户端尚未配对'));
@@ -4211,6 +4224,8 @@ const UPDATE_WORKERS = Math.max(1, Math.min(16, Number(process.env.BRIDGE_UPDATE
 const UPDATE_CHUNK_BYTES = Math.max(1 << 20, Number(process.env.BRIDGE_UPDATE_CHUNK) || updateDownload.DEFAULT_CHUNK_BYTES);
 
 async function downloadUpdate() {
+  // macOS：只查版本、说清楚请手动替换，不下任何安装包
+  if (!macShell.selfUpdates()) return macApp.manualUpdate({ check: checkUpdate, set: setUpdate, current: () => updateState, notify: notifyManualUpdate });
   // 已下好、正等服务端空闲去装（S1-5）：别再查一遍把状态冲回 ready
   if (['downloading', 'waiting-idle', 'handing-off'].includes(updateState.state) || pendingInstall || installLaunching) return updateState;
   const checked = await checkUpdate();
@@ -4425,6 +4440,7 @@ async function serverLiveTurns() {
 
 // mode：'ask'（本机点的：要问就问）| 'idle' | 'now'；source：'user' | 'remote'（远程下发的：不弹框、装完静默回到托盘）
 async function installUpdate({ mode = 'ask', source = 'user' } = {}) {
+  if (!macShell.selfUpdates()) throw new Error(macShell.manualUpdateText(updateState.version || updateState.latest));
   // 已在交接（等空闲 / 服务端在退 / 正起安装器）：不再问、不覆盖；本机点「立即安装」= 升级为立即
   if (pendingInstall || installLaunching) {
     const p = pendingInstall;
@@ -4968,8 +4984,9 @@ function createWindow(opts = null) {
     return { action: 'deny' };
   });
   win.on('close', (event) => {
-    if (!isQuitting) { event.preventDefault(); hideBrowserViews(false); win.hide(); }
+    if (!isQuitting) { event.preventDefault(); hideBrowserViews(false); macApp.hideWindow(win); }
   });
+  macApp.pinLocalTitle(win);
   // 主窗藏起来时，挂着的视图停回 renderHost（继续渲染，远端/agent 不断帧），
   // 但记住它是谁；主窗回来再挂回原面板位置。
   let restoreTarget = '';
@@ -5006,7 +5023,7 @@ let trayIconUrl = '';
 function trayIconDataUrl() {
   if (trayIconUrl) return trayIconUrl;
   try {
-    const image = nativeImage.createFromPath(appIconPath());
+    const image = macApp.panelLogo({ nativeImage }) || nativeImage.createFromPath(appIconPath());
     if (!image.isEmpty()) trayIconUrl = image.resize({ width: 68, height: 68, quality: 'best' }).toDataURL();
   } catch {}
   return trayIconUrl;
@@ -5958,7 +5975,10 @@ function applyAgentIndicators() {
   const key = askCount > 0 ? `ask${askCount}` : busy ? `run${Math.min(10, runCount)}` : '';
   if (key === agentIndicatorKey) return;
   agentIndicatorKey = key;
-  if (win && !win.isDestroyed()) {
+  if (dock.indicators({ askCount })) {
+    // macOS：程序坞角标代替任务栏叠加图标；程序坞可能藏着，菜单栏图标再带一颗提问点
+    try { tray?.setImage(macApp.trayImage({ nativeImage, variant: macShell.trayVariant({ askCount }) })); } catch {}
+  } else if (win && !win.isDestroyed()) {
     try {
       if (!key) win.setOverlayIcon(null, '');
       else if (askCount > 0) win.setOverlayIcon(nativeImage.createFromBuffer(badgeIcon({ kind: 'ask' })), t('{n} 个提问等你回答', { n: askCount }));
@@ -5984,7 +6004,7 @@ function announceAgentEvent(event) {
   const watching = mainWatching || Boolean(pageWinMgr?.anyFocused());
   if (watching) return;
   const flashWin = pageWinMgr?.findForKey(pageKeyForAgentFunc(event.func)) || win;
-  if (event.kind === 'ask') { try { flashWin?.flashFrame(true); } catch {} }   // 任务栏闪烁：通知被静音也还有这一路
+  if (event.kind === 'ask' && !dock.attention()) { try { flashWin?.flashFrame(true); } catch {} }   // 任务栏闪烁（macOS 是程序坞弹一下）：通知被静音也还有这一路
   if (!notifyTasksEnabled() || !Notification.isSupported()) return;
   try {
     log(`[agent] 通知：${info.title} · ${event.func}/${event.sessionId || '?'}`);
@@ -6150,7 +6170,8 @@ function popNativeTrayMenu() {
 }
 
 function createTray() {
-  let image = nativeImage.createFromPath(appIconPath());
+  // macOS 菜单栏用单色模板图（月桥），Windows 照旧用应用图标
+  let image = macApp.trayImage({ nativeImage, variant: macShell.trayVariant(agentCounts) }) || nativeImage.createFromPath(appIconPath());
   if (image.isEmpty()) image = nativeImage.createEmpty();
   tray = new Tray(image);
   if (!TRAY_NATIVE) {
@@ -6163,6 +6184,7 @@ function createTray() {
     } catch (error) { trayMenu = null; log('[tray] 面板初始化失败，回落原生菜单：' + error.message); }
   }
   refreshTray();
+  if (macApp.wireStatusItem({ tray, panel: () => trayMenu, fallback: popNativeTrayMenu })) return;   // macOS：点图标 = 面板贴着菜单栏弹出
   tray.on('click', () => { trayMenu?.hide(); win?.show(); win?.focus(); });
   tray.on('right-click', () => { if (!trayMenu || !trayMenu.open()) popNativeTrayMenu(); });
 }
@@ -6603,6 +6625,11 @@ function openChatWindow(sender, payload = {}) {
   return { ok: true };
 }
 
+// macOS 应用菜单（⌘C / ⌘V / ⌘Z 靠它才灵）：「退出」与托盘同走 requestQuit；语言切换后重建。非 macOS 什么都不做。
+function installMacMenu() {
+  macApp.installAppMenu({ Menu, app, onQuit: () => requestQuit(), onShowLogs: () => shell.openPath(LOG_DIR), version: currentVersion().version });
+}
+
 // 切换界面语言。网页每次启动与用户切换时、本地页面（设置向导 / 控制台）切换时都会来这一下：
 // 改内存里的语言，值变了才写 client.json，立刻重建托盘菜单，并广播给所有窗口（'i18n:lang'）。
 // 通知、对话框、横幅、窗口标题等其余文案下次出现时即为新语言。
@@ -6616,6 +6643,7 @@ function applyUiLang(value) {
   if (changed) {
     log('[i18n] 界面语言 → ' + lang);
     refreshTray();
+    installMacMenu();
     broadcast('i18n:lang', { lang });
     broadcast('shortcut:state', shortcutsPublicState());   // 设置页的快捷键清单是主进程翻好的
   }
@@ -7285,8 +7313,10 @@ if (!app.requestSingleInstanceLock()) {
       if (!details || details.reason === 'clean-exit') return;
       log(`[app] 子进程退出：${details.type}${details.name ? '（' + details.name + '）' : ''} ${details.reason} exit=${details.exitCode}`);
     });
+    installMacMenu();
     createWindow();
     createTray();
+    if (silentStart) dock.sync();   // macOS 静默启动没有窗口：程序坞图标收起，只留菜单栏
     // S1-1：本机服务端的公网地址常显在托盘「访问信息」上，换了发通知（每分钟问一次本机服务端；连远端时什么都不做）
     startPublicAddressWatch();
     // S1-3：插拔电源时「插电时保持在线」跟着抓放，托盘里那行小字跟着变

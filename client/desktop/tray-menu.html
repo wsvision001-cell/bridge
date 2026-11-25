@@ -31,7 +31,7 @@
   --busy: #b98a2e;
   --shadow: 0 14px 36px rgba(24, 20, 14, .20), 0 3px 10px rgba(24, 20, 14, .08);
   --ease: cubic-bezier(.2, 0, 0, 1);
-  --font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", -apple-system, "PingFang SC", system-ui, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -71,6 +71,8 @@ button:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
   box-shadow: var(--shadow); padding: 6px; overflow: hidden;
   opacity: 0; transform: translateY(6px) scale(.985); transform-origin: 50% 100%;
 }
+/* macOS：面板挂在菜单栏图标下面，从上沿往下展开 */
+.card.top { transform: translateY(-6px) scale(.985); transform-origin: 50% 0; }
 .card:focus { outline: none; }   /* 打开时焦点落在卡片上（接键盘），不该画框 */
 .card.in { opacity: 1; transform: none; transition: opacity .14s var(--ease), transform .2s var(--ease); }
 
@@ -262,7 +264,8 @@ TrayMenu.onModel(({ seq, model: next, opening }) => {
   }
   report(seq);
 });
-TrayMenu.onEnter(() => {
+TrayMenu.onEnter((info) => {
+  card.classList.toggle('top', info?.from === 'top');
   card.classList.remove('in');
   void card.offsetWidth;
   card.classList.add('in');

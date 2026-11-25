@@ -60,3 +60,66 @@ test('原生兜底：开关→checkbox、分段→同组 radio、动作回传 id
   radios[0].click();
   assert.deepEqual(calls, [['notify', false], ['local-pc', 'off']]);
 });
+
+// —— 面板窗口的摆放与入场方向（假 BrowserWindow / screen / ipcMain）——
+function fakeShell() {
+  const { EventEmitter } = require('node:events');
+  const ipcMain = new EventEmitter();
+  const wins = [];
+  class BrowserWindow extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.opts = opts; this.visible = false; this.bounds = null; this.sent = [];
+      this.webContents = Object.assign(new EventEmitter(), {
+        send: (ch, ...args) => this.sent.push([ch, ...args]),
+        setWindowOpenHandler() {},
+      });
+      wins.push(this);
+    }
+    setAlwaysOnTop() {}
+    loadFile() { return Promise.resolve(); }
+    isDestroyed() { return false; }
+    isVisible() { return this.visible; }
+    show() { this.visible = true; }
+    focus() {}
+    hide() { this.visible = false; }
+    setContentBounds(b) { this.bounds = b; }
+    getContentBounds() { return this.bounds; }
+    destroy() {}
+  }
+  const workArea = { x: 0, y: 25, width: 1440, height: 875 };
+  const screen = {
+    getCursorScreenPoint: () => ({ x: 700, y: 900 }),
+    getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 860 } }),
+    getDisplayMatching: () => ({ workArea }),
+  };
+  const { createTrayMenu } = require('./tray-menu.cjs');
+  const menu = createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel: () => ({}), onAction() {} });
+  const showWith = (anchor) => {
+    menu.open(anchor);
+    const w = wins.at(-1);
+    w.webContents.emit('did-finish-load');
+    const seq = w.sent.filter(([ch]) => ch === 'tray-menu:model').at(-1)[1].seq;
+    ipcMain.emit('tray-menu:size', { sender: w.webContents }, { seq, height: 300 });
+    return w;
+  };
+  return { menu, showWith };
+}
+
+test('createTrayMenu：带菜单栏图标矩形打开 = 贴着图标下沿、从上往下展开', () => {
+  const { menu, showWith } = fakeShell();
+  const w = showWith({ x: 1200, y: 0, width: 24, height: 24 });
+  assert.equal(w.visible, true);
+  assert.equal(w.bounds.x + w.bounds.width / 2, 1212);
+  assert.equal(w.bounds.y + PAD, 25 + 4);
+  assert.deepEqual(w.sent.find(([ch]) => ch === 'tray-menu:enter'), ['tray-menu:enter', { from: 'top' }]);
+  menu.dispose();
+});
+
+test('createTrayMenu：不带矩形（Windows 右键）照旧按光标贴任务栏、入场不带参数', () => {
+  const { menu, showWith } = fakeShell();
+  const w = showWith();
+  assert.deepEqual(w.bounds, placeMenu({ cursor: { x: 700, y: 900 }, workArea: { x: 0, y: 0, width: 1440, height: 860 }, width: w.bounds.width, height: 300 + PAD * 2 }));
+  assert.deepEqual(w.sent.find(([ch]) => ch === 'tray-menu:enter'), ['tray-menu:enter']);
+  menu.dispose();
+});

@@ -14,6 +14,8 @@
 //   · 再点一次托盘图标＝关：点击先让面板失焦收起，紧跟着的右键事件要认出来，别又把它打开。
 
 const path = require('node:path');
+const macApp = require('./platform/mac-app.cjs');
+const { placeUnderMenuBar } = require('./platform/mac-shell.cjs');
 
 const CARD_W = 316;        // 卡片宽（DIP）
 const PAD = 16;            // 阴影留白
@@ -72,6 +74,7 @@ function createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel, onAction, 
   let ready = false;
   let wanted = false;          // 正在打开 / 已打开
   let cursor = null;           // 本次打开时的光标（DIP），刷新内容时按它重摆
+  let anchor = null;           // macOS：菜单栏图标的矩形，面板贴着它下沿摆（不按光标）
   let height = 420;            // 卡片内容高度（含留白），页面量好后回报
   let seq = 0;
   let hiddenAt = 0;
@@ -87,12 +90,14 @@ function createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel, onAction, 
       transparent: true, backgroundColor: '#00000000', frame: false, thickFrame: false, hasShadow: false, roundedCorners: false,
       resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
       skipTaskbar: true, alwaysOnTop: true, show: false, title: 'bridge-tray-menu',
+      ...macApp.panelWindowOptions(),
       webPreferences: {
         preload: path.join(__dirname, 'tray-menu-preload.cjs'),
         contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false, spellcheck: false,
       },
     });
     win.setAlwaysOnTop(true, 'pop-up-menu');
+    macApp.floatPanel(win);
     win.on('page-title-updated', (e) => e.preventDefault());
     win.on('blur', () => hide());
     win.on('closed', () => { win = null; ready = false; wanted = false; });
@@ -105,6 +110,10 @@ function createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel, onAction, 
   }
 
   function bounds() {
+    if (anchor) {
+      const display = screen.getDisplayMatching(anchor);
+      return placeUnderMenuBar({ anchor, workArea: display.workArea, width: CARD_W + PAD * 2, height, pad: PAD });
+    }
     const display = screen.getDisplayNearestPoint(cursor);
     return placeMenu({ cursor, workArea: display.workArea, width: CARD_W + PAD * 2, height });
   }
@@ -128,15 +137,17 @@ function createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel, onAction, 
         win.focus();
         const got = win.getContentBounds();
         if (got.width !== b.width || got.height !== b.height) win.setContentBounds(b);
-        win.webContents.send('tray-menu:enter');
+        if (anchor) win.webContents.send('tray-menu:enter', { from: 'top' });   // 从菜单栏往下展开
+        else win.webContents.send('tray-menu:enter');
       }
     } catch (e) { log('[tray] 面板显示失败：' + e.message); }
   }
 
-  /** 右键托盘时调。返回 false = 面板这次用不了（调用方回落原生菜单）。 */
-  function open() {
+  /** 右键托盘时调（macOS 点菜单栏图标时带上图标矩形 at）。返回 false = 面板这次用不了（调用方回落原生菜单）。 */
+  function open(at) {
     if (Date.now() - hiddenAt < REOPEN_GUARD_MS) return true;   // 刚被这次点击收起：这次点击的意思是「关」
-    try { cursor = screen.getCursorScreenPoint(); } catch { return false; }
+    anchor = at && at.width > 0 && at.height > 0 ? at : null;
+    try { cursor = screen.getCursorScreenPoint(); } catch { if (!anchor) return false; }
     ensure();
     if (!alive()) return false;
     wanted = true;
