@@ -1,0 +1,34 @@
+{
+  "name": "Mac client support",
+  "description": "For the macOS thin client: a table that maps server paths to the paths where the same shares are mounted on a Mac, plus a conversion tool; a short note for Claude when a session uses a Mac device; version info and downloads for the Mac client package.",
+  "config": {
+    "mappings": {
+      "label": "Path mappings",
+      "section": "Path mappings",
+      "desc": "Two ways of writing the same shared folder: on the server and on the Mac. Prefixes only — subfolders and files follow.",
+      "items": {
+        "fields": {
+          "server": { "label": "Server path", "desc": "e.g. D:\\work or \\\\nas\\share" },
+          "mac": { "label": "Path on the Mac", "desc": "e.g. /Volumes/share" },
+          "device": { "label": "Device", "desc": "Empty = every Mac device. To limit it to one Mac, enter its device name or device ID" },
+          "note": { "label": "Note" }
+        }
+      }
+    },
+    "hint": {
+      "label": "Tell Claude when a Mac device is used",
+      "section": "For agents",
+      "desc": "When the session is connected to a Mac device, adds a few lines to the system prompt: zsh, path style, no desktop control, the mapping table. Adds nothing when the device isn't a Mac."
+    },
+    "members": {
+      "label": "Members' sessions too",
+      "section": "For agents",
+      "desc": "Off: only the server host's own sessions get the note and the conversion tool. On: members get them too, but only see rules for every Mac and rules for their own devices."
+    },
+    "packageDir": {
+      "label": "Mac package folder",
+      "section": "Mac client package",
+      "desc": "Empty = plugin-data/mac-client/packages under the data root. Put the built zip / dmg there with the version in the file name (e.g. Bridge-2026.11.25.1430-mac.zip)."
+    }
+  }
+}

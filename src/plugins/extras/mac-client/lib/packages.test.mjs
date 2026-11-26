@@ -1,0 +1,150 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { safeName, isInside, scanPackages, latestRelease, findPackage, parseRange, sha256Of, sendPackage, dispositionOf } from './packages.mjs';
+
+const tmp = () => mkdtempSync(path.join(tmpdir(), 'mac-pkg-'));
+
+test('safeName：只收一个 zip / dmg 文件名，挡住穿越与分隔符', () => {
+  assert.equal(safeName('Bridge-2026.11.25.1430-mac.zip'), 'Bridge-2026.11.25.1430-mac.zip');
+  assert.equal(safeName('Bridge 中文.dmg'), 'Bridge 中文.dmg');
+  for (const bad of ['../Bridge.zip', '..\\Bridge.zip', 'a/b.zip', 'a\\b.zip', '..', '.', '.hidden.zip', 'C:Bridge.zip',
+    'Bridge.zip\0.txt', 'Bridge.exe', 'Bridge.zip.json', '', 'x'.repeat(201) + '.zip', null, undefined, 1, 'a..zip']) {
+    assert.equal(safeName(bad), null, JSON.stringify(bad));
+  }
+});
+
+test('isInside：子路径算，自己、兄弟、上级都不算', () => {
+  const dir = path.resolve('/srv/pkgs');
+  assert.equal(isInside(dir, path.join(dir, 'a.zip')), true);
+  assert.equal(isInside(dir, dir), false);
+  assert.equal(isInside(dir, path.resolve('/srv/pkgs2/a.zip')), false);
+  assert.equal(isInside(dir, path.resolve('/srv/a.zip')), false);
+});
+
+test('scanPackages / latestRelease / findPackage', async () => {
+  const dir = tmp();
+  try {
+    writeFileSync(path.join(dir, 'Bridge-2026.11.20.0900-mac.zip'), 'old');
+    writeFileSync(path.join(dir, 'Bridge-2026.11.25.1430-mac.zip'), 'new zip');
+    writeFileSync(path.join(dir, 'Bridge-2026.11.25.1430-mac.dmg'), 'new dmg');
+    writeFileSync(path.join(dir, 'Bridge-mac.zip'), 'no version');
+    writeFileSync(path.join(dir, 'Bridge-latest.zip'), 'sidecar');
+    writeFileSync(path.join(dir, 'Bridge-latest.zip.json'), JSON.stringify({ version: '2026.11.10.0800', notes: '修了几个问题' }));
+    writeFileSync(path.join(dir, 'readme.txt'), 'x');
+    writeFileSync(path.join(dir, '.Bridge-9.9.zip'), 'hidden');
+    mkdirSync(path.join(dir, 'Bridge-9.9.9.zip'));   // 目录不算包
+    const { packages, problems } = await scanPackages(dir);
+    assert.deepEqual(packages.map((p) => p.name).sort(), ['Bridge-2026.11.20.0900-mac.zip', 'Bridge-2026.11.25.1430-mac.dmg', 'Bridge-2026.11.25.1430-mac.zip', 'Bridge-latest.zip']);
+    assert.equal(packages.find((p) => p.name === 'Bridge-latest.zip').version, '2026.11.10.0800');
+    assert.equal(problems.length, 1);
+    assert.match(problems[0], /Bridge-mac\.zip/);
+
+    const rel = latestRelease(packages);
+    assert.equal(rel.version, '2026.11.25.1430');
+    assert.deepEqual(rel.files.map((f) => f.kind), ['zip', 'dmg']);
+
+    assert.equal(findPackage(packages, 'Bridge-latest.zip').size, 7);
+    assert.equal(findPackage(packages, '../Bridge-latest.zip'), null);
+    assert.equal(findPackage(packages, 'readme.txt'), null);
+    assert.equal(findPackage(packages, 'Bridge-9.9.9.zip'), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('scanPackages：目录不存在 = 还没放包，不算错；latestRelease 空列表回 null', async () => {
+  const r = await scanPackages(path.join(tmpdir(), 'mac-pkg-missing-' + Date.now()));
+  assert.deepEqual(r, { packages: [], problems: [] });
+  assert.equal(latestRelease([]), null);
+});
+
+test('scanPackages：符号链接不列（能建链接的系统上才测）', async (t) => {
+  const dir = tmp();
+  const outside = tmp();
+  try {
+    writeFileSync(path.join(outside, 'secret-1.0.zip'), 'secret');
+    try { symlinkSync(path.join(outside, 'secret-1.0.zip'), path.join(dir, 'Bridge-1.0.zip'), 'file'); }
+    catch { t.skip('这台机器不让建符号链接'); return; }
+    const { packages } = await scanPackages(dir);
+    assert.deepEqual(packages, []);
+  } finally { rmSync(dir, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});
+
+test('latestRelease：同版本同类型按修改时间新的在前', async () => {
+  const dir = tmp();
+  try {
+    writeFileSync(path.join(dir, 'A-1.2.zip'), 'a');
+    writeFileSync(path.join(dir, 'B-1.2.zip'), 'b');
+    utimesSync(path.join(dir, 'A-1.2.zip'), new Date(2000, 1, 1), new Date(2000, 1, 1));
+    const rel = latestRelease((await scanPackages(dir)).packages);
+    assert.equal(rel.files[0].name, 'B-1.2.zip');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('parseRange', () => {
+  assert.deepEqual(parseRange(undefined, 100), { start: 0, end: 99, partial: false });
+  assert.deepEqual(parseRange('bytes=10-19', 100), { start: 10, end: 19, partial: true });
+  assert.deepEqual(parseRange('bytes=90-', 100), { start: 90, end: 99, partial: true });
+  assert.deepEqual(parseRange('bytes=-10', 100), { start: 90, end: 99, partial: true });
+  assert.deepEqual(parseRange('bytes=50-500', 100), { start: 50, end: 99, partial: true });
+  assert.deepEqual(parseRange('bytes=0-1,5-6', 100), { start: 0, end: 99, partial: false });   // 多段：忽略、整份发
+  assert.deepEqual(parseRange('bytes=100-', 100), { invalid: true });
+  assert.deepEqual(parseRange('bytes=20-10', 100), { invalid: true });
+  assert.deepEqual(parseRange('bytes=-0', 100), { invalid: true });
+});
+
+test('dispositionOf：中文名给 filename*，回落名只有 ASCII', () => {
+  const d = dispositionOf('Bridge 中文-1.0.zip');
+  assert.match(d, /^attachment; filename="Bridge __-1\.0\.zip"; filename\*=UTF-8''Bridge%20%E4%B8%AD%E6%96%87-1\.0\.zip$/);
+});
+
+test('sha256Of 与 sendPackage：整份、Range、HEAD', async () => {
+  const dir = tmp();
+  const body = crypto.randomBytes(300_000);
+  writeFileSync(path.join(dir, 'Bridge-1.0.zip'), body);
+  const { packages } = await scanPackages(dir);
+  const pkg = packages[0];
+  assert.equal(await sha256Of(pkg), crypto.createHash('sha256').update(body).digest('hex'));
+  const server = http.createServer((req, res) => { sendPackage(req, res, dir, pkg); });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}/`;
+  try {
+    let r = await fetch(base);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('content-type'), 'application/zip');
+    assert.equal(r.headers.get('accept-ranges'), 'bytes');
+    assert.ok(Buffer.from(await r.arrayBuffer()).equals(body));
+    r = await fetch(base, { headers: { Range: 'bytes=1000-1999' } });
+    assert.equal(r.status, 206);
+    assert.equal(r.headers.get('content-range'), `bytes 1000-1999/${body.length}`);
+    assert.ok(Buffer.from(await r.arrayBuffer()).equals(body.subarray(1000, 2000)));
+    r = await fetch(base, { headers: { Range: `bytes=${body.length}-` } });
+    assert.equal(r.status, 416);
+    r = await fetch(base, { method: 'HEAD' });
+    assert.equal(r.status, 200);
+    assert.equal(Number(r.headers.get('content-length')), body.length);
+  } finally {
+    await new Promise((r) => server.close(r));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sendPackage：文件不在包目录里（列表被篡改）回 404', async () => {
+  const dir = tmp();
+  const other = tmp();
+  writeFileSync(path.join(other, 'Bridge-1.0.zip'), 'x');
+  const fake = { name: 'Bridge-1.0.zip', kind: 'zip', size: 1, mtimeMs: 0, file: path.join(other, 'Bridge-1.0.zip') };
+  const server = http.createServer((req, res) => { sendPackage(req, res, dir, fake); });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/`);
+    assert.equal(r.status, 404);
+  } finally {
+    await new Promise((r) => server.close(r));
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(other, { recursive: true, force: true });
+  }
+});
