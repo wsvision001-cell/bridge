@@ -48,6 +48,8 @@ const platformLayout = require('./platform/layout.cjs');
 // macOS 壳层（应用菜单、菜单栏图标、程序坞、关窗、新版提示）：非 macOS 上每个入口都回原值 / 空操作，调用点不分平台。
 const macShell = require('./platform/mac-shell.cjs');
 const macApp = require('./platform/mac-app.cjs');
+// macOS 上的无标题栏窗口：壳自绘右上三键 + 给页面装假的 WCO 几何（Windows 上每个入口都是空操作，见 platform/mac-window-chrome.cjs）
+const { createMacWindowChrome } = require('./platform/mac-window-chrome.cjs');
 const INSTALL_ROOT = platformLayout.installRoot({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, dirname: __dirname });
 const configStore = require(path.join(INSTALL_ROOT, 'agent', 'config-store.cjs'));
 // 与 agent/client-config.mjs 的 baseDir() 保持一致：便携模式（exe 同级 portable.flag）
@@ -103,8 +105,10 @@ let silentStart = false;
 // 系统「贴靠布局」悬停菜单等原生行为全部保留，标题栏区域交给页面自绘/拖拽。
 // 批4.5 全站走查通过后默认开启（前端全局 no-drag 兜底 + 各页右上避让已部署
 // public/app）；BRIDGE_WCO=0 可退回系统边框（前端 feature-detect 自动回落）。
-const WCO_ENABLED = process.env.BRIDGE_WCO !== '0' && macShell.allowWco();
+// macOS 没有系统的 WCO 窗控，三键由壳自绘、几何对页面与 Windows 一致（macChrome）；BRIDGE_WCO=0 同样退回系统标题栏。
+const WCO_ENABLED = process.env.BRIDGE_WCO !== '0';
 const WCO_HEIGHT = 40;
+const macChrome = createMacWindowChrome({ BrowserWindow, ipcMain, height: WCO_HEIGHT, log: (line) => log(line) });
 // 主窗口这一只到底是不是 frameless：还要看服务端前端会不会自绘标题栏（caps.wco，Muse 现行版等不会）。建窗时定，见 createWindow。
 let winWco = false;
 
@@ -4896,10 +4900,10 @@ function createWindow(opts = null) {
     autoHideMenuBar: true,
     // WCO：隐藏系统标题栏、保留原生窗控按钮（色值随前端主题经 chrome:overlay 同步）。
     // 初始按本地页（启动页 / 连接页 / 设置向导，跟随系统深浅色）配色；color 带 alpha=按钮条透明、悬浮在页面之上。
-    ...(wco ? {
+    ...(wco ? macChrome.frameOptions({
       titleBarStyle: 'hidden',
       titleBarOverlay: { color: '#00000000', symbolColor: themeBg() === '#100f0d' ? '#ebe5d8' : '#5b5b57', height: WCO_HEIGHT },
-    } : {}),
+    }) : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -4916,6 +4920,7 @@ function createWindow(opts = null) {
     },
   });
   win.__hasWco = wco;
+  macChrome.attach(win);
   win.removeMenu();
   // 宿主 UI 恒定 zoom 1。Chromium 按 origin 存 zoom 且同 session 共享，万一有谁
   // （面板缩放、误触 Ctrl+滚轮）把这个 origin 缩过，这里每次加载都拨回来。
@@ -6536,6 +6541,7 @@ function ensurePageWinMgr() {
     isAttach,
     hasWco: () => WCO_ENABLED && serverHas('wco'),
     wcoHeight: WCO_HEIGHT,
+    windowChrome: macChrome,
     themeBg,
     loadJson,
     log,
@@ -6691,6 +6697,7 @@ function registerIpc() {
     try {
       if (opts?.bg && /^#[0-9a-f]{6}$/i.test(String(opts.bg))) target.setBackgroundColor(String(opts.bg));
       if (!target.__hasWco) return true;
+      if (macChrome.setColors(target, opts)) return true;
       target.setTitleBarOverlay({
         color: String(opts?.color || '#00000000'),
         symbolColor: String(opts?.symbolColor || '#5b5b57'),
@@ -7275,6 +7282,7 @@ if (!app.requestSingleInstanceLock()) {
   });
   app.whenReady().then(async () => {
     registerIpc();
+    macChrome.install(session.defaultSession);
     reconcileInstall();
     ensureToastIdentity();   // Windows toast 的发送者身份，必须在建窗/发通知之前钉好
     createDevice();          // 这台电脑当设备：登记与设备通道等服务端连上后再开（startBridge）

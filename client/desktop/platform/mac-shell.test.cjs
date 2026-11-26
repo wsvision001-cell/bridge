@@ -19,16 +19,14 @@ test('非 macOS：每个开关都回改造前的值（Windows 路径不变）', 
   for (const platform of ['win32', 'linux']) {
     assert.equal(shell.isMac(platform), false);
     assert.equal(shell.appName(platform), 'bridge-client');
-    assert.equal(shell.allowWco(platform), true);
     assert.equal(shell.windowsSwitches(platform), true);
     assert.equal(shell.selfUpdates(platform), true);
   }
 });
 
-test('macOS：应用名 Bridge、标准标题栏、不加 Windows 专用开关、不自更新', () => {
+test('macOS：应用名 Bridge、不加 Windows 专用开关、不自更新', () => {
   assert.equal(shell.isMac('darwin'), true);
   assert.equal(shell.appName('darwin'), 'Bridge');
-  assert.equal(shell.allowWco('darwin'), false);
   assert.equal(shell.windowsSwitches('darwin'), false);
   assert.equal(shell.selfUpdates('darwin'), false);
 });

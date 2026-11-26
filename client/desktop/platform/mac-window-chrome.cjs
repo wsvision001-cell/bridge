@@ -1,0 +1,150 @@
+'use strict';
+
+// macOS 自绘窗控的主进程粘合：隐藏红绿灯、给渲染端下发样式 / 图标 / 配色 / 文案、执行按钮动作、按规则用 Esc 退全屏。
+// 约定与纯逻辑在 window-chrome.cjs；渲染端在 mac-window-chrome-preload.cjs（会话级预载，只在 macOS 上注册）。
+// Electron 对象一律由调用方传入（单测用假对象）。非 macOS 上每个入口什么都不做、回 false：不注册任何 IPC、不加预载，Windows 一处不变。
+//
+// 按钮画在哪：页面里一个封闭 Shadow DOM 的小部件（挂在 <html> 最后），不是另起一个子视图。
+//   · 子视图（WebContentsView）挡不住拖拽：macOS 上整窗的可拖区域由主页面算，页面顶部那条 drag 会把子视图上的点击当成拖窗；
+//     还要多一个渲染进程、跟着窗口缩放挪位置会慢一拍。
+//   · 页面里的小部件：位置跟页面同一帧排版，-webkit-app-region:no-drag 在页面的拖拽条上挖洞；样式走可构造样式表、
+//     图标用 createElementNS，页面的 CSP / Trusted Types 都拦不到；封闭 Shadow DOM 让页面的样式与脚本碰不到它。
+//   · 整页导航时它随页面重建（每次文档创建预载都会再跑），页面加载失败、渲染进程崩溃、或被导航到不受信任的地址（拿不到初始化）时，
+//     主进程把系统红绿灯放出来兜底，窗口永远关得掉。
+
+const path = require('node:path');
+const i18n = require('../i18n.cjs');
+const chrome = require('./window-chrome.cjs');
+
+const PRELOAD_ID = 'bridge-mac-window-chrome';
+const PRELOAD_PATH = path.join(__dirname, 'mac-window-chrome-preload.cjs');
+
+function createMacWindowChrome({ BrowserWindow, ipcMain, height = 40, platform = process.platform, preloadPath = PRELOAD_PATH, log = () => {} } = {}) {
+  const mac = platform === 'darwin';
+  const windows = new WeakMap();   // BrowserWindow -> { colors, ready }
+  let installed = false;
+
+  const alive = (w) => Boolean(w) && !(typeof w.isDestroyed === 'function' && w.isDestroyed());
+  const nativeButtons = (w, visible) => { try { w.setWindowButtonVisibility(visible); } catch { /* 窗口已关 */ } };
+
+  function stateOf(w) {
+    const st = windows.get(w);
+    return {
+      palette: chrome.palette(st ? st.colors : undefined),
+      focused: Boolean(w.isFocused()),
+      fullscreen: Boolean(w.isFullScreen()),
+      labels: chrome.labels(i18n.tc),
+    };
+  }
+
+  function push(w) {
+    if (!alive(w) || !windows.has(w)) return;
+    try { w.webContents.send('mac-chrome:state', stateOf(w)); } catch { /* 页面正在换 */ }
+  }
+
+  // 只认这扇自绘窗的主框架：子框架、别的窗口、附在窗上的子视图一律不给
+  function ownerOf(e) {
+    let w = null;
+    try { w = BrowserWindow.fromWebContents(e.sender); } catch { w = null; }
+    if (!alive(w) || !windows.has(w) || w.webContents !== e.sender) return null;
+    if (e.senderFrame && e.senderFrame.parent) return null;
+    return w;
+  }
+
+  /** 会话级预载 + 四个 IPC。IPC 都走 main 顶部的来源守卫（ipcMain 已被包过），不受信任的页面拿到的是 null / 报错。 */
+  function install(session) {
+    if (!mac || installed) return false;
+    installed = true;
+    try {
+      if (typeof session.registerPreloadScript === 'function') {
+        session.registerPreloadScript({ type: 'frame', id: PRELOAD_ID, filePath: preloadPath });
+      } else {
+        session.setPreloads([...session.getPreloads(), preloadPath]);
+      }
+    } catch (error) {
+      log(`[window] macOS 窗控预载注册失败：${error?.message || error}`);
+    }
+
+    ipcMain.on('mac-chrome:init', (e) => {
+      const w = ownerOf(e);
+      if (!w) { e.returnValue = null; return; }
+      windows.get(w).ready = true;
+      nativeButtons(w, false);
+      e.returnValue = {
+        inset: chrome.INSET,
+        height,
+        css: chrome.css(height),
+        icons: chrome.ICONS,
+        fakeWco: chrome.fakeWcoScript({ inset: chrome.INSET, height }),
+        state: stateOf(w),
+      };
+    });
+    // 语言换了渲染端来取一次（labels 跟着当前界面语言）
+    ipcMain.handle('mac-chrome:sync', (e) => {
+      const w = ownerOf(e);
+      return w ? stateOf(w) : null;
+    });
+    // 三个动作走与系统按钮 / 应用菜单同一条路：minimize = 收进程序坞；close = 触发窗口自己的 close（主窗口收起、分页窗口真关）
+    ipcMain.on('mac-chrome:action', (e, name) => {
+      const w = ownerOf(e);
+      if (!w) return;
+      if (name === 'minimize') w.minimize();
+      else if (name === 'fullscreen') w.setFullScreen(!w.isFullScreen());
+      else if (name === 'close') w.close();
+    });
+    ipcMain.on('mac-chrome:esc', (e, facts) => {
+      const w = ownerOf(e);
+      if (!w || !facts || typeof facts !== 'object') return;
+      if (chrome.escExitsFullscreen({ ...facts, fullscreen: Boolean(w.isFullScreen()) })) w.setFullScreen(false);
+    });
+    return true;
+  }
+
+  /** 建窗后调一次。只接管 macOS 上走无标题栏（__hasWco）的窗口。 */
+  function attach(w) {
+    if (!mac || !alive(w) || !chrome.customControls(platform, w.__hasWco)) return false;
+    let bg = '';
+    try { bg = w.getBackgroundColor(); } catch { bg = ''; }
+    const st = { colors: chrome.initialColors(bg), ready: false };
+    windows.set(w, st);
+    nativeButtons(w, false);
+    for (const ev of ['focus', 'blur', 'enter-full-screen', 'leave-full-screen']) w.on(ev, () => push(w));
+    const wc = w.webContents;
+    // 换文档：等新页面的预载来报到；报到之前旧按钮还在，不急着放红绿灯
+    wc.on('did-start-navigation', (event, _url, legacyInPlace, legacyMainFrame) => {
+      const mainFrame = event?.isMainFrame ?? legacyMainFrame;
+      const sameDocument = event?.isSameDocument ?? legacyInPlace;
+      if (mainFrame && !sameDocument) st.ready = false;
+    });
+    // 载完了还没报到 = 这一页没有自绘窗控（不受信任的地址、预载没跑起来）：放出红绿灯，窗口至少关得掉
+    wc.on('did-finish-load', () => { if (!st.ready) nativeButtons(w, true); });
+    wc.on('did-fail-load', (_e, code, _desc, _url, isMainFrame) => {
+      if (isMainFrame === false || code === -3) return;
+      st.ready = false;
+      nativeButtons(w, true);
+    });
+    wc.on('render-process-gone', () => {
+      st.ready = false;
+      nativeButtons(w, true);
+    });
+    return true;
+  }
+
+  /** chrome:overlay 的 macOS 分支：记下配色推给页面。回 true = 已处理（调用方别再 setTitleBarOverlay）。 */
+  function setColors(w, opts) {
+    if (!mac || !alive(w) || !windows.has(w)) return false;
+    windows.get(w).colors = chrome.overlayColors(opts);
+    push(w);
+    return true;
+  }
+
+  return {
+    install,
+    attach,
+    setColors,
+    /** 建窗选项：非 macOS 原样返回（Windows 的 titleBarOverlay 不变），macOS 去掉 titleBarOverlay。 */
+    frameOptions: (opts) => chrome.frameOptions(opts, platform),
+  };
+}
+
+module.exports = { createMacWindowChrome, PRELOAD_ID, PRELOAD_PATH };
