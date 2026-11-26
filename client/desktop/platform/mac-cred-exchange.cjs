@@ -44,9 +44,14 @@ function makeRequest({ rev, keyPair = null } = {}) {
     const tag = fromB64u(resp.tag);
     if (salt.length !== 16 || iv.length !== 12 || tag.length !== 16) throw bad('长度不对');
     let plain;
+    let shared;
     try {
       const theirs = crypto.createPublicKey({ key: { kty: 'OKP', crv: 'X25519', x: resp.pub }, format: 'jwk' });
-      const shared = crypto.diffieHellman({ privateKey: mine.privateKey, publicKey: theirs });
+      shared = crypto.diffieHellman({ privateKey: mine.privateKey, publicKey: theirs });
+    } catch { throw bad('解密失败'); }
+    // 对端给了小阶点时共享秘密是全零：这样派生出的密钥谁都能算，不能用（和服务端 nas-cred 的检查对称）
+    if (!shared.some((x) => x !== 0)) throw bad('共享秘密不可用');
+    try {
       const key = Buffer.from(crypto.hkdfSync('sha256', shared, salt, INFO_PREFIX + rev, 32));
       const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
       decipher.setAAD(Buffer.from(rev, 'utf8'));

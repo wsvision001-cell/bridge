@@ -34,6 +34,17 @@ function quoteForSecurityI(value) {
 /** 钥匙串里的账号：有域时是「域;用户」。 */
 const accountOf = (user, domain = '') => (domain ? `${domain};${user}` : String(user));
 
+/**
+ * 从 security 的属性输出里取一个 blob 属性。纯 ASCII 的值是 "…" 引号串（里面的 \" 和 \\ 要还原）；
+ * 含非 ASCII 字符时输出的是 0x十六进制 后面再跟一份转义过的引号串，以十六进制为准按 UTF-8 解开。取不到（含 <NULL>）回 null。
+ */
+function blobAttr(stdout, key) {
+  const m = new RegExp(`"${key}"<blob>=(?:0x([0-9A-Fa-f]+)|"((?:[^"\\\\]|\\\\.)*)")`).exec(stdout);
+  if (!m) return null;
+  if (m[1] !== undefined) return m[1].length % 2 === 0 ? Buffer.from(m[1], 'hex').toString('utf8') : null;
+  return m[2].replace(/\\(["\\])/g, '$1');
+}
+
 function createKeychain({ run = secureRun, timeout = TIMEOUT_MS } = {}) {
   /** 跑一条 security；回 { code, stdout }；超时 / 被锁 / 其它失败分别抛 keychain-locked / keychain-error，找不到回 notFound。 */
   async function exec(args, input) {
@@ -58,10 +69,9 @@ function createKeychain({ run = secureRun, timeout = TIMEOUT_MS } = {}) {
   async function hasItem({ host, user = '', domain = '' }) {
     const r = await exec(['find-internet-password', ...selectors({ host, user, domain })]);
     if (r.notFound) return null;
-    const acct = /"acct"<blob>="((?:[^"\\]|\\.)*)"/.exec(r.stdout);
-    const icmt = /"icmt"<blob>="((?:[^"\\]|\\.)*)"/.exec(r.stdout);
-    const comment = icmt ? icmt[1] : '';
-    return { rev: comment.startsWith(COMMENT_PREFIX) ? comment.slice(COMMENT_PREFIX.length) : '', account: acct ? acct[1] : String(accountOf(user, domain)) };
+    const acct = blobAttr(r.stdout, 'acct');
+    const comment = blobAttr(r.stdout, 'icmt') ?? '';
+    return { rev: comment.startsWith(COMMENT_PREFIX) ? comment.slice(COMMENT_PREFIX.length) : '', account: acct ?? String(accountOf(user, domain)) };
   }
 
   /** 读密码；没有条目回 null。 */

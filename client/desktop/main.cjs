@@ -435,6 +435,8 @@ async function setServerConnection(payload) {
     pageWinMgr?.closeAll('换了服务器');
     deviceAgent?.stop('换了服务器');
     deviceAgent?.forgetGrants();
+    // macOS：旧服务器下发的自动挂载（挂的卷、钥匙串里的 NAS 凭据）不留在这台电脑上；非 macOS 是空操作
+    if (before) macMapping.revoke().catch((error) => log('[mac-mapping] 换服务器后清理自动挂载失败：' + error.message));
   }
   if (server.kind === 'remote') stopOwnRuntime({ token: ownToken }).catch((error) => log('[server] 停本机服务端失败：' + error.message));
   refreshTray();
@@ -1039,6 +1041,8 @@ async function ensureDeviceRegistered(opts = {}) {
     serverLink.writeDevice(CLIENT_HOME, origin, { deviceId: j.device.id, owner: me.owner, name: j.device.name, token: j.token }, deviceEncrypt);
     forgetDeviceLink();
     log(`[device] 已登记为 ${j.device.name}（${j.device.id}，归 ${me.owner}）`);
+    // 这台电脑改登记到另一个账号：原账号的自动挂载与 NAS 凭据不留给新账号（令牌换了，新账号会自己取清单）
+    if (have && have.owner !== me.owner) macMapping.revoke().catch((error) => log('[mac-mapping] 换账号后清理自动挂载失败：' + error.message));
     deviceAgent?.restart();
     emitLocalPcState();
     return deviceLink();

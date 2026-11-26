@@ -14,6 +14,7 @@
 //   POST <能力基址>/client/mac/credential   成员 Mac 取统一 NAS 凭据（X25519 + AES-GCM，见 mac-cred-exchange.cjs）
 // 这两个接口的失败不做全局退避 / 暂停（老服务端没有它们，不能连累上报和长轮询），只有 401 照常停下；
 // 成员 Mac 只发最小上报（不采集本机的挂载与共享）；睡眠唤醒、解锁屏幕、网络指纹变化会通知自动挂载重新检查。
+// 对外的 revoke()：入口在换服务器 / 换账号时调它，清掉本客户端自己挂的卷与钥匙串条目；账号停用 / 设备吊销（401）这里自己就会清。
 
 const nodeFs = require('node:fs');
 const nodeOs = require('node:os');
@@ -51,7 +52,7 @@ const FAST_EMPTY_LIMIT = 5;            // 连续这么多次「秒回空列表�
 
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 
-const noopAgent = () => ({ start() {}, stop() {}, reportNow: async () => ({ ok: false, skipped: true }) });
+const noopAgent = () => ({ start() {}, stop() {}, reportNow: async () => ({ ok: false, skipped: true }), revoke: async () => ({}) });
 
 function defaultWatch(dir, listener) {
   const watcher = nodeFs.watch(dir, { persistent: false }, listener);
@@ -460,7 +461,19 @@ function createAgent({
     return doReport('manual');
   }
 
-  return { start, stop, reportNow };
+  /**
+   * 设备被解绑 / 换了服务器 / 换了账号时由入口调用：推出本客户端自己挂的卷、删钥匙串条目和本地缓存（自动挂载的 revoke）。
+   * 基址已经换了的话，清理完马上去新服务器取清单，不等长轮询那一轮结束。没有自动挂载（没给 stateDir）时什么都不做。
+   */
+  async function revoke() {
+    if (!automount) automount = buildAutomount();
+    if (!automount) return {};
+    const r = await Promise.resolve(automount.revoke());
+    if (active) syncBase();
+    return r || {};
+  }
+
+  return { start, stop, reportNow, revoke };
 }
 
 module.exports = { createAgent, REPORT_PATH, TASKS_PATH, PROBE_PATH };

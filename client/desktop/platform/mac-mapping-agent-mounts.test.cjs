@@ -235,6 +235,34 @@ test('401 的 reason 为 account / revoked 调 revoke，signed-out / unknown / �
   }
 });
 
+// ---- 对外的 revoke（解绑设备 / 换服务器 / 换账号时入口调用） ----
+
+test('revoke()：转给自动挂载清理；基址已换（换服务器 / 换账号）就接着去新服务器取清单，没换就不多做', async () => {
+  const env = makeEnv();
+  env.agent.start();
+  await env.clock.advance(100);
+  const syncs = env.amCalls('sync').length;
+  await env.agent.revoke();
+  assert.equal(env.amCalls('revoke').length, 1);
+  assert.equal(env.amCalls('sync').length, syncs, '基址没变：不触发新一轮');
+  env.state.base = 'https://other.invalid/d/Token2ABCDEF0123456789xyz';
+  await env.agent.revoke();
+  assert.equal(env.amCalls('revoke').length, 2);
+  assert.ok(env.am.calls.slice(-1)[0][0] === 'sync' && env.am.calls.slice(-1)[0][1] === 'start', '清理完才去新服务器取清单');
+  env.agent.stop();
+});
+
+test('revoke()：没有自动挂载（没给 stateDir 也没注入）/ 已 stop 时不抛错、不请求；win32 的空操作 agent 也有 revoke', async () => {
+  const bare = createAgent({ base: () => BASE, platform: 'darwin', fetchImpl: async () => { throw new Error('no'); }, collect: async () => REPORT_BODY, watch: () => ({ close() {} }), timers: makeClock() });
+  assert.deepEqual(await bare.revoke(), {});
+  const win = createAgent({ base: () => BASE, platform: 'win32' });
+  assert.deepEqual(await win.revoke(), {});
+  const env = makeEnv();
+  await env.agent.revoke();
+  assert.equal(env.amCalls('revoke').length, 1);
+  assert.equal(env.amCalls('sync').length, 0);
+});
+
 // ---- fetchPlan / enabled ----
 
 test('fetchPlan：GET mounts?v=1&have=…；404 不会让上报和长轮询睡下去', async () => {
