@@ -6432,7 +6432,8 @@ function ensureQuickWindow() {
     },
   });
   quickWin.removeMenu();
-  try { quickWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch {}
+  // macOS 走 floatPanel：不带 skipTransformProcessType 的话 Electron 会把整个进程改成「无程序坞」类型，应用菜单栏随之点不动
+  if (!macApp.floatPanel(quickWin)) { try { quickWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch {} }
   quickWin.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:/i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
