@@ -10,7 +10,7 @@
 //     downloadUrl  公开的 https 直链：交给浏览器下载（不带任何令牌）
 //     downloadPath 以 / 开头、相对能力基址的路径：令牌在基址里，不交给浏览器（会进历史记录），由壳自己下到「下载」文件夹再在访达里显示
 //     两个都没有 = 只知道有新版，没有可下的包
-//   404 / 501 = 服务端没有 Mac 包的接口或还没有包：安静地什么都不提示
+//   404 / 410 / 501 = 服务端没有 Mac 包的接口或还没有包：安静地什么都不提示
 // parseRelease 只认这个形状；服务端那边的实现与它对上即可。
 
 const fs = require('node:fs');
@@ -58,7 +58,7 @@ function parseRelease(raw) {
 }
 
 /**
- * 查一次。fetchJson(path) 由调用方给：回解析后的 JSON；服务端没有这个接口（404 / 501）回 null；别的失败（网络、5xx）抛错。
+ * 查一次。fetchJson(path) 由调用方给：回解析后的 JSON；服务端没有这个接口（404 / 410 / 501）回 null；别的失败（网络、5xx）抛错。
  * 回 { status: 'available' | 'latest' | 'unknown', current, latest? }：unknown = 服务端拿不出 Mac 版信息。
  */
 async function lookup({ fetchJson, current, compare = compareVersions }) {
@@ -74,12 +74,12 @@ function toCheck(result) {
   return { available: result.status === 'available', current: { version: result.current }, latest: result.latest };
 }
 
-/** 默认取数：<基址><path>，404 / 501 回 null，其余非 2xx 抛错。 */
+/** 默认取数：<基址><path>，404 / 410 / 501 回 null，其余非 2xx 抛错。 */
 function httpJson({ base, fetchImpl = globalThis.fetch, timeoutMs = 12_000 }) {
   return async (p) => {
     if (!base()) throw new Error(mt('还没有连接服务器'));
     const res = await fetchImpl(base() + p, { cache: 'no-store', signal: AbortSignal.timeout(timeoutMs) });
-    if (res.status === 404 || res.status === 501) return null;
+    if (res.status === 404 || res.status === 410 || res.status === 501) return null;
     if (!res.ok) throw new Error(mt('服务器返回 {status}', { status: res.status }));
     return res.json();
   };

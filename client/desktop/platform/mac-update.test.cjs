@@ -46,6 +46,7 @@ test('httpJson：404 / 501 = 没有接口（null），其它失败抛；没配�
   const base = () => 'https://s.invalid/d/t';
   assert.equal(await upd.httpJson({ base, fetchImpl: res(404) })('/x'), null);
   assert.equal(await upd.httpJson({ base, fetchImpl: res(501) })('/x'), null);
+  assert.equal(await upd.httpJson({ base, fetchImpl: res(410) })('/x'), null);
   assert.deepEqual(await upd.httpJson({ base, fetchImpl: res(200, { a: 1 }) })('/x'), { a: 1 });
   await assert.rejects(upd.httpJson({ base, fetchImpl: res(500) })('/x'), /500/);
   await assert.rejects(upd.httpJson({ base: () => '' })('/x'));
