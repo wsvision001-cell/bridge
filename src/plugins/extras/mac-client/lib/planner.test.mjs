@@ -8,7 +8,7 @@ const ROOT = 'D:\\bridge\\users';
 const SYS = ROOT + '\\_system';
 const UL = (host, share, segs = [], extra = {}) => ({ kind: 'unc', unc: { host, share, segs }, uncText: `\\\\${host}\\${share}`, via: 'symlink', reachable: true, hostAddrs: ['10.0.0.6'], ...extra });
 const ACCOUNTS = [
-  { id: 'alice-7k3m', name: 'alice', disabled: false, tier: 'user', service: false },
+  { id: 'alice-7k3m', name: 'alice', disabled: false, tier: 'pro', service: false },
   { id: 'bob', name: 'bob', disabled: false, tier: 'pro', service: false },
 ];
 const MAC_A = { id: 'd-alice', name: 'Alice-Mac', online: true, os: 'Darwin 24', tier: 'control' };
@@ -126,7 +126,7 @@ test('成员规则没启用或 automount 关着：成员计划为空；没配凭
 test('刚建的账号（缓存里还没有）：取清单时现算', async () => {
   const { planner, state, located } = build({ locs: undefined });
   await planner.ready;
-  state.accounts = [...ACCOUNTS];   // 账号列表里没有 carol
+  state.accounts = [...ACCOUNTS, { id: 'carol-1', name: 'carol', disabled: false, tier: 'pro', service: false }];   // 缓存里没有 carol，现读的列表里有
   const p = await planner.planOf({ id: 'd-c', owner: 'u:carol-1' });
   assert.equal(p.items.length, 0, '位置没定位到（假 locate 里没有这个目录）：回空清单');
   assert.ok(located.includes(ROOT + '\\carol-1'));
@@ -242,8 +242,8 @@ test('状态表：成员的 Mac 报来 ok 就是已挂上；macMountedOf 跟着�
   reports.set('d-alice', { receivedAt: 1, report: { automount: { planRev: plan.rev, credRev: 'CREDREV1', items: [{ id: plan.items[0].id, state: 'ok', bridgeDirVisible: true }] } } });
   const row = planner.snapshot().rows[0];
   assert.equal(row.code, 'bridge-dir-visible');
-  assert.equal(row.level, 'bad', '普通档标红');
-  assert.equal(planner.snapshot().exposed, 1);
+  assert.equal(row.level, 'ok', '完全信任档：只是提示，不算问题');
+  assert.equal(planner.snapshot().exposed, 0, '普通档不挂，不会有暴露');
   assert.equal(planner.macMountedOf('alice-7k3m'), true);
   assert.equal(planner.snapshot().rows[1].code, 'no-mac');
   planner.dispose();

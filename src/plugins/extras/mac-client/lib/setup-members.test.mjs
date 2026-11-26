@@ -17,7 +17,7 @@ const MAC_A = { id: 'd-alice', name: 'Alice-Mac', online: true, os: 'Darwin 24.1
 const MAC_B = { id: 'd-bob', name: 'Bob-Mac', online: true, os: 'Darwin 24.1.0', caps: ['shell'] };
 const HOST_MAC = { id: 'd-host', name: 'MacBook', online: true, os: 'Darwin 24.1.0', caps: ['shell'] };
 const ACCOUNTS = [
-  { id: ALICE, name: 'alice', disabled: false, tier: 'user', service: false },
+  { id: ALICE, name: 'alice', disabled: false, tier: 'pro', service: false },
   { id: 'bob', name: 'bob', disabled: false, tier: 'pro', service: false },
 ];
 const UL = (host, share, segs = []) => ({ kind: 'unc', unc: { host, share, segs }, uncText: `\\\\${host}\\${share}`, via: 'symlink', reachable: true, hostAddrs: ['10.0.0.6'] });
@@ -71,7 +71,7 @@ async function boot(over = {}) {
     ['H'.repeat(32)]: { ok: true, device: { id: HOST_MAC.id, name: HOST_MAC.name, owner: 'admin' } },
   })[tok] || { ok: false, status: 401, body: { error: 'x' } });
   setup(ctx, over.config || cfg(), {
-    sessionLink: async () => undefined, isHost: async (w) => w?.kind === 'admin', core, secrets, plannerIntervalMs: 0, deviceAuth,
+    sessionLink: async () => over.link, healthIntervalMs: 0, probe: over.probe || (async () => 'ok'), isHost: async (w) => w?.kind === 'admin', core, secrets, plannerIntervalMs: 0, deviceAuth,
     locate: async (p) => over.locs?.[p] ?? LOCS[p] ?? { kind: 'invalid', code: 'not-found' },
     serverIdentity: () => ({ names: ['SRV'], addrs: ['10.0.0.5'] }),
   });
@@ -274,7 +274,7 @@ test('停用的账号取不到凭据（即使设备令牌还有效）；设备�
   } finally { await off.done(); }
 });
 
-test('状态块：成员工作空间、NAS 凭据两行；wide 开着时 warn；普通档成员能看到 .bridge 时 warn', async () => {
+test('状态块：成员工作空间、NAS 凭据两行；wide 开着时 warn；完全信任档看得到 .bridge 只是提示', async () => {
   const t = await boot();
   try {
     await t.reg.options[0].fn(turnOf(ALICE));
@@ -288,10 +288,11 @@ test('状态块：成员工作空间、NAS 凭据两行；wide 开着时 warn；
     const plan = await (await t.call(TA, 'GET', 'mounts')).json();
     await t.call(TA, 'POST', 'report', { v: 1, role: 'member', client: { version: '1' }, automount: { planRev: plan.rev, credRev: plan.credential.rev, items: [{ id: plan.items[0].id, state: 'ok', how: 'mounted', bridgeDirVisible: true }] }, errors: [] });
     st = await t.reg.status();
-    assert.equal(st.tone, 'warn');
-    assert.match(st.text, /看得到自己目录里的 \.bridge/);
+    assert.equal(st.tone, 'ok', '完全信任档看得到 .bridge 不再是警告');
+    assert.doesNotMatch(st.text, /\.bridge/);
     const view = JSON.stringify(await t.app.view({ kind: 'admin' }, { state: { tab: 'members' } }));
-    assert.match(view, /绕过档位和额度/);
+    assert.doesNotMatch(view, /绕过档位和额度/);
+    assert.match(view, /不用处理/);
     // wide
     const w = await boot({ config: cfg({ memberRule: { enabled: true, mac: '/Volumes/s/users/{账号}', wide: true } }) });
     try {

@@ -14,7 +14,7 @@ const { rules } = normalizeRules([
 ]);
 const fence = fenceFor({ areas: buildUserAreas({ root: 'D:\\bridge\\users' }), id: 'alice-7k3m' });
 
-test('主机的提示：不带 member / fence 时和以前逐字一致', () => {
+test('主机的提示：不带 member / fence 时和以前一致，只在末尾多一句「没挂上不要改用别的目录」', () => {
   const text = macHint([MAC], rules.slice(0, 1), { tool: 'mcp__mac-client__translate_path', byName: true });
   assert.equal(text, [
     '[macOS 设备] 设备「MacBook」是 macOS，不是 Windows：',
@@ -23,8 +23,11 @@ test('主机的提示：不带 member / fence 时和以前逐字一致', () => {
     '- 服务端路径在 Mac 上不能直接用，按对照表换前缀（表里没有的就是没共享给 Mac，别猜）：',
     '  D:\\work ↔ /Volumes/work',
     '  换算可调 mcp__mac-client__translate_path。',
+    '- 共享没挂上时（换算工具回「NAS 未挂载」，或 /Volumes 下没有那个卷）不要改用别的目录，也不要在 /Volumes 下自己建目录或往本机盘写；如实告诉用户请检查 NAS 或联系管理员。',
   ].join('\n'));
   assert.equal(macHint([], rules), '');
+  // 没有对照表也没有成员目录时没什么可换算的，不加这句
+  assert.doesNotMatch(macHint([MAC], [], { tool: 'T' }), /NAS 未挂载/);
 });
 
 test('成员的提示：多一段固定文字的工作目录行；规则先过围栏', () => {

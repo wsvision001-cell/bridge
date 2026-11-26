@@ -2,7 +2,7 @@
   "id": "mac-client",
   "name": "Mac 客户端适配",
   "version": "0.1.0",
-  "description": "给 macOS 瘦客户端用：服务端路径与 Mac 上挂载路径的对照表和换算工具、会话用到 Mac 设备时给 Claude 的简短提示、Mac 客户端包的版本查询与下载；还有「Mac 路径配对」应用：选一个服务端文件夹，自动查出它的网络位置，对着 Mac 上报的挂载与共享配出对照行，两边实测通过才保存（手填方式仍保留）；还有「成员工作空间」：成员只写一条总规则，成员的 Mac 开机自动挂上他自己的文件夹，NAS 统一凭据由管理员配、加密保存、加密下发。",
+  "description": "给 macOS 瘦客户端用：服务端路径与 Mac 上挂载路径的对照表和换算工具、会话用到 Mac 设备时给 Claude 的简短提示、Mac 客户端包的版本查询与下载；还有「Mac 路径配对」应用：选一个服务端文件夹，自动查出它的网络位置，对着 Mac 上报的挂载与共享配出对照行，两边实测通过才保存（手填方式仍保留）；还有「成员工作空间」：成员只写一条总规则，完全信任档成员的 Mac 开机自动挂上他自己的文件夹（普通档成员由沙箱隔离，Mac 不挂 NAS、不下发凭据），NAS 统一凭据由管理员配、加密保存、加密下发。服务端连不上 NAS 时标红、通知管理员，并拦下受影响的 Claude 会话（不自动改路径）。",
   "author": "claude-bridge",
   "category": "devices",
   "entry": "index.mjs",
@@ -34,7 +34,7 @@
       "fields": {
         "enabled": { "type": "boolean", "label": "启用", "default": false },
         "mac": { "type": "string", "label": "Mac 上的路径模板", "default": "", "max": 400, "desc": "必须含 {账号}，如 /Volumes/{账号} 或 /Volumes/<共享名>/bridge-users/{账号}（代入的是账号 id）" },
-        "wide": { "type": "boolean", "label": "允许成员的 Mac 挂上整个共享", "default": false, "desc": "模板不是以 {账号} 结尾时才需要。打开前请确认 NAS 上成员账号读不到 _system 和别人的目录" }
+        "wide": { "type": "boolean", "label": "允许成员的 Mac 挂上整个共享", "default": false, "desc": "模板不是以 {账号} 结尾时才需要。打开后成员的 Mac 挂的范围会比他自己的目录大" }
       }
     },
     "automount": {
@@ -42,7 +42,14 @@
       "label": "Mac 客户端开机自动挂载",
       "section": "自动挂载",
       "default": true,
-      "desc": "管理员的 Mac 按对照表挂需要的 SMB 共享；成员的 Mac 只挂他自己的文件夹。关掉后下发的挂载清单是空的（客户端不会推出已经挂着的卷）。"
+      "desc": "管理员的 Mac 按对照表挂需要的 SMB 共享；完全信任档成员的 Mac 只挂他自己的文件夹，普通档成员的 Mac 不挂。关掉后下发的挂载清单是空的（客户端不会推出已经挂着的卷）。"
+    },
+    "guard": {
+      "type": "boolean",
+      "label": "NAS 连不上时拦下受影响的会话",
+      "section": "自动挂载",
+      "default": true,
+      "desc": "服务端连不上工作目录所在的 NAS，或会话连着的那台 Mac 上应挂的盘没挂上（只对管理员和完全信任档成员）时，直接拦下这条消息、回一句中文提示，不进 agent，也不会改对照表或换路径。只拦 Claude 的会话（其它 agent 没有对应的钩子）。检测出错时不拦。"
     },
     "hint": {
       "type": "boolean",

@@ -110,7 +110,7 @@ test('每轮参数：只在会话用到 Mac 时追加提示', async () => {
   try {
     let link;
     const { ctx, reg } = fakeCtx({ devices: [MAC, WIN], dataDir });
-    setup(ctx, cfg(), { sessionLink: async () => link });
+    setup(ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => link });
     assert.equal(reg.options.length, 1);
     // 登记时一律 who:'members'，谁能用由每轮的 eligible 判断（成员总规则可以热更新，不能让登记跟着变）
     assert.equal(reg.options[0].opts.who, 'members');
@@ -127,15 +127,15 @@ test('每轮参数：只在会话用到 Mac 时追加提示', async () => {
     assert.equal(await reg.options[0].fn(turn), undefined);
 
     const none = fakeCtx({ devices: [WIN], dataDir });
-    setup(none.ctx, cfg(), { sessionLink: async () => undefined });
+    setup(none.ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
     assert.equal(await none.reg.options[0].fn(turn), undefined);
 
     const off = fakeCtx({ devices: [MAC], dataDir });
-    setup(off.ctx, cfg({ hint: false }), { sessionLink: async () => undefined });
+    setup(off.ctx, cfg({ hint: false }), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
     assert.equal(off.reg.options.length, 0);
 
     const members = fakeCtx({ devices: [MAC], dataDir });
-    setup(members.ctx, cfg({ members: true }), { sessionLink: async () => undefined });
+    setup(members.ctx, cfg({ members: true }), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
     assert.equal(members.reg.options[0].opts.who, 'members');
     assert.equal(members.reg.tools[0].who, 'members');
   } finally { rmSync(dataDir, { recursive: true, force: true }); }
@@ -145,7 +145,7 @@ test('换算工具：只读、表空不给、按自己的 Mac 设备筛规则', 
   const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
   try {
     const { ctx, reg } = fakeCtx({ devices: [MAC, WIN], dataDir });
-    setup(ctx, cfg(), { sessionLink: async () => undefined });
+    setup(ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
     const tool = reg.tools[0];
     assert.equal(tool.name, 'translate_path');
     assert.equal(tool.access, 'read');
@@ -161,7 +161,7 @@ test('换算工具：只读、表空不给、按自己的 Mac 设备筛规则', 
     assert.equal((await tool.handler({ path: 'D:\\work\\x', device: 'nope' }, turn)).ok, false);
 
     const empty = fakeCtx({ devices: [MAC], dataDir });
-    setup(empty.ctx, cfg({ mappings: [] }), { sessionLink: async () => undefined });
+    setup(empty.ctx, cfg({ mappings: [] }), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
     assert.equal(empty.reg.tools[0].when({ ctx: { kind: 'admin' } }), false);
   } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });
@@ -176,7 +176,7 @@ test('packageDirOf：空 = 数据目录下的 packages；相对路径不收', ()
 test('版本接口与下载：要登录、版本比较、防穿越、状态块', async () => {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
   const { ctx, reg } = fakeCtx({ devices: [MAC], dataDir });
-  setup(ctx, cfg(), { sessionLink: async () => undefined });
+  setup(ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
   const pkgDir = path.join(dataDir, 'packages');
   writeFileSync(path.join(pkgDir, 'Bridge-2026.11.25.1430-mac.zip'), 'zip-bytes');
   writeFileSync(path.join(pkgDir, 'Bridge-2026.11.20.0900-mac.zip'), 'old');
@@ -247,7 +247,7 @@ test('设备通道：/d/<令牌>/client/mac/version 与 download', async () => {
   const { ctx, reg } = fakeCtx({ devices: [], dataDir });
   const seen = [];
   const deviceAuth = async (tok) => { seen.push(tok); return tok === TOKEN ? { ok: true, device: { id: 'd-aaaaaa' } } : { ok: false, status: 401, body: { error: '设备未登记或令牌已失效', reason: 'unknown' } }; };
-  setup(ctx, cfg(), { sessionLink: async () => undefined, deviceAuth });
+  setup(ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined, deviceAuth });
   assert.equal(reg.middleware.length, 1);
   assert.ok(reg.middleware[0].opts.order < 0, '要排在核心的设备中间件前面');
   assert.ok(reg.middleware[0].opts.order > -200, '要排在公网预览接管后面');
@@ -322,7 +322,7 @@ test('makeDeviceAuth：拿令牌问本机 /api/device/whoami，拒绝原样转�
 test('还没放包：available false，不是 404', async () => {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
   const { ctx, reg } = fakeCtx({ devices: [], dataDir });
-  setup(ctx, cfg({ mappings: [] }), { sessionLink: async () => undefined });
+  setup(ctx, cfg({ mappings: [] }), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
   const server = http.createServer((req, res) => { const url = new URL(req.url, 'http://x'); reg.routes.get('GET ' + url.pathname)(req, res, url); });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   try {
@@ -348,7 +348,7 @@ test('成员的会话：同名设备拿不到写给主机那台的规则；按 i
     const hostWho = { kind: 'admin' };
     const memberWho = { kind: 'user', id: 'u-1' };
     const { ctx, reg } = fakeCtx({ devices: (who) => (who === hostWho ? [MAC] : [TWIN]), dataDir });
-    setup(ctx, cfg({ mappings, members: true }), { sessionLink: async () => undefined, isHost: async (who) => who === hostWho });
+    setup(ctx, cfg({ mappings, members: true }), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined, isHost: async (who) => who === hostWho });
     const tool = reg.tools[0];
 
     const member = { ctx: memberWho, sessionId: 's-m' };
@@ -372,7 +372,7 @@ test('换算工具显式给 device：不是 Mac 的设备不算', async () => {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
   try {
     const { ctx, reg } = fakeCtx({ devices: [MAC, WIN], dataDir });
-    setup(ctx, cfg(), { sessionLink: async () => undefined });
+    setup(ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
     const tool = reg.tools[0];
     const turn = { ctx: { kind: 'admin' } };
     for (const ref of ['PC', WIN.id]) {
@@ -404,9 +404,9 @@ test('NO_AUTH 实例：设备通道中间件先复核 Host 与 Origin 是回环'
   let calls = 0;
   const deviceAuth = async () => { calls++; return { ok: false, status: 401, body: { error: 'x', reason: 'unknown' } }; };
   const guarded = fakeCtx({ devices: [], dataDir, runtime: { noAuth: true } });
-  setup(guarded.ctx, cfg(), { sessionLink: async () => undefined, deviceAuth });
+  setup(guarded.ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined, deviceAuth });
   const open = fakeCtx({ devices: [], dataDir, runtime: { noAuth: false } });
-  setup(open.ctx, cfg(), { sessionLink: async () => undefined, deviceAuth });
+  setup(open.ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined, deviceAuth });
   const s1 = deviceServer(guarded.reg);
   const s2 = deviceServer(open.reg);
   await new Promise((r) => s1.listen(0, '127.0.0.1', r));
@@ -460,7 +460,7 @@ test('本机地址记在每次 setup 自己的闭包里：插件重载、端口�
   const ask = (port) => rawGet(port, `/d/${TOKEN}/client/mac/version`);
   try {
     const first = fakeCtx({ devices: [], dataDir, runtime: { port: 1 }, whoami: { server: { local: originA } } });
-    setup(first.ctx, cfg(), { sessionLink: async () => undefined });
+    setup(first.ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
     const p1 = await serve(first.reg);
     assert.equal((await ask(p1)).status, 404);   // 核过了，只是还没放包
     assert.equal((await ask(p1)).status, 404);
@@ -469,7 +469,7 @@ test('本机地址记在每次 setup 自己的闭包里：插件重载、端口�
 
     // 重新加载（新的 setup），本机地址变了：必须问新的
     const second = fakeCtx({ devices: [], dataDir, runtime: { port: 2 }, whoami: { server: { local: originB } } });
-    setup(second.ctx, cfg(), { sessionLink: async () => undefined });
+    setup(second.ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
     const p2 = await serve(second.reg);
     assert.equal((await ask(p2)).status, 404);
     assert.equal(hits.b, 1);
@@ -499,7 +499,7 @@ test('配置热更新：只有对照表变了就原地换规则，hint / members
   const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
   try {
     const { ctx, reg } = fakeCtx({ devices: [MAC], dataDir });
-    setup(ctx, cfg(), { sessionLink: async () => undefined });
+    setup(ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
     assert.equal(reg.onConfig.length, 1, '必须登记 onConfig，不然保存配置会让插件整个重启');
     const turn = { ctx: { kind: 'admin' } };
     const tool = reg.tools[0];
@@ -522,7 +522,7 @@ test('热更新之后，提示里的对照表也用新规则', async () => {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
   try {
     const { ctx, reg } = fakeCtx({ devices: [MAC], dataDir });
-    setup(ctx, cfg(), { sessionLink: async () => MAC.id });
+    setup(ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => MAC.id });
     reg.onConfig[0](cfg({ mappings: [{ server: 'F:\\new', mac: '/Volumes/new' }] }), cfg());
     const r = await reg.options[0].fn({ ctx: { kind: 'admin' }, sessionId: 's' });
     assert.match(r.append, /F:\\new ↔ \/Volumes\/new/);
@@ -534,7 +534,7 @@ test('登记了「Mac 路径配对」应用（只给主机），没有声明式�
   const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
   try {
     const { ctx, reg } = fakeCtx({ devices: [], dataDir });
-    setup(ctx, cfg(), { sessionLink: async () => undefined });
+    setup(ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
     assert.equal(reg.apps.length, 1);
     assert.equal(reg.apps[0].id, 'pair');
     assert.equal(reg.apps[0].who, 'host');
@@ -543,7 +543,7 @@ test('登记了「Mac 路径配对」应用（只给主机），没有声明式�
 
     const old = fakeCtx({ devices: [], dataDir });
     old.ctx.has = (n) => n !== 'ui.app.view';
-    assert.doesNotThrow(() => setup(old.ctx, cfg(), { sessionLink: async () => undefined }));
+    assert.doesNotThrow(() => setup(old.ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined }));
     assert.equal(old.reg.apps.length, 0);
     assert.equal(old.reg.tools.length, 1, '其余功能照常');
   } finally { rmSync(dataDir, { recursive: true, force: true }); }
@@ -560,7 +560,7 @@ test('设备通道：新接口走同一个中间件；version / download 原样�
   const { ctx, reg } = fakeCtx({ devices: [], dataDir });
   ctx.http.body = async (req) => new Promise((resolve) => { let t = ''; req.on('data', (c) => { t += c; }); req.on('end', () => resolve(t ? JSON.parse(t) : {})); });
   const deviceAuth = async (tok) => (tok === HOST_TOKEN ? { ok: true, device: { id: 'd-aaaaaa', name: 'MacBook', owner: 'admin' } } : tok === TOKEN ? { ok: true, device: { id: 'd-memb01', owner: 'u:x' } } : { ok: false, status: 401, body: { error: 'no' } });
-  setup(ctx, cfg({ mappings: [{ server: 'E:\\p', mac: '/Volumes/Gone/p', device: 'd-aaaaaa', note: '自动配对' }] }), { sessionLink: async () => undefined, deviceAuth });
+  setup(ctx, cfg({ mappings: [{ server: 'E:\\p', mac: '/Volumes/Gone/p', device: 'd-aaaaaa', note: '自动配对' }] }), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined, deviceAuth });
   assert.equal(reg.middleware.length, 1, '仍是同一个中间件');
   const server = deviceServer(reg);
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -594,13 +594,13 @@ test('重测按钮：只有主机；没有自动配对行时直接说；设备�
   const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
   try {
     const none = fakeCtx({ devices: [MAC], dataDir });
-    setup(none.ctx, cfg(), { sessionLink: async () => undefined, isHost: async (w) => w?.kind === 'admin' });
+    setup(none.ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined, isHost: async (w) => w?.kind === 'admin' });
     const act = none.reg.actions.get('retest');
     await assert.rejects(act.handler({ kind: 'user' }), /只有服务器主机/);
     assert.equal(await act.handler({ kind: 'admin' }), '没有自动配对的行');
 
     const some = fakeCtx({ devices: [{ ...MAC, online: false }], dataDir });
-    setup(some.ctx, cfg({ mappings: [{ server: 'E:\\p', mac: '/Volumes/p', device: MAC.id, note: '自动配对' }] }), { sessionLink: async () => undefined, isHost: async () => true });
+    setup(some.ctx, cfg({ mappings: [{ server: 'E:\\p', mac: '/Volumes/p', device: MAC.id, note: '自动配对' }] }), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined, isHost: async () => true });
     const msg = await some.reg.actions.get('retest').handler({ kind: 'admin' });
     assert.match(msg, /E:\\p ↔ \/Volumes\/p：设备不在线/);
   } finally { rmSync(dataDir, { recursive: true, force: true }); }

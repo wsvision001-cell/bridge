@@ -4,7 +4,7 @@
 
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { normalizeRules, translatePath, describeRule, formatPath } from './paths.mjs';
+import { normalizeRules, translatePath, describeRule, formatPath, ruleFitsDevice } from './paths.mjs';
 import { ownDevices, findDevice, rulesFor, targetsOf, isMacDevice } from './devices.mjs';
 import { macHint } from './hint.mjs';
 import { scanPackages, latestRelease, findPackage, sendPackage, sha256Of } from './packages.mjs';
@@ -21,11 +21,13 @@ import { usersRootInfo, listAccounts } from './core-info.mjs';
 import { createCredStore, createRateLimiter, createDeliveryLog, loadSecrets } from './nas-cred.mjs';
 import { createPlanner } from './planner.mjs';
 import { MEMBER_NOTE, ACCOUNT_ID_RE } from './member-rule.mjs';
+import { createNasHealth, makeProbe } from './nas-health.mjs';
+import { createGuard } from './guard.mjs';
 
 export const TOOL = 'translate_path';
 export const DEVICE_PATH_RE = /^\/d\/([A-Za-z0-9_-]{20,})\/client\/mac\/(version|download)$/;
 // 热更新的配置键：改了原地生效；别的键（hint / members / packageDir）是启用时定下的，改了整个重启
-const HOT_KEYS = ['mappings', 'memberRule', 'automount'];
+const HOT_KEYS = ['mappings', 'memberRule', 'automount', 'guard'];
 
 /** 包目录：没填 = 插件数据目录下的 packages/；填了必须是绝对路径。 */
 export function packageDirOf(ctx, config) {
@@ -86,7 +88,17 @@ export function setup(ctx, config, deps = {}) {
     },
   });
   ctx.onDispose?.(() => channel.dispose());
+  // 成员的档位（只有完全信任档的 Mac 才挂 NAS）：用公共的只读操作 whoami 按账号现查（它读账号库，改了档位下一次就变），
+  // 账号停用 / 不存在时操作回 forbidden → null；别的错（操作不可用等）回 undefined，planner 退回读账号列表
+  const tierViaOps = async (id) => {
+    try {
+      const r = await ctx.ops.call('whoami', {}, { who: { kind: 'user', user: id } });
+      const t = r?.you?.tier;
+      return t === 'user' || t === 'pro' ? t : undefined;
+    } catch (e) { return e && e.code === 'forbidden' ? null : undefined; }
+  };
   planner = createPlanner({
+    tierOf: deps.tierOf || tierViaOps,
     getRules: () => rules,
     getConfig: () => ({ ...live, members: config.members === true }),
     core: deps.core || { usersRootInfo, listAccounts },
@@ -99,17 +111,34 @@ export function setup(ctx, config, deps = {}) {
   });
   ctx.onDispose?.(() => planner.dispose());
 
+  // ── 0b. NAS 连通性：服务端连不上 NAS 时标红、通知、拦下受影响的会话（不改对照表、不换路径）──
+  const health = createNasHealth({
+    scopes: () => planner.healthScopes(),
+    probe: deps.probe || makeProbe(),
+    notify: (n) => { try { ctx.notify?.(n); } catch {} },
+    onChange: () => { try { ctx.status.refresh?.(); } catch {} planner.schedule(); },
+    warn: (m) => ctx.warn(m),
+    ...(deps.healthIntervalMs !== undefined ? { intervalMs: deps.healthIntervalMs } : {}),
+  });
+  planner.attachHealth(health);
+  ctx.onDispose?.(() => health.dispose());
+  if (deps.healthIntervalMs !== 0) planner.ready.then(() => { health.tick().catch(() => {}); health.start(); }, () => {});
+  let guardOn = config.guard !== false;
+
   // ── 会话看到什么 ──
   // 主机的会话（admin、非沙箱）：全部规则，设备名也算，没有围栏。
   // 成员的会话：成员总规则里他自己的那 1–2 条；「成员的会话也给」开着时再加管理员写给「所有 Mac」和按设备 id 写给他自己 Mac 的规则；
   // 一切换算都过成员围栏（_system、别人的目录、他自己的 .bridge 换算不出；读不到 usersRoot 时全部拒绝）。
-  const eligible = (c) => (c?.kind === 'admin' ? !c.sandbox && rules.length > 0 : c?.kind === 'user' && (planner.memberOn() || (config.members && rules.length > 0)));
+  // 普通档成员的 Mac 不挂 NAS，没有成员规则可给（c.tier 是这一轮现取的档位）
+  const regular = (c) => c?.kind === 'user' && c.tier === 'user';
+  const eligible = (c) => (c?.kind === 'admin' ? !c.sandbox && rules.length > 0 : c?.kind === 'user' && ((planner.memberOn() && !regular(c)) || (config.members && rules.length > 0)));
   async function viewFor(c, macs) {
     if (c?.kind !== 'user') return { adminRules: rulesFor(rules, macs, { byName: true }), own: [], fence: null, member: null };
     await planner.ready;
     const id = String(c.user || '');
     const adminRules = config.members ? rulesFor(rules, macs, { byName: await byNameFor(c) }) : [];
-    return { adminRules, own: planner.memberRulesOf(id), fence: planner.fenceOf(id), member: planner.memberLine(id) };
+    const noMount = regular(c);
+    return { adminRules, own: noMount ? [] : planner.memberRulesOf(id), fence: planner.fenceOf(id), member: noMount ? null : planner.memberLine(id) };
   }
 
   // ── 1. macOS 提示（只给 Claude：ctx.claude.prompt 只能同步算，要查设备得走能 await 的每轮参数）──
@@ -128,6 +157,23 @@ export function setup(ctx, config, deps = {}) {
       });
       return text ? { append: text } : undefined;
     }, { who: 'members' });
+  }
+
+  // ── 1b. NAS 不通 / Mac 没挂上时拦下消息（只有 Claude：插件的钩子只挂在 Claude 的会话上）──
+  // UserPromptSubmit 钩子回 block 就是「这条消息不进 agent」，reason 显示给用户。工作目录取钩子输入里的 cwd（SDK 给的，项目会话也对）。
+  // 管理员和成员的会话都过它（who: 'members'）；快照、分享、插件沙箱不管。检查出错一律放行（见 guard.mjs）。
+  const guard = createGuard({
+    health, planner, ownDevices: (id) => ownDevices(ctx.ops, id), linkOf: (id, sid) => linkOf(id, sid), warn: (m) => ctx.warn(m),
+  });
+  const hookOk = typeof ctx.claude?.hook === 'function' && (typeof ctx.has !== 'function' || ctx.has('claude.hook'));
+  if (hookOk) {
+    ctx.claude.hook('UserPromptSubmit', async (input, turn) => {
+      if (!guardOn) return undefined;
+      const r = await guard.decide({ identity: turn?.ctx, cwd: input?.cwd || turn?.cwd, sessionId: turn?.sessionId });
+      return r.block ? { block: true, reason: r.reason } : undefined;
+    }, { who: 'members', timeout: 8000 });
+  } else {
+    ctx.warn('这台 bridge 没有钩子能力（claude.hook），NAS 连不上时不能拦下受影响的会话，只能标红和通知');
   }
 
   // ── 2. 换算工具（各 agent 都给；表是空的就不给）──
@@ -152,23 +198,32 @@ export function setup(ctx, config, deps = {}) {
       if (c?.kind !== 'user') {
         const usable = rulesFor(rules, want ? [want] : macs, { byName: await byNameFor(c) });
         if (!args.path) return { rules: usable.map((r) => ({ rule: describeRule(r), device: r.device || '所有 Mac', ...(r.note ? { note: r.note } : {}) })) };
-        return translatePath(args.path, usable, { to: args.to || 'auto' });
+        return gateMounted(translatePath(args.path, usable, { to: args.to || 'auto' }), want ? [want] : macs, null);
       }
       const v = await viewFor(c, want ? [want] : macs);
       const usable = [...v.own, ...v.adminRules];
       if (!args.path) {
         return { rules: usable.filter((r) => !v.fence.denies(r.server)).map((r) => ({ rule: describeRule(r), device: r.device || '所有 Mac', ...(r.note ? { note: r.note } : {}) })) };
       }
-      return withMounted(translatePath(args.path, usable, { to: args.to || 'auto', fence: v.fence }), String(c.user || ''));
+      return gateMounted(translatePath(args.path, usable, { to: args.to || 'auto', fence: v.fence }), want ? [want] : macs, String(c.user || ''));
     },
   });
 
-  // 成员会话里换算出了他自己的目录：附上他的 Mac 现在有没有挂上
-  function withMounted(r, id) {
-    if (!r?.ok || r.rule?.note !== MEMBER_NOTE) return r;
-    const m = planner.macMountedOf(id);
-    if (m === null || m === undefined) return { ...r, macMounted: null };
-    return m ? { ...r, macMounted: true } : { ...r, macMounted: false, message: '你的 Mac 现在没挂上这个文件夹，先在 Mac 上打开 Bridge 等它自动挂上，或看管理员页面的原因' };
+  // 换成 Mac 路径时看一眼这条规则要的盘在 Mac 上挂着没有（按 Mac 自己的上报）：
+  //   有证据说全都没挂上 → 拒绝给路径（给了，agent 会往本机的 /Volumes/… 写东西），回「NAS 未挂载」；
+  //   成员自己的目录那条规则另带 macMounted（true / null = 没有上报）；没证据照常给。
+  const MOUNT_REFUSED = (share) => `NAS 未挂载，请管理员检查（这台 Mac 上${share ? ' ' + share : '的共享'} 没有挂上）。不要改用别的目录，也不要在 /Volumes 下自己建目录。`;
+  async function gateMounted(r, devices, accountId) {
+    if (!r?.ok || r.to !== 'mac') return r;
+    const isOwn = r.rule?.note === MEMBER_NOTE && !!accountId;
+    if (accountId && !isOwn) return r;   // 成员的 Mac 不挂管理员写的规则，没有证据可看
+    const rule = isOwn ? { member: true, n: 0 } : rules.find((x) => x.n === r.rule?.n);
+    if (!rule) return r;
+    const online = (devices || []).filter((d) => d.online && (isOwn || ruleFitsDevice(rule, d, { byName: accountId === null })));
+    let g;
+    try { g = await planner.mountGate({ rule, devices: online, accountId }); } catch { g = { mounted: null }; }
+    if (g.mounted === false) return { ok: false, reason: 'not-mounted', mounted: false, ...(g.share ? { share: g.share } : {}), message: MOUNT_REFUSED(g.share) };
+    return isOwn ? { ...r, macMounted: g.mounted } : r;
   }
 
   // ── 3. Mac 包：版本信息与下载（要登录：主机或成员都行）──
@@ -258,7 +313,7 @@ export function setup(ctx, config, deps = {}) {
       const v = await viewFor(who, want ? [want] : macs);
       const usable = [...v.own, ...v.adminRules];
       if (!p) return ctx.http.json(res, 200, { as, rules: usable.filter((r) => !v.fence.denies(r.server)).map((r) => ({ rule: describeRule(r), device: r.device, note: r.note })), problems });
-      return ctx.http.json(res, 200, { as, ...withMounted(translatePath(p, usable, { to, fence: v.fence }), as) });
+      return ctx.http.json(res, 200, { as, ...(await gateMounted(translatePath(p, usable, { to, fence: v.fence }), want ? [want] : macs, as)) });
     }
     const devices = await ownDevices(ctx.ops, me);
     const want = dev ? findDevice(devices, dev) || { id: dev, name: dev } : null;
@@ -284,6 +339,7 @@ export function setup(ctx, config, deps = {}) {
     mappingsRaw = Array.isArray(next.mappings) ? next.mappings : [];
     ({ rules, problems } = normalizeRules(mappingsRaw));
     live = memberConfigOf(next);
+    guardOn = next.guard !== false;
     for (const p of problems) ctx.warn('路径对照表：' + p);
     recheckSaved();
     planner.schedule({ force: true });
@@ -316,6 +372,7 @@ export function setup(ctx, config, deps = {}) {
   channel.onAutomount?.(() => ctx.status.refresh?.());
   registerPairApp(ctx, {
     channel, getMappings: () => mappingsRaw, isHost,
+    health,
     members: {
       planner, creds,
       getRule: () => live.memberRule,
@@ -363,10 +420,19 @@ export function setup(ctx, config, deps = {}) {
       memberItems.push({ label: '成员工作空间', value: snap.coreOk ? `已启用，${snap.counts.ok} 人已挂上，${snap.counts.bad} 人有问题` : '已启用，但读不到成员目录的位置，成员会话的路径换算已关闭', ...(snap.coreOk ? (snap.counts.bad || snap.wide || snap.exposed ? { tone: 'warn' } : {}) : { tone: 'error' }) });
       memberItems.push({ label: 'NAS 凭据', value: !cred.available ? '这台 bridge 不支持加密保存' : cred.set ? '已设置（不显示内容）' : '还没有设置', ...(cred.set ? {} : { tone: 'warn' }) });
       if (!snap.coreOk) { issues.push('读不到成员目录的位置，成员会话的路径换算已关闭'); tone = 'error'; }
-      else if (snap.wide) { issues.push('「允许成员的 Mac 挂上整个共享」开着，请确认 NAS 上成员账号读不到 _system 和别人的目录'); tone = tone === 'error' ? tone : 'warn'; }
-      if (snap.exposed) { issues.push(`${snap.exposed} 位「普通」档成员在 Mac 上看得到自己目录里的 .bridge`); tone = tone === 'error' ? tone : 'warn'; }
+      else if (snap.wide) { issues.push('「允许成员的 Mac 挂上整个共享」开着：成员的 Mac 会挂到比他自己的目录更大的范围'); tone = tone === 'error' ? tone : 'warn'; }
+    }
+    // NAS 连不上：标红；工作空间不会自动换到别的目录，受影响的会话发消息会被拦下
+    const hs = health.snapshot();
+    if (hs.down.length) {
+      issues.unshift(`NAS 连不上：${hs.down.map((g) => g.share).join('、')}（受影响的会话发消息会被拦下，请检查 NAS 或网络）`);
+      tone = 'error';
     }
     const items = [
+      ...(hs.down.length
+        ? [{ label: 'NAS 连不上', value: hs.down.map((g) => `${g.share}（${g.kinds.includes('members') ? '成员目录' : '对照规则'}）`).join('；'), tone: 'error' }]
+        : hs.scopes.length ? [{ label: 'NAS 连通', value: `${hs.scopes.length} 处都能访问` }] : []),
+      { label: '会话拦截', value: !hookOk ? '不可用：这台 bridge 没有钩子能力' : guardOn ? '已开启（NAS 连不上、Mac 没挂上时拦下消息；只拦 Claude 的会话）' : '已关闭' },
       { label: '路径对照', value: `${rules.length} 条可用${problems.length ? `，${problems.length} 条有问题` : ''}` },
       { label: '自动配对', value: `${autoCount} 条` },
       { label: 'Mac 上报', value: newest ? `${newest.deviceName || newest.deviceId}：${Math.max(0, Math.round((Date.now() - newest.receivedAt) / 60_000))} 分钟前` : '还没有收到' },
@@ -383,4 +449,5 @@ export function setup(ctx, config, deps = {}) {
   });
 
   ctx.log(`已启用：对照表 ${rules.length} 条，Mac 包目录 ${pkg.dir || '（未设好）'}${live.memberRule.enabled ? '，成员工作空间已启用' : ''}`);
+  return { planner, health, guard };
 }

@@ -19,7 +19,7 @@ function build(over = {}) {
   const snap = {
     enabled: rule.enabled, template: rule.mac, templateProblem: '', wide: rule.wide, coreOk: true, usersRoot: 'D:\\bridge\\users', usersRootNetwork: '\\\\nas\\s\\users', networkProblem: '',
     rows: over.rows || [
-      { id: 'alice-7k3m', name: 'alice', tier: 'user', tierText: '普通', device: 'Alice-Mac', online: true, macPath: '/Volumes/alice-7k3m', level: 'ok', status: '已挂上', code: 'ok', message: '已挂上', hint: '', credText: '2 小时前下发过', bridgeDirVisible: false },
+      { id: 'alice-7k3m', name: 'alice', tier: 'pro', tierText: '完全信任', device: 'Alice-Mac', online: true, macPath: '/Volumes/alice-7k3m', level: 'ok', status: '已挂上', code: 'ok', message: '已挂上', hint: '', credText: '2 小时前下发过', bridgeDirVisible: false },
       { id: 'bob', name: 'bob', tier: 'pro', tierText: '完全信任', device: '', online: false, macPath: '/Volumes/bob', level: 'bad', status: '没挂上', code: 'no-mac', message: '他没有登记 Mac 设备', hint: '在他的 Mac 上装 Bridge 客户端', credText: '' },
     ],
     counts: { ok: 1, bad: 1, total: 2 }, exposed: over.exposed || 0,
@@ -74,7 +74,7 @@ test('成员身份：成员标签页的 view 回空树，新动作都抛 403', a
   }
 });
 
-test('成员页：风险提示常驻（五条，tone 为 warn）、总规则、凭据、状态表、灰着的「迁移到…」', async () => {
+test('成员页：说明常驻（五条，tone 为 warn；不再有「必须在 NAS 上限权」的硬要求）、总规则、凭据、状态表、灰着的「迁移到…」', async () => {
   const { app } = build({ rule: { enabled: true, mac: '/Volumes/{账号}' } });
   const tree = await app.view(ADMIN, { state: MS });
   const sections = find(tree, (b) => b.type === 'section');
@@ -82,8 +82,15 @@ test('成员页：风险提示常驻（五条，tone 为 warn）、总规则、�
   assert.equal(risk.children[0].tone, 'warn');
   assert.equal(RISK_LINES.length, 5);
   for (const line of RISK_LINES) assert.ok(risk.children[0].text.includes(line));
-  assert.match(risk.children[0].text, /读不到 _system 和每个成员目录里的 \.bridge/);
+  assert.match(risk.children[0].text, /普通档成员由 bridge 沙箱隔离/);
+  assert.match(risk.children[0].text, /Mac 不挂 NAS/);
+  assert.match(risk.children[0].text, /不下发凭据/);
+  assert.match(risk.children[0].text, /同一个系统账户/);
+  assert.match(risk.children[0].text, /对他们没有隔离意义/);
+  assert.match(risk.children[0].text, /只开 SMB/);
+  assert.match(risk.children[0].text, /不要用 NAS 管理员账号/);
   assert.match(risk.children[0].text, /服务端自己访问 NAS 请用另一个账号/);
+  assert.doesNotMatch(risk.children[0].text, /必须|请在 NAS 上让成员/);
   assert.match(risk.children[0].text, /局域网 HTTP/);
   // 总规则：表单带当前模板，服务端一侧只读文字
   const form = find(tree, (b) => b.type === 'form' && b.id === 'memberRule')[0];
@@ -232,4 +239,35 @@ test('管理员页：「已保存的对照」每行带自动挂载状态；没�
   const tree2 = await none.app.view(ADMIN, { state: MS });
   assert.ok(find(tree2, (b) => b.type === 'empty').length);
   assert.match((await run(none.app, 'saveMemberRule', ADMIN, { values: { mac: '/Volumes/{账号}' } }, MS)).toast, /不可用/);
+});
+
+test('NAS 连不上：管理员页和成员页顶上都标红（error），恢复后没有；不会动对照表', async () => {
+  const down = { share: '\\\\nas\\s', paths: ['D:\\x'], kinds: ['members'], since: 1 };
+  const { app, log } = build({ rule: { enabled: true, mac: '/Volumes/{账号}' } });
+  const hs = { down: [] };
+  const withHealth = createPairApp({
+    ctx: { ops: {}, has: () => true, setConfig: async (p) => { log.saved.push(p); }, ui: { refresh: () => {} } },
+    channel: { getReport: () => null, listReports: () => [], requestReport() {}, waitReport: async () => null, dispatchProbe: async () => ({}), onReport: () => () => {} },
+    getMappings: () => [], isHost: async (w) => w?.kind === 'admin', health: { snapshot: () => hs },
+    members: null, deps: { candidates: async () => [], ownDevices: async () => [], serverIdentity: () => ({ names: [], addrs: [] }), refresh: () => {} },
+  });
+  const red = (tree) => find(tree, (b) => b.type === 'text' && b.tone === 'error' && /NAS 连不上/.test(b.text));
+  assert.equal(red(await withHealth.view(ADMIN, { state: {} })).length, 0);
+  hs.down = [down];
+  const home = await withHealth.view(ADMIN, { state: {} });
+  assert.equal(red(home).length, 1);
+  assert.match(red(home)[0].text, /\\\\nas\\s/);
+  assert.match(red(home)[0].text, /不会自动改对照表或换路径/);
+  assert.equal(red(await withHealth.view(ADMIN, { state: MS })).length, 1);
+  hs.down = [];
+  assert.equal(red(await withHealth.view(ADMIN, { state: {} })).length, 0);
+  assert.equal(log.saved.length, 0);
+  assert.ok(app);
+});
+
+test('已保存对照的挂载小标签：NAS 连不上显示为「NAS 连不上」', async () => {
+  const { app } = build({ mappings: [{ server: '\\\\nas\\s\\a', mac: '/Volumes/s/a' }], tags: { 1: [{ device: '服务端', state: 'nas-down' }, { device: 'MacBook', state: 'ok' }] } });
+  const tree = await app.view(ADMIN, { state: {} });
+  const row = find(tree, (b) => b.type === 'list').flatMap((l) => l.items).find((i) => i.id === 'row0');
+  assert.match(row.desc, /自动挂载：服务端 NAS 连不上；MacBook 已挂上/);
 });

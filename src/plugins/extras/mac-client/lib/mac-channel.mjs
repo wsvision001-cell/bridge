@@ -3,7 +3,7 @@
 //   POST report              Mac 上报自己挂了哪些 SMB 盘、共享了哪些文件夹、本机名字和地址（≤32KB，清洗见 mac-report.mjs）
 //   POST probe               Mac 回传实测结果（≤4KB），和 probe.mjs 配合
 //   GET  mounts?have=<rev>   挂载清单（修订号没变回 changed:false）
-//   POST credential          成员 Mac 取统一 NAS 凭据（X25519 + AES-GCM 加密，条件见 postCredential）
+//   POST credential          成员 Mac 取统一 NAS 凭据（X25519 + AES-GCM 加密，条件见 postCredential；只给完全信任档，普通档 403 tier-not-allowed）
 // 按设备主人分角色：
 //   主机的设备（owner=admin）：tasks / report（完整）/ probe / mounts；
 //   成员的设备（owner=u:<账号 id>）：tasks（只会收到 mounts 任务）/ report（只存最小形态）/ mounts / credential；probe 回 403 not-host-device。
@@ -227,7 +227,7 @@ export function createMacChannel({ ctx, deviceAuth, store = null, now = Date.now
     send(ctx, res, 200, { changed: true, ...rest });
   }
 
-  // 条件按设计稿 §5.3 的顺序：令牌（handle 里）→ 成员的设备（handle 里）→ 账号 → 设备在线且是 Mac → 计划里有 bridge 项 → 凭据已设置
+  // 条件按设计稿 §5.3 的顺序：令牌（handle 里）→ 成员的设备（handle 里）→ 账号 → 完全信任档（普通档 403 tier-not-allowed）→ 设备在线且是 Mac → 计划里有 bridge 项 → 凭据已设置
   // （这四项在 credentials.check）→ rev 对得上 → 公钥合法 → 限频。第一个不满足的回对应的码。
   async function postCredential(req, res, device) {
     const raw = await readBody(req, res, L.credentialBytes, '请求超过 2 KB', 'bad-request');

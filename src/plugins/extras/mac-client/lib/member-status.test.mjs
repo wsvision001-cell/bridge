@@ -6,7 +6,7 @@ const NOW = 1_700_000_000_000;
 const ITEM = { id: 'm-7d1e09aa', mountPoint: '/Volumes/alice-7k3m' };
 const PLAN_OK = { ok: true, item: ITEM };
 const REV = '3f9c2a1b7d004e11';
-const A = { id: 'alice-7k3m', name: 'alice', tier: 'user', disabled: false, service: false };
+const A = { id: 'alice-7k3m', name: 'alice', tier: 'pro', disabled: false, service: false };
 const MAC1 = { id: 'd-1', name: 'MacBook', online: true };
 
 function rows(over = {}) {
@@ -34,7 +34,7 @@ test('每个原因码都有中文 message', () => {
     assert.equal(typeof m.hint, 'string');
   }
   for (const code of ['rule-off', 'users-root-unknown', 'template-invalid', 'account-disabled', 'server-dir-missing', 'not-network', 'server-unreachable', 'template-mismatch', 'wide-blocked', 'no-credential',
-    'no-mac', 'mac-offline', 'client-old', 'pending', 'auth-failed', 'host-unreachable', 'path-missing', 'suffixed', 'duplicate', 'elsewhere', 'mountpoint-taken', 'keychain-locked', 'keychain-error', 'unsupported', 'ejected', 'bridge-dir-visible', 'ok']) {
+    'no-mac', 'mac-offline', 'client-old', 'pending', 'auth-failed', 'host-unreachable', 'path-missing', 'suffixed', 'duplicate', 'elsewhere', 'mountpoint-taken', 'keychain-locked', 'keychain-error', 'unsupported', 'ejected', 'bridge-dir-visible', 'tier-user', 'nas-down', 'ok']) {
     assert.ok(MEMBER_MESSAGES[code], code);
   }
 });
@@ -85,7 +85,7 @@ test('客户端的结果码照实显示；pending 带下次重试；suffixed / d
   assert.match(d.message, /\/Volumes\/a、\/Volumes\/a-1/);
 });
 
-test('已挂上：ok；.bridge 看得到时叠加警告，普通档标红、完全信任档只是警告', () => {
+test('已挂上：ok；.bridge 看得到时叠加一条提示（完全信任档本来就没有隔离，不算问题）', () => {
   const ok = rows({ reports: { 'd-1': rep([{ id: ITEM.id, state: 'ok', bridgeDirVisible: false }]) } });
   assert.equal(ok.code, 'ok');
   assert.equal(ok.level, 'ok');
@@ -93,16 +93,13 @@ test('已挂上：ok；.bridge 看得到时叠加警告，普通档标红、完�
   assert.equal(ok.macMounted, true);
   assert.equal(ok.macPath, '/Volumes/alice-7k3m');
   const vis = [{ id: ITEM.id, state: 'ok', bridgeDirVisible: true }];
-  const user = rows({ reports: { 'd-1': rep(vis) } });
-  assert.equal(user.code, 'bridge-dir-visible');
-  assert.equal(user.level, 'bad');
-  assert.equal(user.bridgeDirVisible, true);
-  assert.match(user.hint, /绕过档位和额度/);
-  const pro = rows({ account: { ...A, tier: 'pro' }, reports: { 'd-1': rep(vis) } });
+  const pro = rows({ reports: { 'd-1': rep(vis) } });
   assert.equal(pro.code, 'bridge-dir-visible');
-  assert.equal(pro.level, 'warn');
-  assert.doesNotMatch(pro.hint, /绕过档位和额度/);
-  assert.equal(pro.status, '已挂上但有问题');
+  assert.equal(pro.level, 'ok');
+  assert.equal(pro.status, '已挂上');
+  assert.equal(pro.bridgeDirVisible, true);
+  assert.doesNotMatch(pro.hint, /绕过档位和额度|必须/);
+  assert.match(pro.hint, /可选/);
   // wide 开着：已挂上也常驻警告
   const wide = rows({ plan: { ...PLAN_OK, warn: 'wide' }, reports: { 'd-1': rep([{ id: ITEM.id, state: 'ok' }]) } });
   assert.equal(wide.code, 'wide-on');
@@ -135,4 +132,28 @@ test('表里没有任何凭据内容', () => {
   const r = rows({ delivery: { at: NOW, rev: 'REVSECRET' }, reports: { 'd-1': rep([{ id: ITEM.id, state: 'ok' }]) } });
   assert.doesNotMatch(JSON.stringify(r), /REVSECRET|password/i);
   assert.equal(levelText('ok'), '已挂上');
+});
+
+test('普通档成员：不管计划和上报是什么，一律「普通档：不需要挂载」，level na（不算已挂上也不算问题）', () => {
+  const r = rows({ account: { ...A, tier: 'user' }, reports: { 'd-1': rep([{ id: ITEM.id, state: 'ok' }]) } });
+  assert.equal(r.code, 'tier-user');
+  assert.equal(r.level, 'na');
+  assert.equal(r.status, '不适用');
+  assert.equal(r.message, '普通档：不需要挂载');
+  assert.match(r.hint, /沙箱/);
+  assert.equal(r.device, '');
+  assert.equal(rows({ account: { ...A, tier: 'user' }, devices: [] }).code, 'tier-user', '没有 Mac 也不报「没有 Mac」');
+});
+
+test('服务端连不上他的目录所在的 NAS：标红 nas-down，排在计划之前；普通档和停用的不受影响', () => {
+  const mk = (account) => buildMemberRows({
+    accounts: [account], devices: new Map([[account.id, [MAC1]]]), reports: new Map(), lastSeen: new Map(), plans: new Map([[account.id, PLAN_OK]]),
+    planRevs: new Map(), macPaths: new Map(), global: null, credSet: true, deliveries: { lastFor: () => null }, now: NOW, nasDown: () => true,
+  })[0];
+  const r = mk(A);
+  assert.equal(r.code, 'nas-down');
+  assert.equal(r.level, 'bad');
+  assert.match(r.message, /连不上 NAS/);
+  assert.equal(mk({ ...A, tier: 'user' }).code, 'tier-user');
+  assert.equal(mk({ ...A, disabled: true }).code, 'account-disabled');
 });
