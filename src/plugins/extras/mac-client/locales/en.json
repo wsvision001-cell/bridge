@@ -1,11 +1,11 @@
 {
   "name": "Mac client support",
-  "description": "For the macOS thin client: a table that maps server paths to the paths where the same shares are mounted on a Mac, plus a conversion tool; a short note for Claude when a session uses a Mac device; version info and downloads for the Mac client package.",
+  "description": "For the macOS thin client: a table that maps server paths to the paths where the same shares are mounted on a Mac, plus a conversion tool; a short note for Claude when a session uses a Mac device; version info and downloads for the Mac client package; and a \"Mac path pairing\" app that picks a server folder, finds its network location, pairs it with what the Mac reports (mounted SMB shares, shared folders) and saves the row only after a two-way read/write test passes (manual entry stays as a fallback).",
   "config": {
     "mappings": {
       "label": "Path mappings",
       "section": "Path mappings",
-      "desc": "Two ways of writing the same shared folder: on the server and on the Mac. Prefixes only — subfolders and files follow.",
+      "desc": "Two ways of writing the same shared folder: on the server and on the Mac. Prefixes only — subfolders and files follow. Best filled in with the \"Mac path pairing\" app on the home screen (rows noted \"自动配对\" are written by it); this table stays as the manual fallback.",
       "items": {
         "fields": {
           "server": { "label": "Server path", "desc": "e.g. D:\\work or \\\\nas\\share" },
@@ -29,6 +29,11 @@
       "label": "Mac package folder",
       "section": "Mac client package",
       "desc": "Empty = plugin-data/mac-client/packages under the data root. Put the built zip / dmg there with the version in the file name (e.g. Bridge-2026.11.25.1430-mac.zip)."
+    }
+  },
+  "ui": {
+    "app": {
+      "pair": { "title": "Mac path pairing" }
     }
   }
 }

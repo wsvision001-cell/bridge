@@ -3,7 +3,7 @@
 
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { normalizeRules, translatePath, describeRule } from './paths.mjs';
+import { normalizeRules, translatePath, describeRule, formatPath } from './paths.mjs';
 import { ownDevices, findDevice, rulesFor, targetsOf, isMacDevice } from './devices.mjs';
 import { macHint } from './hint.mjs';
 import { scanPackages, latestRelease, findPackage, sendPackage, sha256Of } from './packages.mjs';
@@ -11,6 +11,10 @@ import { isNewer, validVersion } from './versions.mjs';
 import { sessionDeviceLink } from './session-link.mjs';
 import { makeDeviceAuth, makeLocalOrigin, noAuthRequestOk } from './device-auth.mjs';
 import { isServerHost } from './host-check.mjs';
+import { createMacChannel, CHANNEL_RE } from './mac-channel.mjs';
+import { registerPairApp } from './pair-app.mjs';
+import { macSideIssues, isAutoNote } from './pairing.mjs';
+import { testPairing } from './probe.mjs';
 
 export const TOOL = 'translate_path';
 export const DEVICE_PATH_RE = /^\/d\/([A-Za-z0-9_-]{20,})\/client\/mac\/(version|download)$/;
@@ -29,7 +33,9 @@ export function setup(ctx, config, deps = {}) {
   // 规则里写的设备名算不算数：成员的会话只认设备 id（见 paths.ruleFitsDevice）。
   // 「成员的会话也给」关着时，核心只把提示和工具交给服务器主机本人的会话，不用再问。
   const byNameFor = async (identity) => !config.members || !!(await isHost(identity));
-  const { rules, problems } = normalizeRules(config.mappings);
+  // 对照表可以热更新（配对应用保存时走 ctx.setConfig，不能让整个插件跟着重启）：rules / problems 是可换的变量
+  let mappingsRaw = Array.isArray(config.mappings) ? config.mappings : [];
+  let { rules, problems } = normalizeRules(mappingsRaw);
   const who = config.members ? 'members' : 'host';
   const base = `/api/plugin/${ctx.id}`;
   const pkg = packageDirOf(ctx, config);
@@ -110,7 +116,12 @@ export function setup(ctx, config, deps = {}) {
   //（order 小的先跑；公网预览接管在 -200，排在它后面），只接这两条路径，别的原样放行给核心。
   const localOrigin = makeLocalOrigin(ctx);
   const deviceAuth = deps.deviceAuth || makeDeviceAuth({ localOrigin, onUnreachable: localOrigin.reset });
+  // 路径配对用的三条接口（tasks / report / probe）共用同一个中间件，鉴权和限频在 mac-channel 里
+  const channel = createMacChannel({ ctx, deviceAuth, store: ctx.store || null });
+  ctx.onDispose?.(() => channel.dispose());
   ctx.router.use(async (req, res, url) => {
+    const ch = CHANNEL_RE.exec(url.pathname);
+    if (ch) return channel.handle(req, res, url, ch);
     const m = DEVICE_PATH_RE.exec(url.pathname);
     if (!m || (req.method !== 'GET' && req.method !== 'HEAD')) return undefined;
     // 免鉴权的本机实例：核心的回环守卫排在这个中间件后面，这里先按同一标准查（见 device-auth.noAuthRequestOk）
@@ -162,19 +173,84 @@ export function setup(ctx, config, deps = {}) {
     ctx.http.json(res, 200, { enabled: !!config.hint, link: link || null, text: config.hint ? macHint(targetsOf(devices, link), rules, { tool: `mcp__${ctx.id}__${TOOL}`, byName: true }) : '' });
   });
 
+  // ── 4b. 配置热更新：只有对照表变了就原地换规则（配对应用保存走这条），别的配置变了照旧整个重启 ──
+  // 提示、换算工具的登记（hint / members 决定登不登、给谁）和包目录都是启用时定下的，改了只能重启。
+  ctx.onConfig?.((next, prev) => {
+    for (const k of ['hint', 'members', 'packageDir']) if (JSON.stringify(next[k]) !== JSON.stringify(prev[k])) return false;
+    mappingsRaw = Array.isArray(next.mappings) ? next.mappings : [];
+    ({ rules, problems } = normalizeRules(mappingsRaw));
+    for (const p of problems) ctx.warn('路径对照表：' + p);
+    recheckSaved();
+    ctx.status.refresh?.();
+    return true;
+  });
+
+  // ── 4c. 路径配对：Mac 上报的接收、「Mac 路径配对」应用（只给主机）、保存后的自查 ──
+  const macIssues = new Map();     // 设备 id → [问题]
+  const notified = new Set();      // 已经提醒过的问题（同一条只发一次）
+  function recheckSaved() {
+    macIssues.clear();
+    for (const e of channel.listReports()) {
+      const list = macSideIssues(rules, e.deviceId, e.report);
+      if (list.length) macIssues.set(e.deviceId, list);
+    }
+  }
+  recheckSaved();
+  channel.onReport((deviceId, entry) => {
+    const list = macSideIssues(rules, deviceId, entry.report);
+    if (list.length) macIssues.set(deviceId, list); else macIssues.delete(deviceId);
+    for (const text of list) {
+      if (notified.has(text)) continue;
+      notified.add(text);
+      try { ctx.notify?.({ title: '路径对照和 Mac 上报对不上', body: text, level: 'warn' }); } catch {}
+    }
+    ctx.status.refresh?.();
+  });
+  registerPairApp(ctx, { channel, getMappings: () => mappingsRaw, isHost });
+
+  // 设置页按钮：把自动配对的行全部重测一遍，只报结果，不改表（按钮不带参数）
+  ctx.action?.({
+    id: 'retest', label: '重测自动配对', desc: '对每条自动配对的对照行，在两边各写读一个测试文件，看是不是还通。不会改对照表。',
+    handler: async (who) => {
+      if (!(await isHost(who))) throw new Error('只有服务器主机能重测');
+      const auto = rules.filter((r) => isAutoNote(r.note) && r.device);
+      if (!auto.length) return '没有自动配对的行';
+      const devices = await ownDevices(ctx.ops, who);
+      const t0 = Date.now();
+      const lines = [];
+      let skipped = 0;
+      for (const r of auto) {
+        if (Date.now() - t0 > 30_000) { skipped++; continue; }
+        const d = devices.find((x) => x.id === r.device);
+        const name = describeRule(r);
+        if (!d || !d.online) { lines.push(`${name}：设备不在线`); continue; }
+        const t = await testPairing({ serverDir: formatPath(r.server), macDir: formatPath(r.mac), deviceId: d.id, channel });
+        lines.push(`${name}：${t.ok ? '通' : t.message}`);
+      }
+      return lines.join('；').slice(0, 480) + (skipped ? `；另有 ${skipped} 条时间不够没测` : '');
+    },
+  });
+
   // ── 5. 设置页状态块 ──
   ctx.status(async () => {
     const { packages, problems: pkgProblems } = await listing();
     const rel = latestRelease(packages);
-    const issues = [...problems, ...pkgProblems.filter(Boolean)];
+    const issues = [...problems, ...pkgProblems.filter(Boolean), ...[...macIssues.values()].flat()];
+    const reports = channel.listReports();
+    const autoCount = rules.filter((r) => isAutoNote(r.note)).length;
+    const newest = reports.reduce((a, e) => (!a || e.receivedAt > a.receivedAt ? e : a), null);
+    const items = [
+      { label: '路径对照', value: `${rules.length} 条可用${problems.length ? `，${problems.length} 条有问题` : ''}` },
+      { label: '自动配对', value: `${autoCount} 条` },
+      { label: 'Mac 上报', value: newest ? `${newest.deviceName || newest.deviceId}：${Math.max(0, Math.round((Date.now() - newest.receivedAt) / 60_000))} 分钟前` : '还没有收到' },
+      ...(macIssues.size ? [{ label: '自动配对的行和最新上报对不上', value: [...macIssues.values()].flat().slice(0, 2).join('；'), tone: 'warn' }] : []),
+      { label: 'Mac 包目录', value: pkg.dir || '（未设好）' },
+      { label: '最新 Mac 包', value: rel ? `${rel.version}（${rel.files.map((f) => f.name).join('、')}）` : '无' },
+    ];
     return {
       tone: issues.length ? 'warn' : 'ok',
       text: issues.length ? issues.slice(0, 3).join('；') : `对照表 ${rules.length} 条；${rel ? 'Mac 包 ' + rel.version : '还没放 Mac 包'}`,
-      items: [
-        { label: '路径对照', value: `${rules.length} 条可用${problems.length ? `，${problems.length} 条有问题` : ''}` },
-        { label: 'Mac 包目录', value: pkg.dir || '（未设好）' },
-        { label: '最新 Mac 包', value: rel ? `${rel.version}（${rel.files.map((f) => f.name).join('、')}）` : '无' },
-      ],
+      items,
     };
   });
 
