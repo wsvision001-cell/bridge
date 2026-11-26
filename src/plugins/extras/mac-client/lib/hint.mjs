@@ -5,6 +5,7 @@ import { describeRule } from './paths.mjs';
 import { rulesFor } from './devices.mjs';
 
 const MAX_RULES = 12;
+const MOUNT_LINE = '- 共享没挂上时（换算工具回「NAS 未挂载」，或 /Volumes 下没有那个卷）不要改用别的目录，也不要在 /Volumes 下自己建目录或往本机盘写；如实告诉用户请检查 NAS 或联系管理员。';
 const quote = (d) => `「${String(d.name || d.id || '').slice(0, 40)}」`;
 
 /**
@@ -36,5 +37,6 @@ export function macHint(targets, rules, { tool = '', byName = false, member = nu
   } else if (tool) {
     lines.push(`  换算可调 ${tool}。`);
   }
+  if (usable.length || member) lines.push(MOUNT_LINE);
   return lines.join('\n');
 }

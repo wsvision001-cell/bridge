@@ -24,13 +24,13 @@ import { MEMBER_MESSAGES } from './member-status.mjs';
 export const APP_ID = 'pair';
 const SCREENS = ['home', 'browse', 'result'];
 export const RISK_LINES = Object.freeze([
-  '统一账号意味着成员之间在 NAS 上无法互相隔离：拿到这个账号密码的人（成员能在自己的钥匙串里看到它）可以自己挂上别人的目录。只在成员彼此可信时使用。',
-  '请在 NAS 上让成员用的这个账号读不到 _system 和每个成员目录里的 .bridge（设为拒绝）；更稳妥的是不要把整个 usersRoot 放在这个账号看得见的共享里，比如一人一个共享，配合模板 /Volumes/{账号}。',
-  '服务端自己访问 NAS 请用另一个账号（服务端进程登录 NAS 用的那个），不要用这个统一账号。',
+  '普通档成员由 bridge 沙箱隔离：他们的 Mac 不挂 NAS，也不下发凭据，状态表里显示「普通档：不需要挂载」。只有完全信任档成员的 Mac 才会自动挂载、拿到统一凭据。',
+  '完全信任档成员的命令行与服务进程在同一个系统账户下运行，本来就能读到服务端上的一切；在 NAS 上给统一账号限权对他们没有隔离意义，所以不需要为此限权（可选：仍可在 NAS 上对它拒绝 _system 与 .bridge，多一层保险）。',
+  '建议为统一账号在 NAS 上单独建一个普通账号（只开 SMB 服务），不要用 NAS 管理员账号。服务端自己访问 NAS 请用另一个账号（服务端进程登录 NAS 用的那个），不要共用这个统一账号。',
   '凭据经局域网 HTTP 下发给成员的 Mac：已做一次性密钥加密，防得住旁路抓包，防不住能篡改流量的中间人。录入密码时最好在服务端本机上操作。',
   '要撤销某人的访问：先在 NAS 上改密码，再回到这里更新。',
 ]);
-const WIDE_CONFIRM = '成员的 Mac 会挂上整个共享。请确认 NAS 上成员账号读不到 _system 和别人的目录。继续吗？';
+const WIDE_CONFIRM = '成员的 Mac 会挂上整个共享（范围比他自己的目录大，可能包含 _system 和别人的目录）。继续吗？';
 const REFRESH_WAIT_MS = 8000;
 const CAND_TTL_MS = 120_000;
 const VIA_TEXT = { unc: '直接是网络路径', symlink: '经目录符号链接', mapped: '经映射盘符', 'server-share': '服务端本机共享' };
@@ -74,7 +74,7 @@ const forbidden = () => Object.assign(new Error('只有服务器主机能用路�
  * deps（单测注入，缺省用真的）：locate、candidates、listDirs、listDrives、ownDevices、testPairing、serverIdentity、now、refresh(who)。
  * 其它：ctx（ui / ops / setConfig / warn）、channel（mac-channel）、getMappings()（当前配置里的 mappings）、isHost(who)。
  */
-export function createPairApp({ ctx, channel, getMappings, isHost, members = null, deps = {} }) {
+export function createPairApp({ ctx, channel, getMappings, isHost, members = null, health = null, deps = {} }) {
   const D = {
     locate: realLocate, candidates: realCandidates, listDirs: realListDirs, listDrives: realListDrives,
     ownDevices: (who) => realOwnDevices(ctx.ops, who), testPairing: realTestPairing, serverIdentity: realIdentity, now: Date.now,
@@ -118,6 +118,15 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
     return (getMappings() || []).some((r) => String(r?.device || '').trim() === deviceId && keyOf(r?.server) === keyOf(path));
   }
 
+  // 服务端连不上 NAS：两个页面顶上都标红。不会自动改对照表或换路径，只提示管理员处理
+  function nasBanner() {
+    let down = [];
+    try { down = health?.snapshot?.().down || []; } catch { down = []; }
+    if (!down.length) return [];
+    const shares = down.map((g) => clip(String(g.share), 120)).join('、');
+    return [{ type: 'text', tone: 'error', text: `NAS 连不上：${shares}。服务端访问不了它，依赖它的会话发消息会被拦下。请检查 NAS 或网络；不会自动改对照表或换路径，恢复后自动放行。` }];
+  }
+
   // ── view ──────────────────────────────────────────────────
   async function view(who, { state } = {}) {
     if (!(await isHost(who))) return [];
@@ -136,6 +145,7 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
     const now = D.now();
     return [
       tabsBlock(st),
+      ...nasBanner(),
       { type: 'text', text: '选一个服务端文件夹，自动查出它在 Mac 上的路径，两边实测读写通过后再存进路径对照表。', tone: 'muted' },
       {
         type: 'section', title: '已保存的对照', desc: rows.length ? `共 ${rows.length} 条；自动配对的行在设置页里也能手改。` : '',
@@ -192,13 +202,13 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
     let tags = [];
     try { tags = members?.planner?.adminTags?.(n) || []; } catch { tags = []; }
     if (!tags.length) return '';
-    const text = (state) => (state === 'ok' ? '已挂上' : state === 'own-share' ? '不用挂（Mac 自己的共享）' : (MEMBER_MESSAGES[state]?.({}).message || state).split('（')[0]);
+    const text = (state) => (state === 'ok' ? '已挂上' : state === 'own-share' ? '不用挂（Mac 自己的共享）' : state === 'nas-down' ? 'NAS 连不上' : (MEMBER_MESSAGES[state]?.({}).message || state).split('（')[0]);
     return ' · 自动挂载：' + tags.slice(0, 4).map((t) => `${clip(String(t.device), 20)} ${clip(text(t.state), 30)}`).join('；');
   }
 
   // ── 成员工作空间 ──────────────────────────────────────────
   function membersView(who, st) {
-    const out = [tabsBlock(st)];
+    const out = [tabsBlock(st), ...nasBanner()];
     if (!members) return [...out, { type: 'empty', title: '成员工作空间在这台 bridge 上不可用', desc: '插件没有拿到成员工作空间的后端', icon: 'folder' }];
     const snap = members.planner.snapshot();
     const rule = members.getRule();
@@ -211,7 +221,7 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
         { type: 'list', items: [
           { id: 'enabled', title: '启用成员工作空间', desc: '启用后成员的 Mac 开机自动挂上他自己的文件夹，成员会话里的路径换算也只认他自己的目录', trailing: { type: 'switch', value: rule.enabled === true, action: 'setMemberEnabled' } },
           {
-            id: 'wide', title: '允许成员的 Mac 挂上整个共享', desc: '模板不是以 {账号} 结尾（或一人一个共享以外的写法）时才需要；打开前请确认 NAS 上成员账号读不到 _system 和别人的目录',
+            id: 'wide', title: '允许成员的 Mac 挂上整个共享', desc: '模板不是以 {账号} 结尾（或一人一个共享以外的写法）时才需要；打开后成员的 Mac 挂的范围会比他自己的目录大',
             trailing: { type: 'switch', value: rule.wide === true, action: rule.wide === true ? 'setWide' : { name: 'setWide', confirm: WIDE_CONFIRM } },
           },
         ] },
@@ -222,7 +232,7 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
         },
         { type: 'text', tone: 'muted', text: `服务端一侧：${snap.usersRoot || '（读不到）'}（自动读取，不能改）；网络位置：${netText}` },
         ...(snap.templateProblem && rule.mac ? [{ type: 'text', tone: 'warn', text: '模板不合法：' + snap.templateProblem }] : []),
-        ...(rule.wide === true ? [{ type: 'text', tone: 'error', text: '「允许挂上整个共享」开着：模板挂的范围可能包含 _system 和别人的目录，成员拿到统一账号后能直接看到它们。' }] : []),
+        ...(rule.wide === true ? [{ type: 'text', tone: 'error', text: '「允许挂上整个共享」开着：成员的 Mac 会挂到比他自己的目录更大的范围，可能包含 _system 和别人的目录。' }] : []),
         ...(!snap.coreOk ? [{ type: 'text', tone: 'error', text: MEMBER_MESSAGES['users-root-unknown']({}).message + '：' + MEMBER_MESSAGES['users-root-unknown']({}).hint }] : []),
       ],
     });
@@ -250,7 +260,6 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
       type: 'section', title: '成员状态', desc: snap.rows.length ? `共 ${snap.counts.total} 位：${snap.counts.ok} 位已挂上，${snap.counts.bad} 位没挂上` : '',
       children: [
         { type: 'buttons', items: [{ label: '刷新', action: 'refreshMembers', style: 'secondary' }] },
-        ...(snap.exposed ? [{ type: 'text', tone: 'error', text: `${snap.exposed} 位「普通」档成员在 Mac 上看得到自己目录里的 .bridge，可以借此绕过档位和额度；请在 NAS 上对成员账号拒绝 .bridge。` }] : []),
         {
           type: 'table', empty: '还没有成员，或读不到账号列表',
           columns: [

@@ -1,7 +1,7 @@
 // 成员状态表：每位成员的 Mac 是否在线、是否已挂上他自己的文件夹、没挂上的原因。
 // 纯函数：把服务端那一侧的计划结果、设备列表、Mac 的最近一次上报合成表格行。码稳定，别改名；中文是给管理员看的。
 
-const WIDE_HINT = '改成以 {账号} 结尾的模板（一人一个共享更稳妥），或确认 NAS 上成员账号读不到 _system 和别人的目录后再打开「允许挂上整个共享」';
+const WIDE_HINT = '改成以 {账号} 结尾的模板（一人一个共享更稳妥）；确实要挂整个共享时再打开「允许挂上整个共享」，挂上的范围会比他自己的目录大';
 
 /** 原因码 → { message, hint }。p 是上下文（problem、mountPoints、nextRetryAt、tier）。 */
 export const MEMBER_MESSAGES = {
@@ -10,6 +10,8 @@ export const MEMBER_MESSAGES = {
   'users-root-unknown': () => ({ message: '读不到成员目录的位置，成员会话的路径换算已关闭', hint: '插件和服务端版本对不上，请升级插件' }),
   'template-invalid': (p) => ({ message: '路径模板不合法' + (p.problem ? '：' + p.problem : ''), hint: '改成如 /Volumes/{账号}' }),
   'account-disabled': () => ({ message: '账号已停用', hint: '' }),
+  'tier-user': () => ({ message: '普通档：不需要挂载', hint: '普通档成员由 bridge 沙箱隔离，Mac 不挂 NAS、不下发凭据；要挂载请把他改成完全信任档' }),
+  'nas-down': () => ({ message: '服务端连不上 NAS，他的会话发消息会被拦下', hint: '请检查 NAS 和网络；不会自动改工作空间路径，恢复后自动放行' }),
   'server-dir-missing': () => ({ message: '服务端上还没有他的目录', hint: '成员第一次登录时服务端会建目录' }),
   'not-network': () => ({ message: '他的目录在服务端本机盘上，没有共享出去，Mac 挂不了', hint: '把 usersRoot 放到 NAS 上，或在 Windows 上共享它（「迁移到…」以后提供）' }),
   'server-unreachable': () => ({ message: '服务端连不上他的目录所在的网络位置', hint: '对方可能没开共享、已睡眠或掉线，请在服务端手动打开一次试试' }),
@@ -38,10 +40,8 @@ export const MEMBER_MESSAGES = {
   ejected: () => ({ message: '他把卷推出了，客户端不会马上重挂', hint: '下次唤醒、网络变化或重新登录后会再挂' }),
   'mount-failed': () => ({ message: 'Mac 挂载失败', hint: '看 Mac 客户端的日志' }),
   // 叠加在「已挂上」上的警告
-  'bridge-dir-visible': (p) => (p.tier === 'user'
-    ? { message: '已挂上，但他在 Mac 上能看到自己目录里的 .bridge', hint: '这位成员能直接改自己的系统文件（定时任务、对话记录），可借此绕过档位和额度。请在 NAS 上对成员账号拒绝 .bridge' }
-    : { message: '已挂上，他在 Mac 上能看到自己目录里的 .bridge', hint: '完全信任档本来就有命令行；仍建议在 NAS 上对成员账号拒绝 .bridge' }),
-  'wide-on': () => ({ message: '已挂上，但挂的范围比他自己的目录大', hint: '「允许挂上整个共享」开着：请确认 NAS 上成员账号读不到 _system 和别人的目录' }),
+  'bridge-dir-visible': () => ({ message: '已挂上，他在 Mac 上看得到自己目录里的 .bridge', hint: '完全信任档的命令行与服务进程同一系统账户，.bridge 本来就没有隔离，不用处理；想多一层保险，可选在 NAS 上对成员账号拒绝 .bridge' }),
+  'wide-on': () => ({ message: '已挂上，但挂的范围比他自己的目录大', hint: '「允许挂上整个共享」开着：他的 Mac 挂到了整个共享（完全信任档的命令行本来就能读到服务端上的这些）' }),
   'server-warn': () => ({ message: '已挂上，但服务端现在连不上他的目录', hint: '服务端要看到这个位置才能换算路径，请检查' }),
   ok: () => ({ message: '已挂上', hint: '' }),
 };
@@ -72,7 +72,7 @@ function evalDevice({ dev, account, plan, planRev, report, lastSeen, now }) {
   if (!item || (planRev && am.planRev !== planRev)) return { rank: 3, level: 'bad', ...msg('pending') };
   if (item.state === 'ok') {
     const bridgeDirVisible = item.bridgeDirVisible === true;
-    if (bridgeDirVisible) return { rank: 1, level: account.tier === 'user' ? 'bad' : 'warn', mountedOk: true, bridgeDirVisible, ...msg('bridge-dir-visible', { tier: account.tier }) };
+    if (bridgeDirVisible) return { rank: 1, level: 'ok', mountedOk: true, bridgeDirVisible, ...msg('bridge-dir-visible') };
     if (plan.warn === 'wide') return { rank: 1, level: 'warn', mountedOk: true, ...msg('wide-on') };
     if (plan.warn === 'server-unreachable') return { rank: 1, level: 'warn', mountedOk: true, ...msg('server-warn') };
     return { rank: 0, level: 'ok', mountedOk: true, ...msg('ok') };
@@ -87,12 +87,13 @@ function evalDevice({ dev, account, plan, planRev, report, lastSeen, now }) {
  *   reports：Map 设备 id → { receivedAt, report }（成员的最小上报）；lastSeen：Map 设备 id → 毫秒；
  *   plans：Map 账号 id → memberPlan 的结果；planRevs：Map 账号 id → 他当前计划的 rev（对比上报里的 planRev，判断客户端有没有同步）；
  *   macPaths：Map 账号 id → 模板代入后的路径（计划失败时也能显示）；
+ *   nasDown：(账号 id) => 服务端现在连不上他的目录所在的 NAS 吗（可无）；
  *   global：{ code, problem? } | null（全员共有的问题：规则没启用、读不到 usersRoot、模板不合法）；
  *   credSet：凭据设了没有；deliveries：{ lastFor(账号 id) }；now：毫秒。
  * → [{ id, name, tier, tierText, device, online, macPath, level, status, code, message, hint, credText, bridgeDirVisible, macMounted }]
  *   macMounted：true / false / null（没有上报）。
  */
-export function buildMemberRows({ accounts, devices, reports, lastSeen, plans, planRevs, macPaths, global, credSet, deliveries, now }) {
+export function buildMemberRows({ accounts, devices, reports, lastSeen, plans, planRevs, macPaths, global, credSet, deliveries, now, nasDown = null }) {
   const rows = [];
   for (const a of accounts || []) {
     if (a.service) continue;
@@ -101,7 +102,9 @@ export function buildMemberRows({ accounts, devices, reports, lastSeen, plans, p
     const credText = last ? fmtTime(last.at, now) + '下发过' : '';
     const done = (r) => rows.push({ ...base, ...r, status: levelText(r.level), credText });
     if (a.disabled) { done({ level: 'na', ...msg('account-disabled') }); continue; }
+    if (a.tier === 'user') { done({ level: 'na', ...msg('tier-user') }); continue; }   // 普通档不挂 NAS：不算已挂上，也不算问题
     if (global?.code) { done({ level: global.code === 'rule-off' ? 'na' : 'bad', ...msg(global.code, global) }); continue; }
+    if (nasDown?.(a.id)) { done({ level: 'bad', ...msg('nas-down') }); continue; }
     const plan = plans?.get?.(a.id);
     if (!plan) { done({ level: 'na', ...msg('locating') }); continue; }
     if (!plan.ok) { done({ level: plan.code === 'not-located' ? 'na' : 'bad', ...msg(plan.code === 'not-located' ? 'locating' : plan.code) }); continue; }

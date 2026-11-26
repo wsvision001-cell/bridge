@@ -1,0 +1,197 @@
+// NAS 连通性：服务端现在能不能访问某个范围（成员目录所在的位置、某条规则的服务端前缀）。
+//
+// 用途有三处：拦下受影响的会话（guard.mjs）、配对页和状态块标红、通知管理员。三处共用这里的缓存，所以一条消息不会各探一次。
+// 保护服务端：
+//   · 先用 TCP 445 问主机在不在——不在就直接判不通，一个文件系统调用都不发
+//     （SMB 卡住时 stat 会一直占着 libuv 线程池，见 locate.mjs 的说明；NAS 关机是最常见的情形，正好绕开）；
+//   · 通了再 stat，每个共享各用一个并发 1 的限流器、3 秒时限，一个共享卡死不拖别的共享。
+// 检查自己出错（探测抛了、限流器排队满）一律是 unknown：不拦人，也不算失败、不报警。
+
+import net from 'node:net';
+import fsp from 'node:fs/promises';
+import { parsePath, isWithinParsed } from './paths.mjs';
+import { createLimiter } from './locate.mjs';
+
+export const NAS_DOWN_TEXT = '工作空间所在的 NAS 无法访问，请管理员检查';
+const DEFAULTS = { ttlOkMs: 20_000, ttlDownMs: 10_000, confirmFails: 2, intervalMs: 15_000 };
+const shareKey = (s) => String(s || '').toLowerCase();
+
+/** 这些地址里有没有一个能连上 port；全部连不上或超时回 false。 */
+export function tcpReach(hosts, port, ms, connect = net.createConnection) {
+  const list = [...new Set((hosts || []).filter(Boolean))].slice(0, 4);
+  if (!list.length) return Promise.resolve(false);
+  const one = (host) => new Promise((resolve) => {
+    let sock;
+    let done = false;
+    const end = (v) => { if (done) return; done = true; clearTimeout(timer); try { sock?.destroy(); } catch {} resolve(v); };
+    const timer = setTimeout(() => end(false), ms);
+    timer.unref?.();
+    try {
+      sock = connect({ host, port });
+      sock.once('connect', () => end(true));
+      sock.once('error', () => end(false));
+    } catch { end(false); }
+  });
+  return Promise.all(list.map(one)).then((r) => r.some(Boolean));
+}
+
+/**
+ * 真探测：→ async (scope) => 'ok' | 'down' | 'unknown'。scope = { path, share, host, addrs }。
+ * deps 可注入（单测）：tcp(hosts, port, ms)、stat(path)、limiterFor(shareKey)、tcpMs、statMs。
+ */
+export function makeProbe(deps = {}) {
+  const tcp = deps.tcp || tcpReach;
+  const stat = deps.stat || ((p) => fsp.stat(p));
+  const tcpMs = deps.tcpMs ?? 1500;
+  const statMs = deps.statMs ?? 3000;
+  const limiters = new Map();
+  const limiterFor = deps.limiterFor || ((key) => {
+    if (!limiters.has(key)) {
+      limiters.set(key, createLimiter(1, 4));
+      while (limiters.size > 32) limiters.delete(limiters.keys().next().value);
+    }
+    return limiters.get(key);
+  });
+  return async function probe(scope) {
+    const host = String(scope.host || '');
+    // WebDAV 一类写法（主机名带 @）不走 445
+    if (host && !host.includes('@')) {
+      let reach = null;
+      try { reach = await tcp([...(scope.addrs || []).slice(0, 2), host], 445, tcpMs); } catch { reach = null; }
+      if (reach === false) return 'down';
+    }
+    try {
+      const limit = limiterFor(shareKey(scope.share));
+      await limit(() => stat(scope.path), statMs);
+      return 'ok';
+    } catch (e) {
+      if (e && e.code === 'EBUSY' && e.message === 'busy') return 'unknown';   // 限流器排队满了：是我们自己忙
+      return e && typeof e.code === 'string' ? 'down' : 'unknown';
+    }
+  };
+}
+
+/**
+ * deps：
+ *   scopes()  → [{ id, kind: 'members' | 'rule', path, alts?, share, host, addrs?, n? }]（planner.healthScopes）
+ *   probe(scope) → 'ok' | 'down' | 'unknown'（缺省 makeProbe()）
+ *   notify({ title, body, level })、onChange()、warn(msg)、now()
+ *   ttlOkMs / ttlDownMs / confirmFails / intervalMs（intervalMs: 0 = 不跑后台定时探测）
+ */
+export function createNasHealth(deps) {
+  const o = { ...DEFAULTS, ...Object.fromEntries(Object.entries(deps).filter(([k, v]) => k in DEFAULTS && v !== undefined)) };
+  const now = deps.now || Date.now;
+  const probe = deps.probe || makeProbe();
+  const warn = deps.warn || (() => {});
+  const recs = new Map();       // 范围 id → { state, at, fails, downSince }
+  const inflight = new Map();   // 范围 id → Promise
+  const groups = new Map();     // 共享 → { notified, since }
+  let timer = null;
+  let disposed = false;
+
+  const scopeList = () => { try { return deps.scopes() || []; } catch { return []; } };
+  const find = (id) => scopeList().find((s) => s.id === id);
+  const stateOf = (id) => recs.get(id) || { state: 'unknown', at: 0, fails: 0, downSince: 0 };
+
+  function changed() { try { deps.onChange?.(); } catch {} }
+  function say(n) { try { deps.notify?.(n); } catch (e) { warn('NAS 通知没发出去：' + String(e?.message || e).slice(0, 100)); } }
+
+  function evalGroups() {
+    const list = scopeList();
+    const byShare = new Map();
+    for (const s of list) {
+      const k = shareKey(s.share);
+      if (!byShare.has(k)) byShare.set(k, { share: s.share, scopes: [] });
+      byShare.get(k).scopes.push(s);
+    }
+    for (const k of [...groups.keys()]) if (!byShare.has(k)) groups.delete(k);
+    for (const [k, { share, scopes }] of byShare) {
+      const g = groups.get(k) || { notified: false, since: 0 };
+      groups.set(k, g);
+      const rs = scopes.map((s) => stateOf(s.id));
+      if (!g.notified && rs.some((r) => r.state === 'down' && r.fails >= o.confirmFails)) {
+        g.notified = true;
+        g.since = now();
+        say({ title: `NAS 连不上：${share}`, body: '服务端访问不了这个共享，依赖它的会话发消息会被拦下。不会自动改对照表或换路径，请检查 NAS 或网络。', level: 'error' });
+        changed();
+      } else if (g.notified && rs.every((r) => r.state === 'ok')) {
+        g.notified = false;
+        say({ title: `NAS 已恢复：${share}`, body: '服务端又能访问了，之前被拦下的会话可以继续使用。', level: 'info' });
+        changed();
+      }
+    }
+  }
+
+  function record(id, result) {
+    const prev = stateOf(id);
+    const rec = { ...prev, state: result, at: now() };
+    if (result === 'down') { rec.fails = prev.fails + 1; rec.downSince = prev.downSince || now(); }
+    else if (result === 'ok') { rec.fails = 0; rec.downSince = 0; }
+    recs.set(id, rec);
+    if (prev.state !== result && (prev.state === 'down' || result === 'down')) changed();
+    return rec;
+  }
+
+  /** 查一个范围（带缓存、同一范围并发只探一次）。→ { state, at, fails, downSince } */
+  async function check(id, { force = false } = {}) {
+    const scope = find(id);
+    if (!scope) return { state: 'unknown', at: 0, fails: 0, downSince: 0 };
+    const hit = recs.get(id);
+    if (!force && hit && hit.state !== 'unknown' && now() - hit.at < (hit.state === 'down' ? o.ttlDownMs : o.ttlOkMs)) return hit;
+    if (inflight.has(id)) return inflight.get(id);
+    const pr = Promise.resolve().then(() => probe(scope)).then(
+      (r) => (r === 'ok' || r === 'down' ? r : 'unknown'),
+      (e) => { warn('NAS 探测出错（不拦）：' + String(e?.message || e).slice(0, 100)); return 'unknown'; },
+    ).then((r) => { const rec = record(id, r); evalGroups(); return rec; }).finally(() => inflight.delete(id));
+    inflight.set(id, pr);
+    return pr;
+  }
+
+  /** 管着这条路径的范围（路径落在范围前缀里面或就是它）。路径解析不了（不是绝对的 Windows 路径）回空。 */
+  function scopesFor(pathText) {
+    const p = parsePath(String(pathText || ''));
+    if (!p || p.kind === 'posix') return [];
+    return scopeList().filter((s) => [s.path, ...(s.alts || [])].some((x) => isWithinParsed(parsePath(String(x || '')), p)));
+  }
+
+  /** 管着这条路径、而且现在不通的范围（会现查，走缓存）。 */
+  async function downFor(pathText) {
+    const list = scopesFor(pathText);
+    const rs = await Promise.all(list.map((s) => check(s.id)));
+    return list.filter((s, i) => rs[i].state === 'down');
+  }
+
+  /** 后台一轮：每个范围都重新探一次，清掉已经不存在的范围的记录。 */
+  async function tick() {
+    if (disposed) return;
+    const list = scopeList();
+    const ids = new Set(list.map((s) => s.id));
+    for (const id of [...recs.keys()]) if (!ids.has(id)) recs.delete(id);
+    await Promise.all(list.map((s) => check(s.id, { force: true })));
+    evalGroups();
+  }
+
+  function snapshot() {
+    const list = scopeList();
+    const scopes = list.map((s) => ({ id: s.id, kind: s.kind, share: s.share, path: s.path, n: s.n, ...stateOf(s.id) }));
+    const down = [];
+    for (const s of scopes) {
+      if (s.state !== 'down') continue;
+      let g = down.find((x) => shareKey(x.share) === shareKey(s.share));
+      if (!g) { g = { share: s.share, paths: [], kinds: [], since: s.downSince }; down.push(g); }
+      g.paths.push(s.path);
+      if (!g.kinds.includes(s.kind)) g.kinds.push(s.kind);
+    }
+    return { scopes, down };
+  }
+
+  function start() {
+    if (!o.intervalMs || timer || disposed) return;
+    timer = setInterval(() => { tick().catch(() => {}); }, o.intervalMs);
+    timer.unref?.();
+  }
+
+  function dispose() { disposed = true; if (timer) clearInterval(timer); timer = null; }
+
+  return { check, scopesFor, downFor, tick, snapshot, stateOf, start, dispose };
+}
