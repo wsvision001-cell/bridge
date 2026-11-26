@@ -300,6 +300,33 @@ test('下载失败 / 检查失败：日志和弹窗里的错误文字都不带 /
   assert.ok(c.logs.some((m) => /检查更新失败/.test(m)), 'checkNow 的失败也记日志');
 });
 
+test('后台定时检查失败：poll 往外抛的错误已抹掉令牌，watchManualUpdate 写进日志的也不带 /d/<令牌>', async () => {
+  const token = 'SECRETTOKEN123456';
+  const leak = async (url) => { throw new TypeError('request to ' + url + ' failed'); };
+  const h = harness({ fetchImpl: leak });
+  h.base = 'https://s.invalid/d/' + token;
+  await assert.rejects(h.flow.poll(), (error) => {
+    assert.ok(!error.message.includes(token), error.message);
+    assert.match(error.message, /request to https:\/\/s\.invalid\/d\/…\/client\/mac\/version/);
+    return true;
+  });
+
+  // 照 main 的接法：watchManualUpdate 的 run 就是 poll，失败时它只记 error.message
+  const logs = [];
+  const logged = new Promise((resolve) => {
+    const w = macApp.watchManualUpdate({
+      run: () => h.flow.poll(),
+      log: (m) => { logs.push(m); w.dispose(); resolve(); },
+      firstDelayMs: 1, everyMs: 3600_000, platform: 'darwin',
+    });
+  });
+  await logged;
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /检查新版失败/);
+  assert.ok(!logs[0].includes(token), logs[0]);
+  assert.ok(!h.logs.join('\n').includes(token), h.logs.join('\n'));
+});
+
 test('「现已推出」弹窗开着时再点：不叠第二个弹窗，也不会下两次；关掉后可以再点', async () => {
   let answer;
   const urls = [];

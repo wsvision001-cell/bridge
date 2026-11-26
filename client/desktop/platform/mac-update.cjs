@@ -210,8 +210,14 @@ function createFlow({
     return st.state === 'manual' && !stale(st.release) ? st.release : null;
   };
 
+  // 后台定时检查（watchManualUpdate）和网页的更新入口都只拿 error.message 写日志 / 回给调用方，
+  // 不知道里面带着能力基址：在这里就把令牌抹掉再往外抛，调用方怎么用都不会漏
   async function poll() {
-    return record(async () => toCheck(await look()), { quiet: false });
+    try {
+      return await record(async () => toCheck(await look()), { quiet: false });
+    } catch (error) {
+      throw new Error(errText(error));
+    }
   }
 
   function trayItem() {
