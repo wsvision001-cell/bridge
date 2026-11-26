@@ -107,7 +107,8 @@ BRIDGE_MAC_SIGN_IDENTITY="Bridge Local Signing" bash client/build/stage-mac.sh  
 
 产物：`client/dist/mac/Bridge.app`（约 300 MB，大头是 Electron 框架）。Electron 版本只认 `build/fetch-electron.ps1` 里的那一个，
 SHA-256 钉在 `build/mac-electron.sha256`，升级 Electron 时一起改。脚本重复运行是安全的：下载有缓存，出错时上一次的产物不动；
-最后会检查包里没有服务端、agent 运行时、便携 Node，并跑 `codesign --verify --deep --strict`。
+落位前在半成品目录里做全部检查（过了才替换旧产物）：包里没有服务端、agent 运行时、便携 Node、`node_modules`，设备运行时清单没有混进服务端 / agent / 模型驱动文件，
+`plutil -lint` 与 `codesign --verify --deep --strict`（签名完整性，必须过）；自签名证书的信任链只给一句说明，不算失败。签名失败时会原样打出 codesign 的报错。
 
 **第一次打开（自用，没有 Apple 开发者账号）**：包没有公证，Gatekeeper 会拦。把 `Bridge.app` 拖进「应用程序」，然后：
 

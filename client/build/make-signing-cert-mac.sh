@@ -19,13 +19,16 @@
 set -euo pipefail
 
 NAME="${1:-Bridge Local Signing}"
+# 一定用系统自带的 openssl（LibreSSL）：PATH 里排在前面的 Homebrew OpenSSL 3 导出的 p12 用了新的加密算法，系统的 security import 不认
+OPENSSL=/usr/bin/openssl
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 [ -f "$KEYCHAIN" ] || KEYCHAIN="$HOME/Library/Keychains/login.keychain"
 
 die() { printf '\n错误：%s\n' "$*" >&2; exit 1; }
 
 [ "$(uname -s)" = "Darwin" ] || die "只能在 macOS 上运行。"
-for tool in openssl security; do command -v "$tool" >/dev/null 2>&1 || die "缺少系统工具：$tool"; done
+[ -x "$OPENSSL" ] || die "缺少系统工具：$OPENSSL"
+command -v security >/dev/null 2>&1 || die "缺少系统工具：security"
 [ -f "$KEYCHAIN" ] || die "找不到登录钥匙串：$KEYCHAIN"
 
 if security find-certificate -c "$NAME" "$KEYCHAIN" >/dev/null 2>&1; then
@@ -63,13 +66,13 @@ keyUsage = critical,digitalSignature
 extendedKeyUsage = critical,codeSigning
 EOF
 
-openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$WORK/openssl.cnf" \
+"$OPENSSL" req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$WORK/openssl.cnf" \
   -keyout "$WORK/key.pem" -out "$WORK/cert.pem" 2>/dev/null || die "生成证书失败。"
 
 # 一次性的临时口令只用于这个 p12 中转文件，导入后文件就删
-P12PASS="$(openssl rand -hex 12)"
-# macOS 自带的 LibreSSL 与新版 OpenSSL 的 p12 加密算法不同，系统 security 只认老的那种，所以不指定算法、用默认
-openssl pkcs12 -export -inkey "$WORK/key.pem" -in "$WORK/cert.pem" -name "$NAME" \
+P12PASS="$("$OPENSSL" rand -hex 12)"
+# 系统 LibreSSL 的默认 p12 加密算法是系统 security 认的那种，所以不指定算法、用默认
+"$OPENSSL" pkcs12 -export -inkey "$WORK/key.pem" -in "$WORK/cert.pem" -name "$NAME" \
   -out "$WORK/id.p12" -passout "pass:$P12PASS" || die "打包 p12 失败。"
 
 security import "$WORK/id.p12" -k "$KEYCHAIN" -P "$P12PASS" -T /usr/bin/codesign \

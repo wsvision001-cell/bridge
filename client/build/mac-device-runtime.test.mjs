@@ -3,8 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-import { computeClosure, scanImports, stripComments, parseManifest, formatManifest, MANIFEST_PATH, ENTRIES, REPO_ROOT } from './mac-device-runtime.mjs';
+import { computeClosure, scanImports, stripComments, parseManifest, formatManifest, forbiddenReason, globMatch, FORBIDDEN, MANIFEST_PATH, ENTRIES, REPO_ROOT } from './mac-device-runtime.mjs';
 
 // 用内存里的假 src 目录测失败路径，不依赖真实源码长什么样
 const fakeSrc = (files) => ({
@@ -101,4 +103,89 @@ test('看不出目标的动态 import 会被记下来', () => {
   const r = computeClosure({ ...fakeSrc({ 'e.mjs': 'const m = await import(file);' }), entries: ['e.mjs'] });
   assert.equal(r.dynamic.length, 1);
   assert.equal(r.dynamic[0].file, 'e.mjs');
+});
+
+// ── 禁入规则：mac-device-runtime.mjs 与 stage-mac.sh 的 src_forbidden() 必须同一口径 ──────────────
+
+const STAGE_SH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'stage-mac.sh');
+/** 摘出 stage-mac.sh 里 manifest-rules 标记之间的两个函数。 */
+const shellRules = () => {
+  const text = fs.readFileSync(STAGE_SH, 'utf8').replace(/\r/g, '');
+  const m = text.match(/^# >>> manifest-rules\n([\s\S]*?)^# <<< manifest-rules$/m);
+  assert.ok(m, 'stage-mac.sh 里找不到 manifest-rules 标记');
+  return m[1];
+};
+/** src_forbidden 里 case 的各条通配（去掉续行符，按 | 拆）。 */
+const shellPatterns = () => {
+  const m = shellRules().match(/src_forbidden\(\)[^\n]*\n\s*case "\$1" in\n([\s\S]*?)\)\n\s*return 0 ;;/);
+  assert.ok(m, '摘不出 src_forbidden 的 case 通配');
+  return m[1].replace(/\\\n/g, '').split('|').map((x) => x.trim()).filter(Boolean);
+};
+const bashAvailable = (() => {
+  const r = spawnSync('bash', ['-c', 'echo ok'], { encoding: 'utf8' });
+  return !r.error && r.status === 0 && r.stdout.trim() === 'ok';
+})();
+// 脚本走 stdin（bash -s）、待测路径走环境变量，一行一个：经命令行参数传的话，Windows 上反斜杠会丢
+const runBash = (body, lines) => spawnSync('bash', ['-s'], {
+  input: `${shellRules()}\nwhile IFS= read -r p; do ${body}; done <<< "$BRIDGE_TEST_LINES"\n`,
+  env: { ...process.env, BRIDGE_TEST_LINES: lines.join('\n') },
+  encoding: 'utf8',
+});
+
+test('禁入规则：规定要拦的都拦住，浏览器实例池与清单里现有的文件不被误伤', () => {
+  for (const f of [
+    'server.mjs', 'cli.mjs', 'app-server.mjs', 'agents/claude.mjs', 'routes/x.mjs', 'mcp/x.mjs', 'plugins/x.mjs', 'modules/x.mjs',
+    'runtime/server-run.mjs', 'runtime/server-setup.mjs', 'runtime/remote-control-desktop.mjs', 'runtime/remote-control-desktop/x.mjs',
+    'runtime/claude-cli.mjs', 'runtime/claude-account.mjs', 'runtime/claude-upstream.mjs', 'runtime/claude-providers.mjs',
+    'runtime/claude-providers-gemini.mjs', 'runtime/claude-providers-proxy.mjs', 'runtime/codex-cli.mjs', 'runtime/codex-cli/manager.mjs',
+    'runtime/agy-driver.mjs', 'runtime/vertex-credentials.mjs', 'runtime/model-hub/pool.mjs',
+    'runtime/imagen.mjs', 'runtime/veo-client.mjs', 'runtime/tts-edge.mjs', 'runtime/music-gen.mjs',
+  ]) assert.ok(forbiddenReason(f), `应该被拦：${f}`);
+  assert.equal(forbiddenReason('runtime/claude-browser.mjs'), '', 'claude-browser.mjs 是浏览器实例池，必须能进包');
+  for (const f of parseManifest(fs.readFileSync(MANIFEST_PATH, 'utf8'))) assert.equal(forbiddenReason(f), '', `清单里的 ${f} 命中了禁入规则`);
+});
+
+test('globMatch：* 可以跨 /，其余按字面（点不是通配）', () => {
+  assert.ok(globMatch('runtime/codex-*', 'runtime/codex-cli/manager.mjs'));
+  assert.ok(!globMatch('runtime/codex-*', 'runtime/codexcli.mjs'));
+  assert.ok(!globMatch('server.mjs', 'serverXmjs'));
+  assert.ok(!globMatch('server.mjs', 'runtime/server.mjs'));
+});
+
+test('闭包：设备运行时 import 到模型 / 媒体驱动时失败，浏览器实例池照常放行', () => {
+  assert.throws(() => computeClosure({ ...fakeSrc({
+    'e.mjs': "import './runtime/claude-cli.mjs';", 'runtime/claude-cli.mjs': '',
+  }), entries: ['e.mjs'] }), /claude-cli\.mjs/);
+  assert.doesNotThrow(() => computeClosure({ ...fakeSrc({
+    'e.mjs': "import './runtime/claude-browser.mjs';", 'runtime/claude-browser.mjs': '',
+  }), entries: ['e.mjs'] }));
+});
+
+test('stage-mac.sh 的 src_forbidden 与 FORBIDDEN 逐条一致', () => {
+  assert.deepEqual([...shellPatterns()].sort(), [...FORBIDDEN].sort(), 'stage-mac.sh 与 mac-device-runtime.mjs 的禁入规则不一致，两边要一起改');
+});
+
+test('stage-mac.sh 的 src_forbidden / manifest_line_problem 实跑（有 bash 才跑）', { skip: !bashAvailable && '没有可用的 bash' }, () => {
+  const samples = [
+    'runtime/claude-browser.mjs', 'config/index.mjs', 'runtime/cdp/page.mjs', 'runtime/web-bridge.mjs',
+    'server.mjs', 'runtime/server.mjs', 'routes/a.mjs', 'agents/a.mjs', 'mcp/a.mjs', 'plugins/a.mjs', 'modules/a.mjs',
+    'runtime/claude-cli.mjs', 'runtime/claude-account.mjs', 'runtime/claude-upstream.mjs', 'runtime/claude-providers-gemini.mjs',
+    'runtime/codex-cli/manager.mjs', 'runtime/agy-x.mjs', 'runtime/vertex-settings.mjs', 'runtime/model-hub/pool.mjs',
+    'runtime/imagen-x.mjs', 'runtime/veo-x.mjs', 'runtime/tts-x.mjs', 'runtime/music-x.mjs', 'runtime/remote-control-desktop/a.mjs',
+  ];
+  const r = runBash('if src_forbidden "$p"; then echo F; else echo -; fi', samples);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.stdout.trim().split('\n'), samples.map((f) => (forbiddenReason(f) ? 'F' : '-')));
+
+  // 清单里的行：合规的返回空，其余都要被拒
+  const okLines = ['runtime/ok.mjs', 'a/b/c.mjs'];
+  const badLines = ['../x.mjs', 'a/../x.mjs', 'a/..', '..', '/etc/passwd', 'C:/x.mjs', 'a\\b.mjs', './a.mjs', 'a//b.mjs', 'a/./b.mjs', 'a/', 'a b.mjs'];
+  const all = [...okLines, ...badLines];
+  const p = runBash('echo "[$(manifest_line_problem "$p")]"', all);
+  assert.equal(p.status, 0, p.stderr);
+  const got = p.stdout.trim().split('\n');
+  all.forEach((line, i) => {
+    if (okLines.includes(line)) assert.equal(got[i], '[]', `${line} 应当合规`);
+    else assert.notEqual(got[i], '[]', `${line} 应当被拒`);
+  });
 });
