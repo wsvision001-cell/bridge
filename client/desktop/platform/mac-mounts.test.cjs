@@ -386,3 +386,45 @@ test('findMounts：别名相交 + 共享名与子路径相等（不分大小写�
   const nfd = [{ host: 'nas', share: 'é', sub: '', mountPoint: '/Volumes/é', byMe: true }];
   assert.equal(mm.findMounts(nfd, { hosts: ['nas'], share: 'é', path: '' }, aliasesOf).length, 1);
 });
+
+// ---- 全部挂载点的表（探针确认「这个路径真的在一个已挂载的卷上」用） ----
+
+test('parseMountTable：不限文件系统，回 [{ mountPoint, fstype }]；挂载点里的空格与括号照常保留', () => {
+  const text = [
+    '/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)',
+    '//me@nas/Projects on /Volumes/Projects (smbfs, nodev, nosuid, mounted by me)',
+    '//me@nas/My%20Share on /Volumes/My Share (1) (smbfs, nodev, nosuid, mounted by me)',
+    '/dev/disk5s2 on /Volumes/SSD (apfs, local, journaled)',
+    'map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)',
+    'garbage line',
+    '',
+  ].join('\n');
+  assert.deepEqual(mm.parseMountTable(text), [
+    { mountPoint: '/', fstype: 'apfs' },
+    { mountPoint: '/Volumes/Projects', fstype: 'smbfs' },
+    { mountPoint: '/Volumes/My Share (1)', fstype: 'smbfs' },
+    { mountPoint: '/Volumes/SSD', fstype: 'apfs' },
+    { mountPoint: '/System/Volumes/Data/home', fstype: 'autofs' },
+  ]);
+  assert.deepEqual(mm.parseMountTable(null), []);
+});
+
+test('mountOwning：取最长的挂载点前缀（按整段比较，不分大小写）；没有就回 null', () => {
+  const table = [
+    { mountPoint: '/', fstype: 'apfs' }, { mountPoint: '/Volumes/Projects', fstype: 'smbfs' }, { mountPoint: '/Volumes/SSD', fstype: 'apfs' },
+  ];
+  assert.equal(mm.mountOwning('/Volumes/Projects/a/b', table).fstype, 'smbfs');
+  assert.equal(mm.mountOwning('/Volumes/projects', table).fstype, 'smbfs');
+  assert.equal(mm.mountOwning('/Volumes/Projects-1/x', table).mountPoint, '/');
+  assert.equal(mm.mountOwning('/Volumes/Stub/x', table).mountPoint, '/');
+  assert.equal(mm.mountOwning('/Volumes/Stub/x', [{ mountPoint: '/Volumes/Projects', fstype: 'smbfs' }]), null);
+  assert.equal(mm.mountOwning('/etc', []), null);
+});
+
+test('mountTable：只跑 /sbin/mount 一条命令；失败时抛出，由调用方当成「没挂载」', async () => {
+  const calls = [];
+  const rows = await mm.mountTable({ run: async (file, args) => { calls.push([file, args]); return '/dev/disk3s1s1 on / (apfs, local)\n'; } });
+  assert.deepEqual(calls, [['/sbin/mount', []]]);
+  assert.deepEqual(rows, [{ mountPoint: '/', fstype: 'apfs' }]);
+  await assert.rejects(() => mm.mountTable({ run: async () => { throw new Error('boom'); } }));
+});

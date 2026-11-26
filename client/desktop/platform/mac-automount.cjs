@@ -7,6 +7,11 @@
 //   · 网络不通 / NAS 没起来按项退避重试；睡眠唤醒、网络切换后清零退避重新检查；
 //   · 统一账号（auth:'bridge'）的凭据由服务端经加密通道下发，存进登录钥匙串后用它挂载；auth-failed 不按退避重试，
 //     免得多台 Mac 一起输错把 NAS 上这个账号锁掉。
+//   · 成员降档（普通档不挂 NAS）：服务端对他的 Mac 回空清单。收到空清单就推出由本客户端自己挂上的卷、删掉本客户端写进钥匙串的那一条，
+//     用户自己挂的卷和钥匙串里别的条目一概不碰；推不出（卷在用）或钥匙串被锁就留着，隔几分钟再试；管理员的空清单仍是「不再管」，什么都不推。
+//   · 应挂的盘一直挂不上（连着退避失败几次，或者认证被拒这类不会自动重试的）时弹一条系统通知，同一原因只弹一次，恢复后不再弹。
+//   · 绝不在 /Volumes 下建目录或写文件：挂载点目录由系统挂载时自己建；要读挂载点下面的东西（.bridge 检查）之前，
+//     先确认挂载表里确实有这个 smbfs 卷，没有就当「没挂载」，不去碰。
 // 凭据（密码）只在内存里停到挂载调用结束：不进日志、不进上报、不进本地缓存、不进进程参数（挂载走 osascript 的 stdin，钥匙串走 security -i 的 stdin）。
 // 所有外部依赖都是注入的；非 darwin 上整个模块是空操作。
 
@@ -33,6 +38,20 @@ const PLAN_ABSENT_MS = 30 * 60_000;
 const AUTH_COOLDOWN_MS = 6 * 3600_000;
 const LADDER_SEC = [15, 30, 60, 120, 300, 600];
 const MAX_REPORT_POINTS = 4;
+const DRAIN_RETRY_MS = 5 * 60_000;
+const NOTIFY_AFTER_FAILURES = 3;
+
+// 值得弹通知的状态与原因（文字里不放主机、地址、用户名、挂载点，只说共享名）
+const NOTIFY_REASONS = {
+  'host-unreachable': '连不上 NAS（可能没开机，或网络不通）',
+  'path-missing': 'NAS 上找不到这个共享或文件夹',
+  'auth-failed': 'NAS 拒绝了登录（账号或密码不对）',
+  'auth-needed': 'NAS 需要密码，但这台 Mac 的钥匙串里没有可用的',
+  'mount-failed': '挂载没有成功',
+  'mountpoint-taken': '挂载位置被别的卷或文件夹占着',
+  'no-credential': '没有拿到 NAS 的登录凭据',
+  'keychain-error': '钥匙串读写失败',
+};
 
 const REPORT_STATES = new Set([
   'ok', 'pending', 'auth-failed', 'auth-needed', 'host-unreachable', 'path-missing', 'suffixed', 'duplicate', 'elsewhere',
@@ -61,7 +80,8 @@ function mountPointOk(item, home) {
   if (item.method === 'volumes') return /^\/Volumes\/[^/]+$/.test(mp);
   if (item.method === 'dir') {
     const h = String(home || '').replace(/\/+$/, '');
-    return !!h && h !== '' && mp.startsWith(h + '/') && mp.length > h.length + 1;
+    // /Volumes 下的目录只能由系统挂载时自己建，这里不收，免得走到 mkdir
+    return !!h && h !== '' && mp.startsWith(h + '/') && mp.length > h.length + 1 && !/^\/Volumes(\/|$)/.test(mp);
   }
   return false;
 }
@@ -101,18 +121,22 @@ function normalizePlan(body, home) {
   return { rev: body.rev, role: body.role === 'member' ? 'member' : 'admin', items, credential, retry: { minSec, maxSec } };
 }
 
+/** 成员的空清单 = 这个成员现在不该有任何自动挂载（普通档）；管理员的空清单只是「不再管」。 */
+const isDrainPlan = (p) => !!p && p.role === 'member' && p.items.length === 0;
+
 // ---- 主体 ----
 
 /**
  * fetchPlan(have) → { ok:true, body } | { ok:false, status?, retryAfterSec? }：GET mounts；
  * fetchCred(rev) → { ok:true, cred:{ user, password, domain } } | { ok:false, status?, code?, retryAfterSec? }：POST credential（含解密）；
  * keychain：mac-keychain 的 createKeychain 结果；netfs：mac-netfs 模块；mounts：{ list() → [{ host, share, sub, mountPoint, byMe }] }；
- * enabled()：现在允不允许跑（档位不是关闭、已配对、没被 401 停掉）；onChange()：状态有变化时调（agent 借它触发上报）。
+ * enabled()：现在允不允许跑（档位不是关闭、已配对、没被 401 停掉）；onChange()：状态有变化时调（agent 借它触发上报）；
+ * notify({ title, body })：应挂的盘一直挂不上时调（入口提供的系统通知；没给就不弹，抛错只记一行日志）。
  */
 function createAutomount({
   fetchPlan = async () => ({ ok: false }), fetchCred = async () => ({ ok: false }), keychain = null, netfs = null, mounts = null,
   fs = nodeFs.promises, dns = nodeDns, os = nodeOs, stateFile = '', timers = null, log = () => {}, platform = process.platform,
-  enabled = () => true, onChange = () => {}, net = nodeNet, reach: reachImpl = null,
+  enabled = () => true, onChange = () => {}, net = nodeNet, reach: reachImpl = null, notify = null,
 } = {}) {
   if (platform !== 'darwin') return noop();
 
@@ -143,6 +167,8 @@ function createAutomount({
   let nextTimer = null;
   const rt = new Map();       // 挂载项 id → 运行时状态
   const own = new Set();      // 本客户端自己挂上的挂载点（落盘，revoke 时只推这些）
+  const notified = new Map(); // 挂载项 id → 恢复前已经弹过通知的状态（同一原因只弹一次；变成 ok 就清掉）
+  let drainPending = false;   // 成员收到空清单：还没把自己挂的盘推干净、钥匙串条目还没删掉（落盘）
   const secrets = new Set();  // 见过的密码：日志里出现就抹掉（兜底，正常路径本来就不会写进去）
 
   const scrub = (text) => {
@@ -172,6 +198,7 @@ function createAutomount({
       const cached = normalizePlan(data.plan, home);
       if (cached) plan = cached;
       for (const p of Array.isArray(data.own) ? data.own.slice(0, 32) : []) if (typeof p === 'string' && p.startsWith('/')) own.add(p);
+      drainPending = data.drain === true && isDrainPlan(plan);
     } catch { /* 没有缓存或坏了：当作第一次 */ }
   }
 
@@ -180,7 +207,7 @@ function createAutomount({
     if (!stateFile) return;
     try {
       const tmp = stateFile + '.tmp';
-      const data = { v: STATE_VERSION, plan: plan ? { rev: plan.rev, role: plan.role, items: plan.items, credential: plan.credential, retry: plan.retry } : null, own: [...own] };
+      const data = { v: STATE_VERSION, plan: plan ? { rev: plan.rev, role: plan.role, items: plan.items, credential: plan.credential, retry: plan.retry } : null, own: [...own], drain: drainPending };
       const json = JSON.stringify(data);
       if (json === lastPersisted) return;
       await fs.writeFile(tmp, json, { mode: 0o600 });
@@ -348,8 +375,10 @@ function createAutomount({
     return { rows, found: macMounts.findMounts(rows, item, (h) => ctx.aliasesOf(h)) };
   }
 
-  async function bridgeVisible(item, mountPoint) {
+  /** 只有挂载表里确实有这个 smbfs 卷才去看里面；表里没有就当没挂载，一个字节都不碰。rows 是刚列出的 smbfs 挂载。 */
+  async function bridgeVisible(item, mountPoint, rows) {
     if (!item.checkBridgeDir) return undefined;
+    if (!(rows || []).some((r) => lcNfc(r.mountPoint) === lcNfc(mountPoint))) return undefined;
     try { await fs.access(nodePath.posix.join(mountPoint, '.bridge')); return true; } catch { return false; }
   }
 
@@ -378,7 +407,8 @@ function createAutomount({
     if (!r?.ok) {
       const status = r?.status;
       if (status === 409) return { fail: { state: 'pending', refreshPlan: true } };
-      if (status === 403) return { fail: { state: 'no-credential', hold: 'cred' } };
+      // 403：这台设备现在不该拿凭据（比如成员降成了普通档）。先去核对清单是不是已经变了，没变才按 6 小时封住
+      if (status === 403) return { fail: { state: 'no-credential', hold: 'cred', refreshPlan: true, onlyIfChanged: true } };
       if (status === 404) return { fail: { state: 'no-credential', hold: 'plan' } };
       if (status === 429) return { fail: { state: 'pending', waitSec: clamp(Number(r.retryAfterSec) || 60, 5, 3600) } };
       if (status === 400) return { fail: { state: 'no-credential' } };
@@ -404,7 +434,7 @@ function createAutomount({
 
     if (verdict.kind === 'present') {
       s.block = null; s.failures = 0; s.wasOk = true;
-      setCur(item, { state: 'ok', how: 'present', mountPoint: item.mountPoint, bridgeDirVisible: await bridgeVisible(item, item.mountPoint) });
+      setCur(item, { state: 'ok', how: 'present', mountPoint: item.mountPoint, bridgeDirVisible: await bridgeVisible(item, item.mountPoint, snap.rows) });
       return;
     }
     if (verdict.kind === 'duplicate') { setCur(item, { state: 'duplicate', ...report }); return; }
@@ -442,7 +472,15 @@ function createAutomount({
       if (got.fail) {
         const f = got.fail;
         if (f.abort) return;
-        if (f.refreshPlan && depth === 0) { await refreshPlan({ force: true }); if (myGen === gen) return doItem(item, ctx, myGen, depth + 1); return; }
+        if (f.refreshPlan && depth === 0) {
+          const changed = await refreshPlan({ force: true });
+          if (myGen !== gen) return;
+          if (changed || !f.onlyIfChanged) {
+            const fresh = plan?.items.find((i) => i.id === item.id);
+            if (fresh) return doItem(fresh, ctx, myGen, depth + 1);   // 清单里已经没有这一项了就收手，后面按新清单处理
+            return;
+          }
+        }
         if (f.hold === 'plan') block(item, 'plan', Infinity, { state: f.state });
         else if (f.hold === 'cred') block(item, 'cred', AUTH_COOLDOWN_MS, { state: f.state });
         else if (f.waitSec) { s.block = { kind: 'backoff', until: clock.now() + f.waitSec * 1000 }; setCur(item, { state: 'pending', nextRetryAt: s.block.until }); }
@@ -492,7 +530,7 @@ function createAutomount({
     if (post.kind === 'present' || (post.kind === 'duplicate' && fresh.some((r) => lcNfc(r.mountPoint) === lcNfc(item.mountPoint)))) {
       s.failures = 0; s.block = null; s.wasOk = true;
       own.add(item.mountPoint);
-      setCur(item, { state: 'ok', how: 'mounted', mountPoint: item.mountPoint, bridgeDirVisible: await bridgeVisible(item, item.mountPoint) });
+      setCur(item, { state: 'ok', how: 'mounted', mountPoint: item.mountPoint, bridgeDirVisible: await bridgeVisible(item, item.mountPoint, after.rows) });
       say(`${item.id} 已挂上`);
       return;
     }
@@ -534,7 +572,10 @@ function createAutomount({
     clearPlanBlocks();
     const known = new Set(next.items.map((i) => i.id));
     for (const id of [...rt.keys()]) if (!known.has(id)) rt.delete(id);
-    if (prev?.credential && !next.credential && keychain) { try { await keychain.removeAll(); } catch { /* 钥匙串锁着：下次再删 */ } }
+    for (const id of [...notified.keys()]) if (!known.has(id)) notified.delete(id);
+    // 成员的空清单（降成普通档）走下面的整体清理；管理员 / 有项的清单里凭据没了，只删钥匙串条目
+    if (prev?.credential && !next.credential && keychain && !isDrainPlan(next)) { try { await keychain.removeAll(); } catch { /* 钥匙串锁着：下次再删 */ } }
+    if (isDrainPlan(next)) { if (!isDrainPlan(prev)) drainPending = true; } else drainPending = false;
     await persist();
     say(`挂载清单更新：${next.items.length} 项`);
     return true;
@@ -542,18 +583,68 @@ function createAutomount({
 
   // ---- 轮次 ----
 
+  /** 一项失败到值得告诉用户的程度就弹一条系统通知：同一原因只弹一次，变成 ok 才清掉（恢复时不弹）。 */
+  function considerNotify(item) {
+    if (!notify || !plan?.items.some((i) => i.id === item.id)) return;
+    const s = state(item.id);
+    const c = s.cur;
+    if (c.state === 'ok') { notified.delete(item.id); return; }
+    const reason = NOTIFY_REASONS[c.state];
+    if (!reason) return;
+    // 会按退避自动重试的，连着失败几次才算；认证被拒这类 6 小时内不会再试的，等不起，马上说
+    const final = s.block && ['auth', 'cred', 'plan'].includes(s.block.kind);
+    if (!final && s.failures < NOTIFY_AFTER_FAILURES) return;
+    const seen = notified.get(item.id) || new Set();
+    if (seen.has(c.state)) return;
+    seen.add(c.state);
+    notified.set(item.id, seen);
+    try {
+      notify({
+        title: 'NAS 共享没有挂上',
+        body: `「${String(item.share).slice(0, 80)}」没有挂上：${reason}。请检查 NAS，或联系管理员。`,
+      });
+    } catch (error) { say('弹通知失败：' + String(error?.code || error?.name || 'error')); }
+  }
+
+  /**
+   * 成员降档（空清单）：推出本客户端自己挂上的卷、删钥匙串里本客户端写的条目。
+   * 只推「我们记着挂过、而且挂载表里现在还是本人的 smbfs 卷」；不加 -f，在用就推不出，留着隔几分钟再试。
+   */
+  async function drain(myGen) {
+    let rows = null;
+    try { rows = (await listMounts()) || []; } catch { rows = null; }
+    if (rows) {
+      for (const mp of [...own]) {
+        const row = rows.find((r) => lcNfc(r.mountPoint) === lcNfc(mp));
+        if (!row || row.byMe === false) { own.delete(mp); continue; }   // 已经不在了，或者现在不是本人的卷：不碰
+        if (await netfs.unmount(mp, {})) own.delete(mp);
+        if (myGen !== gen) return;
+      }
+    }
+    let keyDone = true;
+    try { await keychain?.removeAll(); } catch { keyDone = false; }
+    if (myGen !== gen) return;
+    drainPending = !rows || own.size > 0 || !keyDone;
+    say(drainPending ? '降档清理没做完（卷在用或钥匙串被锁），稍后再试' : '已按空清单清理：自己挂的卷已推出，钥匙串里的条目已删');
+  }
+
   async function runRound() {
     if (!canRun() || !plan) return;
     const myGen = gen;
+    const roundPlan = plan;
     const ctx = makeCtx();
-    for (const item of plan.items) {
-      if (!canRun() || myGen !== gen) break;
+    for (const item of roundPlan.items) {
+      if (!canRun() || myGen !== gen || plan !== roundPlan) break;
       try { await doItem(item, ctx, myGen); } catch (error) {
         setCur(item, { state: 'mount-failed' });
         say(`${item.id} 出错：${String(error?.code || error?.name || 'error')}`);
       }
+      considerNotify(item);
     }
     secrets.clear();   // 密码只在这一轮里停留（日志兜底用），不跨轮保留
+    if (myGen !== gen) return;
+    if (plan !== roundPlan && !again) again = 'plan';   // 清单在这一轮里换了：按新清单再做一轮
+    if (isDrainPlan(plan) && (drainPending || own.size > 0)) { drainPending = true; await drain(myGen); }
     if (myGen !== gen) return;
     await persist();
     emitIfChanged();
@@ -569,6 +660,7 @@ function createAutomount({
       if (b && b.until !== Infinity) at = Math.min(at, b.until);
     }
     if (planFailures > 0 && plan) at = Math.min(at, clock.now() + PLAN_RETRY_MS);
+    if (drainPending && isDrainPlan(plan)) at = Math.min(at, clock.now() + DRAIN_RETRY_MS);
     if (at === Infinity) return;
     const myGen = gen;
     nextTimer = clock.setTimeout(() => { nextTimer = null; if (myGen === gen) sync('timer').catch(() => {}); }, Math.max(1000, at - clock.now()));
@@ -650,7 +742,7 @@ function createAutomount({
     } catch { /* 取不到挂载列表：不推 */ }
     try { await keychain?.removeAll(); } catch { /* 钥匙串锁着也只能算了 */ }
     if (stateFile) { try { await fs.unlink(stateFile); } catch { /* 本来就没有 */ } }
-    plan = null; loaded = true; own.clear(); rt.clear(); secrets.clear(); lastStatusJson = ''; lastPersisted = '';
+    plan = null; loaded = true; own.clear(); rt.clear(); secrets.clear(); notified.clear(); drainPending = false; lastStatusJson = ''; lastPersisted = '';
     planFetchedAt = 0; planBlockedUntil = 0; planFailures = 0;
     say('账号已停用或设备被吊销，已清理本机的挂载与凭据');
     return { unmounted, gen: myGen };

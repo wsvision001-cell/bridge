@@ -67,11 +67,12 @@ const defaultCreateAutomount = (deps) => require('./mac-automount.cjs').createAu
  * timers 可换成假的：{ setTimeout, clearTimeout, now }。
  * 自动挂载：automount 直接给一个现成的对象，或者给 stateDir（本地缓存目录，一般是 userData）由 createAutomount 现建；
  * 两样都没有就不挂载（原有行为不变）。powerMonitor 是 electron 的同名对象（订阅 resume / unlock-screen），os 只用来读网络接口。
+ * notify({ title, body })：应挂的盘一直挂不上时弹系统通知（入口那一层提供，没给就不弹）。
  */
 function createAgent({
   base, mode = () => 'observe', version = () => '', fetchImpl = globalThis.fetch,
   collect = null, probe = null, watch = defaultWatch, log = () => {}, platform = process.platform, timers = null,
-  automount: injectedAutomount = null, createAutomount = defaultCreateAutomount, powerMonitor = null, stateDir = '', os = nodeOs,
+  automount: injectedAutomount = null, createAutomount = defaultCreateAutomount, powerMonitor = null, stateDir = '', os = nodeOs, notify = null,
 } = {}) {
   if (platform !== 'darwin') return noopAgent();
 
@@ -368,6 +369,7 @@ function createAgent({
       log: (message) => { try { log(redact(redact(String(message), curBase), baseNow())); } catch { /* 日志出错不影响主流程 */ } },
       enabled: automountEnabled,
       onChange: () => fireReport('automount'),
+      notify,
     });
   }
 

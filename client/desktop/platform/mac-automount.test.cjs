@@ -52,7 +52,9 @@ function makeEnv(opts = {}) {
   const clock = makeClock();
   const env = {
     clock, logs: [], volumes: [...(opts.volumes || [])], files: { ...(opts.files || {}) }, existing: new Set(opts.existing || []),
-    mountCalls: [], umountCalls: [], planCalls: [], credCalls: [], kcCalls: [], mkdirCalls: [], changes: 0,
+    mountCalls: [], umountCalls: [], planCalls: [], credCalls: [], kcCalls: [], mkdirCalls: [], accessCalls: [], notices: [], changes: 0,
+    umountOk: true,
+    kcRemoveFails: false,
     plan: opts.plan === undefined ? MEMBER_PLAN : opts.plan,
     planResponse: opts.planResponse || null,
     credResponse: opts.credResponse || null,
@@ -70,7 +72,7 @@ function makeEnv(opts = {}) {
     async hasItem(arg) { env.kcCalls.push(['hasItem', arg]); if (opts.kcLocked) throw Object.assign(new Error('x'), { code: 'keychain-locked' }); return kc.item ? { rev: kc.item.rev, account: kc.item.account } : null; },
     async read(arg) { env.kcCalls.push(['read', arg]); return kc.item ? kc.item.password : null; },
     async write(arg) { env.kcCalls.push(['write', { ...arg, password: '<pw>' }]); kc.item = { rev: arg.rev, account: arg.domain ? `${arg.domain};${arg.user}` : arg.user, password: arg.password }; return true; },
-    async removeAll() { env.kcCalls.push(['removeAll']); const had = !!kc.item; kc.item = null; return had ? 1 : 0; },
+    async removeAll() { env.kcCalls.push(['removeAll']); if (env.kcRemoveFails) throw Object.assign(new Error('x'), { code: 'keychain-locked' }); const had = !!kc.item; kc.item = null; return had ? 1 : 0; },
   };
   env.keychain = kc;
 
@@ -85,6 +87,7 @@ function makeEnv(opts = {}) {
     },
     async unmount(path) {
       env.umountCalls.push(path);
+      if (!env.umountOk) return false;
       env.volumes = env.volumes.filter((v) => v.mountPoint !== path);
       return true;
     },
@@ -99,7 +102,7 @@ function makeEnv(opts = {}) {
     async stat(p) { if (env.existing.has(p)) return {}; throw enoent(); },
     async readdir(p) { if (env.existing.has(p)) return opts.dirEntries || []; throw enoent(); },
     async mkdir(p) { env.mkdirCalls.push(p); env.existing.add(p); },
-    async access(p) { if (env.bridgeVisible && p.endsWith('/.bridge')) return; throw enoent(); },
+    async access(p) { env.accessCalls.push(p); if (env.bridgeVisible && p.endsWith('/.bridge')) return; throw enoent(); },
   };
 
   const dns = {
@@ -124,7 +127,8 @@ function makeEnv(opts = {}) {
     },
     keychain, netfs,
     mounts: { list: async () => env.volumes.map((v) => ({ ...v })) },
-    fs, dns, os: { homedir: () => '/Users/me', userInfo: () => ({ username: 'me' }) },
+    fs, dns, os: { homedir: () => opts.home || '/Users/me', userInfo: () => ({ username: 'me' }) },
+    notify: opts.notify === null ? null : (opts.notify || ((n) => { env.notices.push(n); })),
     reach: async () => env.reachable,
     stateFile: opts.noStateFile ? '' : STATE_FILE,
     timers: clock, log: (m) => env.logs.push(m),
@@ -492,10 +496,10 @@ test('卷没了但 NAS 连不上（掉线 / 关机）：不算 ejected，按退�
 
 // ---- 清单变化与撤销 ----
 
-test('任务触发的刷新：新清单生效；清单里的凭据没了就删钥匙串条目；不在新清单里的卷不推出', async () => {
+test('任务触发的刷新：新清单生效；清单里的凭据没了就删钥匙串条目；管理员清单里没有的卷不推出（只有成员的空清单才推出，见下面降档的用例）', async () => {
   const env = makeEnv();
   await env.start();
-  env.plan = { ...ADMIN_PLAN, rev: 'bbbbbbbbbbbbbbbb', role: 'member', items: [], credential: null };
+  env.plan = { ...ADMIN_PLAN, rev: 'bbbbbbbbbbbbbbbb', role: 'admin', items: [], credential: null };
   await env.am.sync('task');
   await env.clock.advance(0);
   assert.equal(env.am.status().items.length, 0);
@@ -664,4 +668,228 @@ test('停用：stop 之后定时器全部收掉，不再有任何动作', async 
   env.am.onWake();
   await env.clock.advance(60_000);
   assert.equal(env.mountCalls.length, n);
+});
+
+// ---- 降档：成员收到空清单 ----
+
+const EMPTY_MEMBER = { v: 1, changed: true, role: 'member', rev: 'cccccccccccccccc', items: [], credential: null, retry: { minSec: 15, maxSec: 600 } };
+
+test('降档：成员收到空清单 → 推出自己挂的盘、删自己写的钥匙串条目；用户自己挂的别的卷不碰；以后不再重复', async () => {
+  const other = { host: 'other', share: 'Docs', sub: '', mountPoint: '/Volumes/Docs', byMe: true };
+  const env = makeEnv({ volumes: [other] });
+  await env.start();
+  assert.equal(itemOf(env).state, 'ok');
+  assert.ok(env.keychain.item);
+  env.plan = EMPTY_MEMBER;
+  await env.am.sync('task');
+  await env.clock.advance(0);
+  assert.deepEqual(env.umountCalls, ['/Volumes/alice-7k3m']);
+  assert.equal(env.keychain.item, null);
+  assert.ok(env.volumes.some((v) => v.mountPoint === '/Volumes/Docs'));
+  assert.deepEqual(env.am.status().items, []);
+  assert.deepEqual(JSON.parse(env.files[STATE_FILE]).own, []);
+  const removes = env.kcCalls.filter((c) => c[0] === 'removeAll').length;
+  await env.clock.advance(3600_000);
+  env.am.onVolumes();
+  await env.clock.advance(0);
+  assert.equal(env.kcCalls.filter((c) => c[0] === 'removeAll').length, removes);
+  assert.equal(env.umountCalls.length, 1);
+});
+
+test('降档：本来就挂着的（不是我们挂的）卷不推出，钥匙串条目照删', async () => {
+  const env = makeEnv({ volumes: [memberRow('/Volumes/alice-7k3m')], kc: { rev: CRED_REV, account: 'bridge-member', password: PW } });
+  await env.start();
+  assert.equal(env.mountCalls.length, 0);
+  env.plan = EMPTY_MEMBER;
+  await env.am.sync('task');
+  await env.clock.advance(0);
+  assert.equal(env.umountCalls.length, 0);
+  assert.equal(env.keychain.item, null);
+});
+
+test('降档：推不出（卷在用）就留着，5 分钟后再试；钥匙串被锁也一样，等到删成功为止', async () => {
+  const env = makeEnv();
+  await env.start();
+  env.umountOk = false;
+  env.kcRemoveFails = true;
+  env.plan = EMPTY_MEMBER;
+  await env.am.sync('task');
+  await env.clock.advance(0);
+  assert.equal(env.umountCalls.length, 1);
+  assert.ok(env.keychain.item, '钥匙串没删成');
+  assert.deepEqual(JSON.parse(env.files[STATE_FILE]).own, ['/Volumes/alice-7k3m'], '没推出的继续记着');
+  await env.clock.advance(4 * 60_000);
+  assert.equal(env.umountCalls.length, 1);
+  env.umountOk = true;
+  env.kcRemoveFails = false;
+  await env.clock.advance(2 * 60_000);
+  assert.equal(env.umountCalls.length, 2);
+  assert.ok(!env.volumes.some((v) => v.mountPoint === '/Volumes/alice-7k3m'));
+  assert.equal(env.keychain.item, null);
+  const n = env.umountCalls.length;
+  await env.clock.advance(3600_000);
+  assert.equal(env.umountCalls.length, n);
+});
+
+test('降档：重启后缓存里已经是空清单、还记着我们挂的盘，照样推出', async () => {
+  const cached = JSON.stringify({ v: 1, plan: { rev: EMPTY_MEMBER.rev, role: 'member', items: [], credential: null, retry: EMPTY_MEMBER.retry }, own: ['/Volumes/alice-7k3m'], drain: true });
+  const env = makeEnv({ files: { [STATE_FILE]: cached }, plan: EMPTY_MEMBER, volumes: [memberRow('/Volumes/alice-7k3m')] });
+  await env.start();
+  assert.deepEqual(env.umountCalls, ['/Volumes/alice-7k3m']);
+  assert.equal(env.mountCalls.length, 0);
+});
+
+test('一直是普通档的成员 Mac：拿到空清单只做一次清理（删钥匙串条目），不挂、不要凭据、不重复', async () => {
+  const env = makeEnv({ plan: EMPTY_MEMBER });
+  await env.start();
+  assert.equal(env.mountCalls.length, 0);
+  assert.equal(env.credCalls.length, 0);
+  assert.equal(env.kcCalls.filter((c) => c[0] === 'removeAll').length, 1);
+  await env.clock.advance(3600_000);
+  env.am.onWake();
+  await env.clock.advance(60_000);
+  assert.equal(env.kcCalls.filter((c) => c[0] === 'removeAll').length, 1);
+  assert.equal(env.am.role(), 'member');
+});
+
+test('升档：空清单之后又拿到有项的清单，重新取凭据、挂载', async () => {
+  const env = makeEnv();
+  await env.start();
+  env.plan = EMPTY_MEMBER;
+  await env.am.sync('task');
+  await env.clock.advance(0);
+  assert.equal(env.credCalls.length, 1);
+  env.plan = MEMBER_PLAN;
+  await env.am.sync('task');
+  await env.clock.advance(0);
+  assert.equal(env.credCalls.length, 2);
+  assert.equal(env.mountCalls.length, 2);
+  assert.equal(itemOf(env).state, 'ok');
+});
+
+test('凭据接口回 403（档位变了）：马上重新取清单；清单已空就收尾，不弹通知；清单没变才按 6 小时封住', async () => {
+  const env = makeEnv({
+    credResponse: async () => ({ ok: false, status: 403, code: 'tier-not-allowed' }),
+    planResponse: async (have, e) => ({ ok: true, body: e.planCalls.length === 1 ? MEMBER_PLAN : EMPTY_MEMBER }),
+  });
+  await env.start();
+  assert.equal(env.credCalls.length, 1);
+  assert.equal(env.mountCalls.length, 0);
+  assert.deepEqual(env.am.status().items, []);
+  assert.equal(env.notices.length, 0);
+  assert.ok(env.kcCalls.some((c) => c[0] === 'removeAll'));
+
+  const same = makeEnv({ credResponse: async () => ({ ok: false, status: 403, code: 'tier-not-allowed' }) });
+  await same.start();
+  assert.ok(same.planCalls.length >= 2, '先去核对清单是不是变了');
+  assert.equal(itemOf(same).state, 'no-credential');
+  await same.clock.advance(5 * 3600_000);
+  assert.equal(same.credCalls.length, 1);
+});
+
+// ---- 不碰 /Volumes：没确认挂上就当没挂 ----
+
+test('挂载返回成功但挂载表里没有这个卷：当作没挂上，不去访问挂载点下的任何东西', async () => {
+  const env = makeEnv({ bridgeVisible: true });
+  env.mountImpl = async () => ({ rc: 0, points: ['/Volumes/alice-7k3m'] });   // 没往挂载表里加
+  await env.start();
+  assert.equal(itemOf(env).state, 'mount-failed');
+  assert.deepEqual(env.accessCalls, []);
+  assert.deepEqual(env.mkdirCalls, []);
+});
+
+test('已挂上才做 .bridge 检查，检查的就是挂载表里的那个挂载点；全程不在 /Volumes 下建目录', async () => {
+  const env = makeEnv({ bridgeVisible: true });
+  await env.start();
+  assert.deepEqual(env.accessCalls, ['/Volumes/alice-7k3m/.bridge']);
+  assert.ok(env.mkdirCalls.every((p) => !p.startsWith('/Volumes')));
+});
+
+test('dir 方式的挂载点落在 /Volumes 下（哪怕用户主目录在外接盘上）一律不收：不建目录、不挂', async () => {
+  const item = { ...ADMIN_ITEM, method: 'dir', mountPoint: '/Volumes/X/me/mnt/Projects' };
+  const env = makeEnv({ home: '/Volumes/X/me', plan: { ...ADMIN_PLAN, items: [item] } });
+  await env.start();
+  assert.deepEqual(env.mkdirCalls, []);
+  assert.equal(env.mountCalls.length, 0);
+  assert.equal(env.am.status().items[0].state, 'mountpoint-not-allowed');
+});
+
+// ---- 挂不上时的系统通知 ----
+
+// 只留主机名（IP 写法的主机不走 DNS，永远「解析得了」）：让 dnsDown 能把它判成不可达
+const NAMED_PLAN = { ...MEMBER_PLAN, items: [{ ...MEMBER_ITEM, hosts: ['nas', 'nas.local'] }] };
+
+test('NAS 不可达：连着失败 3 次才弹一条通知（说明哪个共享、原因、请检查 NAS 或联系管理员），同一原因不重复弹', async () => {
+  const env = makeEnv({ plan: NAMED_PLAN, dnsDown: ['*'] });
+  await env.start();
+  await env.clock.advance(20_000);
+  assert.equal(env.notices.length, 0, '才失败两次');
+  await env.clock.advance(30_000);
+  assert.equal(env.notices.length, 1);
+  const n = env.notices[0];
+  assert.match(n.title, /NAS/);
+  assert.match(n.body, /Projects/);
+  assert.match(n.body, /连不上 NAS/);
+  assert.match(n.body, /检查 NAS/);
+  assert.match(n.body, /联系管理员/);
+  for (const secret of ['10.0.0.6', 'alice', 'bridge-users', PW]) assert.ok(!(n.title + n.body).includes(secret), secret);
+  await env.clock.advance(3 * 3600_000);
+  env.am.onWake();
+  await env.clock.advance(3 * 3600_000);
+  assert.equal(env.notices.length, 1);
+});
+
+test('恢复后不再弹；之后又出问题是新的一轮，再弹一次', async () => {
+  const env = makeEnv({ plan: NAMED_PLAN, dnsDown: ['*'] });
+  await env.start();
+  await env.clock.advance(60_000);
+  assert.equal(env.notices.length, 1);
+  env.dnsDown.clear();
+  await env.clock.advance(120_000);
+  assert.equal(itemOf(env).state, 'ok');
+  assert.equal(env.notices.length, 1, '恢复时不弹');
+  env.volumes = [];
+  env.reachable = false;
+  env.dnsDown.add('*');
+  env.am.onVolumes();
+  await env.clock.advance(300_000);
+  assert.equal(env.notices.length, 2);
+});
+
+test('认证被拒：马上弹一条（6 小时内不会再试，等不起），再试仍是同一原因不重复弹', async () => {
+  const env = makeEnv();
+  env.mountImpl = async () => ({ rc: 80, points: [] });
+  await env.start();
+  assert.equal(itemOf(env).state, 'auth-failed');
+  assert.equal(env.notices.length, 1);
+  assert.match(env.notices[0].body, /Projects/);
+  assert.match(env.notices[0].body, /账号或密码/);
+  await env.clock.advance(7 * 3600_000);
+  assert.ok(env.mountCalls.length >= 2);
+  assert.equal(env.notices.length, 1);
+});
+
+test('已挂着的、被用户推出的、带后缀的、钥匙串被锁：都不弹通知', async () => {
+  const env = makeEnv({ volumes: [memberRow('/Volumes/alice-7k3m-1')] });
+  await env.start();
+  assert.equal(itemOf(env).state, 'suffixed');
+  const locked = makeEnv({ kcLocked: true });
+  await locked.start();
+  await locked.clock.advance(600_000);
+  assert.equal(itemOf(locked).state, 'keychain-locked');
+  const ok = makeEnv();
+  await ok.start();
+  assert.equal(env.notices.length + locked.notices.length + ok.notices.length, 0);
+});
+
+test('通知函数抛错或没给，都不影响挂载流程', async () => {
+  const boom = makeEnv({ plan: NAMED_PLAN, dnsDown: ['*'], notify: () => { throw new Error('boom ' + PW); } });
+  await boom.start();
+  await boom.clock.advance(60_000);
+  assert.equal(itemOf(boom).state, 'host-unreachable');
+  assert.ok(!boom.logs.join('\n').includes('SECRET'));
+  const none = makeEnv({ plan: NAMED_PLAN, dnsDown: ['*'], notify: null });
+  await none.start();
+  await none.clock.advance(60_000);
+  assert.equal(itemOf(none).state, 'host-unreachable');
 });

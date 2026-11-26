@@ -64,6 +64,13 @@ const mountsReport = (over = {}) => ({
   ...over,
 });
 
+// 默认的挂载表：/Volumes/Projects 是已挂载的 smbfs，/Volumes/SSD 是本机外接盘（Mac 自己共享的文件夹在上面）
+const TABLE = [
+  { mountPoint: '/', fstype: 'apfs' },
+  { mountPoint: '/Volumes/Projects', fstype: 'smbfs' },
+  { mountPoint: '/Volumes/SSD', fstype: 'apfs' },
+];
+
 function deps(extra = {}) {
   const fsx = extra.fsx || makeFs({ files: { [PROBE_FILE]: SECRET + '\n' } });
   const timers = { scheduled: [], setTimeout(fn, ms) { const h = { fn, ms, cleared: false, unref() {} }; this.scheduled.push(h); return h; }, clearTimeout(h) { if (h) h.cleared = true; } };
@@ -72,6 +79,7 @@ function deps(extra = {}) {
     d: {
       fs: fsx.fs,
       collect: async () => mountsReport(),
+      mountTable: async () => TABLE,
       random: (n) => Buffer.alloc(n, 0xab),
       now: () => NOW,
       timers,
@@ -237,4 +245,52 @@ test('runProbe：非 darwin 回 bad-task，不碰文件系统', async () => {
   assert.equal(r.ok, false);
   assert.equal(r.code, 'bad-task');
   assert.equal(fsx.state.opens.length, 0);
+});
+
+// ---- 挂载确认：路径不是已挂载的卷就当「没挂载」，什么都不写 ----
+
+test('runProbe：目录所在的 SMB 卷没挂上（/Volumes 下只剩一个本机上的空目录）：outside，不读不写', async () => {
+  const noMount = async () => [{ mountPoint: '/', fstype: 'apfs' }, { mountPoint: '/Volumes/SSD', fstype: 'apfs' }];
+  const { fsx, d } = deps({ d: { mountTable: noMount } });
+  const r = await probe.runProbe(task(), d);
+  assert.equal(r.ok, false);
+  assert.equal(r.code, 'outside');
+  assert.match(r.message, /没有挂载/);
+  assert.equal(fsx.state.opens.length, 0, '一个文件都没碰');
+  assert.ok(![...fsx.state.files.keys()].includes(MAC_FILE));
+});
+
+test('runProbe：上报里有这个挂载点、但现在挂载表里它不是 smbfs（被别的卷占了）：outside', async () => {
+  const other = async () => [{ mountPoint: '/', fstype: 'apfs' }, { mountPoint: '/Volumes/Projects', fstype: 'apfs' }];
+  const { fsx, d } = deps({ d: { mountTable: other } });
+  assert.equal((await probe.runProbe(task(), d)).code, 'outside');
+  assert.equal(fsx.state.opens.length, 0);
+});
+
+test('runProbe：读不出挂载表就按没挂载处理（不放行）', async () => {
+  const { fsx, d } = deps({ d: { mountTable: async () => { throw new Error('boom'); } } });
+  assert.equal((await probe.runProbe(task(), d)).code, 'outside');
+  assert.equal(fsx.state.opens.length, 0);
+});
+
+test('runProbe：Mac 自己共享的文件夹在外接盘上（/Volumes/SSD 是真的本机卷）照常放行；落在启动盘的 /Volumes 空壳里不放行', async () => {
+  const inShare = '/Volumes/SSD/bridge-ws/sub';
+  const files = { [`${inShare}/.bridge-probe-${ID}`]: SECRET };
+  const ok = deps({ fsx: makeFs({ dirs: [inShare, '/Volumes/SSD/bridge-ws'], files }) });
+  assert.equal((await probe.runProbe(task({ dir: inShare }), ok.d)).ok, true);
+  const stub = deps({
+    fsx: makeFs({ dirs: [inShare, '/Volumes/SSD/bridge-ws'], files }),
+    d: { mountTable: async () => [{ mountPoint: '/', fstype: 'apfs' }] },
+  });
+  assert.equal((await probe.runProbe(task({ dir: inShare }), stub.d)).code, 'outside');
+  assert.equal(stub.fsx.state.opens.length, 0);
+});
+
+test('runProbe：共享路径不在 /Volumes 下时不需要挂载表也放行', async () => {
+  const home = '/Users/me/Share/sub';
+  const x = deps({
+    fsx: makeFs({ dirs: [home, '/Users/me/Share'], files: { [`${home}/.bridge-probe-${ID}`]: SECRET } }),
+    d: { collect: async () => mountsReport({ shares: [{ name: 's', path: '/Users/me/Share' }] }), mountTable: async () => { throw new Error('boom'); } },
+  });
+  assert.equal((await probe.runProbe(task({ dir: home }), x.d)).ok, true);
 });
