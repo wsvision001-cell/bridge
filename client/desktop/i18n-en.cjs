@@ -518,6 +518,12 @@ module.exports = Object.freeze({
   'mac-menu::帮助': 'Help',
   'mac-menu::在访达中显示日志': 'Show Logs in Finder',
 
+  // —— macOS 自绘窗控的悬停提示（platform/window-chrome.cjs）——
+  'window-controls::最小化': 'Minimize',
+  'window-controls::进入全屏': 'Enter Full Screen',
+  'window-controls::退出全屏': 'Exit Full Screen',
+  'window-controls::关闭': 'Close',
+
   // —— macOS 新版提示（platform/mac-shell.cjs）：自签版不自动更新，只说清楚怎么手动换 ——
   'Bridge {version} 现已推出。这台 Mac 不能自动更新，请手动替换新版应用：把新版 Bridge 拖到“应用程序”文件夹，替换旧版即可。': 'Bridge {version} is available. This Mac can’t update automatically, so replace the app by hand: drag the new Bridge into your Applications folder and replace the old one.',
   '这台 Mac 不能自动更新，请手动替换新版应用：把新版 Bridge 拖到“应用程序”文件夹，替换旧版即可。': 'This Mac can’t update automatically, so replace the app by hand: drag the new Bridge into your Applications folder and replace the old one.',

@@ -3,7 +3,7 @@
 // macOS 的壳层约定（应用名、菜单、窗口、菜单栏面板、程序坞、新版提示）：纯逻辑，不 require electron，平台一律当参数传，
 // 单测在 Windows 上就能验 macOS 的语义。真正碰 Electron 对象的粘合在 mac-app.cjs。
 //
-// 每个函数在非 macOS 上都回「和以前一样」的值（appName 回 bridge-client、allowWco 回 true……），
+// 每个函数在非 macOS 上都回「和以前一样」的值（appName 回 bridge-client、windowsSwitches 回 true……），
 // 调用点因此不需要再分平台，Windows 的路径一处不变。
 
 const i18n = require('../i18n.cjs');
@@ -13,10 +13,6 @@ const isMac = (platform = process.platform) => platform === 'darwin';
 // 应用名：macOS 的菜单栏第一项、「关于」「隐藏」「退出」、程序坞提示都直接显示它，bridge-client 这种包名不像一个 Mac 应用。
 // userData 由 main 显式钉在 CLIENT_HOME/native-profile，不随名字走——改名不搬任何数据目录。
 const appName = (platform = process.platform) => (isMac(platform) ? 'Bridge' : 'bridge-client');
-
-// Windows Controls Overlay 是 Windows 独有：macOS 上主窗口与分页窗口一律用系统标准标题栏，
-// 服务端页面按「有系统边框」排版（前端 feature-detect 自动回落），红绿灯不会压住页面左上角的内容。
-const allowWco = (platform = process.platform) => !isMac(platform);
 
 // 两个 Chromium 开关只对 Windows 有意义（Windows 原生遮挡计算、DirectComposition 视频叠加层），macOS 上不追加。
 const windowsSwitches = (platform = process.platform) => !isMac(platform);
@@ -138,7 +134,6 @@ const remoteUpdateRefusal = () => i18n.t('这台 Mac 不支持远程更新，请
 module.exports = {
   isMac,
   appName,
-  allowWco,
   windowsSwitches,
   appMenuTemplate,
   aboutPanel,

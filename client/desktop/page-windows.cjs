@@ -154,6 +154,8 @@ function createPageWindowManager({
   isAttach,
   hasWco,
   wcoHeight,
+  // macOS 自绘窗控（platform/mac-window-chrome.cjs）：建窗选项按平台裁、建好后接管；不给 = 原样（单测、Windows 语义不变）
+  windowChrome = null,
   themeBg,
   loadJson,
   log,
@@ -161,6 +163,7 @@ function createPageWindowManager({
   t,
   onChanged,
 }) {
+  const frameOptions = (opts) => (windowChrome ? windowChrome.frameOptions(opts) : opts);
   const records = new Map(); // id -> { id, key, win, restoredBounds, saveTimer, createdAt, lastFocusedAt }
   let seq = 0;
 
@@ -274,10 +277,10 @@ function createPageWindowManager({
       ...(fs.existsSync(icon) ? { icon } : {}),
       backgroundColor: bg,
       autoHideMenuBar: true,
-      ...(wco ? {
+      ...(wco ? frameOptions({
         titleBarStyle: 'hidden',
         titleBarOverlay: { color: '#00000000', symbolColor: bg === '#100f0d' || bg === '#0a0a0a' || bg === '#1f1f1e' ? '#ebe5d8' : '#5b5b57', height: wcoHeight },
-      } : {}),
+      }) : {}),
       webPreferences: {
         preload: preloadPath,
         contextIsolation: true,
@@ -294,6 +297,7 @@ function createPageWindowManager({
       },
     });
     pw.__hasWco = wco;
+    windowChrome?.attach(pw);
     pw.__pageKey = key;
     pw.__pageId = id;
     pw.removeMenu();
