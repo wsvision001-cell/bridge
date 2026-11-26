@@ -48,10 +48,10 @@ const platformLayout = require('./platform/layout.cjs');
 // macOS 壳层（应用菜单、菜单栏图标、程序坞、关窗、新版提示）：非 macOS 上每个入口都回原值 / 空操作，调用点不分平台。
 const macShell = require('./platform/mac-shell.cjs');
 const macApp = require('./platform/mac-app.cjs');
-// macOS：登录项（开机自启）、新版提示与手动替换、锁屏启动后黑屏的重绘保护（非 macOS 上都是空操作 / null）
+// macOS：登录项（开机自启）、新版提示与手动替换、启动时页面加载卡死的兜底（非 macOS 上都是空操作 / null）
 const macLoginItem = require('./platform/mac-login-item.cjs');
 const macUpdateFlow = require('./platform/mac-update.cjs');
-const macWindowRefresh = require('./platform/mac-window-refresh.cjs');
+const macLoadWatchdog = require('./platform/mac-load-watchdog.cjs');
 // macOS 上的无标题栏窗口：壳自绘右上三键 + 给页面装假的 WCO 几何（Windows 上每个入口都是空操作，见 platform/mac-window-chrome.cjs）
 const { createMacWindowChrome } = require('./platform/mac-window-chrome.cjs');
 const INSTALL_ROOT = platformLayout.installRoot({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, dirname: __dirname });
@@ -106,7 +106,6 @@ const SMOKE_MODE = process.env.BRIDGE_DESKTOP_SMOKE === '1';
 // macOS 的登录项带不了参数，改认「这次是不是被登录拉起的」。
 const START_HIDDEN = process.argv.includes('--hidden') || macLoginItem.openedAtLogin({ app });
 let silentStart = false;
-let macRepaint = null;   // platform/mac-window-refresh.cjs；非 macOS 恒为 null
 // 窗口 chrome v2：frameless + Windows 原生窗控按钮叠层（WCO，titleBarOverlay）。
 // 系统「贴靠布局」悬停菜单等原生行为全部保留，标题栏区域交给页面自绘/拖拽。
 // 批4.5 全站走查通过后默认开启（前端全局 no-drag 兜底 + 各页右上避让已部署
@@ -4937,7 +4936,6 @@ function createWindow(opts = null) {
   });
   win.__hasWco = wco;
   macChrome.attach(win);
-  macRepaint?.watch(win);
   win.removeMenu();
   // 宿主 UI 恒定 zoom 1。Chromium 按 origin 存 zoom 且同 session 共享，万一有谁
   // （面板缩放、误触 Ctrl+滚轮）把这个 origin 缩过，这里每次加载都拨回来。
@@ -7357,7 +7355,7 @@ if (!app.requestSingleInstanceLock()) {
       log(`[app] 子进程退出：${details.type}${details.name ? '（' + details.name + '）' : ''} ${details.reason} exit=${details.exitCode}`);
     });
     installMacMenu();
-    macRepaint = macWindowRefresh.install({ getWindow: () => win, powerMonitor, log });   // 锁屏时建窗留下的黑屏：显示 / 解锁 / 恢复时重绘
+    macLoadWatchdog.install({ app, log });   // 启动时页面加载被钥匙串弹窗卡死（整窗纯黑）的兜底，非 macOS 不装
     createWindow();
     createTray();
     macApp.watchManualUpdate({ run: checkManualUpdate, log });
