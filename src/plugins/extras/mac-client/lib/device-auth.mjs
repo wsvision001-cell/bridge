@@ -9,6 +9,7 @@
 // 地址也只认本机：回环，或这台机器自己网卡上的地址（服务端只听某块网卡时），别的一律不发。
 
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 
 export const DEVICE_TOKEN_RE = /^[A-Za-z0-9_-]{20,}$/;
@@ -62,22 +63,33 @@ function getJson(target, path, headers, timeoutMs) {
 }
 
 /**
- * 本机 bridge 的地址（自己问自己用）：whoami 操作里的 server.local（服务端只听某块网卡时也对），问不到退回回环 + 端口。
- * 记住的值放在这个闭包里、按端口记：插件重新加载会重新建一个；连不上时 reset() 丢掉，下次重新问。
+ * 由服务端监听地址和端口推出「自己连自己」的地址（与核心 agent-api/local-origin.mjs 同一个口径）：
+ * 监听任意地址（0.0.0.0 / ::）、没写、写的是主机名：用 127.0.0.1（主机名解析到哪块网卡不知道，回环是最稳的）；
+ * 回环地址（127.x / ::1）：照写；只听某块网卡的 IP：就用那个 IP（回环连不上）。没有端口回空。
  */
-export function makeLocalOrigin(ctx) {
+export function loopbackOrigin(listenHost, port) {
+  if (!port) return '';
+  const h = bare(listenHost);
+  const kind = net.isIP(h);
+  if (!h || !kind || h === '0.0.0.0' || h === '::') return `http://127.0.0.1:${port}`;
+  return `http://${kind === 6 ? '[' + h + ']' : h}:${port}`;
+}
+
+/**
+ * 本机 bridge 的地址（自己问自己用）：端口取 ctx.runtime.port，监听地址取 deps.listenHost()（setup 里读核心 config 的 LISTEN_HOST，
+ * 见 core-info.mjs；ctx.runtime 里没有这一项）；读不到就当回环。不再经 ctx.ops.call('whoami')：核心的操作名校验要求带点，单字名恒失败。
+ * 记住的值放在这个闭包里、按端口记：插件重新加载会重新建一个；连不上时 reset() 丢掉，下次重新读。
+ */
+export function makeLocalOrigin(ctx, deps = {}) {
   let cache = null;   // { port, origin }
   const fn = async () => {
     const port = ctx.runtime?.port || 0;
     if (cache && cache.port === port) return cache.origin;
-    try {
-      const w = await ctx.ops.call('whoami', {});
-      if (w?.server?.local && /^http:\/\//.test(w.server.local) && localTarget(w.server.local)) {
-        cache = { port, origin: w.server.local };
-        return cache.origin;
-      }
-    } catch {}
-    return port ? `http://127.0.0.1:${port}` : '';
+    let host = '';
+    try { host = (await deps.listenHost?.()) || ''; } catch { host = ''; }
+    const origin = loopbackOrigin(host, port);
+    if (origin) cache = { port, origin };
+    return origin;
   };
   fn.reset = () => { cache = null; };
   return fn;

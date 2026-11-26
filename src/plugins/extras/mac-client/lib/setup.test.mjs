@@ -27,8 +27,8 @@ const MAPPINGS = [
   { server: 'E:\\other', mac: '/Volumes/other', device: 'd-zzzzzz' },   // 别人的设备
 ];
 
-function fakeCtx({ devices = [], dataDir, runtime = {}, whoami = null }) {
-  const reg = { options: [], tools: [], routes: new Map(), middleware: [], status: null, logs: [], whoamiCalls: 0, onConfig: [], apps: [], actions: new Map(), notices: [], disposers: [], refreshes: 0 };
+function fakeCtx({ devices = [], dataDir, runtime = {} }) {
+  const reg = { options: [], tools: [], routes: new Map(), middleware: [], status: null, logs: [], listenReads: 0, onConfig: [], apps: [], actions: new Map(), notices: [], disposers: [], refreshes: 0 };
   const deny = (res, code) => { res.writeHead(code, { 'Content-Type': 'text/plain' }); res.end(String(code)); return null; };
   const ctx = {
     id: 'mac-client', dataDir, runtime,
@@ -36,7 +36,8 @@ function fakeCtx({ devices = [], dataDir, runtime = {}, whoami = null }) {
     log: (...a) => reg.logs.push(a.join(' ')), warn: (...a) => reg.logs.push(a.join(' ')),
     ops: {
       call: async (name, args, opts) => {
-        if (name === 'whoami') { reg.whoamiCalls++; if (!whoami) throw new Error('no whoami'); return whoami; }
+        // 与核心 ops-call.mjs 的 NAME_RE 一致：不带点的操作名在真实核心上恒抛 bad_args
+        if (!/^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$/.test(name)) throw Object.assign(new Error('bad_args'), { code: 'bad_args' });
         assert.equal(name, 'devices.list');
         reg.lastWho = opts?.who;
         return { devices: typeof devices === 'function' ? devices(opts?.who) : devices };
@@ -436,7 +437,7 @@ test('NO_AUTH 实例：设备通道中间件先复核 Host 与 Origin 是回环'
   }
 });
 
-test('本机地址记在每次 setup 自己的闭包里：插件重载、端口变了都不沿用旧值', async () => {
+test('本机地址由监听地址 + ctx.runtime.port 推出，记在每次 setup 自己的闭包里：插件重载、端口变了都不沿用旧值；不调 ctx.ops.call 的 whoami', async () => {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
   const hits = { a: 0, b: 0 };
   const whoamiServer = (tag) => http.createServer((req, res) => {
@@ -448,8 +449,6 @@ test('本机地址记在每次 setup 自己的闭包里：插件重载、端口�
   const b = whoamiServer('b');
   await new Promise((r) => a.listen(0, '127.0.0.1', r));
   await new Promise((r) => b.listen(0, '127.0.0.1', r));
-  const originA = `http://127.0.0.1:${a.address().port}`;
-  const originB = `http://127.0.0.1:${b.address().port}`;
   const servers = [];
   const serve = async (reg) => {
     const s = deviceServer(reg);
@@ -459,35 +458,36 @@ test('本机地址记在每次 setup 自己的闭包里：插件重载、端口�
   };
   const ask = (port) => rawGet(port, `/d/${TOKEN}/client/mac/version`);
   try {
-    const first = fakeCtx({ devices: [], dataDir, runtime: { port: 1 }, whoami: { server: { local: originA } } });
-    setup(first.ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
+    const first = fakeCtx({ devices: [], dataDir, runtime: { port: a.address().port } });
+    setup(first.ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined, listenHost: async () => { first.reg.listenReads++; return '0.0.0.0'; } });
     const p1 = await serve(first.reg);
     assert.equal((await ask(p1)).status, 404);   // 核过了，只是还没放包
     assert.equal((await ask(p1)).status, 404);
     assert.equal(hits.a, 2);
-    assert.equal(first.reg.whoamiCalls, 1, '同一次 setup 里记住地址');
+    assert.equal(first.reg.listenReads, 1, '同一次 setup 里记住地址');
 
-    // 重新加载（新的 setup），本机地址变了：必须问新的
-    const second = fakeCtx({ devices: [], dataDir, runtime: { port: 2 }, whoami: { server: { local: originB } } });
-    setup(second.ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined });
+    // 重新加载（新的 setup），端口变了：必须按新的算
+    const second = fakeCtx({ devices: [], dataDir, runtime: { port: b.address().port } });
+    setup(second.ctx, cfg(), { healthIntervalMs: 0, probe: async () => 'ok', sessionLink: async () => undefined, listenHost: async () => '127.0.0.1' });
     const p2 = await serve(second.reg);
     assert.equal((await ask(p2)).status, 404);
     assert.equal(hits.b, 1);
     assert.equal(hits.a, 2);
 
-    // 端口变了也重新问
-    first.ctx.runtime.port = 3;
+    // 端口变了也重新算
+    first.ctx.runtime.port = b.address().port;
     await ask(p1);
-    assert.equal(first.reg.whoamiCalls, 2);
+    assert.equal(first.reg.listenReads, 2);
+    assert.equal(hits.b, 2);
 
-    // 记住的地址连不上：回 503，并且丢掉，下次重新问
-    await new Promise((r) => a.close(r));
+    // 记住的地址连不上：回 503，并且丢掉，下次重新算
+    await new Promise((r) => b.close(r));
     assert.equal((await ask(p1)).status, 503);
     await ask(p1);
-    assert.equal(first.reg.whoamiCalls, 3);
+    assert.equal(first.reg.listenReads, 3);
   } finally {
     for (const s of servers) await new Promise((r) => s.close(r));
-    await new Promise((r) => b.close(r));
+    if (b.listening) await new Promise((r) => b.close(r));
     if (a.listening) await new Promise((r) => a.close(r));
     rmSync(dataDir, { recursive: true, force: true });
   }

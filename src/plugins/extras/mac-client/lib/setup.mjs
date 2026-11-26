@@ -17,7 +17,7 @@ import { registerPairApp } from './pair-app.mjs';
 import { macSideIssues, isAutoNote } from './pairing.mjs';
 import { testPairing } from './probe.mjs';
 import { locate as realLocate, serverIdentity } from './locate.mjs';
-import { usersRootInfo, listAccounts } from './core-info.mjs';
+import { usersRootInfo, listAccounts, listenHost } from './core-info.mjs';
 import { createCredStore, createRateLimiter, createDeliveryLog, loadSecrets } from './nas-cred.mjs';
 import { createPlanner } from './planner.mjs';
 import { MEMBER_NOTE, ACCOUNT_ID_RE } from './member-rule.mjs';
@@ -68,7 +68,8 @@ export function setup(ctx, config, deps = {}) {
   const creds = createCredStore({ dir: path.join(ctx.dataDir, 'nas-cred'), secrets: () => secretsMod, meta: kv });
   const limiter = createRateLimiter();
   const deliveries = createDeliveryLog({ store: kv });
-  const localOrigin = makeLocalOrigin(ctx);
+  // 自己连自己的地址：端口取 ctx.runtime.port，监听地址读核心 config（ctx.runtime 里没有，见 core-info.mjs）
+  const localOrigin = makeLocalOrigin(ctx, { listenHost: deps.listenHost || listenHost });
   const deviceAuth = deps.deviceAuth || makeDeviceAuth({ localOrigin, onUnreachable: localOrigin.reset });
   let planner = null;
   const channel = createMacChannel({
@@ -88,17 +89,9 @@ export function setup(ctx, config, deps = {}) {
     },
   });
   ctx.onDispose?.(() => channel.dispose());
-  // 成员的档位（只有完全信任档的 Mac 才挂 NAS）：用公共的只读操作 whoami 按账号现查（它读账号库，改了档位下一次就变），
-  // 账号停用 / 不存在时操作回 forbidden → null；别的错（操作不可用等）回 undefined，planner 退回读账号列表
-  const tierViaOps = async (id) => {
-    try {
-      const r = await ctx.ops.call('whoami', {}, { who: { kind: 'user', user: id } });
-      const t = r?.you?.tier;
-      return t === 'user' || t === 'pro' ? t : undefined;
-    } catch (e) { return e && e.code === 'forbidden' ? null : undefined; }
-  };
+  // 成员的档位（只有完全信任档的 Mac 才挂 NAS）由 planner 每次现读账号库（core.listAccounts：核心 users.mjs 的热读 JSON），
+  // 不经 ctx.ops.call：核心的操作名校验要求带点，单字的 whoami 恒抛 bad_args
   planner = createPlanner({
-    tierOf: deps.tierOf || tierViaOps,
     getRules: () => rules,
     getConfig: () => ({ ...live, members: config.members === true }),
     core: deps.core || { usersRootInfo, listAccounts },
@@ -307,7 +300,10 @@ export function setup(ctx, config, deps = {}) {
     const as = url.searchParams.get('as') || '';
     if (as) {
       if (!ACCOUNT_ID_RE.test(as)) return ctx.http.json(res, 400, { error: '账号 id 不对' });
-      const who = { kind: 'user', user: as };
+      // 预览用的身份带上这个账号现在的档位（普通档的会话没有成员规则）；账号表没载入或查不到时，planner 对成员规则一律不给
+      await planner.ready;
+      const tier = planner.accounts().find((a) => a.id === as)?.tier;
+      const who = { kind: 'user', user: as, ...(tier ? { tier } : {}) };
       const macs = (await ownDevices(ctx.ops, who)).filter(isMacDevice);
       const want = dev ? findDevice(macs, dev) || { id: dev, name: dev } : null;
       const v = await viewFor(who, want ? [want] : macs);

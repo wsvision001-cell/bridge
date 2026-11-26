@@ -29,7 +29,7 @@
     "automount": {
       "label": "Auto-mount on the Mac client",
       "section": "Auto-mount",
-      "desc": "Admin Macs mount the SMB shares the mapping table needs; Macs of full-trust members mount only their own folder; Macs of regular members mount nothing. Off = the mount list sent to clients is empty (the client does not eject volumes that are already mounted)."
+      "desc": "Admin Macs mount the SMB shares the mapping table needs; Macs of full-trust members mount only their own folder; Macs of regular members mount nothing. Off = the mount list sent to clients is empty: no new volumes get mounted, but volumes that are already mounted are not ejected and the keychain credential is not deleted. A member's Mac ejects its volumes and deletes the keychain credential only when the member is confirmed as a regular member, or the account is disabled or deleted. Legacy full-trust accounts still waiting for admin confirmation are treated as regular (no mount, no credential) but are not drained."
     },
     "guard": {
       "label": "Block affected sessions when the NAS is unreachable",

@@ -157,3 +157,23 @@ test('服务端连不上他的目录所在的 NAS：标红 nas-down，排在计�
   assert.equal(mk({ ...A, tier: 'user' }).code, 'tier-user');
   assert.equal(mk({ ...A, disabled: true }).code, 'account-disabled');
 });
+
+test('trustPending 账号：「完全信任待管理员确认」，不算问题（level na），先于全员问题和设备问题', () => {
+  const r = rows({ account: { ...A, trustPending: true }, global: { code: 'template-invalid', problem: 'x' } });
+  assert.equal(r.code, 'trust-pending');
+  assert.equal(r.level, 'na');
+  assert.match(r.message, /完全信任待管理员确认/);
+  assert.match(r.tierText, /待确认/);
+  assert.equal(rows({ account: { ...A, trustPending: true, disabled: true } }).code, 'account-disabled');
+  assert.equal(rows({ account: { ...A, trustPending: true, tier: 'user' } }).code, 'tier-user');
+});
+
+test('会按退避重试的状态也显示下次重试时间（host-unreachable / mount-failed / keychain-locked）', () => {
+  const at = '2026-11-26T09:01:00Z';
+  for (const state of ['host-unreachable', 'mount-failed', 'keychain-locked']) {
+    const r = rows({ reports: { 'd-1': rep([{ id: ITEM.id, state, nextRetryAt: at }]) } });
+    assert.equal(r.code, state);
+    assert.match(r.message, /下次重试：2026-11-26T09:01:00Z/, state);
+    assert.doesNotMatch(rows({ reports: { 'd-1': rep([{ id: ITEM.id, state }]) } }).message, /下次重试/, state);
+  }
+});

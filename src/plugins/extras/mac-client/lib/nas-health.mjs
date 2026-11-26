@@ -16,23 +16,35 @@ export const NAS_DOWN_TEXT = '工作空间所在的 NAS 无法访问，请管理
 const DEFAULTS = { ttlOkMs: 20_000, ttlDownMs: 10_000, confirmFails: 2, intervalMs: 15_000 };
 const shareKey = (s) => String(s || '').toLowerCase();
 
-/** 这些地址里有没有一个能连上 port；全部连不上或超时回 false。 */
+/**
+ * 这些地址里有没有一个能连上 port：任何一个先连上就立刻回 true 并销毁其余的连接（缓存里的旧地址不可达时不拖到超时）；
+ * 全部连不上或超时才回 false。
+ */
 export function tcpReach(hosts, port, ms, connect = net.createConnection) {
   const list = [...new Set((hosts || []).filter(Boolean))].slice(0, 4);
   if (!list.length) return Promise.resolve(false);
-  const one = (host) => new Promise((resolve) => {
-    let sock;
+  return new Promise((resolve) => {
+    const socks = [];
+    let failed = 0;
     let done = false;
-    const end = (v) => { if (done) return; done = true; clearTimeout(timer); try { sock?.destroy(); } catch {} resolve(v); };
-    const timer = setTimeout(() => end(false), ms);
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      for (const s of socks) { try { s.destroy(); } catch {} }
+      resolve(v);
+    };
+    const timer = setTimeout(() => finish(false), ms);
     timer.unref?.();
-    try {
-      sock = connect({ host, port });
-      sock.once('connect', () => end(true));
-      sock.once('error', () => end(false));
-    } catch { end(false); }
+    for (const host of list) {
+      try {
+        const sock = connect({ host, port });
+        socks.push(sock);
+        sock.once('connect', () => finish(true));
+        sock.once('error', () => { if (++failed >= list.length) finish(false); });
+      } catch { if (++failed >= list.length) finish(false); }
+    }
   });
-  return Promise.all(list.map(one)).then((r) => r.some(Boolean));
 }
 
 /**
@@ -45,6 +57,9 @@ export function makeProbe(deps = {}) {
   const tcpMs = deps.tcpMs ?? 1500;
   const statMs = deps.statMs ?? 3000;
   const limiters = new Map();
+  // 所有共享合起来的 stat 并发上限：每个共享各有一个并发 1 的限流器，好几个共享同时「445 通但 SMB 协议层挂死」时
+  // 不叠加这一层，会同时挂着好几个 stat 占满 libuv 线程池（默认 4 个），连累服务端别的磁盘读写
+  const global = deps.globalLimit || createLimiter(2, 64);
   const limiterFor = deps.limiterFor || ((key) => {
     if (!limiters.has(key)) {
       limiters.set(key, createLimiter(1, 4));
@@ -60,12 +75,14 @@ export function makeProbe(deps = {}) {
       try { reach = await tcp([...(scope.addrs || []).slice(0, 2), host], 445, tcpMs); } catch { reach = null; }
       if (reach === false) return 'down';
     }
+    let started = false;
     try {
       const limit = limiterFor(shareKey(scope.share));
-      await limit(() => stat(scope.path), statMs);
+      await limit(() => global(() => { started = true; return stat(scope.path); }, statMs), statMs);
       return 'ok';
     } catch (e) {
       if (e && e.code === 'EBUSY' && e.message === 'busy') return 'unknown';   // 限流器排队满了：是我们自己忙
+      if (e && e.code === 'ETIMEOUT' && !started) return 'unknown';             // 全局名额被别的共享的挂死 stat 占满，没轮到它：不是它不通
       return e && typeof e.code === 'string' ? 'down' : 'unknown';
     }
   };
@@ -154,11 +171,19 @@ export function createNasHealth(deps) {
     return scopeList().filter((s) => [s.path, ...(s.alts || [])].some((x) => isWithinParsed(parsePath(String(x || '')), p)));
   }
 
-  /** 管着这条路径、而且现在不通的范围（会现查，走缓存）。 */
+  /**
+   * 管着这条路径、而且现在不通的范围（会现查，走缓存）。
+   * 只探到一次不通（fails 没到 confirmFails）时先马上复探一次再下结论：拦人和通知管理员用同一道门槛（连着两次不通），
+   * 偶发的一次抖动不拦人；复探仍不通就是第二次失败，同时满足通知的条件。已经确认不通的走缓存，不再复探。
+   */
   async function downFor(pathText) {
     const list = scopesFor(pathText);
-    const rs = await Promise.all(list.map((s) => check(s.id)));
-    return list.filter((s, i) => rs[i].state === 'down');
+    const rs = await Promise.all(list.map(async (s) => {
+      let r = await check(s.id);
+      if (r.state === 'down' && r.fails < o.confirmFails) r = await check(s.id, { force: true });
+      return r;
+    }));
+    return list.filter((s, i) => rs[i].state === 'down' && rs[i].fails >= o.confirmFails);
   }
 
   /** 后台一轮：每个范围都重新探一次，清掉已经不存在的范围的记录。 */

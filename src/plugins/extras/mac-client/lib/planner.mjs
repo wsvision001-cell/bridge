@@ -25,8 +25,8 @@ const uncText = (l) => (l?.unc && l.unc.host ? formatPath({ kind: 'unc', ...l.un
  *   ownDevices(who)         → 这个身份自己的设备列表（devices.list）
  *   channel                 → mac-channel（getReport / getMemberReport / listReports / lastSeen / pushMounts）
  *   creds                   → nas-cred 的 store（info()）；deliveries → 下发记录（lastFor）
- *   tierOf(id)              → 可选，成员当前的档位：'pro' | 'user' | null（账号不可用）| undefined（查不了，退回账号列表）。
- *                              只有完全信任档（'pro'）成员的 Mac 才有挂载清单和凭据。
+ * 成员的档位不注入：每次现读 core.listAccounts()（见 standingOf）。只有完全信任档且已确认（非 trustPending）成员的 Mac 才有挂载清单和凭据；
+ * 空清单什么时候要求清盘（drain）见 mount-plan.mjs 的 PLAN_REASONS。
  */
 export function createPlanner(deps) {
   const now = deps.now || Date.now;
@@ -161,33 +161,38 @@ export function createPlanner(deps) {
 
   // ── 档位 ──────────────────────────────────────────────────
   /**
-   * 成员现在的档位：'pro'（完全信任，有命令行）/ 'user'（普通）/ null（账号不可用）。每次现查，不缓存：
-   * 先问注入的 tierOf（setup 里是公共的只读操作 whoami，它按账号库现读，见 README），问不了再读账号列表（核心的 listUsers，热读）。
-   * 两边都拿不到时回 null——宁可少给，不把挂载和凭据给到档位不明的人。
+   * 成员现在的状况，每次现读账号库（core.listAccounts，核心 users.mjs 的热读；不经 ctx.ops.call，见 README）：
+   *   'pro' 完全信任（有命令行）、可挂；'user' 普通档；'pending' 完全信任但管理员还没确认（trustPending）；
+   *   'disabled' 账号停用；'gone' 账号库里没有这个账号（已删除）；'service' 服务账号；
+   *   'unknown' 账号库读不了、读成空表或 id 不合法——不知道就当不确定：不给挂载和凭据，也不叫 Mac 清盘。
+   * 空表按读不到算：账号库被临时读成空时，不能让所有成员的 Mac 一起被判「账号已删除」而清盘。
    */
-  async function tierOf(id) {
-    if (deps.tierOf) {
-      try {
-        const t = await deps.tierOf(id);
-        if (t === 'pro' || t === 'user' || t === null) return t;
-      } catch {}
-    }
-    try {
-      const list = await deps.core.listAccounts();
-      if (list) accounts = list;
-    } catch {}
-    const a = accountList().find((x) => x.id === id);
-    return !a || a.disabled || a.service ? null : a.tier === 'user' ? 'user' : 'pro';
+  async function standingOf(id) {
+    if (!ACCOUNT_ID_RE.test(id)) return 'unknown';
+    let list = null;
+    try { list = await deps.core.listAccounts(); } catch {}
+    if (!Array.isArray(list) || !list.length) return 'unknown';
+    accounts = list;
+    const a = list.find((x) => x.id === id);
+    if (!a) return 'gone';
+    if (a.disabled) return 'disabled';
+    if (a.service) return 'service';
+    if (a.tier === 'user') return 'user';
+    return a.trustPending ? 'pending' : 'pro';
   }
 
-  const cachedTier = (id) => accountList().find((x) => x.id === id)?.tier;
+  /** 按缓存的账号表看：这个成员的 Mac 现在会不会挂 NAS（同步读取接口用；账号表没载入 / 账号不在表里一律算不会）。 */
+  const mountsFor = (id) => {
+    const a = accountList().find((x) => x.id === id);
+    return !!a && !a.disabled && !a.service && a.tier !== 'user' && !a.trustPending;
+  };
 
   /** 账号档位 / 停用情况变了吗：变了就重算并把新清单推给已取过清单的设备。→ 变了 true。 */
   async function syncAccounts() {
     let list = null;
     try { list = await deps.core.listAccounts(); } catch {}
     if (!list) return false;
-    const sig = list.map((a) => `${a.id}:${a.tier}:${a.disabled ? 1 : 0}:${a.service ? 1 : 0}`).sort().join(',');
+    const sig = list.map((a) => `${a.id}:${a.tier}:${a.disabled ? 1 : 0}:${a.service ? 1 : 0}:${a.trustPending ? 1 : 0}`).sort().join(',');
     const first = tierSig === '';
     accounts = list;
     const changed = !first && sig !== tierSig;
@@ -206,10 +211,21 @@ export function createPlanner(deps) {
     return m;
   }
 
+  /** 成员的挂载项（memberPlan 的结果）：缓存里有就用；刚建的账号缓存里还没有，现算一次并记下。调用前要 memberOn()。 */
+  async function memberPlanFor(id) {
+    let r = memberPlans.get(id);
+    if (!r) {
+      const l = await locateCached(pathOf(info.root, id));
+      r = memberPlan({ id, tpl: template(), wide: cfg().wide, located: l, areas: { root: rootLoc?.unc || null, system: systemLoc?.unc || null } });
+      memberPlans.set(id, r);
+    }
+    return r;
+  }
+
   async function computePlan(device) {
     const c = cfg();
     if (device.owner === 'admin') {
-      if (!c.automount) { adminState.set(device.id, { name: device.name, byRule: {}, skipped: [] }); return buildPlan({ role: 'admin', items: [] }); }
+      if (!c.automount) { adminState.set(device.id, { name: device.name, byRule: {}, skipped: [] }); return buildPlan({ role: 'admin', items: [], reason: 'disabled' }); }
       const report = deps.channel.getReport(device.id)?.report || null;
       const r = adminPlan({ rules: deps.getRules() || [], device: { id: device.id, name: device.name }, report, located: locMap(), server: deps.serverIdentity() });
       adminState.set(device.id, { name: device.name, byRule: r.byRule, skipped: r.skipped, items: Object.fromEntries(r.items.map((x) => [x.id, { share: x.share, mountPoint: x.mountPoint }])) });
@@ -218,18 +234,19 @@ export function createPlanner(deps) {
     }
     const id = String(device.owner || '').slice(2);
     const credRev = deps.creds.info().rev || '';
-    if (!c.automount || !memberOn() || !ACCOUNT_ID_RE.test(id)) return buildPlan({ role: 'member', items: [], credRev });
-    // 只有完全信任档成员的 Mac 才挂 NAS：每次现查档位，降档后下一次请求就是空清单
-    if ((await tierOf(id)) !== 'pro') return buildPlan({ role: 'member', items: [], credRev });
-    let r = memberPlans.get(id);
-    if (!r) {
-      // 刚建的账号：缓存里还没有，现算一次
-      const tpl = template();
-      const l = await locateCached(pathOf(info.root, id));
-      r = memberPlan({ id, tpl, wide: c.wide, located: l, areas: { root: rootLoc?.unc || null, system: systemLoc?.unc || null } });
-      memberPlans.set(id, r);
-    }
-    return buildPlan({ role: 'member', items: r.ok ? [r.item] : [], credRev });
+    const empty = (extra) => buildPlan({ role: 'member', items: [], credRev, ...extra });
+    // 只有完全信任档（且管理员已确认）成员的 Mac 才挂 NAS：每次现查，降档后下一次请求就是空清单。
+    // 清盘（drain）只有两种：确认降为普通档、账号停用 / 删除——先看这个，所以自动挂载关着时降档照样清。
+    // 别的空清单（开关关、规则关、模板无效、定位失败、账号库读不了、待确认）只是不再挂新盘，已挂着的 Mac 不动。
+    const st = await standingOf(id);
+    if (st === 'user') return empty({ drain: true, reason: 'tier-not-allowed' });
+    if (st === 'disabled' || st === 'gone') return empty({ drain: true, reason: 'account-disabled' });
+    if (st === 'pending') return empty({ reason: 'trust-pending' });
+    if (st !== 'pro') return empty({ reason: 'unavailable' });
+    if (!c.automount || !c.enabled) return empty({ reason: 'disabled' });
+    if (!memberOn()) return empty({ reason: 'unavailable' });
+    const r = await memberPlanFor(id);
+    return r.ok ? buildPlan({ role: 'member', items: [r.item], credRev }) : empty({ reason: 'unavailable' });
   }
 
   /** 设备取清单时调：算出计划并记下这台设备拿到的修订号（之后变了才知道要推）。 */
@@ -272,13 +289,13 @@ export function createPlanner(deps) {
   }
 
   function memberRulesOf(id) {
-    if (!memberOn() || cachedTier(id) === 'user') return [];   // 普通档的 Mac 不挂 NAS，没有 Mac 路径可给
+    if (!memberOn() || !mountsFor(id)) return [];   // 普通档、待确认、账号表里查不到的：Mac 不挂 NAS，没有 Mac 路径可给
     return memberRules({ tpl: template(), id, spellings: spellingsOf(id) });
   }
 
   /** 成员提示用的一行：{ server, mac }；成员规则没生效回 null。 */
   function memberLine(id) {
-    if (!memberOn() || cachedTier(id) === 'user') return null;
+    if (!memberOn() || !mountsFor(id)) return null;
     const mac = instantiate(template(), id);
     const server = spellingsOf(id)[0];
     return mac && server ? { server, mac: formatPath(mac) } : null;
@@ -443,9 +460,11 @@ export function createPlanner(deps) {
       const it = await adminItemFor(device, best);
       return it ? itemVerdict(reportItem(device.id, 'admin', it.id), it) : null;
     }
-    if (!memberOn() || (await tierOf(accountId)) !== 'pro') return null;
-    const plan = memberPlans.get(accountId);
-    if (!plan?.ok || !spellingsOf(accountId).some((sp) => isWithinParsed(parsePath(sp), cwd))) return null;
+    if (!memberOn() || (await standingOf(accountId)) !== 'pro') return null;
+    // 不在他自己的目录里的路径不用算（也就不为它现查网络位置）；缓存里没有他的计划（刚建的账号）就现算，不漏过检查
+    if (!spellingsOf(accountId).some((sp) => isWithinParsed(parsePath(sp), cwd))) return null;
+    const plan = await memberPlanFor(accountId);
+    if (!plan?.ok) return null;
     return itemVerdict(reportItem(device.id, 'member', plan.item.id), plan.item);
   }
 
@@ -477,12 +496,11 @@ export function createPlanner(deps) {
   async function credentialCheck(device) {
     const id = String(device.owner || '').slice(2);
     await ready;
-    if (!accounts) await loadCore();
-    const a = accountList().find((x) => x.id === id);
-    if (!a || a.disabled || a.service) return { ok: false, status: 403, code: 'not-member-device', error: '账号不可用' };
-    const tier = await tierOf(id);
-    if (tier === 'user') return { ok: false, status: 403, code: 'tier-not-allowed', error: '普通档成员由 bridge 沙箱隔离，Mac 不挂 NAS，也不下发凭据' };
-    if (tier !== 'pro') return { ok: false, status: 403, code: 'not-member-device', error: '账号不可用' };
+    const st = await standingOf(id);
+    if (st === 'user') return { ok: false, status: 403, code: 'tier-not-allowed', error: '普通档成员由 bridge 沙箱隔离，Mac 不挂 NAS，也不下发凭据' };
+    // 待确认的遗留完全信任账号按普通档处理：管理员确认保留之前不下发凭据
+    if (st === 'pending') return { ok: false, status: 403, code: 'tier-not-allowed', error: '完全信任待管理员确认，确认之前 Mac 不挂 NAS，也不下发凭据' };
+    if (st !== 'pro') return { ok: false, status: 403, code: 'not-member-device', error: '账号不可用' };
     let mine = [];
     try { mine = await deps.ownDevices({ kind: 'user', user: id }); } catch { mine = []; }
     const d = mine.find((x) => x.id === device.id);

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { makeDeviceAuth, makeLocalOrigin, isLocalAddress, noAuthRequestOk } from './device-auth.mjs';
+import { makeDeviceAuth, makeLocalOrigin, loopbackOrigin, isLocalAddress, noAuthRequestOk } from './device-auth.mjs';
 
 const TOKEN = 'A'.repeat(32);
 
@@ -103,29 +103,46 @@ test('noAuthRequestOk：与核心 NO_AUTH 守卫同一个标准', () => {
   assert.equal(ok('127.0.0.1', 'null'), false);
 });
 
-test('makeLocalOrigin：每个闭包自己记、按端口记、reset 后重新问；不认非本机的 server.local', async () => {
-  let calls = 0;
-  let local = 'http://127.0.0.1:7001';
-  const ctx = { runtime: { port: 7001 }, ops: { call: async (name) => { assert.equal(name, 'whoami'); calls++; return { server: { local } }; } } };
-  const a = makeLocalOrigin(ctx);
+test('makeLocalOrigin：监听地址 + 端口推出本机地址；每个闭包自己记、按端口记、reset 后重新读；不用 ctx.ops', async () => {
+  let reads = 0;
+  let host = '0.0.0.0';
+  const ctx = { runtime: { port: 7001 }, ops: { call: async () => { throw new Error('不该调 ctx.ops.call'); } } };
+  const listenHost = async () => { reads++; return host; };
+  const a = makeLocalOrigin(ctx, { listenHost });
   assert.equal(await a(), 'http://127.0.0.1:7001');
   assert.equal(await a(), 'http://127.0.0.1:7001');
-  assert.equal(calls, 1);
-  const b = makeLocalOrigin(ctx);   // 另一次 setup：不共用
+  assert.equal(reads, 1);
+  const b = makeLocalOrigin(ctx, { listenHost });   // 另一次 setup：不共用
   await b();
-  assert.equal(calls, 2);
+  assert.equal(reads, 2);
   ctx.runtime.port = 7002;
-  local = 'http://127.0.0.1:7002';
-  assert.equal(await a(), 'http://127.0.0.1:7002');
-  assert.equal(calls, 3);
+  assert.equal(await a(), 'http://127.0.0.1:7002', '端口变了重新算');
+  assert.equal(reads, 3);
+  host = '127.0.0.1';
   a.reset();
-  await a();
-  assert.equal(calls, 4);
-  // 回来的地址不是本机：不用它，退回回环 + 端口
-  local = 'http://bridge.example.com:7002';
-  const c = makeLocalOrigin(ctx);
-  assert.equal(await c(), 'http://127.0.0.1:7002');
-  // whoami 不可用
-  const d = makeLocalOrigin({ runtime: { port: 7003 }, ops: { call: async () => { throw new Error('x'); } } });
+  assert.equal(await a(), 'http://127.0.0.1:7002');
+  assert.equal(reads, 4);
+  // 读不到监听地址：退回回环 + 端口；没端口回空
+  const d = makeLocalOrigin({ runtime: { port: 7003 } }, { listenHost: async () => { throw new Error('x'); } });
   assert.equal(await d(), 'http://127.0.0.1:7003');
+  assert.equal(await makeLocalOrigin({ runtime: {} }, { listenHost })(), '');
+});
+
+test('loopbackOrigin：任意地址 / 回环 / 主机名用 127.0.0.1；只听某块网卡时用那个地址；v6 加方括号', () => {
+  for (const h of ['', null, undefined, '0.0.0.0', '::', '[::]', 'localhost', 'LOCALHOST', 'bridge.example.com']) assert.equal(loopbackOrigin(h, 8787), 'http://127.0.0.1:8787', String(h));
+  assert.equal(loopbackOrigin('127.0.0.1', 8787), 'http://127.0.0.1:8787');
+  assert.equal(loopbackOrigin('::1', 8787), 'http://[::1]:8787');
+  assert.equal(loopbackOrigin('192.168.1.20', 8787), 'http://192.168.1.20:8787');
+  assert.equal(loopbackOrigin('fd00::5', 8787), 'http://[fd00::5]:8787');
+  assert.equal(loopbackOrigin('0.0.0.0', 0), '');
+});
+
+test('只听某块网卡时 makeDeviceAuth 连的是那块网卡的地址（isLocalAddress 认得本机网卡）', async () => {
+  const s = await stub(reply(200, { device: { id: 'd-1' } }));
+  try {
+    const ifaces = { eth0: [{ address: '127.0.0.1' }] };
+    const origin = loopbackOrigin('127.0.0.1', new URL(s.origin).port);
+    const auth = makeDeviceAuth({ localOrigin: async () => origin, ifaces });
+    assert.equal((await auth(TOKEN)).ok, true);
+  } finally { await s.close(); }
 });

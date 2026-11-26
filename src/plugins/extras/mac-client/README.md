@@ -84,14 +84,33 @@
 普通档成员由 bridge 沙箱隔离（没有命令行），他的工作不经过 Mac 上的挂载；成员总规则对他也不生效（会话里没有换算工具、提示里没有「你的工作目录」那一行）。
 
 档位怎么拿（要可靠，改了下一次请求就生效）：
-- 设备通道的请求（取清单、取凭据）没有会话，插件用公共的只读操作 `ctx.ops.call('whoami', {}, { who: { kind: 'user', user: <账号 id> } })`，读 `you.tier`（`'pro'` 完全信任 / `'user'` 普通）。
-  依据：`plugins/ops-call.mjs` 里 `identityOf(who)` → `agent-api/internal.mjs` 的 `identityOfCtx` → `runtime/identity.mjs` 的 `userIdentity(账号 id)`，
-  每次都按账号库（`users.mjs` 的 `getUser`，热读：写档位时立刻失效，别的进程最多 5 秒）现拼身份，`contextFor` 再由 `normTier` 得出 `tier` / `shell`；
-  账号停用或不存在时操作回 `forbidden`，插件当「不给」。不缓存，所以档位一变，下一次取清单就是新结果。
-- 操作不可用时退回账号列表（核心的 `listUsers()`，同一个账号库，也是热读）；两边都拿不到就当作不给（宁可少给）。
+- 设备通道的请求（取清单、取凭据）没有会话，插件每次现读账号库：动态 `import('@bridge/core/users.mjs')` 的 `listUsers()`（`lib/core-info.mjs` 的 `listAccounts`；
+  核心里是热读：写档位时立刻失效，别的进程最多 5 秒）。**不再用 `ctx.ops.call('whoami')`**：核心 `plugins/ops-call.mjs` 的操作名校验 `NAME_RE` 要求名字里带点（`sessions.list` 这种），
+  单字的 `whoami` 在真实核心上恒抛 `bad_args`，以前的写法等于死代码；`lib/ops-names.test.mjs` 不 mock、直接调真实的 `pluginOpsCall`，保证插件里再没有不合规的操作名。
+- 一个成员现在的状况分七种：`pro`（完全信任且已确认）、`user`（普通）、`pending`（`trustPending`，见下）、`disabled`（停用）、`gone`（账号库里没有，已删除）、
+  `service`（服务账号）、`unknown`（账号库读不了、读成空表、账号 id 不合法）。只有 `pro` 才给清单和凭据；`unknown` 宁可少给——不给挂载、不给凭据，也**不叫 Mac 清盘**。
 - 会话里（拦截钩子、换算工具）直接用这一轮身份里的 `tier` / `shell`（核心每次请求从账号库现取）。
-- 插件每分钟读一次账号列表，档位或停用情况变了就立刻重算，并把新清单推给已经取过清单的设备：降档的成员 Mac 收到空清单后，
-  客户端应推出它自己自动挂上的盘、并从钥匙串删除它写入的那条凭据（客户端一侧的事，见客户端说明）。
+- 插件每分钟读一次账号列表，档位、停用、待确认情况变了就立刻重算，并把新清单推给已经取过清单的设备。
+
+**遗留的完全信任账号（`trustPending`）**：分档之前建的账号，核心默认记成 `pro` 但标「待管理员确认」（`users.mjs` 的 `trustPending`）。
+插件把它们**按普通档处理**：不给挂载清单、不发凭据（403 `tier-not-allowed`，错误文字写「完全信任待管理员确认」）、成员规则 / 提示行不给，状态表显示「完全信任待管理员确认」（不算问题）；
+管理员确认保留（`trustAck`）后下一次请求自动放行。**不对它们清盘**（它们多半从没拿到过凭据）：待确认期间只是空清单；若曾经挂过，要等管理员确认「降为普通」才按普通档清盘。
+
+### 什么时候叫 Mac 清盘（`drain`）
+
+`GET mounts` 的响应里有两个显式字段：`drain`（只在要清盘时出现，值为 `true`）和 `reason`（只是说明）。**客户端只认 `drain === true`**：推出自己挂的盘、删掉自己写进钥匙串的那条凭据；
+没有这个字段（老服务端）一律不清盘。服务端只在两种情形下设 `drain: true`：
+
+| `reason` | 情形 | `drain` |
+|---|---|---|
+| `tier-not-allowed` | 成员确认降为普通档 | `true` |
+| `account-disabled` | 账号停用，或账号库里已经没有这个账号 | `true` |
+| `trust-pending` | 遗留完全信任账号待确认（按普通档处理，不清盘） | 缺省 |
+| `disabled` | 自动挂载总开关关着，或成员总规则没启用（管理员的 Mac 关了总开关也是它） | 缺省 |
+| `unavailable` | 暂时算不出来：模板无效、服务端定位这位成员的目录失败、读不到 usersRoot、账号库读不了 | 缺省 |
+
+除前两行外，空清单只表示「不再挂新盘」：已经挂着的卷不动、钥匙串里的凭据不删。`drain` 进了清单的 `rev`（空清单变成「空清单 + 清盘」时 rev 也变，客户端才会取到）；`reason` 不进 `rev`。
+降档优先于总开关：自动挂载关着时普通档成员的 Mac 照样会被清盘（降档要收回凭据）。账号库被临时读成空表按读不到算（`unknown`），不会让所有成员的 Mac 一起被判「账号已删除」。
 
 ### 用法
 
@@ -142,7 +161,7 @@
 ### 凭据怎么下发（只在需要时、只给该给的设备）
 
 `POST <能力基址>/client/mac/credential`，条件按顺序检查，第一个不满足的回对应的码：令牌有效 → 设备属于成员（否则 403 `not-member-device`）→ 账号存在、没停用、不是服务账号 →
-**他是完全信任档（普通档回 403 `tier-not-allowed`）** →
+**他是完全信任档且已确认（普通档、待管理员确认的都回 403 `tier-not-allowed`）** →
 这台设备在他自己的设备列表里、在线、是 Mac（否则 403 `not-mac-device`）→ 他当前的计划里有要用统一凭据的项（否则 409 `not-needed`）→ 凭据已设置（否则 404 `no-credential`）→
 请求里的 `rev` 等于当前 rev（否则 409 `stale-rev`，体里带当前 rev）→ `pub` 是合法的 X25519 公钥（否则 400 `bad-request`）→ 限频：每台设备每小时 6 次、每个账号 10 次、全局 60 次（否则 429 `rate-limited`）。
 
@@ -191,7 +210,7 @@ IV 12 字节，AAD = rev，明文是 `{"user","password","domain"}`。响应头 
 | `report`（POST） | 完整上报 | 只存最小形态（`client`、`role`、`automount`、`errors`），别的字段丢掉 |
 | `probe`（POST） | 是 | 403 `not-host-device` |
 | `mounts`（GET） | 是 | 是 |
-| `credential`（POST） | 403 `not-member-device` | 完全信任档是（条件见上）；普通档 403 `tier-not-allowed` |
+| `credential`（POST） | 403 `not-member-device` | 完全信任档是（条件见上）；普通档、待确认 403 `tier-not-allowed` |
 
 令牌无效回核心原样的 401；NO_AUTH 本机实例上非回环的请求回 403 纯文本 `forbidden`；方法不对回 405。
 
@@ -206,11 +225,12 @@ IV 12 字节，AAD = rev，明文是 `{"user","password","domain"}`。响应头 
 - `POST probe`（≤4 KB）：成功 `{ v:1, id, ok:true, read, nonce }`，失败 `{ v:1, id, ok:false, code, message, read }`
   （code：`bad-task | outside | not-dir | symlink | not-found | read-failed | write-failed | exists | busy`）。
   id 不是这台设备名下的、已过期、已用过都回 404 `unknown-probe`；格式不对 400 `bad-probe`。200：`{ v:1, ok:true }`。
-- `GET mounts?v=1&have=<planRev>`：挂载清单（普通档成员的 Mac 永远是空清单、`credential: null`）。每台设备 5 秒 1 次（超了 429）；`have` 等于当前 rev 回 `{ v:1, changed:false, rev }`；
-  否则 `{ v:1, changed:true, role, rev, items:[{ id, kind, hosts[], share, path, mountPoint, method, auth, checkBridgeDir }], credential:{ rev, host } | null, retry:{ minSec, maxSec } }`。
+- `GET mounts?v=1&have=<planRev>`：挂载清单（普通档、待确认成员的 Mac 永远是空清单、`credential: null`，清盘与否看 `drain`，见上「什么时候叫 Mac 清盘」）。每台设备 5 秒 1 次（超了 429）；服务端自己用 `tasks` 推 `mounts` 任务时会先清掉这台设备的计时，所以推送之后马上重拉不会被自家的限频挡回；`have` 等于当前 rev 回 `{ v:1, changed:false, rev }`；
+  否则 `{ v:1, changed:true, role, rev, items:[{ id, kind, hosts[], share, path, mountPoint, method, auth, checkBridgeDir }], credential:{ rev, host } | null, retry:{ minSec, maxSec }, drain?: true, reason?: 'tier-not-allowed' | 'account-disabled' | 'trust-pending' | 'disabled' | 'unavailable' }`。
   **清单里永远没有用户名和密码**。`auth: "keychain"`（管理员的 Mac，用钥匙串里已有的密码）或 `"bridge"`（成员的 Mac，用统一凭据）；`method: "volumes"`（挂到 /Volumes/…）或 `"dir"`（挂到用户目录下）。
 - `POST credential`（≤2 KB）：`{ v:1, rev, pub }` → `{ v:1, rev, alg, pub, salt, iv, tag, data }`（见上「凭据怎么下发」）。
 - `POST report` 另可带 `automount: { planRev, credRev, items:[{ id, state, mountPoint?, how?, bridgeDirVisible?, nextRetryAt?, rc?, at? }] }`（≤16 项，`id` 必须在这台设备当前的计划里）。
+  `mountPoint` 是计划里的预期挂载点，`mountPoints`（≤4）才是实际检测到的挂载点（`suffixed` / `duplicate` / `elsewhere` 时两者不同，状态表按实际的说）；`nextRetryAt` 只留给会按退避重试的状态（`pending host-unreachable mount-failed keychain-locked keychain-error`）。
   `state` 取值：`ok pending auth-failed auth-needed host-unreachable path-missing suffixed duplicate elsewhere mountpoint-taken mountpoint-not-allowed keychain-locked keychain-error no-credential unsupported ejected mount-failed`。
   不上报用户名、密码、钥匙串里别的条目、别的挂载。
 - 鉴权前按令牌的哈希限频（每分钟 30 次，表最多 200 条），超了回 429；日志里不写令牌也不写上报里的地址。
@@ -242,7 +262,7 @@ IV 12 字节，AAD = rev，明文是 `{"user","password","domain"}`。响应头 
 - 成员工作空间与自动挂载：
   - **统一账号下成员之间在 NAS 上没有隔离**（见上「说明与建议」）；插件不能改核心，没法把 `.bridge` 挪出成员目录，客户端只检测、状态表给一条提示（完全信任档本来就能读到这些，不算问题）。
   - **局域网 HTTP 防不住能改流量的中间人**：凭据的一次性密钥加密只防被动抓包。
-  - usersRoot 靠动态 `import('@bridge/core/config/index.mjs')` 读（`ctx.runtime` 里没有；详情页「清单体检」会提示用了内部接口），账号列表同理读 `@bridge/core/users.mjs` 的 `listUsers`，
+  - usersRoot 靠动态 `import('@bridge/core/config/index.mjs')` 读（`ctx.runtime` 里没有；详情页「清单体检」会提示用了内部接口），账号列表同理读 `@bridge/core/users.mjs` 的 `listUsers`（档位、停用、待确认都从这里来），监听地址读同一个 config 模块的 `LISTEN_HOST`，
     加密存储读 `@bridge/core/extension-secrets.mjs`。读不到时成员相关功能一律关（围栏全拒绝、成员规则不给、凭据不能保存）。
   - NetFS 子目录挂载、JXA 调 NetFS、`security -i` 的转义、NoUI 下是否自动查钥匙串等客户端做法，依据和待真机验证项见设计稿；这些不成立时对应状态表报 `unsupported`。
   - 成员的 Mac 自动挂载不单独征求本人同意：前提是成员自己把设备连到了 bridge（设备档位不是「关闭」），挂的只是他自己的文件夹。
@@ -252,10 +272,14 @@ IV 12 字节，AAD = rev，明文是 `{"user","password","domain"}`。响应头 
 - macOS 提示只给 Claude（每轮参数能 await 查设备；给别的 agent 的提示只能同步算）。换算工具各 agent 都有（含「NAS 未挂载」时拒绝给路径）。
 - **NAS 连不上、Mac 没挂上时拦消息只对 Claude 的会话有效**（钩子只挂在 Claude 上，见「NAS 连不上时」）；dimensio、Antigravity、Codex 的会话不会被拦，
   但换算工具仍会拒绝给 Mac 路径。会话连着哪台设备是借核心内部函数 `deviceLinkFor` 读的（新会话第一条消息时是「自动」）。
+- **凭据只受文件权限保护（非 Windows 服务端）**：统一凭据的加密存储用核心的 `extension-secrets.mjs`。Windows 上数据密钥经 DPAPI 包了一层；
+  **非 Windows 服务端上核心退回把数据密钥以明文 `file` 方案写在磁盘上，只靠 `0o600` 文件权限保护**，能读到服务端数据目录的人就能解出统一凭据——界面上说的「加密保存」在这种服务端上只防误看，不防能读磁盘的人。插件不能改核心，这里只如实写明；要防这一点请把服务端放在 Windows 上或限制数据目录的访问。
 - 探测 NAS 用 TCP 445 + `stat`；走别的端口的 SMB（少见）或 WebDAV 写法（主机名带 `@`）不做 TCP 预检，只靠 `stat`。
 - 「这一轮是不是服务器主机本人」插件公共接口里也没有，借了 `@bridge/core/runtime/principal.mjs` 的 `can(身份, 'server.manage')`
   （与 `ctx.http.host` 同一个判断）。拿不到时一律当成员：规则里写的设备名不算数，只按设备 id 认。
 - 设备通道核验设备令牌是插件拿同一张令牌回头问本机 bridge 的 `GET /api/device/whoami`（node:http 直连本机，不走代理）。
+  「本机地址」由监听地址和端口推出（与核心 `agent-api/local-origin.mjs` 同一个口径）：端口取 `ctx.runtime.port`；`ctx.runtime` 里没有监听地址，所以动态 `import('@bridge/core/config/index.mjs')` 读 `LISTEN_HOST`（桌面本机实例在里面已折成回环）。
+  监听 `0.0.0.0` / `::`、没写、或写的是主机名时连 `127.0.0.1`；写的是回环地址时照写；只听某块网卡的 IP 时连那个 IP；读不到时退回 `127.0.0.1`。（监听地址写成主机名且只绑在某块网卡上的组合没法推出，会连不上，请改成 IP。）
   绕这一圈之后，核心看到的对端永远是 `127.0.0.1`：按 IP 的限速与审计记不到 Mac 的真实地址。要根治得有上游提供的
   「按设备令牌认人」接口（类似 `ctx.http.device`），插件才能不绕这一圈。
 - 免鉴权的本机实例（NO_AUTH）上，核心的回环守卫排在插件的设备通道中间件后面，所以插件按同一标准先查一遍 Host / Origin 是回环，不是就回 403。

@@ -51,14 +51,16 @@ export const AUTOMOUNT_STATES = Object.freeze([
   'ok', 'pending', 'auth-failed', 'auth-needed', 'host-unreachable', 'path-missing', 'suffixed', 'duplicate', 'elsewhere',
   'mountpoint-taken', 'mountpoint-not-allowed', 'keychain-locked', 'keychain-error', 'no-credential', 'unsupported', 'ejected', 'mount-failed',
 ]);
-const ITEM_ID_RE = /^m-[0-9a-f]{8}$/;
+// 客户端按退避梯子重试的状态：这些状态会带下一次重试的时间（别的状态是封锁或终态，不重试）
+const RETRY_STATES = ['pending', 'host-unreachable', 'mount-failed', 'keychain-locked', 'keychain-error'];
+const ITEM_ID_RE =/^m-[0-9a-f]{8}$/;
 const PLAN_REV_RE = /^[0-9a-f]{16}$/;
 const CRED_REV_RE = /^[A-Za-z0-9_-]{1,40}$/;
 const isoOk = (v) => (typeof v === 'string' && v.length <= 40 && !Number.isNaN(Date.parse(v)) ? v : '');
 
 /**
  * 挂载状态：最多 16 项；id 要合格、而且（给了 planIds 时）是这台设备当前计划里的；状态要认识。
- * pending 才有 nextRetryAt，mount-failed 才有整数 rc；用户名、密码、钥匙串里别的条目、别的挂载一概不收（字段白名单）。
+ * 会按退避重试的状态才有 nextRetryAt，mount-failed 才有整数 rc；用户名、密码、钥匙串里别的条目、别的挂载一概不收（字段白名单）。
  */
 export function sanitizeAutomount(raw, { planIds = null } = {}) {
   if (!isObj(raw)) return undefined;
@@ -69,11 +71,18 @@ export function sanitizeAutomount(raw, { planIds = null } = {}) {
     if (planIds && !planIds.has(it.id)) continue;
     if (!AUTOMOUNT_STATES.includes(it.state)) continue;
     const out = { id: it.id, state: it.state };
-    const pts = (Array.isArray(it.mountPoint) ? it.mountPoint : [it.mountPoint]).map(absPath).filter(Boolean).slice(0, 4);
-    if (pts.length) { out.mountPoint = pts[0]; out.mountPoints = pts; }
+    // 客户端：mountPoint 是计划里的预期挂载点，mountPoints 才是实际检测到的（suffixed / duplicate / elsewhere 时两者不同），
+    // 所以实际的优先；老写法（只有 mountPoint，标量或数组）照旧当作实际路径
+    const toPts = (v) => (Array.isArray(v) ? v : [v]).map(absPath).filter(Boolean);
+    const actual = toPts(it.mountPoints).slice(0, 4);
+    const pts = actual.length ? actual : toPts(it.mountPoint).slice(0, 4);
+    if (pts.length) {
+      out.mountPoints = pts;
+      out.mountPoint = actual.length && typeof it.mountPoint === 'string' && absPath(it.mountPoint) ? absPath(it.mountPoint) : pts[0];
+    }
     if (it.how === 'mounted' || it.how === 'present') out.how = it.how;
     if (typeof it.bridgeDirVisible === 'boolean') out.bridgeDirVisible = it.bridgeDirVisible;
-    if (it.state === 'pending' && isoOk(it.nextRetryAt)) out.nextRetryAt = it.nextRetryAt;
+    if (RETRY_STATES.includes(it.state) && isoOk(it.nextRetryAt)) out.nextRetryAt = it.nextRetryAt;
     if (it.state === 'mount-failed' && Number.isInteger(it.rc) && Math.abs(it.rc) < 2 ** 31) out.rc = it.rc;
     if (isoOk(it.at)) out.at = it.at;
     items.push(out);

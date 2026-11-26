@@ -329,6 +329,25 @@ test('translate?as=<账号 id>：管理员预览某个成员会话的规则和�
   } finally { await t.done(); }
 });
 
+test('translate?as=：普通档、待确认（trustPending）的账号预览不出成员规则（他们的 Mac 不挂 NAS）；账号表里没有的 id 也不给', async () => {
+  const accounts = [...ACCOUNTS,
+    { id: 'carol-9x', name: 'carol', disabled: false, tier: 'user', service: false },
+    { id: 'pend-1x', name: 'pend', disabled: false, tier: 'pro', service: false, trustPending: true }];
+  const t = await boot({ accounts });
+  try {
+    await t.reg.options[0].fn(turnOf(ALICE));
+    const route = t.reg.routes.get('GET /api/plugin/mac-client/translate');
+    const run = async (qs) => {
+      let body = '';
+      const res = { writeHead: () => {}, end: (b) => { body = b; } };
+      await route({ headers: { authorization: 'Bearer host' } }, res, new URL('http://x/?' + qs));
+      return JSON.parse(body);
+    };
+    assert.ok((await run(`as=${ALICE}`)).rules.length >= 1, '完全信任档有');
+    for (const id of ['carol-9x', 'pend-1x', 'nobody-1x']) assert.deepEqual((await run(`as=${id}`)).rules, [], id);
+  } finally { await t.done(); }
+});
+
 test('成员的上报只存最小形态；管理员的 Mac 报来的挂载状态进「已保存的对照」的小标签', async () => {
   const t = await boot({
     config: cfg({ mappings: [{ server: '\\\\nas\\Projects\\p1', mac: '/Volumes/Projects/p1', device: HOST_MAC.id }] }),

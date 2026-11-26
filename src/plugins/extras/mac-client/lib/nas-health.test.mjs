@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import { EventEmitter } from 'node:events';
 import { createNasHealth, makeProbe, tcpReach, NAS_DOWN_TEXT } from './nas-health.mjs';
 
 const SC = (id, path, extra = {}) => ({ id, kind: 'rule', path, share: '\\\\nas\\s', host: 'nas', addrs: ['10.0.0.9'], ...extra });
@@ -88,6 +89,37 @@ test('downFor：只看管着这条路径的范围；别的范围不通不影响�
   assert.equal((await h.downFor('\\\\nas\\s\\work\\x')).length, 0);
   assert.equal((await h.downFor('\\\\nas\\s\\other\\x')).length, 1);
   assert.equal((await h.downFor('\\\\nas\\s\\other\\x'))[0].id, 'b');
+});
+
+test('downFor：首次探到不通先快速复探一次再拦；复探通了（偶发抖动）不拦；仍不通才拦，并且与通知同一门槛（连着两次失败）', async () => {
+  const seq = ['down', 'ok'];
+  const notes = [];
+  const probes = [];
+  const flap = createNasHealth({ scopes: () => [SC('a', '\\\\nas\\s\\work')], probe: async () => { probes.push(1); return seq.shift() || 'ok'; }, notify: (n) => notes.push(n), intervalMs: 0, warn: () => {} });
+  assert.deepEqual(await flap.downFor('\\\\nas\\s\\work\\x'), [], '第一次不通、复探通了：不拦');
+  assert.equal(probes.length, 2);
+  assert.equal(notes.length, 0);
+  assert.equal(flap.stateOf('a').state, 'ok');
+
+  const dead = build({ results: { a: 'down' } });
+  const blocked = await dead.h.downFor('\\\\nas\\s\\work\\x');
+  assert.equal(blocked.length, 1, '连着两次不通：拦');
+  assert.equal(dead.calls.length, 2, '先探一次，不通就马上复探一次');
+  assert.equal(dead.h.stateOf('a').fails, 2);
+  assert.equal(dead.notes.length, 1, '拦的那一刻就满足通知的门槛，不会出现「拦了人却没通知管理员」');
+  await dead.h.downFor('\\\\nas\\s\\work\\x');
+  assert.equal(dead.calls.length, 2, '已经确认不通：10 秒内走缓存，不再复探');
+});
+
+test('downFor：后台那一轮探到一次不通（fails 1、缓存还没过期）时，用户来的消息也要复探确认，不凭一次失败就拦', async () => {
+  const { h, t, results, calls } = build();
+  results.a = 'down';
+  await h.tick();
+  assert.equal(h.stateOf('a').fails, 1);
+  results.a = 'ok';
+  t.now += 1000;
+  assert.deepEqual(await h.downFor('\\\\nas\\s\\work\\x'), []);
+  assert.equal(calls.filter((id) => id === 'a').length, 2, '后台一次 + 复探一次');
 });
 
 test('通知去抖：连着两次探测不通才报，同一原因只报一次；全部恢复后报一次「已恢复」', async () => {
@@ -206,6 +238,45 @@ test('makeProbe：不同共享各有各的限流器，一个卡住不拖别的',
   const alive = await probe(SC('o', '\\\\ok\\s\\x', { share: '\\\\ok\\s', host: 'ok' }));
   assert.equal(alive, 'ok');
   assert.equal(await dead, 'down');
+});
+
+const fakeSock = (behave) => {
+  const s = new EventEmitter();
+  s.destroyed = false;
+  s.destroy = () => { s.destroyed = true; };
+  setImmediate(() => behave(s));
+  return s;
+};
+
+test('tcpReach：任一地址先连上就立刻回 true（不等别的地址超时），并销毁其余连接；全部失败才回 false', async () => {
+  const socks = {};
+  const connect = ({ host }) => { socks[host] = fakeSock((s) => { if (host === 'good') s.emit('connect'); /* 别的地址一直没有回音 */ }); return socks[host]; };
+  const t0 = Date.now();
+  assert.equal(await tcpReach(['dead-old-ip', 'good', 'dead2'], 445, 3000, connect), true);
+  assert.ok(Date.now() - t0 < 1000, '不能被没有回音的地址拖到超时');
+  assert.equal(socks['dead-old-ip'].destroyed, true);
+  assert.equal(socks.dead2.destroyed, true);
+  const refuse = ({ host }) => fakeSock((s) => s.emit('error', new Error('ECONNREFUSED ' + host)));
+  assert.equal(await tcpReach(['a', 'b'], 445, 3000, refuse), false);
+  assert.equal(await tcpReach(['a', 'b'], 445, 60, () => fakeSock(() => {})), false, '全部没有回音：超时后回 false');
+});
+
+test('makeProbe：所有共享合起来的 stat 并发有全局上限（默认 2），免得占满 libuv 线程池；排队等不到位子算 unknown，不冤枉成 down', async () => {
+  let active = 0;
+  let peak = 0;
+  const stat = async () => { active++; peak = Math.max(peak, active); await new Promise((r) => setTimeout(r, 25)); active--; };
+  const probe = makeProbe({ tcp: async () => true, stat, statMs: 2000 });
+  const res = await Promise.all(Array.from({ length: 8 }, (_, i) => probe(SC('s' + i, `\\\\nas${i}\\s${i}\\x`, { share: `\\\\nas${i}\\s${i}`, host: 'nas' + i }))));
+  assert.deepEqual(res, Array(8).fill('ok'));
+  assert.ok(peak <= 2, '最多同时 2 个 stat，实际 ' + peak);
+  // 两个共享的 stat 一直挂着、占满了全局名额：第三个共享排不上队，这是我们自己忙，不是它不通
+  const hang = new Promise(() => {});
+  const stuck = makeProbe({ tcp: async () => true, stat: async (p) => (p.includes('dead') ? hang : {}), statMs: 60 });
+  const d1 = stuck(SC('d1', '\\\\dead1\\s\\x', { share: '\\\\dead1\\s', host: 'dead1' }));
+  const d2 = stuck(SC('d2', '\\\\dead2\\s\\x', { share: '\\\\dead2\\s', host: 'dead2' }));
+  assert.equal(await stuck(SC('o', '\\\\ok\\s\\x', { share: '\\\\ok\\s', host: 'ok' })), 'unknown');
+  assert.equal(await d1, 'down');
+  assert.equal(await d2, 'down');
 });
 
 test('tcpReach：连得上回 true，连不上或超时回 false', async () => {

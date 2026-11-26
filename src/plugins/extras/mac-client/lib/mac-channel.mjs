@@ -37,7 +37,7 @@ const send = (ctx, res, status, body) => ctx.http.json(res, status, { v: 1, ...b
  * ctx：插件 ctx（用 http、runtime、warn）；deviceAuth(token) → { ok, device } | { ok:false, status, body }；
  * store：键值存储（可无，无就只放内存）；opts 覆盖 DEFAULTS（单测用）、now 时钟。
  * mounts：挂载与凭据的后端（setup 接线；不给就回空清单、凭据一律 409 not-needed）：
- *   planOf(device) → { v, role, rev, items, credential, retry }（buildPlan 的结果）；
+ *   planOf(device) → { v, role, rev, items, credential, retry, drain?, reason? }（buildPlan 的结果；drain === true 才叫 Mac 清盘）；
  *   credentials.check(device) → { ok:true, accountId, rev } | { ok:false, status, code, error }（账号、设备在线且是 Mac、计划里有 bridge 项、凭据已设置）；
  *   credentials.limit(deviceId, accountId) → 0 | 要等的秒数；credentials.seal({ clientPub, rev }) → 加密响应体；
  *   credentials.delivered({ device, accountId, rev })。
@@ -319,7 +319,12 @@ export function createMacChannel({ ctx, deviceAuth, store = null, now = Date.now
   function pushMounts(deviceIds, reason = 'plan-changed') {
     const why = MOUNT_REASONS.includes(reason) ? reason : 'plan-changed';
     let n = 0;
-    for (const id of deviceIds || []) { enqueue(String(id), { type: 'mounts', reason: why }); n++; }
+    for (const id of deviceIds || []) {
+      // 自己主动推的任务，设备收到后重拉清单不能被自己的 5 秒限频挡回（挡回去客户端就收不到降档 / 凭据更新）
+      lastMountsAt.delete(String(id));
+      enqueue(String(id), { type: 'mounts', reason: why });
+      n++;
+    }
     return n;
   }
 

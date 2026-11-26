@@ -32,13 +32,32 @@ export function parentOf(input) {
   return formatPath({ ...p, segs: p.segs.slice(0, -1) });
 }
 
-/** 本机有哪些盘符。deps：{ fs, limit }。→ [{ path: 'C:\\', name: 'C:' }] */
+const withTimeout = (p, ms) => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(Object.assign(new Error('timeout'), { code: 'ETIMEOUT' })), ms);
+  timer.unref?.();
+  Promise.resolve(p).then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+});
+
+/**
+ * 本机有哪些盘符。deps：{ fs, limit, netUse, letters, statMs }。→ [{ path: 'C:\\', name: 'C:' }]
+ * 只有映射盘（net use 里有的）会碰到 SMB，断连的映射盘一个 stat 就要等到超时，所以只有它们走 SMB 限流器；
+ * 其余盘符是本机卷，直接 stat、各自带时限，不排队——24 个字母一股脑塞进并发 2 的限流器时，靠后的正常盘符在排队阶段就超时消失了。
+ * 查不到 net use 就保守地全部走限流器。
+ */
 export async function listDrives(deps = {}) {
   const fs = deps.fs || FS;
   const limit = deps.limit || limitUnc;
   const letters = deps.letters || LETTERS;
+  const statMs = deps.statMs ?? 1500;
+  let mapped = null;
+  try { mapped = new Set((await (deps.netUse || runNetUse)()).map((m) => String(m?.drive || '')[0]?.toUpperCase()).filter(Boolean)); } catch { mapped = null; }
   const found = await Promise.all(letters.map(async (l) => {
-    try { await limit(() => fs.stat(l + ':\\'), 1500); return { path: l + ':\\', name: l + ':' }; } catch { return null; }
+    const p = l + ':\\';
+    try {
+      if (mapped === null || mapped.has(l.toUpperCase())) await limit(() => fs.stat(p), statMs);
+      else await withTimeout(fs.stat(p), statMs);
+      return { path: p, name: l + ':' };
+    } catch { return null; }
   }));
   return found.filter(Boolean);
 }

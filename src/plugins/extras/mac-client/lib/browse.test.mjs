@@ -45,7 +45,24 @@ test('parentOf：盘根和 UNC 共享根的上一级是盘符列表（空串）'
 
 test('listDrives：只列存在的盘符', async () => {
   const fs = { stat: async (p) => { if (/^[CE]:/.test(p)) return {}; throw new Error('no'); } };
-  assert.deepEqual(await listDrives({ fs, limit: (f) => f() }), [{ path: 'C:\\', name: 'C:' }, { path: 'E:\\', name: 'E:' }]);
+  assert.deepEqual(await listDrives({ fs, limit: (f) => f(), netUse: async () => [] }), [{ path: 'C:\\', name: 'C:' }, { path: 'E:\\', name: 'E:' }]);
+});
+
+test('listDrives：只有映射盘（net use 里有的）才走 SMB 限流器；几个断连的映射盘挂着，不拖累靠后的本机盘符', async () => {
+  const { createLimiter } = await import('./locate.mjs');
+  const hang = () => new Promise(() => {});
+  const mapped = ['D:', 'E:', 'F:'];
+  const fs = { stat: async (p) => { if (mapped.includes(p.slice(0, 2))) return hang(); if (/^[CZ]:/.test(p)) return {}; throw new Error('no'); } };
+  // 与真实的 limitUnc 同样的形状：并发 2、队列 32；24 个盘符一股脑塞进去时，靠后的盘符在排队阶段就超时消失
+  const limit = createLimiter(2, 32);
+  const got = await listDrives({ fs, limit, statMs: 80, netUse: async () => mapped.map((drive) => ({ drive, unc: '\\\\nas\\s' })) });
+  assert.deepEqual(got.map((d) => d.name), ['C:', 'Z:'], '本机盘符都在，断连的映射盘（挂死）不在');
+  // 映射盘通的话照样列出来
+  const ok = await listDrives({ fs: { stat: async () => ({}) }, limit: createLimiter(2, 32), letters: ['C', 'Y'], statMs: 80, netUse: async () => [{ drive: 'Y:', unc: '\\\\nas\\s' }] });
+  assert.deepEqual(ok.map((d) => d.name), ['C:', 'Y:']);
+  // 查不到 net use：保守起见全部走限流器（老行为）
+  const all = await listDrives({ fs: { stat: async () => ({}) }, limit: createLimiter(2, 32), letters: ['C', 'D'], statMs: 80, netUse: async () => { throw new Error('x'); } });
+  assert.deepEqual(all.map((d) => d.name), ['C:', 'D:']);
 });
 
 test('isHiddenName', () => {
