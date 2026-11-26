@@ -26,14 +26,19 @@ const mt = (zh, p) => i18n.tc(MENU, zh, p);
  * 「退出」不用 role:'quit'，走调用方的 onQuit（main 的 requestQuit），与托盘「退出」同一条路。
  * 不放「重新载入」和缩放：主窗口恒定 zoom 1，误按 ⌘R 会把正在跑的页面整页重来。
  */
-function appMenuTemplate({ name = appName('darwin'), onQuit, onShowLogs } = {}) {
+function appMenuTemplate({ name = appName('darwin'), onQuit, onShowLogs, onCheckUpdate } = {}) {
   const help = [];
+  // 这台 Mac 没有自动更新：「检查更新…」只如实告诉有没有新版、怎么手动换（见 mac-update.cjs）
+  const update = typeof onCheckUpdate === 'function'
+    ? [{ label: mt('检查更新…'), click: () => onCheckUpdate() }]
+    : [];
   if (typeof onShowLogs === 'function') help.push({ label: mt('在访达中显示日志'), click: () => onShowLogs() });
   return [
     {
       label: name,
       submenu: [
         { role: 'about', label: mt('关于 {name}', { name }) },
+        ...update,
         { type: 'separator' },
         { role: 'services', label: mt('服务') },
         { type: 'separator' },
