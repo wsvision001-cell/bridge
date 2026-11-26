@@ -69,7 +69,8 @@ function toNativeTemplate(model, run) {
   return out;
 }
 
-function createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel, onAction, log = () => {} }) {
+// onWindow：面板窗口建好、还没开始加载时调一次（macOS 的加载看门狗在这里接上，见 platform/mac-load-watchdog.cjs）
+function createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel, onAction, onWindow = () => {}, log = () => {} }) {
   let win = null;
   let ready = false;
   let wanted = false;          // 正在打开 / 已打开
@@ -105,6 +106,7 @@ function createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel, onAction, 
     win.webContents.on('render-process-gone', () => { try { win?.destroy(); } catch {} });
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', (e) => e.preventDefault());
+    try { onWindow(win); } catch (e) { log('[tray] 面板窗口的附加处理失败：' + e.message); }
     win.loadFile(path.join(__dirname, 'tray-menu.html')).catch((e) => log('[tray] 面板页面加载失败：' + e.message));
     return win;
   }

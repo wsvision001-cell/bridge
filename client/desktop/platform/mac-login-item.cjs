@@ -25,6 +25,27 @@ function openedAtLogin({ app, platform = process.platform } = {}) {
   try { return Boolean(app.getLoginItemSettings().wasOpenedAtLogin); } catch { return false; }
 }
 
+/**
+ * 「这次启动要不要静默」（同 Windows 的 --hidden）。回一个取值函数，建主窗口时再调：
+ *   · 命令行带 --hidden：直接是，不碰 app（Windows 行为原样）；
+ *   · macOS：读登录项状态要等 app ready（之前读到的可能不准、或抛错被当成「不是」，开机自启就不静默了），
+ *     所以 ready 之前调只看命令行、不记结果；ready 之后读一次就记住（整个进程里不会变）。
+ */
+function startHidden({ app, argv = process.argv, platform = process.platform } = {}) {
+  const flag = Array.isArray(argv) && argv.includes('--hidden');
+  let known = null;
+  return () => {
+    if (flag) return true;
+    if (known !== null) return known;
+    if (!shell.isMac(platform) || !app) { known = false; return known; }
+    let ready = false;
+    try { ready = typeof app.isReady === 'function' ? app.isReady() : true; } catch { ready = false; }
+    if (!ready) return false;
+    known = openedAtLogin({ app, platform });
+    return known;
+  };
+}
+
 /** 登录项停在「待批准」时的引导：说清楚去哪点允许，并直接带过去。不阻塞调用方。 */
 function guideApproval({ dialog, shell: electronShell, name = shell.appName('darwin'), log = () => {} }) {
   if (!dialog) return Promise.resolve(false);
@@ -70,4 +91,4 @@ function createAutostart({ app, dialog = null, shell: electronShell = null, plat
   return { state, set, turnedOffInApp: () => false };
 }
 
-module.exports = { createAutostart, openedAtLogin, guideApproval, LOGIN_ITEMS_PANE, MENU_CONTEXT: MENU };
+module.exports = { createAutostart, openedAtLogin, startHidden, guideApproval, LOGIN_ITEMS_PANE, MENU_CONTEXT: MENU };

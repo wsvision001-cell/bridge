@@ -191,3 +191,93 @@ test('macOS：页面没报到（不受信任 / 加载失败 / 崩溃）就放出
   wc.emit('render-process-gone', {}, { reason: 'crashed' });
   assert.deepEqual(w.buttons.at(-1), true);
 });
+
+function fakeTimers() {
+  const list = [];
+  return {
+    list,
+    setTimeoutFn: (fn, ms) => { const t = { fn, ms, cleared: false, unref() {} }; list.push(t); return t; },
+    clearTimeoutFn: (t) => { if (t) t.cleared = true; },
+    fire() { for (const t of list) if (!t.cleared && !t.fired) { t.fired = true; t.fn(); } },
+  };
+}
+
+test('macOS：建窗后时限内没报到（首次加载卡住、预载没跑）先放出红绿灯，报到再藏回', () => {
+  const w = fakeWin();
+  const el = fakeElectron([w]);
+  const timers = fakeTimers();
+  const mc = createMacWindowChrome({ BrowserWindow: el.BrowserWindow, ipcMain: el.ipcMain, platform: 'darwin', ...timers });
+  mc.install(el.session);
+  mc.attach(w);
+  assert.deepEqual(w.buttons, [false]);
+  assert.equal(timers.list.length, 1);
+  assert.ok(timers.list[0].ms >= 2000 && timers.list[0].ms <= 3000, '2~3 秒量级');
+  timers.fire();
+  assert.deepEqual(w.buttons, [false, true], '到点没报到：放出红绿灯');
+  el.sendSync('mac-chrome:init', w);
+  assert.deepEqual(w.buttons.at(-1), false, '报到了再藏回去');
+});
+
+test('macOS：时限内报到了就不放红绿灯；窗口关掉时清掉计时', () => {
+  const w = fakeWin();
+  const el = fakeElectron([w]);
+  const timers = fakeTimers();
+  const mc = createMacWindowChrome({ BrowserWindow: el.BrowserWindow, ipcMain: el.ipcMain, platform: 'darwin', ...timers });
+  mc.install(el.session);
+  mc.attach(w);
+  el.sendSync('mac-chrome:init', w);
+  assert.equal(timers.list[0].cleared, true);
+  timers.fire();
+  assert.deepEqual(w.buttons, [false, false]);
+
+  const closed = fakeWin();
+  const el2 = fakeElectron([closed]);
+  const timers2 = fakeTimers();
+  const mc2 = createMacWindowChrome({ BrowserWindow: el2.BrowserWindow, ipcMain: el2.ipcMain, platform: 'darwin', ...timers2 });
+  mc2.install(el2.session);
+  mc2.attach(closed);
+  closed.destroyed = true;
+  closed.emit('closed');
+  assert.equal(timers2.list[0].cleared, true);
+  timers2.fire();
+  assert.deepEqual(closed.buttons, [false], '关掉的窗口不再碰');
+});
+
+test('macOS：进出原生全屏后系统可能把红绿灯重置成可见：自绘三键在场时补藏一次；没报到时不藏', () => {
+  const w = fakeWin();
+  const el = fakeElectron([w]);
+  const mc = createMacWindowChrome({ BrowserWindow: el.BrowserWindow, ipcMain: el.ipcMain, platform: 'darwin', ...fakeTimers() });
+  mc.install(el.session);
+  mc.attach(w);
+  el.sendSync('mac-chrome:init', w);
+  const before = w.buttons.length;
+  w.full = true;
+  w.emit('enter-full-screen');
+  w.full = false;
+  w.emit('leave-full-screen');
+  assert.deepEqual(w.buttons.slice(before), [false, false]);
+  assert.equal(w.webContents.sent.at(-1)[1].fullscreen, false, '状态照推');
+
+  const fresh = fakeWin();
+  const el2 = fakeElectron([fresh]);
+  const mc2 = createMacWindowChrome({ BrowserWindow: el2.BrowserWindow, ipcMain: el2.ipcMain, platform: 'darwin', ...fakeTimers() });
+  mc2.install(el2.session);
+  mc2.attach(fresh);
+  fresh.emit('leave-full-screen');
+  assert.deepEqual(fresh.buttons, [false], '页面没报到（没有自绘三键）时不去藏红绿灯');
+});
+
+test('fallback：页面救不回来时放出红绿灯；非 macOS / 没接管的窗口回 false', () => {
+  const w = fakeWin();
+  const plain = fakeWin({ wco: false });
+  const el = fakeElectron([w, plain]);
+  const mc = createMacWindowChrome({ BrowserWindow: el.BrowserWindow, ipcMain: el.ipcMain, platform: 'darwin', ...fakeTimers() });
+  mc.install(el.session);
+  mc.attach(w);
+  el.sendSync('mac-chrome:init', w);
+  assert.equal(mc.fallback(w), true);
+  assert.deepEqual(w.buttons.at(-1), true);
+  assert.equal(mc.fallback(plain), false);
+  const win = createMacWindowChrome({ BrowserWindow: el.BrowserWindow, ipcMain: el.ipcMain, platform: 'win32' });
+  assert.equal(win.fallback(w), false);
+});

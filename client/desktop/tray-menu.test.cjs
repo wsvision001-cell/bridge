@@ -62,7 +62,7 @@ test('原生兜底：开关→checkbox、分段→同组 radio、动作回传 id
 });
 
 // —— 面板窗口的摆放与入场方向（假 BrowserWindow / screen / ipcMain）——
-function fakeShell() {
+function fakeShell(extra = {}) {
   const { EventEmitter } = require('node:events');
   const ipcMain = new EventEmitter();
   const wins = [];
@@ -77,7 +77,7 @@ function fakeShell() {
       wins.push(this);
     }
     setAlwaysOnTop() {}
-    loadFile() { return Promise.resolve(); }
+    loadFile() { this.loaded = true; return Promise.resolve(); }
     isDestroyed() { return false; }
     isVisible() { return this.visible; }
     show() { this.visible = true; }
@@ -94,7 +94,7 @@ function fakeShell() {
     getDisplayMatching: () => ({ workArea }),
   };
   const { createTrayMenu } = require('./tray-menu.cjs');
-  const menu = createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel: () => ({}), onAction() {} });
+  const menu = createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel: () => ({}), onAction() {}, ...extra });
   const showWith = (anchor) => {
     menu.open(anchor);
     const w = wins.at(-1);
@@ -103,7 +103,7 @@ function fakeShell() {
     ipcMain.emit('tray-menu:size', { sender: w.webContents }, { seq, height: 300 });
     return w;
   };
-  return { menu, showWith };
+  return { menu, showWith, wins };
 }
 
 test('createTrayMenu：带菜单栏图标矩形打开 = 贴着图标下沿、从上往下展开', () => {
@@ -121,5 +121,14 @@ test('createTrayMenu：不带矩形（Windows 右键）照旧按光标贴任务�
   const w = showWith();
   assert.deepEqual(w.bounds, placeMenu({ cursor: { x: 700, y: 900 }, workArea: { x: 0, y: 0, width: 1440, height: 860 }, width: w.bounds.width, height: 300 + PAD * 2 }));
   assert.deepEqual(w.sent.find(([ch]) => ch === 'tray-menu:enter'), ['tray-menu:enter']);
+  menu.dispose();
+});
+
+test('createTrayMenu：面板窗口建好、开始加载之前交给 onWindow（macOS 的加载看门狗要在第一次加载前接上）', () => {
+  const seen = [];
+  const { menu, wins } = fakeShell({ onWindow: (w) => seen.push(w.loaded === true) });
+  menu.open({ x: 1200, y: 0, width: 24, height: 24 });
+  assert.deepEqual(seen, [false]);
+  assert.equal(wins.at(-1).loaded, true);
   menu.dispose();
 });

@@ -52,6 +52,7 @@ const macApp = require('./platform/mac-app.cjs');
 const macLoginItem = require('./platform/mac-login-item.cjs');
 const macUpdateFlow = require('./platform/mac-update.cjs');
 const macLoadWatchdog = require('./platform/mac-load-watchdog.cjs');
+let loadWatchdog = null;   // app ready 后装（要用 powerMonitor）；只看主窗口、菜单栏面板、快捷浮窗，非 macOS 恒为 null
 // macOS 上的无标题栏窗口：壳自绘右上三键 + 给页面装假的 WCO 几何（Windows 上每个入口都是空操作，见 platform/mac-window-chrome.cjs）
 const { createMacWindowChrome } = require('./platform/mac-window-chrome.cjs');
 const INSTALL_ROOT = platformLayout.installRoot({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, dirname: __dirname });
@@ -103,8 +104,8 @@ const NATIVE_PROFILE = path.join(CLIENT_HOME, 'native-profile');
 const SMOKE_MODE = process.env.BRIDGE_DESKTOP_SMOKE === '1';
 // 静默自启（--hidden）：开机自启/后台拉起时不弹主窗，托盘待命、热键唤出。
 // 只对已就绪形态生效——首次运行必须看得见设置向导（silentStart 在 createWindow 里定）。
-// macOS 的登录项带不了参数，改认「这次是不是被登录拉起的」。
-const START_HIDDEN = process.argv.includes('--hidden') || macLoginItem.openedAtLogin({ app });
+// macOS 的登录项带不了参数，改认「这次是不是被登录拉起的」——这要 app ready 之后才读得准，所以是个取值函数、建窗时再取。
+const startHidden = macLoginItem.startHidden({ app });
 let silentStart = false;
 // 窗口 chrome v2：frameless + Windows 原生窗控按钮叠层（WCO，titleBarOverlay）。
 // 系统「贴靠布局」悬停菜单等原生行为全部保留，标题栏区域交给页面自绘/拖拽。
@@ -4207,7 +4208,7 @@ function notifyUpdated(version, hosting) {
 function notifyManualUpdate({ title, body }) {
   if (!Notification.isSupported()) return;
   const note = new Notification({ title, body });
-  note.on('click', () => { macUpdate.open().catch((error) => log('[update] 打开新版提示失败：' + error.message)); });
+  note.on('click', () => { macUpdate.open().catch((error) => log('[update] 打开新版提示失败：' + redactUrl(error.message))); });
   note.show();
 }
 // macOS 的新版检查与手动替换流程（启动后与每隔几小时查一次，网页那边的更新入口在这个平台上不存在，见 preload.cjs）。非 macOS 是空操作。
@@ -4895,7 +4896,7 @@ function windowAttention(targetWin = win) {
 // opts（只有 recreateMainWindow 用）：show = 建好要不要亮出来（沿用旧窗口的可见性）；url = 直接载这个服务端页面而不是启动页
 function createWindow(opts = null) {
   const provisioned = isProvisioned();
-  silentStart = opts ? !opts.show : START_HIDDEN && provisioned;
+  silentStart = opts ? !opts.show : startHidden() && provisioned;
   const appIcon = appIconPath();
   const winState = loadWindowState();
   restoredBounds = { x: winState.x, y: winState.y, width: winState.width, height: winState.height, maximized: winState.maximized };
@@ -4936,6 +4937,10 @@ function createWindow(opts = null) {
   });
   win.__hasWco = wco;
   macChrome.attach(win);
+  // macOS：首次加载卡死时重发；救回来的那次 ready-to-show 可能已被吞掉，载完兜底亮窗；救不回来放出系统窗控
+  const created = win;
+  const reveal = () => { if (!SMOKE_MODE && !silentStart && !created.isDestroyed() && !created.isVisible()) created.show(); };
+  loadWatchdog?.watch(win, { name: 'main', onRecovered: reveal, onGiveUp: () => { macChrome.fallback(created); reveal(); } });
   win.removeMenu();
   // 宿主 UI 恒定 zoom 1。Chromium 按 origin 存 zoom 且同 session 共享，万一有谁
   // （面板缩放、误触 Ctrl+滚轮）把这个 origin 缩过，这里每次加载都拨回来。
@@ -6204,6 +6209,7 @@ function createTray() {
       trayMenu = createTrayMenu({
         BrowserWindow, ipcMain, screen: require('electron').screen, log,
         buildModel: buildTrayModel, onAction: runTrayAction,
+        onWindow: (panel) => loadWatchdog?.watch(panel, { name: 'tray-menu' }),
       });
       trayMenu.prewarm();
     } catch (error) { trayMenu = null; log('[tray] 面板初始化失败，回落原生菜单：' + error.message); }
@@ -6463,6 +6469,7 @@ function ensureQuickWindow() {
     log(`[quick] 预热加载失败 ${code} ${desc} ${url}`);
     scheduleQuickRetry();
   });
+  loadWatchdog?.watch(quickWin, { name: 'quick' });
   loadQuickWindow('warm');
   return quickWin;
 }
@@ -6665,7 +6672,7 @@ function openChatWindow(sender, payload = {}) {
 function installMacMenu() {
   macApp.installAppMenu({
     Menu, app, onQuit: () => requestQuit(), onShowLogs: () => shell.openPath(LOG_DIR), version: currentVersion().version,
-    onCheckUpdate: () => { macUpdate.checkNow().catch((error) => log('[update] 检查更新失败：' + error.message)); },
+    onCheckUpdate: () => { macUpdate.checkNow().catch((error) => log('[update] 检查更新失败：' + redactUrl(error.message))); },
   });
 }
 
@@ -7065,7 +7072,7 @@ function registerIpc() {
     return { ok: true };
   });
   ipcMain.handle('update:check', () => checkUpdate());
-  ipcMain.handle('mac-update:check', () => macUpdate.checkNow());   // 只有 macOS 的 preload 暴露它（网页的「检查更新」要如实说，而不是「已是最新」）
+  macUpdate.registerIpc(ipcMain);   // 只在 macOS 上注册（其它平台是空操作），由 platform/mac-update.cjs 自己接
   ipcMain.handle('update:download', () => downloadUpdate());
   // payload.mode：不给 = 本机点的（要问就问）；'now' = 设置页「立即安装」（正等空闲时）
   ipcMain.handle('update:install', (_e, payload) => installUpdate({ mode: payload?.mode === 'now' ? 'now' : 'ask', source: 'user' }));
@@ -7355,7 +7362,7 @@ if (!app.requestSingleInstanceLock()) {
       log(`[app] 子进程退出：${details.type}${details.name ? '（' + details.name + '）' : ''} ${details.reason} exit=${details.exitCode}`);
     });
     installMacMenu();
-    macLoadWatchdog.install({ app, log });   // 启动时页面加载被钥匙串弹窗卡死（整窗纯黑）的兜底，非 macOS 不装
+    loadWatchdog = macLoadWatchdog.install({ log, powerMonitor });   // 启动时页面加载被钥匙串弹窗卡死（整窗纯黑）的兜底，非 macOS 不装
     createWindow();
     createTray();
     macApp.watchManualUpdate({ run: checkManualUpdate, log });
