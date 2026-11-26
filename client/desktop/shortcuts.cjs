@@ -166,8 +166,25 @@ function conflictKey(accelerator, platform = process.platform) {
   const accel = normalize(accelerator);
   if (!accel) return '';
   return platform === 'darwin'
-    ? accel.replace(/\bCommandOrControl\b/, 'Command')
+    ? foldForMac(accel)
     : accel.replace(/\bCommandOrControl\b/, 'Control');
+}
+
+// macOS 上 CommandOrControl、Super（Meta）都是 ⌘，AltGr 就是 ⌥（Mac 键盘没有 AltGr）：同一个物理键的几种写法收成一种。
+// 修饰键重新按固定顺序排，不然「Alt+Super+K」与「Command+Alt+K」收完仍是两个字符串。
+const MAC_MODIFIER_FOLD = { CommandOrControl: 'Command', Super: 'Command', AltGr: 'Alt' };
+function foldForMac(accel) {
+  const parts = splitAccelerator(accel);
+  const key = parts.pop();
+  const mods = new Set(parts.map((m) => MAC_MODIFIER_FOLD[m] || m));
+  return [...MODIFIER_ORDER.filter((m) => mods.has(m)), key].join('+');
+}
+
+/** 交给系统注册的写法：macOS 上收成 Command / Control / Alt / Shift 四种修饰键，不把 AltGr、Super 这类只在别的系统才有的写法递给它；其它平台原样。 */
+function osAccelerator(accelerator, platform = process.platform) {
+  if (platform !== 'darwin') return accelerator;
+  const accel = normalize(accelerator);
+  return accel ? foldForMac(accel) : accelerator;
 }
 
 /**
@@ -261,6 +278,7 @@ module.exports = Object.freeze({
   GROUPS,
   normalize,
   conflictKey,
+  osAccelerator,
   resolve,
   patch,
   splitAccelerator,

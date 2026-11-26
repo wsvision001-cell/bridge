@@ -375,6 +375,34 @@ test('终端：开壳流式回传、打字回显、改尺寸；同 key 再开不
   } finally { agent.stop(); agent.dispose(); srv.close(); }
 });
 
+test('终端（非 Windows）：退出时 killTree 同步整组发 HUP 再硬杀，不等 2 秒的计时器', async () => {
+  const srv = fakeServer();
+  const origin = await srv.listen();
+  const pf = fakePtyFactory();
+  const { agent } = makeAgent(srv, origin, { answer: () => 'session', deps: { spawnPty: pf.spawnPty } });
+  const realKill = process.kill;
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const sent = [];
+  try {
+    agent.start();
+    assert.ok(await until(() => srv.connected()));
+    srv.send('pty.open', { key: 'main' }, { by: 'user', session: 'terminal', title: '终端' }, { onChunk: () => {}, timeoutMs: 20000 }).catch(() => {});
+    assert.ok(await until(() => pf.made.length === 1));
+    pf.made[0].pid = 4242;
+    // 只在这一小段同步代码里把平台说成 darwin、把 process.kill 换成记录器
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    process.kill = (pid, sig) => { sent.push([pid, sig]); };
+    agent.dispose();
+    process.kill = realKill;
+    Object.defineProperty(process, 'platform', platform);
+    assert.deepEqual(sent, [[-4242, 'SIGHUP'], [-4242, 'SIGKILL']], '同步发出：整组 HUP + 整组 KILL');
+  } finally {
+    process.kill = realKill;
+    Object.defineProperty(process, 'platform', platform);
+    agent.stop(); srv.close();
+  }
+});
+
 test('终端：没有 node-pty 时不报 pty 能力、开终端给出明确原因；断开设备通道时收掉所有终端', async () => {
   const srv = fakeServer();
   const origin = await srv.listen();
@@ -690,7 +718,7 @@ test('macOS 文案：删除说「废纸篓」，相对路径的示例是 /Users/
   try {
     agent.start();
     assert.ok(await until(() => srv.connected()));
-    const del = await srv.send('fs.delete', { path: '/Users/tester/old.txt' });
+    const del = await srv.send('fs.delete', { path: '/Users/alice/old.txt' });
     assert.equal(del.ok, false);
     assert.match(calls.consent[0].label, /废纸篓/);
     assert.doesNotMatch(calls.consent[0].label + del.error, /回收站/);
@@ -721,6 +749,27 @@ test('shell（POSIX）：超时收掉整个进程组，不留下命令派生出�
     assert.ok(gone, '孙进程应随进程组一起被收掉');
   } finally {
     if (grandchild > 1) { try { process.kill(grandchild, 'SIGKILL'); } catch {} }
+    agent.stop(); srv.close();
+  }
+});
+
+test('shell（POSIX）：孙进程逃出进程组还攥着管道时，超时后也按 timedOut 交回结果', async (t) => {
+  if (process.platform === 'win32') { t.skip('进程组只在 macOS / Linux 上有'); return; }
+  const srv = fakeServer();
+  const origin = await srv.listen();
+  const { agent } = makeAgent(srv, origin, { tier: 'control' });
+  let escaped = 0;
+  try {
+    agent.start();
+    assert.ok(await until(() => srv.connected()));
+    // node 的 detached 子进程自成会话（逃出进程组），继承 stdout 管道不放
+    const spawnEscaped = `"${process.execPath}" -e "const c=require('child_process').spawn('sleep',['60'],{detached:true,stdio:['ignore','inherit','inherit']});console.log(c.pid);c.unref()"`;
+    const r = await srv.send('shell', { command: spawnEscaped + '; sleep 60', timeoutMs: 1000 }, undefined, { timeoutMs: 20_000 });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.result.timedOut, true);
+    escaped = Number(String(r.result.stdout).trim().split(/s+/)[0]);
+  } finally {
+    if (escaped > 1) { try { process.kill(escaped, 'SIGKILL'); } catch {} }
     agent.stop(); srv.close();
   }
 });

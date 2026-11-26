@@ -109,20 +109,15 @@ function placeUnderMenuBar({ anchor, workArea, width, height, pad = 0, gap = 4 }
 }
 
 /**
- * 程序坞要不要露面：菜单栏常驻的工具类应用（窗口关了还在后台干活）只在有窗口可看时出现在程序坞和 ⌘Tab 里，
- * 窗口都收起来就只留菜单栏图标——否则程序坞里挂着一个点了也只是「把窗口叫回来」的图标，⌘Tab 里多一个没有窗口的应用。
- * 最小化到程序坞的窗口也算「有窗口」：此时藏程序坞，那扇窗口就再也点不回来了。
- * 不算数的：不可聚焦的（屏幕外渲染宿主、状态胶囊）、置顶的浮层（菜单栏面板、快捷输入）。
+ * 程序坞角标 = Windows 任务栏叠加图标（badge-icon.cjs）的同一份口径：有提问等你回答显示「?」（压过一切），
+ * 否则有任务在跑就显示在跑几轮（超过 9 显示 9+），都没有就清掉。
  */
-function wantsDock(windows = []) {
-  return windows.some((w) => w && (w.visible || w.minimized) && w.focusable !== false && !w.alwaysOnTop);
+function dockBadge({ askCount = 0, runCount = 0, busy = false } = {}) {
+  if (askCount > 0) return '?';
+  if (!busy) return '';
+  const n = Math.max(1, Math.round(Number(runCount) || 1));
+  return n > 9 ? '9+' : String(n);
 }
-
-/** 程序坞角标：只数等你回答的提问（Mac 的角标是「要你处理的事」，在跑的任务不算）。 */
-const dockBadge = ({ askCount = 0 } = {}) => (askCount > 0 ? String(Math.min(askCount, 99)) : '');
-
-/** 菜单栏图标用哪一枚：有提问等你回答时带一颗小点（程序坞可能藏着，这是窗口都关着时唯一的提示）。 */
-const trayVariant = ({ askCount = 0 } = {}) => (askCount > 0 ? 'attention' : 'normal');
 
 // —— 新版提示 ——
 // macOS 版自签、不公证，没有自动下载与安装：检查照常（告诉人有新版），下载 / 安装 / 远程更新一律回「请手动替换新版应用」。
@@ -148,9 +143,7 @@ module.exports = {
   appMenuTemplate,
   aboutPanel,
   placeUnderMenuBar,
-  wantsDock,
   dockBadge,
-  trayVariant,
   selfUpdates,
   manualUpdateText,
   manualUpdateNotice,

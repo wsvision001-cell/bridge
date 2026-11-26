@@ -80,6 +80,29 @@ test('源码里的 t() 键全部有英文', () => {
   assert.deepEqual(missing, []);
 });
 
+// mt('中文')（mac-shell.cjs 里绑了语境的包装）与 tc('语境', '中文') 不会被上面的 t() 扫描器碰到：字典键是「语境::中文」，没有时回落到无语境的键
+test('源码里的 mt() / tc() 键全部有英文', () => {
+  const dir = (d) => fs.readdirSync(path.join(__dirname, d)).filter((f) => f.endsWith('.cjs') && !f.endsWith('.test.cjs') && !f.startsWith('i18n')).map((f) => path.join(d, f));
+  const files = [...dir('.'), ...dir('platform')];
+  const str = /'((?:\\.|[^'\\])*)'/.source;
+  const mtRe = new RegExp(String.raw`\bmt\(\s*${str}`, 'g');
+  const tcRe = new RegExp(String.raw`\btc\(\s*${str}\s*,\s*${str}`, 'g');
+  const missing = [];
+  let seen = 0;
+  for (const f of files) {
+    const src = fs.readFileSync(path.join(__dirname, f), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    const check = (ctx, zh) => {
+      seen += 1;
+      if (!(`${ctx}::${zh}` in EN) && !(zh in EN)) missing.push(`${f}: ${ctx}::${zh}`);
+    };
+    const menu = /\bconst\s+MENU\s*=\s*'([^']+)'/.exec(src);
+    if (menu) for (const m of src.matchAll(mtRe)) check(menu[1], m[1]);
+    for (const m of src.matchAll(tcRe)) check(m[1], m[2]);
+  }
+  assert.ok(seen > 10, `只扫到 ${seen} 个 mt() / tc() 键，扫描器坏了？`);
+  assert.deepEqual(missing, []);
+});
+
 test('英文字典：占位符与键一致、无中文与直撇号/三个点', () => {
   const problems = [];
   const names = (s) => [...new Set(String(s).match(/\{\w+\}/g) || [])].sort().join();

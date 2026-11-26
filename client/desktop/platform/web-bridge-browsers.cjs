@@ -44,7 +44,7 @@ function installedBrowsers({ platform = process.platform, env = process.env, exi
 function guideSteps(platform = process.platform) {
   if (platform === 'darwin') {
     return [
-      t('点下面的按钮后，客户端会打开浏览器、复制好扩展页地址，并在 Finder 里选中扩展文件夹。接着：'),
+      t('点下面的按钮后，客户端会打开浏览器、复制好扩展页地址，并在访达里选中扩展文件夹。接着：'),
       t('1. 在浏览器地址栏按 ⌘V 粘贴扩展页地址，回车'),
     ];
   }

@@ -15,16 +15,17 @@ function bbox(img, min = 1) {
   return { x0, y0, x1, y1 };
 }
 
-test('提交的四张 PNG 与生成器逐字节一致（改了几何要重新生成）', () => {
+test('提交的两张 PNG 与生成器逐字节一致（改了几何要重新生成）', () => {
+  assert.deepEqual(fs.readdirSync(icon.DIR).sort(), icon.FILES.map((f) => f.name).sort(), '目录里不留多余的变体');
   for (const f of icon.FILES) {
     const committed = fs.readFileSync(path.join(icon.DIR, f.name));
-    assert.ok(committed.equals(icon.templatePng({ scale: f.scale, attention: f.variant === 'attention' })), f.name + ' 过期了：node client/desktop/platform/menubar-icon.cjs');
+    assert.ok(committed.equals(icon.templatePng({ scale: f.scale })), f.name + ' 过期了：node client/desktop/platform/menubar-icon.cjs');
   }
 });
 
 test('模板图：16pt 见方，@2x 正好两倍，只有黑色 + 透明度', () => {
-  for (const scale of [1, 2]) for (const attention of [false, true]) {
-    const img = icon.drawTemplate({ scale, attention });
+  for (const scale of [1, 2]) {
+    const img = icon.drawTemplate({ scale });
     assert.equal(img.width, 16 * scale);
     assert.equal(img.height, 16 * scale);
     for (let i = 0; i < img.rgba.length; i += 4) {
@@ -51,17 +52,6 @@ test('模板图：左右对称、水平居中，四周留边不顶格', () => {
     assert.equal(b.x0, img.width - 1 - b.x1);
     assert.ok(b.x0 >= scale && b.y0 >= scale && b.y1 <= img.height - 1 - scale, JSON.stringify(b));
   }
-});
-
-test('模板图：提问点只在 attention 版、在右上角，且和拱之间留着缝', () => {
-  const plain = icon.drawTemplate({ scale: 2 });
-  const att = icon.drawTemplate({ scale: 2, attention: true });
-  const { cx, cy, r } = icon.TEMPLATE.dot;
-  assert.equal(alphaAt(plain, Math.floor(cx * 2), Math.floor(cy * 2)), 0);
-  assert.equal(alphaAt(att, Math.floor(cx * 2), Math.floor(cy * 2)), 255);
-  const g = icon.TEMPLATE;
-  const gap = Math.hypot(cx - g.cx, cy - g.cy) - (g.r + g.arch / 2) - r;
-  assert.ok(gap >= 1, `缝只有 ${gap.toFixed(2)}pt`);
 });
 
 test('面板标记：68px 墨底圆角，四角透明、中心是象牙色的拱', () => {

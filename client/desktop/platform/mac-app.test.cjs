@@ -42,10 +42,9 @@ class FakeWindow extends EventEmitter {
 function fakeApp() {
   const app = new EventEmitter();
   app.dock = {
-    visible: true, badge: '', bounces: [], cancelled: [], shows: 0, hides: 0,
-    isVisible() { return this.visible; },
-    show() { this.shows += 1; this.visible = true; return Promise.resolve(); },
-    hide() { this.hides += 1; this.visible = false; },
+    badge: '', bounces: [], cancelled: [], shows: 0, hides: 0,
+    show() { this.shows += 1; return Promise.resolve(); },
+    hide() { this.hides += 1; },
     setBadge(s) { this.badge = s; },
     bounce(kind) { this.bounces.push(kind); return this.bounces.length; },
     cancelBounce(id) { this.cancelled.push(id); },
@@ -60,13 +59,16 @@ test('非 macOS：每个入口都不碰 Electron、回 false / null', () => {
   assert.equal(macApp.installAppMenu({ Menu: spy, app: spy, platform: 'win32' }), false);
   assert.equal(macApp.trayImage({ nativeImage: spy, platform: 'win32' }), null);
   assert.equal(macApp.panelLogo({ nativeImage: spy, platform: 'win32' }), null);
-  assert.equal(macApp.wireStatusItem({ tray: spy, panel: null, fallback() {}, platform: 'win32' }), false);
+  assert.equal(macApp.wireStatusItem({ tray: spy, panel: null, onShow() {}, fallback() {}, platform: 'win32' }), false);
   assert.deepEqual(macApp.panelWindowOptions('win32'), {});
   assert.equal(macApp.floatPanel(spy, 'win32'), false);
-  assert.equal(macApp.pinLocalTitle(spy, 'win32'), false);
-  const dock = macApp.createDock({ app: spy, BrowserWindow: spy, platform: 'win32' });
+  assert.equal(macApp.pinLocalTitle, undefined, '本地页标题不再钉死，跟 Windows 一样随页面走');
+  const dock = macApp.createDock({ app: spy, platform: 'win32' });
   assert.equal(dock.indicators({ askCount: 3 }), false);
   assert.equal(dock.attention(), false);
+  const idle = macApp.watchManualUpdate({ run() { throw new Error('不该跑'); }, platform: 'win32' });
+  assert.equal(typeof idle.dispose, 'function');
+  idle.dispose();
   assert.deepEqual(calls, []);
 });
 
@@ -99,6 +101,36 @@ test('hideWindow：退全屏没回事件也照收', async () => {
   assert.equal(w.hides, 1);
 });
 
+test('hideWindow：窗口在退全屏的动画里被叫回来（cancelHide）→ 到点不再收', async () => {
+  const w = new FakeWindow({ visible: true, full: true });
+  macApp.hideWindow(w, 'darwin', { settleMs: 20 });
+  macApp.cancelHide(w);   // 主窗被快捷键 / 程序坞叫回来
+  await tick(40);
+  assert.equal(w.hides, 0);
+  assert.equal(w.listenerCount('leave-full-screen'), 0, '监听器也摘干净');
+});
+
+test('hideWindow：兜底计时走完要把 leave-full-screen 监听摘掉（反复关窗不攒监听器）', async () => {
+  const w = new FakeWindow({ visible: true, full: true });
+  w.setFullScreen = () => {};
+  for (let i = 0; i < 3; i += 1) {
+    macApp.hideWindow(w, 'darwin', { settleMs: 5 });
+    await tick(15);
+  }
+  assert.equal(w.hides, 3);
+  assert.equal(w.listenerCount('leave-full-screen'), 0);
+});
+
+test('hideWindow：连点两次关闭只留一份等待', async () => {
+  const w = new FakeWindow({ visible: true, full: true });
+  w.setFullScreen = () => {};
+  macApp.hideWindow(w, 'darwin', { settleMs: 10 });
+  macApp.hideWindow(w, 'darwin', { settleMs: 10 });
+  assert.equal(w.listenerCount('leave-full-screen'), 1);
+  await tick(30);
+  assert.equal(w.hides, 1);
+});
+
 test('installAppMenu：macOS 装上应用菜单与关于面板', () => {
   const seen = {};
   const Menu = { buildFromTemplate: (t) => ({ t }), setApplicationMenu: (m) => { seen.menu = m; } };
@@ -110,8 +142,8 @@ test('installAppMenu：macOS 装上应用菜单与关于面板', () => {
 
 test('trayImage：读提交的模板 PNG，并标成模板图', () => {
   const ni = fakeNativeImage();
-  const img = macApp.trayImage({ nativeImage: ni, variant: 'attention', platform: 'darwin' });
-  assert.equal(path.basename(ni.loaded[0]), 'BridgeTrayAttentionTemplate.png');
+  const img = macApp.trayImage({ nativeImage: ni, platform: 'darwin' });
+  assert.equal(path.basename(ni.loaded[0]), 'BridgeTrayTemplate.png');
   assert.equal(img.template, true);
 });
 
@@ -130,22 +162,28 @@ test('panelLogo：macOS 画一枚墨底月桥标记', () => {
   assert.deepEqual([...img.reps[0].buf.subarray(1, 4)].map((c) => String.fromCharCode(c)).join(''), 'PNG');
 });
 
-test('wireStatusItem：左右键都贴着图标弹面板，再点收起，面板不可用回落原生菜单', () => {
+test('wireStatusItem：左键显示主窗口，右键贴着图标弹面板，再点收起，面板不可用回落原生菜单', () => {
   const tray = new EventEmitter();
   tray.setIgnoreDoubleClickEvents = () => {};
   tray.getBounds = () => ({ x: 900, y: 0, width: 22, height: 24 });
   const opened = [];
-  let open = false, fallbacks = 0, panelOk = true;
+  let open = false, fallbacks = 0, panelOk = true, shows = 0;
   const panel = { isOpen: () => open, open(a) { if (!panelOk) return false; opened.push(a); open = true; return true; }, hide() { open = false; } };
-  assert.equal(macApp.wireStatusItem({ tray, panel: () => panel, fallback: () => { fallbacks += 1; }, platform: 'darwin' }), true);
+  assert.equal(macApp.wireStatusItem({ tray, panel: () => panel, onShow: () => { shows += 1; }, fallback: () => { fallbacks += 1; }, platform: 'darwin' }), true);
   tray.emit('click', {}, { x: 800, y: 0, width: 24, height: 24 });
+  assert.equal(shows, 1, '左键 = 显示主窗口');
+  assert.deepEqual(opened, [], '左键不弹面板');
+  tray.emit('right-click', {}, { x: 800, y: 0, width: 24, height: 24 });
   assert.deepEqual(opened.at(-1), { x: 800, y: 0, width: 24, height: 24 });
-  tray.emit('click', {}, { x: 800, y: 0, width: 24, height: 24 });
+  tray.emit('right-click', {}, { x: 800, y: 0, width: 24, height: 24 });
   assert.equal(open, false, '再点一次 = 收起');
   tray.emit('right-click', {}, { x: 0, y: 0, width: 0, height: 0 });   // 没给矩形：问 tray.getBounds()
   assert.deepEqual(opened.at(-1), { x: 900, y: 0, width: 22, height: 24 });
-  open = false; panelOk = false;
   tray.emit('click', {}, { x: 800, y: 0, width: 24, height: 24 });
+  assert.equal(open, false, '面板开着时左键先收面板');
+  assert.equal(shows, 2);
+  open = false; panelOk = false;
+  tray.emit('right-click', {}, { x: 800, y: 0, width: 24, height: 24 });
   assert.equal(fallbacks, 1);
 });
 
@@ -158,28 +196,18 @@ test('panelWindowOptions / floatPanel：macOS 是能浮在全屏幕应用上的 
   assert.equal(args[1].skipTransformProcessType, true);
 });
 
-test('pinLocalTitle：本地页的标题钉成应用名，服务端页面不管', () => {
-  const w = new FakeWindow();
-  let url = 'file:///app/boot.html', title = '';
-  w.webContents = { getURL: () => url };
-  w.setTitle = (s) => { title = s; };
-  assert.equal(macApp.pinLocalTitle(w, 'darwin'), true);
-  let prevented = false;
-  w.emit('page-title-updated', { preventDefault: () => { prevented = true; } }, '连接 bridge 服务器');
-  assert.equal(prevented, true);
-  assert.equal(title, 'Bridge');
-  url = 'http://192.168.1.20:8787/';
-  prevented = false;
-  w.emit('page-title-updated', { preventDefault: () => { prevented = true; } }, 'x');
-  assert.equal(prevented, false);
-});
-
-test('createDock：角标、弹跳、聚焦后停跳', () => {
+test('createDock：角标跟任务状态走（提问优先、其次运行数）、弹跳、聚焦后停跳', () => {
   const app = fakeApp();
-  const dock = macApp.createDock({ app, BrowserWindow: { getAllWindows: () => [] }, platform: 'darwin' });
+  const dock = macApp.createDock({ app, platform: 'darwin' });
   assert.equal(dock.indicators({ askCount: 2 }), true);
-  assert.equal(app.dock.badge, '2');
-  dock.indicators({ askCount: 0 });
+  assert.equal(app.dock.badge, '?');
+  dock.indicators({ askCount: 2, runCount: 3, busy: true });
+  assert.equal(app.dock.badge, '?', '提问压过运行数');
+  dock.indicators({ askCount: 0, runCount: 3, busy: true });
+  assert.equal(app.dock.badge, '3');
+  dock.indicators({ askCount: 0, runCount: 12, busy: true });
+  assert.equal(app.dock.badge, '9+');
+  dock.indicators({ askCount: 0, runCount: 0, busy: false });
   assert.equal(app.dock.badge, '');
   assert.equal(dock.attention(), true);
   assert.deepEqual(app.dock.bounces, ['informational']);
@@ -188,42 +216,15 @@ test('createDock：角标、弹跳、聚焦后停跳', () => {
   dock.dispose();
 });
 
-test('createDock：窗口都收起 → 稍后藏程序坞；窗口一出来 → 立刻露面并把它请回前面', async () => {
+test('createDock：程序坞图标始终在——不碰 show / hide，窗口事件也不影响它', () => {
   const app = fakeApp();
-  const windows = [];
-  const dock = macApp.createDock({ app, BrowserWindow: { getAllWindows: () => windows }, platform: 'darwin', hideDelayMs: 5 });
-  const main = new FakeWindow({ visible: true });
-  const host = new FakeWindow({ visible: true, focusable: false });   // 屏幕外渲染宿主不算
-  windows.push(main, host);
-  app.emit('browser-window-created', {}, main);
-  app.emit('browser-window-created', {}, host);
-
-  main.visible = false; main.emit('hide');
-  assert.equal(app.dock.hides, 0, '不立刻藏：换窗时不闪');
-  await tick(20);
-  assert.equal(app.dock.visible, false);
-
-  main.visible = true; main.focused = true; main.emit('show');
-  await tick(5);
-  assert.equal(app.dock.shows, 1);
-  assert.equal(main.focuses, 1);
-
-  // 藏的计时还没到窗口就回来了：不藏
-  main.visible = false; main.emit('hide');
-  main.visible = true; main.emit('show');
-  await tick(20);
-  assert.equal(app.dock.hides, 1);
-  dock.dispose();
-});
-
-test('createDock：最小化的窗口留着程序坞（不然点不回来）', async () => {
-  const app = fakeApp();
-  const main = new FakeWindow({ visible: true });
-  const dock = macApp.createDock({ app, BrowserWindow: { getAllWindows: () => [main] }, platform: 'darwin', hideDelayMs: 5 });
-  app.emit('browser-window-created', {}, main);
-  main.visible = false; main.minimized = true; main.emit('minimize');
-  await tick(20);
+  const dock = macApp.createDock({ app, platform: 'darwin' });
+  const w = new FakeWindow({ visible: true });
+  app.emit('browser-window-created', {}, w);
+  w.visible = false; w.emit('hide');
+  w.minimized = true; w.emit('minimize');
   assert.equal(app.dock.hides, 0);
+  assert.equal(app.dock.shows, 0);
   dock.dispose();
 });
 
@@ -237,6 +238,7 @@ test('manualUpdate：有新版 → manual 状态 + 同一版只通知一次；�
   assert.equal(r1.version, '1.1.0');
   assert.match(r1.message, /请手动替换新版应用/);
   assert.equal(r1.file, undefined);
+  assert.equal(r1.error, undefined, 'manual 不是失败：不带 error');
   await macApp.manualUpdate({ check, set, current: () => state, notify: (n) => notes.push(n) });
   assert.equal(notes.length, 1);
   assert.match(notes[0].title, /1\.1\.0/);
@@ -246,6 +248,31 @@ test('manualUpdate：有新版 → manual 状态 + 同一版只通知一次；�
 
 test('menubar-icon 的文件名与 nativeImage 的 @2x / Template 约定一致', () => {
   assert.deepEqual(menubarIcon.FILES.map((f) => f.name).sort(), [
-    'BridgeTrayAttentionTemplate.png', 'BridgeTrayAttentionTemplate@2x.png', 'BridgeTrayTemplate.png', 'BridgeTrayTemplate@2x.png',
+    'BridgeTrayTemplate.png', 'BridgeTrayTemplate@2x.png',
   ]);
+});
+
+test('watchManualUpdate：macOS 首次延迟后查一次、之后按间隔再查；出错只记日志不中断；dispose 后停', async () => {
+  let runs = 0;
+  const logs = [];
+  const w = macApp.watchManualUpdate({
+    run: async () => { runs += 1; if (runs === 1) throw new Error('网络不通'); },
+    log: (m) => logs.push(m), firstDelayMs: 5, everyMs: 10, platform: 'darwin',
+  });
+  assert.equal(runs, 0, '不在启动路径上立刻查');
+  await tick(60);
+  assert.ok(runs >= 3, '失败后下一轮照查，实际 ' + runs);
+  assert.match(logs[0], /网络不通/);
+  w.dispose();
+  const seen = runs;
+  await tick(40);
+  assert.equal(runs, seen);
+});
+
+test('watchManualUpdate：非 macOS 不排任何计时', async () => {
+  let runs = 0;
+  const w = macApp.watchManualUpdate({ run: () => { runs += 1; }, firstDelayMs: 1, platform: 'win32' });
+  await tick(15);
+  assert.equal(runs, 0);
+  w.dispose();
 });

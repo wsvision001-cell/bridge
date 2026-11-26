@@ -252,18 +252,20 @@ function createDeviceAgent(deps) {
       const cap = (buf, which) => add(dec[which].write(buf), which);
       child.stdout.on('data', (b) => cap(b, 'out'));
       child.stderr.on('data', (b) => cap(b, 'err'));
+      let reaper = null;
+      const finish = (code) => {
+        if (done) return; done = true; clearTimeout(timer); clearTimeout(reaper); shells.delete(child);
+        add(dec.out.end(), 'out'); add(dec.err.end(), 'err');
+        resolve({ exitCode: code, stdout: out.slice(0, SHELL_MAX_OUT), stderr: err.slice(0, SHELL_MAX_OUT), clipped, cwd, ...(timedOut ? { timedOut: true } : {}) });
+      };
       // 提前 4s 收整棵树：主机侧的等待与这里的超时相等时，回传到达时那边已经放弃了
       const timer = setTimeout(() => {
         timedOut = true;
         if (isWin) { try { spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {} }
-        else deviceShell.killProcessGroup(child);
+        else reaper = deviceShell.killAndReap(child, () => finish(child.exitCode));   // 逃出进程组的孙进程攥着管道时 close 不会来，兜底交回结果
       }, Math.max(1000, timeoutMs - 4000));
-      child.on('error', (e) => { if (!done) { done = true; clearTimeout(timer); shells.delete(child); resolve({ exitCode: -1, stdout: out, stderr: '无法启动 shell：' + e.message, clipped, cwd }); } });
-      child.on('close', (code) => {
-        if (done) return; done = true; clearTimeout(timer); shells.delete(child);
-        add(dec.out.end(), 'out'); add(dec.err.end(), 'err');
-        resolve({ exitCode: code, stdout: out.slice(0, SHELL_MAX_OUT), stderr: err.slice(0, SHELL_MAX_OUT), clipped, cwd, ...(timedOut ? { timedOut: true } : {}) });
-      });
+      child.on('error', (e) => { if (!done) { done = true; clearTimeout(timer); clearTimeout(reaper); shells.delete(child); resolve({ exitCode: -1, stdout: out, stderr: '无法启动 shell：' + e.message, clipped, cwd }); } });
+      child.on('close', finish);
     });
   }
 
@@ -415,11 +417,14 @@ function createDeviceAgent(deps) {
 
   // node-pty 的 kill 在 Windows 上会列出挂在这个伪控制台上的全部进程逐个杀掉（shell 里起的 dev server 也在内），
   // 跟关掉一个终端窗口一样。故意不用 taskkill /T：从终端里打开的 GUI 程序（code . 之类）不该跟着终端一起没。
-  function killTree(t) {
+  // final = 客户端马上要退出：没有 2 秒可等（计时器来不及跑），整组当场硬杀
+  function killTree(t, { final = false } = {}) {
     try { t.pty.kill(); } catch {}
-    // 非 Windows 上 kill 只是给 shell 发 SIGHUP：它忽略 / 卡住时终端就关不掉，急停就白按了。留 2 秒让它自己收尾，不行就硬杀
+    // 非 Windows 上 kill 只是给 shell 发 SIGHUP：它忽略 / 卡住时终端就关不掉，急停就白按了。整组同步补发 HUP（后台任务一起收到），留 2 秒让它自己收尾，不行就整组硬杀
     if (process.platform !== 'win32') {
-      const hard = setTimeout(() => { if (!t.exited) { try { t.pty.kill('SIGKILL'); } catch {} } }, 2000);
+      deviceShell.signalPtyGroup(t.pty, 'SIGHUP');
+      if (final) { deviceShell.signalPtyGroup(t.pty, 'SIGKILL'); return; }
+      const hard = setTimeout(() => { if (!t.exited) deviceShell.signalPtyGroup(t.pty, 'SIGKILL'); }, 2000);
       hard.unref?.();
     }
   }
@@ -494,8 +499,8 @@ function createDeviceAgent(deps) {
     return t;
   }
 
-  function killAllPtys(reason) {
-    for (const t of [...ptys.values()]) { killTree(t); }
+  function killAllPtys(reason, opts) {
+    for (const t of [...ptys.values()]) { killTree(t, opts); }
     if (ptys.size && reason) log(`[device] 收掉 ${ptys.size} 个终端：${reason}`);
   }
 
@@ -817,7 +822,7 @@ function createDeviceAgent(deps) {
     },
     forgetGrants() { sessionGrants.clear(); },
     /** 退出前：收掉终端、停掉巡检定时器。 */
-    dispose() { killAllPtys('客户端退出'); killAllShells('客户端退出'); clearInterval(ptyReaper); clearTimeout(chunkyEmitTimer); chunkyEmitTimer = null; },
+    dispose() { killAllPtys('客户端退出', { final: true }); killAllShells('客户端退出'); clearInterval(ptyReaper); clearTimeout(chunkyEmitTimer); chunkyEmitTimer = null; },
     terminals: () => ptys.size,
     // 测试用
     _execOp: execOp,

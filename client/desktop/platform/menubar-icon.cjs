@@ -23,7 +23,6 @@ function segDist(px, py, x0, y0, x1, y1) {
   return Math.hypot(px - (x0 + k * dx), py - (y0 + k * dy));
 }
 const capsule = (x0, y0, x1, y1, w) => (x, y) => segDist(x, y, x0, y0, x1, y1) <= w / 2;
-const disc = (cx, cy, r) => (x, y) => Math.hypot(x - cx, y - cy) <= r;
 /** 圆弧描边：角度按 y 向下量（0 = 右，π/2 = 正下）；from..to 顺时针；round = 圆头。 */
 function arcStroke(cx, cy, r, w, from, to, round = false) {
   const ends = round
@@ -90,16 +89,15 @@ function raster(width, height, unit, layers) {
 
 // ── 菜单栏模板图（16×16pt）──
 // 水面中心线落在 y=8.5（1x 正好占满第 8 行像素）；半径 4.5 让拱顶的上下沿也落在整像素上（1x 下最显眼的那道横边不发虚）。
-// 拱与倒影同心同半径；有提问时右上角加一颗小点（离拱留出 1pt 以上的缝）。
+// 拱与倒影同心同半径。
 const TEMPLATE = Object.freeze({
   size: 16,
   cx: 8, cy: 8.5, r: 4.5,
   arch: 2, line: 1, lineFrom: 1.5, lineTo: 14.5,
   reflection: 1, reflectionGap: 0.75, reflectionAlpha: [0.6, 0.22],
-  dot: { cx: 14, cy: 2.4, r: 1.6 },
 });
 
-function templateLayers({ attention = false } = {}) {
+function templateLayers() {
   const g = TEMPLATE;
   const ink = (a) => [0, 0, 0, a];
   // 倒影从水面下 reflectionGap 处起笔（加上两边的半线宽与圆头），不和水面粘成一片
@@ -107,19 +105,17 @@ function templateLayers({ attention = false } = {}) {
   const a0 = Math.asin(Math.min(1, lift / g.r));
   const [top, bottom] = g.reflectionAlpha;
   const depth = g.r + g.reflection / 2;
-  const layers = [
+  return [
     { hit: arcStroke(g.cx, g.cy, g.r, g.reflection, a0, Math.PI - a0, true), color: (x, y) => ink(top + (bottom - top) * clamp01((y - g.cy) / depth)) },
     { hit: arcStroke(g.cx, g.cy, g.r, g.arch, Math.PI, Math.PI * 2), color: ink(1) },
     { hit: capsule(g.lineFrom, g.cy, g.lineTo, g.cy, g.line), color: ink(1) },
   ];
-  if (attention) layers.push({ hit: disc(g.dot.cx, g.dot.cy, g.dot.r), color: ink(1) });
-  return layers;
 }
 
 /** 模板图的 RGBA（scale = 1 / 2 对应 @1x / @2x）。 */
-function drawTemplate({ scale = 1, attention = false } = {}) {
+function drawTemplate({ scale = 1 } = {}) {
   const size = TEMPLATE.size * scale;
-  return { width: size, height: size, rgba: raster(size, size, 1 / scale, templateLayers({ attention })) };
+  return { width: size, height: size, rgba: raster(size, size, 1 / scale, templateLayers()) };
 }
 function templatePng(opts = {}) {
   const { width, height, rgba } = drawTemplate(opts);
@@ -154,15 +150,12 @@ function tilePng(size = 68) {
 }
 
 // ── 提交的文件 ──
-const fileName = (variant = 'normal', scale = 1) =>
-  `BridgeTray${variant === 'attention' ? 'Attention' : ''}Template${scale === 2 ? '@2x' : ''}.png`;
-const FILES = Object.freeze(['normal', 'attention'].flatMap((variant) => [1, 2].map((scale) => ({
-  variant, scale, name: fileName(variant, scale),
-}))));
+const fileName = (scale = 1) => `BridgeTrayTemplate${scale === 2 ? '@2x' : ''}.png`;
+const FILES = Object.freeze([1, 2].map((scale) => ({ scale, name: fileName(scale) })));
 
 function writeIcons(dir = DIR) {
   fs.mkdirSync(dir, { recursive: true });
-  for (const f of FILES) fs.writeFileSync(path.join(dir, f.name), templatePng({ scale: f.scale, attention: f.variant === 'attention' }));
+  for (const f of FILES) fs.writeFileSync(path.join(dir, f.name), templatePng({ scale: f.scale }));
   return FILES.map((f) => path.join(dir, f.name));
 }
 

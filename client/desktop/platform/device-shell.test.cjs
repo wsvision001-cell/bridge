@@ -33,28 +33,41 @@ test('childEnv：只有 macOS 介入；PATH 在末尾补 Homebrew 与 ~/.local/b
   assert.equal(shell.childEnv({ platform: 'win32', env: { PATH: 'C:\\x' } }), undefined);
   assert.equal(shell.childEnv({ platform: 'linux', env: { PATH: '/bin' } }), undefined);
   const env = shell.childEnv({
-    platform: 'darwin', env: { PATH: '/usr/bin:/bin' }, homedir: '/Users/tester',
-    exists: exists('/opt/homebrew/bin', '/usr/local/bin', '/Users/tester/.local/bin'),
+    platform: 'darwin', env: { PATH: '/usr/bin:/bin' }, homedir: '/Users/alice',
+    exists: exists('/opt/homebrew/bin', '/usr/local/bin', '/Users/alice/.local/bin'),
   });
-  assert.equal(env.PATH, '/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:/Users/tester/.local/bin');
+  assert.equal(env.PATH, '/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:/Users/alice/.local/bin');
   assert.equal(env.LANG, 'en_US.UTF-8');
   // launchd 给的 PATH 缺失时也有个底
-  const bare = shell.childEnv({ platform: 'darwin', env: {}, homedir: '/Users/tester', exists: exists() });
+  const bare = shell.childEnv({ platform: 'darwin', env: {}, homedir: '/Users/alice', exists: exists() });
   assert.equal(bare.PATH, '/usr/bin:/bin:/usr/sbin:/sbin');
 });
 
 test('commandShell：登录 shell -lc、子进程自成进程组', () => {
-  const c = shell.commandShell({ platform: 'darwin', env: { SHELL: '/bin/zsh' }, exists: exists('/bin/zsh'), homedir: '/Users/tester' });
+  const c = shell.commandShell({ platform: 'darwin', env: { SHELL: '/bin/zsh' }, exists: exists('/bin/zsh'), homedir: '/Users/alice' });
   assert.equal(c.file, '/bin/zsh');
   assert.deepEqual(c.argsFor('echo hi'), ['-lc', 'echo hi']);
   assert.equal(c.spawnOptions.detached, true);
   assert.ok(c.spawnOptions.env.PATH);
 });
 
+test('commandShell：macOS 只用 zsh / bash，$SHELL 是别的（fish 等）回退 /bin/zsh；终端仍跟 $SHELL', () => {
+  const pick = (sh, ...present) => shell.commandShell({ platform: 'darwin', env: { SHELL: sh }, exists: exists(...present), homedir: '/Users/alice' }).file;
+  assert.equal(pick('/bin/bash', '/bin/bash'), '/bin/bash');
+  assert.equal(pick('/opt/homebrew/bin/zsh', '/opt/homebrew/bin/zsh'), '/opt/homebrew/bin/zsh');
+  assert.equal(pick('/opt/homebrew/bin/fish', '/opt/homebrew/bin/fish'), '/bin/zsh');
+  assert.equal(pick('/usr/local/bin/nu', '/usr/local/bin/nu'), '/bin/zsh');
+  assert.equal(pick('/bin/bash'), '/bin/zsh', 'SHELL 指向不存在的文件');
+  assert.equal(shell.commandShell({ platform: 'darwin', env: {}, exists: exists() }).file, '/bin/zsh');
+  assert.equal(shell.commandShell({ platform: 'linux', env: { SHELL: '/usr/bin/fish' } }).file, '/usr/bin/fish', '其它平台不变');
+  const term = shell.terminalShell({ platform: 'darwin', env: { SHELL: '/opt/homebrew/bin/fish' }, exists: exists('/opt/homebrew/bin/fish'), homedir: '/Users/alice' });
+  assert.equal(term.file, '/opt/homebrew/bin/fish', '终端照旧跟 SHELL');
+});
+
 test('terminalShell：Windows 仍是 PowerShell 且不动环境；macOS 是登录 zsh + TERM / UTF-8', () => {
   const win = shell.terminalShell({ platform: 'win32' });
   assert.deepEqual(win, { file: 'powershell.exe', args: ['-NoLogo'], env: undefined });
-  const mac = shell.terminalShell({ platform: 'darwin', env: { TERM: 'dumb' }, exists: exists(), homedir: '/Users/tester' });
+  const mac = shell.terminalShell({ platform: 'darwin', env: { TERM: 'dumb' }, exists: exists(), homedir: '/Users/alice' });
   assert.equal(mac.file, '/bin/zsh');
   assert.deepEqual(mac.args, ['-l']);
   assert.equal(mac.env.TERM, 'xterm-256color');
@@ -83,6 +96,48 @@ test('killProcessGroup：按负 pid 杀整组；Windows 不介入；pid 守卫�
   assert.equal(shell.killProcessGroup(child(4321), { platform: 'darwin', kill: failing, selfPid: 10 }), false);
   assert.deepEqual(calls.splice(0), [['child', 'SIGKILL']]);
   assert.equal(shell.killProcessGroup(null, { platform: 'darwin', kill }), false);
+});
+
+test('killAndReap：先收整组；到点调用方还没清掉计时器就销毁管道并交给 onStuck', async () => {
+  const calls = [];
+  const kill = (pid, sig) => { calls.push([pid, sig]); };
+  const pipe = (name) => ({ destroy: () => calls.push(['destroy', name]) });
+  const child = () => ({ pid: 4321, kill: () => {}, stdout: pipe('out'), stderr: pipe('err'), stdin: pipe('in') });
+  let stuck = 0;
+  const timer = shell.killAndReap(child(), () => { stuck += 1; }, { platform: 'darwin', kill, selfPid: 10, graceMs: 10 });
+  assert.deepEqual(calls.splice(0), [[-4321, 'SIGKILL']]);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(stuck, 1);
+  assert.deepEqual(calls.splice(0), [['destroy', 'out'], ['destroy', 'err'], ['destroy', 'in']]);
+  clearTimeout(timer);
+
+  // 子进程在期限内正常收尾（调用方清掉计时器）：不销毁管道、不触发 onStuck
+  let again = 0;
+  const t2 = shell.killAndReap(child(), () => { again += 1; }, { platform: 'darwin', kill, selfPid: 10, graceMs: 10 });
+  calls.splice(0);
+  clearTimeout(t2);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(again, 0);
+  assert.deepEqual(calls, []);
+
+  // 管道已经没了 / 销毁抛错也不影响交回结果
+  let third = 0;
+  shell.killAndReap({ pid: 4321, kill() {}, stdout: { destroy() { throw new Error('x'); } } }, () => { third += 1; }, { platform: 'darwin', kill, selfPid: 10, graceMs: 5 });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(third, 1);
+});
+
+test('signalPtyGroup：按 pty 的 pid 整组发信号；Windows 不介入；组不在了退回只给 shell 发', () => {
+  const calls = [];
+  const kill = (pid, sig) => { calls.push([pid, sig]); };
+  const pty = { pid: 777, kill: (s) => calls.push(['pty', s]) };
+  assert.equal(shell.signalPtyGroup(pty, 'SIGHUP', { platform: 'darwin', kill, selfPid: 10 }), true);
+  assert.deepEqual(calls.splice(0), [[-777, 'SIGHUP']]);
+  assert.equal(shell.signalPtyGroup(pty, 'SIGKILL', { platform: 'win32', kill, selfPid: 10 }), false);
+  assert.deepEqual(calls.splice(0), []);
+  assert.equal(shell.signalPtyGroup({ pid: 0, kill: pty.kill }, 'SIGHUP', { platform: 'darwin', kill, selfPid: 10 }), false);
+  assert.deepEqual(calls.splice(0), [['pty', 'SIGHUP']]);
+  assert.equal(shell.signalPtyGroup(null, 'SIGHUP', { platform: 'darwin', kill }), false);
 });
 
 test('平台用语：绝对路径示例、glob 替代手段、回收站叫法', () => {

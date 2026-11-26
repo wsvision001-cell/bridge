@@ -48,6 +48,36 @@ test('conflictKey：Windows 上 CommandOrControl 与 Control 是同一个物理�
   assert.equal(conflictKey('garbage', 'win32'), '');
 });
 
+test('conflictKey：macOS 上 CommandOrControl / Super / Meta / Cmd 都是 Command，AltGr 就是 Alt，修饰键顺序无关', () => {
+  const same = ['Command+Alt+K', 'CmdOrCtrl+Alt+K', 'Super+Alt+K', 'Meta+Option+K', 'Alt+Cmd+K', 'AltGr+Super+K', 'Alt+CommandOrControl+K'];
+  for (const a of same) assert.equal(conflictKey(a, 'darwin'), 'Command+Alt+K', a);
+  assert.equal(conflictKey('Command+Super+K', 'darwin'), 'Command+K', '两个都是 ⌘，收成一个');
+  assert.equal(conflictKey('Ctrl+Alt+K', 'darwin'), 'Control+Alt+K', 'Control 仍是 Control');
+  assert.notEqual(conflictKey('Ctrl+Alt+K', 'darwin'), conflictKey('Cmd+Alt+K', 'darwin'));
+  // Windows 的 Super 是 Win 键、不等于 Command：口径不变
+  assert.notEqual(conflictKey('Super+Alt+K', 'win32'), conflictKey('Command+Alt+K', 'win32'));
+  assert.equal(conflictKey('Super+Alt+K', 'win32'), 'Alt+Super+K');
+  assert.equal(conflictKey('garbage', 'darwin'), '');
+});
+
+test('conflictKey：macOS 上 Super 与 Command 撞键会被 resolve 点名', () => {
+  const r = resolve({ 'quick-ask': 'Super+Alt+9', 'toggle-window': 'Command+Alt+9' }, 'darwin');
+  assert.ok(r.duplicates.some((d) => d.ids.includes('quick-ask') && d.ids.includes('toggle-window')));
+});
+
+test('osAccelerator：macOS 交给系统的只有 Command / Control / Alt / Shift，其它平台原样', () => {
+  const { osAccelerator } = shortcuts;
+  assert.equal(osAccelerator('CommandOrControl+Shift+Space', 'darwin'), 'Command+Shift+Space');
+  assert.equal(osAccelerator('AltGr+Super+K', 'darwin'), 'Command+Alt+K');
+  assert.equal(osAccelerator('Control+Alt+Command+S', 'darwin'), 'Command+Control+Alt+S');
+  assert.equal(osAccelerator('CommandOrControl+Shift+Space', 'win32'), 'CommandOrControl+Shift+Space');
+  assert.equal(osAccelerator('Super+K', 'linux'), 'Super+K');
+  for (const item of resolve({}, 'darwin').items) {
+    if (!item.accelerator) continue;
+    assert.match(osAccelerator(item.accelerator, 'darwin'), /^(?:(?:Command|Control|Alt|Shift)\+)+[^+]+$|^(?:(?:Command|Control|Alt|Shift)\+)+\+$/, item.id);
+  }
+});
+
 test('resolve：空配置 = 全部默认值，且默认值之间不许自相冲突', () => {
   const { items, duplicates } = resolve({}, 'win32');
   assert.equal(items.length, ACTIONS.length);
@@ -148,7 +178,7 @@ test('patch：不改动传入的配置对象（调用方还要用它兜底）', 
 const MAC_RESERVED = [
   'Command+Space',                 // 聚焦搜索
   'Control+Space', 'Control+Alt+Space', // 切换输入法
-  'Alt+Command+Space',             // Finder 搜索
+  'Alt+Command+Space',             // 访达搜索
   'Command+Control+Space',         // 表情与符号
   'Alt+Command+Escape',            // 强制退出
   'Command+Tab', 'Command+Shift+Tab', 'Command+Backquote',
