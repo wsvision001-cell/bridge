@@ -51,6 +51,7 @@ const macApp = require('./platform/mac-app.cjs');
 // macOS：登录项（开机自启）、新版提示与手动替换、启动时页面加载卡死的兜底（非 macOS 上都是空操作 / null）
 const macLoginItem = require('./platform/mac-login-item.cjs');
 const macUpdateFlow = require('./platform/mac-update.cjs');
+const macMappingAgent = require('./platform/mac-mapping-agent.cjs');
 const macLoadWatchdog = require('./platform/mac-load-watchdog.cjs');
 let loadWatchdog = null;   // app ready 后装（要用 powerMonitor）；只看主窗口、菜单栏面板、快捷浮窗，非 macOS 恒为 null
 // macOS 上的无标题栏窗口：壳自绘右上三键 + 给页面装假的 WCO 几何（Windows 上每个入口都是空操作，见 platform/mac-window-chrome.cjs）
@@ -4223,6 +4224,8 @@ const macUpdate = macUpdateFlow.createFlow({
   log,
 });
 const checkManualUpdate = () => macUpdate.poll().then((state) => { refreshTray(); return state; });
+// macOS：向服务端上报本机的 SMB 挂载与共享、执行路径对照的实测（platform/mac-mapping-agent.cjs）。档位「关闭」时不发请求；非 macOS 是空操作
+const macMapping = macMappingAgent.createAgent({ base: capabilityBase, mode: configuredLocalPcMode, version: () => currentVersion().version, log });
 
 async function checkUpdate() {
   const base = capabilityBase();
@@ -7366,6 +7369,7 @@ if (!app.requestSingleInstanceLock()) {
     createWindow();
     createTray();
     macApp.watchManualUpdate({ run: checkManualUpdate, log });
+    macMapping.start();
     // S1-1：本机服务端的公网地址常显在托盘「访问信息」上，换了发通知（每分钟问一次本机服务端；连远端时什么都不做）
     startPublicAddressWatch();
     // S1-3：插拔电源时「插电时保持在线」跟着抓放，托盘里那行小字跟着变
@@ -7386,6 +7390,7 @@ if (!app.requestSingleInstanceLock()) {
 app.on('activate', () => { surfaceWindow(); });   // macOS 点程序坞图标：收起或最小化的主窗口都要叫回来
 app.on('before-quit', () => {
   isQuitting = true;
+  macMapping.stop();
   try { webBridgeHub?.close(); } catch {}
   // 附着形态 bridge 继续跑：注销宿主，后续浏览器会话回落 headless（尽力而为）。
   if (hostRegTimer) { clearInterval(hostRegTimer); hostRegTimer = null; }
