@@ -60,6 +60,18 @@ test('应用菜单：退出走调用方的 onQuit（⌘Q），日志项只有给
   assert.doesNotThrow(() => shell.appMenuTemplate({ name: 'Bridge' })[0].submenu.at(-1).click());
 });
 
+test('应用菜单：给了 onCheckUpdate 才有「检查更新…」，紧跟在「关于」后面', () => {
+  const none = shell.appMenuTemplate({ name: 'Bridge' })[0].submenu.filter((i) => i.type !== 'separator').map((i) => i.label);
+  assert.ok(!none.includes('检查更新…'));
+  let n = 0;
+  const menu = shell.appMenuTemplate({ name: 'Bridge', onCheckUpdate: () => { n += 1; } });
+  const items = menu[0].submenu.filter((i) => i.type !== 'separator');
+  assert.deepEqual(items.slice(0, 2).map((i) => i.label), ['关于 Bridge', '检查更新…']);
+  items[1].click();
+  assert.equal(n, 1);
+  inLang('en', () => assert.equal(shell.appMenuTemplate({ name: 'Bridge', onCheckUpdate() {} })[0].submenu[1].label, 'Check for Updates…'));
+});
+
 test('应用菜单：英文下没有一个中文字', () => {
   inLang('en', () => {
     const menu = shell.appMenuTemplate({ name: 'Bridge', onQuit() {}, onShowLogs() {} });
@@ -78,7 +90,9 @@ test('platform/mac-*.cjs 里的 t() / tc() 字面量全部有英文', () => {
     const src = fs.readFileSync(path.join(__dirname, f), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
     for (const m of src.matchAll(/\bt\(\s*'((?:\\.|[^'\\])*)'/g)) if (!(m[1] in i18n.EN)) missing.push(`${f}: ${m[1]}`);
     for (const m of src.matchAll(/\bmt\(\s*'((?:\\.|[^'\\])*)'/g)) {
-      if (!(`${shell.MENU_CONTEXT}::${m[1]}` in i18n.EN)) missing.push(`${f}: ${shell.MENU_CONTEXT}::${m[1]}`);
+      // 每个文件的 mt() 绑的语境不同：以它自己的 const MENU 为准
+      const ctx = (/\bconst\s+MENU\s*=\s*'([^']+)'/.exec(src) || [])[1] || shell.MENU_CONTEXT;
+      if (!(`${ctx}::${m[1]}` in i18n.EN)) missing.push(`${f}: ${ctx}::${m[1]}`);
     }
   }
   assert.deepEqual(missing, []);

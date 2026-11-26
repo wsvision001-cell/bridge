@@ -48,6 +48,10 @@ const platformLayout = require('./platform/layout.cjs');
 // macOS 壳层（应用菜单、菜单栏图标、程序坞、关窗、新版提示）：非 macOS 上每个入口都回原值 / 空操作，调用点不分平台。
 const macShell = require('./platform/mac-shell.cjs');
 const macApp = require('./platform/mac-app.cjs');
+// macOS：登录项（开机自启）、新版提示与手动替换、锁屏启动后黑屏的重绘保护（非 macOS 上都是空操作 / null）
+const macLoginItem = require('./platform/mac-login-item.cjs');
+const macUpdateFlow = require('./platform/mac-update.cjs');
+const macWindowRefresh = require('./platform/mac-window-refresh.cjs');
 // macOS 上的无标题栏窗口：壳自绘右上三键 + 给页面装假的 WCO 几何（Windows 上每个入口都是空操作，见 platform/mac-window-chrome.cjs）
 const { createMacWindowChrome } = require('./platform/mac-window-chrome.cjs');
 const INSTALL_ROOT = platformLayout.installRoot({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, dirname: __dirname });
@@ -99,8 +103,10 @@ const NATIVE_PROFILE = path.join(CLIENT_HOME, 'native-profile');
 const SMOKE_MODE = process.env.BRIDGE_DESKTOP_SMOKE === '1';
 // 静默自启（--hidden）：开机自启/后台拉起时不弹主窗，托盘待命、热键唤出。
 // 只对已就绪形态生效——首次运行必须看得见设置向导（silentStart 在 createWindow 里定）。
-const START_HIDDEN = process.argv.includes('--hidden');
+// macOS 的登录项带不了参数，改认「这次是不是被登录拉起的」。
+const START_HIDDEN = process.argv.includes('--hidden') || macLoginItem.openedAtLogin({ app });
 let silentStart = false;
+let macRepaint = null;   // platform/mac-window-refresh.cjs；非 macOS 恒为 null
 // 窗口 chrome v2：frameless + Windows 原生窗控按钮叠层（WCO，titleBarOverlay）。
 // 系统「贴靠布局」悬停菜单等原生行为全部保留，标题栏区域交给页面自绘/拖拽。
 // 批4.5 全站走查通过后默认开启（前端全局 no-drag 兜底 + 各页右上避让已部署
@@ -4198,15 +4204,25 @@ function notifyUpdated(version, hosting) {
   } catch (error) { log('[update] 更新完成通知失败：' + error.message); }
 }
 
-// macOS 有新版时的系统通知（同一版只发一次，见 mac-app.cjs 的 manualUpdate）
+// macOS 有新版时的系统通知（同一版只发一次，见 mac-app.cjs 的 manualUpdate）；点它 = 讲清楚怎么手动替换（mac-update.cjs）
 function notifyManualUpdate({ title, body }) {
   if (!Notification.isSupported()) return;
   const note = new Notification({ title, body });
-  note.on('click', () => showMainWindow());
+  note.on('click', () => { macUpdate.open().catch((error) => log('[update] 打开新版提示失败：' + error.message)); });
   note.show();
 }
-// macOS 的新版检查（启动后与每隔几小时查一次，网页那边的更新入口在这个平台上不存在，见 preload.cjs）
-const checkManualUpdate = () => macApp.manualUpdate({ check: checkUpdate, set: setUpdate, current: () => updateState, notify: notifyManualUpdate });
+// macOS 的新版检查与手动替换流程（启动后与每隔几小时查一次，网页那边的更新入口在这个平台上不存在，见 preload.cjs）。非 macOS 是空操作。
+const macUpdate = macUpdateFlow.createFlow({
+  app, dialog, shell,
+  state: () => updateState,
+  record: (check, { quiet = false } = {}) => macApp.manualUpdate({ check, set: setUpdate, current: () => updateState, notify: quiet ? null : notifyManualUpdate }),
+  version: () => currentVersion().version,
+  base: capabilityBase,
+  onQuit: () => requestQuit(),
+  onChange: () => refreshTray(),
+  log,
+});
+const checkManualUpdate = () => macUpdate.poll().then((state) => { refreshTray(); return state; });
 
 async function checkUpdate() {
   const base = capabilityBase();
@@ -4921,6 +4937,7 @@ function createWindow(opts = null) {
   });
   win.__hasWco = wco;
   macChrome.attach(win);
+  macRepaint?.watch(win);
   win.removeMenu();
   // 宿主 UI 恒定 zoom 1。Chromium 按 origin 存 zoom 且同 session 共享，万一有谁
   // （面板缩放、误触 Ctrl+滚轮）把这个 origin 缩过，这里每次加载都拨回来。
@@ -5077,6 +5094,8 @@ function buildTrayModel() {
   if (localPcPublicState().active) model.alerts.push({ id: 'stop-local', label: t('立即停止'), sub: t('agent 正在使用这台电脑') });
   if (containerPackage) model.alerts.push({ id: 'env-container', label: t('客户端运行在别的应用的沙箱里'), sub: t('设置会写进影子副本：请从开始菜单重新打开') });
 
+  const macUpdateItem = macUpdate.trayItem();   // macOS 有新版时的一条提示；其它平台恒为 null
+  if (macUpdateItem) model.sections.push({ items: [macUpdateItem] });
   model.sections.push({ items: [
     // 服务停了照样能开——它不走 bridge，是这个 app 自己的窗口。本机服务端才有可管的东西。
     ...(isServerRole() ? [{ id: 'console', icon: 'console', label: t('服务控制台'), sub: t('启停、重启与日志') }] : []),
@@ -5152,6 +5171,7 @@ function runTrayAction(id, value) {
     case 'stop-local': return stopLocalPc();
     case 'env-container': return explainContainer();
     case 'quit': return requestQuit();
+    case macUpdateFlow.ITEM_ID: return macUpdate.open();
     default: log('[tray] 未知动作 ' + id);
   }
 }
@@ -5266,7 +5286,7 @@ async function keepOnlinePublicState() {
 }
 
 // ── 开机自启（S1-3：选了本机服务端就默认开机自启；Run 键与安装器的启动文件夹快捷方式两条路，见 autostart.cjs）──
-const autostart = autostartLib.createAutostart({
+const autostart = macLoginItem.createAutostart({ app, dialog, shell, log }) || autostartLib.createAutostart({
   app, shell, execPath: process.execPath, clientHome: CLIENT_HOME,
   appData: process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
 });
@@ -6644,7 +6664,10 @@ function openChatWindow(sender, payload = {}) {
 
 // macOS 应用菜单（⌘C / ⌘V / ⌘Z 靠它才灵）：「退出」与托盘同走 requestQuit；语言切换后重建。非 macOS 什么都不做。
 function installMacMenu() {
-  macApp.installAppMenu({ Menu, app, onQuit: () => requestQuit(), onShowLogs: () => shell.openPath(LOG_DIR), version: currentVersion().version });
+  macApp.installAppMenu({
+    Menu, app, onQuit: () => requestQuit(), onShowLogs: () => shell.openPath(LOG_DIR), version: currentVersion().version,
+    onCheckUpdate: () => { macUpdate.checkNow().catch((error) => log('[update] 检查更新失败：' + error.message)); },
+  });
 }
 
 // 切换界面语言。网页每次启动与用户切换时、本地页面（设置向导 / 控制台）切换时都会来这一下：
@@ -7043,6 +7066,7 @@ function registerIpc() {
     return { ok: true };
   });
   ipcMain.handle('update:check', () => checkUpdate());
+  ipcMain.handle('mac-update:check', () => macUpdate.checkNow());   // 只有 macOS 的 preload 暴露它（网页的「检查更新」要如实说，而不是「已是最新」）
   ipcMain.handle('update:download', () => downloadUpdate());
   // payload.mode：不给 = 本机点的（要问就问）；'now' = 设置页「立即安装」（正等空闲时）
   ipcMain.handle('update:install', (_e, payload) => installUpdate({ mode: payload?.mode === 'now' ? 'now' : 'ask', source: 'user' }));
@@ -7332,6 +7356,7 @@ if (!app.requestSingleInstanceLock()) {
       log(`[app] 子进程退出：${details.type}${details.name ? '（' + details.name + '）' : ''} ${details.reason} exit=${details.exitCode}`);
     });
     installMacMenu();
+    macRepaint = macWindowRefresh.install({ getWindow: () => win, powerMonitor, log });   // 锁屏时建窗留下的黑屏：显示 / 解锁 / 恢复时重绘
     createWindow();
     createTray();
     macApp.watchManualUpdate({ run: checkManualUpdate, log });

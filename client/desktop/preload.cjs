@@ -709,6 +709,8 @@ contextBridge.exposeInMainWorld('BridgeDesktop', Object.freeze({
       },
       onState: (fn) => subscribe(updateListeners, fn),
     }) }),
+    // macOS：没有自动更新，「检查更新」由壳如实回答有没有新版、怎么手动替换（platform/mac-update.cjs）
+    ...(process.platform === 'darwin' ? { macUpdate: Object.freeze({ check: () => ipcRenderer.invoke('mac-update:check') }) } : {}),
     // 开机自启（静默到托盘）。附着形态不暴露：主机台的自启由它自己的 vbs 管。
     autostart: Object.freeze({
       state: () => ipcRenderer.invoke('autostart:state'),

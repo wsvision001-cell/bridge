@@ -10,11 +10,11 @@ const shell = require('./mac-shell.cjs');
 const menubarIcon = require('./menubar-icon.cjs');
 
 /** 装应用菜单与「关于」面板。语言切换后再调一次即重建。 */
-function installAppMenu({ Menu, app, onQuit, onShowLogs, version = '', platform = process.platform }) {
+function installAppMenu({ Menu, app, onQuit, onShowLogs, onCheckUpdate, version = '', platform = process.platform }) {
   if (!shell.isMac(platform)) return false;
   const name = shell.appName(platform);
   try { app.setAboutPanelOptions(shell.aboutPanel({ name, version })); } catch { /* 老版本没有这个接口 */ }
-  Menu.setApplicationMenu(Menu.buildFromTemplate(shell.appMenuTemplate({ name, onQuit, onShowLogs })));
+  Menu.setApplicationMenu(Menu.buildFromTemplate(shell.appMenuTemplate({ name, onQuit, onShowLogs, onCheckUpdate })));
   return true;
 }
 
@@ -147,17 +147,19 @@ function createDock({ app, log = () => {}, platform = process.platform }) {
 
 /**
  * macOS 的版本检查：只查版本，有新版就记成 manual 状态并发一条系统通知，请用户手动替换；同一版只通知一次（记在状态里，重启也认）。
- * 不下载任何东西。check / set / current / notify 由 main 注入（就是它的 checkUpdate / setUpdate / updateState / 通知）。
+ * 不下载任何东西（下载由用户点了提示以后走 mac-update.cjs）。check 回 null = 取不到版本信息。check / set / current / notify 由 main 注入（就是它的 checkUpdate / setUpdate / updateState / 通知）。
  * manual 状态不会出现在网页里：macOS 的壳不暴露 updates 桥（见 preload.cjs），网页根本认为这个壳没有自更新能力，
  * 不会去轮询它——网页只认「下载 / 就绪 / 失败」几种状态，认不得 manual，会把它当成「下载失败」。
  */
 async function manualUpdate({ check, set, current, notify }) {
   const checked = await check();
+  // 取不到 Mac 版的版本信息（服务端还没提供）：什么都不改、不提示，保持原状态
+  if (!checked) return current() || { state: 'none' };
   if (!checked.available) return set({ state: 'none', current: checked.current.version, latest: checked.latest.version });
   const version = checked.latest.version;
   const prev = current() || {};
   const message = shell.manualUpdateText(version);
-  const state = set({ state: 'manual', current: checked.current.version, latest: version, version, message, notified: version });
+  const state = set({ state: 'manual', current: checked.current.version, latest: version, version, message, notified: version, release: checked.latest });
   if (prev.notified !== version && typeof notify === 'function') {
     try { notify(shell.manualUpdateNotice(version)); } catch { /* 通知发不出不影响回包 */ }
   }
