@@ -5,7 +5,7 @@ import net from 'node:net';
 import { EventEmitter } from 'node:events';
 import { createNasHealth, makeProbe, tcpReach, NAS_DOWN_TEXT } from './nas-health.mjs';
 
-const SC = (id, path, extra = {}) => ({ id, kind: 'rule', path, share: '\\\\nas\\s', host: 'nas', addrs: ['10.0.0.9'], ...extra });
+const SC = (id, path, extra = {}) => ({ id, kind: 'rule', path, share: '\\\\nas\\s', host: 'nas', addrs: ['192.0.2.9'], ...extra });
 
 function build(over = {}) {
   const t = { now: 1_000_000 };
@@ -287,4 +287,83 @@ test('tcpReach：连得上回 true，连不上或超时回 false', async () => {
   await new Promise((r) => srv.close(r));
   assert.equal(await tcpReach(['127.0.0.1'], port, 500), false);
   assert.equal(await tcpReach([], port, 100), false);
+});
+
+test('同共享 SMB 挂死：复探与后续探测不抢占第二个全局名额，排在自家挂死 stat 后面仍判 down 且不连累别的共享', async () => {
+  let deadStats = 0;
+  const hang = () => new Promise(() => {});
+  const notes = [];
+  const t = { now: 1_000_000 };
+  const probe = makeProbe({
+    tcp: async () => true,
+    stat: async (p) => { if (p.includes('dead')) { deadStats++; return hang(); } return {}; },
+    statMs: 30,
+  });
+  const h = createNasHealth({
+    scopes: () => [
+      SC('a', '\\\\dead\\s\\work', { share: '\\\\dead\\s', host: 'dead' }),
+      SC('b', '\\\\ok\\s\\work', { share: '\\\\ok\\s', host: 'ok' }),
+    ],
+    probe, now: () => t.now, notify: (n) => notes.push(n), intervalMs: 0, warn: () => {},
+  });
+  const blocked = await h.downFor('\\\\dead\\s\\work\\x');
+  assert.equal(blocked.length, 1, '同共享挂死复探必须仍是 down，不能被判成 unknown');
+  assert.equal(h.stateOf('a').state, 'down');
+  assert.equal(h.stateOf('a').fails, 2);
+  assert.equal(notes.length, 1);
+  assert.equal(deadStats, 1, '同一个挂死共享在首个 stat 未返回前不得发出第二个 stat 抢占全局名额');
+  // 缓存过期后再探仍是 down，且健康的共享 b 仍有全局名额能正常返回 ok
+  t.now += 15_000;
+  assert.equal((await h.check('a')).state, 'down');
+  assert.equal(deadStats, 1);
+  assert.equal((await h.check('b')).state, 'ok', '挂死共享不能把全局名额吃光连累别的健康共享');
+});
+
+test('已知 down 不会被后续的 unknown（限流器忙 / 探测出错）覆盖掉', async () => {
+  const { h, t, results } = build();
+  results.a = 'down';
+  await h.tick();
+  t.now += 15_000;
+  await h.tick();
+  assert.equal(h.stateOf('a').state, 'down');
+  assert.equal(h.stateOf('a').fails, 2);
+  results.a = 'unknown';
+  t.now += 15_000;
+  await h.tick();
+  assert.equal(h.stateOf('a').state, 'down', '已知不通不能被 unknown 抹成不知道');
+  assert.equal(h.stateOf('a').fails, 2);
+  assert.equal(h.snapshot().down.length, 1);
+  assert.equal((await h.downFor('\\\\nas\\s\\work\\x')).length, 1, '缓存里确认不通的继续拦');
+  results.a = 'ok';
+  await h.tick();
+  assert.equal(h.stateOf('a').state, 'ok', '真正探通了才会恢复');
+});
+
+test('downFor 总耗时硬上限：探测卡住超过预算时按已有缓存兜底（确认不通才拦，没证据放行）', async () => {
+  const hang = () => new Promise(() => {});
+  const fresh = createNasHealth({
+    scopes: () => [SC('a', '\\\\nas\\s\\work')],
+    probe: hang, intervalMs: 0, warn: () => {}, downBudgetMs: 40,
+  });
+  const t0 = Date.now();
+  assert.deepEqual(await fresh.downFor('\\\\nas\\s\\work\\x'), [], '没有缓存证据时超时不拦');
+  assert.ok(Date.now() - t0 < 500, '必须在预算内返回');
+
+  let mode = 'down';
+  const t = { now: 1_000_000 };
+  const cached = createNasHealth({
+    scopes: () => [SC('a', '\\\\nas\\s\\work')],
+    probe: () => (mode === 'hang' ? hang() : Promise.resolve(mode)),
+    now: () => t.now, intervalMs: 0, warn: () => {}, downBudgetMs: 40,
+  });
+  await cached.tick();
+  t.now += 15_000;
+  await cached.tick();
+  assert.equal(cached.stateOf('a').fails, 2);
+  mode = 'hang';
+  t.now += 15_000;   // 缓存过期，触发重新探测，但新探测挂死
+  const t1 = Date.now();
+  const blocked = await cached.downFor('\\\\nas\\s\\work\\x');
+  assert.equal(blocked.length, 1, '缓存里已有确认不通的记录：超时按缓存继续拦');
+  assert.ok(Date.now() - t1 < 500, '同样必须在预算内返回');
 });

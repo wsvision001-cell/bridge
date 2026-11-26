@@ -50,8 +50,8 @@ test('listAccounts：带出 trustPending（遗留的完全信任账号还没经�
 
 test('listenHost：读核心 config 的 LISTEN_HOST（ctx.runtime 里没有）；拿不到回 null，结果缓存', async () => {
   let n = 0;
-  const ok = makeCoreInfo({ importer: async (spec) => { n++; assert.equal(spec, '@bridge/core/config/index.mjs'); return { LISTEN_HOST: ' 192.168.1.20 ' }; } });
-  assert.equal(await ok.listenHost(), '192.168.1.20');
+  const ok = makeCoreInfo({ importer: async (spec) => { n++; assert.equal(spec, '@bridge/core/config/index.mjs'); return { LISTEN_HOST: ' 192.0.2.20 ' }; } });
+  assert.equal(await ok.listenHost(), '192.0.2.20');
   await ok.listenHost();
   assert.equal(n, 1);
   assert.equal(await makeCoreInfo({ importer: async () => ({}) }).listenHost(), null);

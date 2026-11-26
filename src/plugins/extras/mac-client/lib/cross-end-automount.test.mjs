@@ -15,7 +15,7 @@ const skip = existsSync(CLIENT) ? false : '没有客户端源码（插件单独�
 const require = createRequire(import.meta.url);
 
 const ITEM = {
-  id: 'm-7d1e09aa', kind: 'member', hosts: ['nas', 'nas.local', '10.0.0.6'], share: 'Projects', path: 'bridge-users/alice-7k3m',
+  id: 'm-7d1e09aa', kind: 'member', hosts: ['nas', 'nas.local', '192.0.2.6'], share: 'Projects', path: 'bridge-users/alice-7k3m',
   mountPoint: '/Volumes/alice-7k3m', method: 'volumes', auth: 'bridge', checkBridgeDir: true,
 };
 const PLAN = { v: 1, changed: true, role: 'member', rev: '3f9c2a1b7d004e11', items: [ITEM], credential: { rev: 'Hk2m9QxTzv0aB1cD', host: 'nas' }, retry: { minSec: 15, maxSec: 600 } };
@@ -36,7 +36,7 @@ async function clientStatus(volumes) {
       readFile: async () => { throw noEntry(); }, writeFile: async () => {}, rename: async () => {}, unlink: async () => {}, mkdir: async () => {},
       stat: async () => { throw noEntry(); }, readdir: async () => { throw noEntry(); }, access: async () => { throw noEntry(); },
     },
-    dns: { lookup: async () => [{ address: '10.0.0.6', family: 4 }] },
+    dns: { lookup: async () => [{ address: '192.0.2.6', family: 4 }] },
     os: { homedir: () => '/Users/me', userInfo: () => ({ username: 'me' }) },
     reach: async () => true, stateFile: '', log: () => {}, platform: 'darwin',
     timers: { setTimeout: () => ({ unref() {} }), clearTimeout: () => {}, now: () => Date.now() },
@@ -93,4 +93,57 @@ test('elsewhere：挂在别处，状态表给出别处的路径', { skip }, asyn
   assert.equal(r.code, 'elsewhere');
   assert.match(r.message, /\/Volumes\/somewhere-else/);
   assert.doesNotMatch(r.message, /alice-7k3m/);
+});
+
+test('跨端契约：服务端 buildPlan 的 clearCredential: true 传给真实客户端只删钥匙串不推卷；drain: true 两者都清', { skip }, async () => {
+  const { buildPlan } = await import('./mount-plan.mjs');
+  const { createAutomount } = require(CLIENT);
+  const realNetfs = require(path.join(path.dirname(CLIENT), 'mac-netfs.cjs'));
+  let curPlan = { changed: true, ...buildPlan({ role: 'member', items: [ITEM], credRev: 'Hk2m9QxTzv0aB1cD' }) };
+  let kcItem = { rev: 'Hk2m9QxTzv0aB1cD', account: 'bridge-member', password: 'pw' };
+  let volumes = [];
+  const umountCalls = [];
+  const am = createAutomount({
+    fetchPlan: async () => ({ ok: true, body: curPlan }),
+    fetchCred: async () => ({ ok: true, cred: { user: 'bridge-member', password: 'pw', domain: '' } }),
+    keychain: {
+      hasItem: async () => (kcItem ? { rev: kcItem.rev, account: kcItem.account } : null),
+      read: async () => (kcItem ? kcItem.password : null),
+      write: async (a) => { kcItem = { rev: a.rev, account: a.user, password: a.password }; return true; },
+      removeAll: async () => { kcItem = null; return 1; },
+    },
+    netfs: {
+      ...realNetfs,
+      mount: async (it) => { volumes.push(row(it.mountPoint)); return { rc: 0, points: [it.mountPoint] }; },
+      unmount: async (mp) => { umountCalls.push(mp); volumes = volumes.filter((v) => v.mountPoint !== mp); return true; },
+      mountSmbfsFallback: async () => ({ rc: null, err: 'unsupported' }),
+    },
+    mounts: { list: async () => volumes.map((v) => ({ ...v })) },
+    fs: {
+      readFile: async () => { throw noEntry(); }, writeFile: async () => {}, rename: async () => {}, unlink: async () => {}, mkdir: async () => {},
+      lstat: async () => { throw noEntry(); }, readdir: async () => { throw noEntry(); }, access: async () => { throw noEntry(); },
+    },
+    dns: { lookup: async () => [{ address: '192.0.2.6', family: 4 }] },
+    os: { homedir: () => '/Users/me', userInfo: () => ({ username: 'me' }) },
+    reach: async () => true, stateFile: '', log: () => {}, platform: 'darwin',
+    timers: { setTimeout: () => ({ unref() {} }), clearTimeout: () => {}, now: () => Date.now() },
+  });
+  am.start();
+  for (let i = 0; i < 200 && am.status()?.items?.[0]?.state !== 'ok'; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(am.status()?.items?.[0]?.state, 'ok');
+  assert.ok(kcItem);
+
+  // 清除统一凭据：只删钥匙串，卷保留
+  curPlan = { changed: true, ...buildPlan({ role: 'member', items: [], credRev: '', clearCredential: true, reason: 'disabled' }) };
+  await am.sync('task');
+  assert.equal(kcItem, null, 'clearCredential 必须删掉钥匙串条目');
+  assert.deepEqual(umountCalls, [], 'clearCredential 不得推出卷');
+  assert.equal(volumes.length, 1);
+
+  // 降档 drain: true：推出卷并删钥匙串
+  curPlan = { changed: true, ...buildPlan({ role: 'member', items: [], credRev: '', drain: true, reason: 'tier-not-allowed' }) };
+  await am.sync('task');
+  assert.deepEqual(umountCalls, ['/Volumes/alice-7k3m'], 'drain 必须推出本客户端挂上的卷');
+  assert.equal(volumes.length, 0);
+  am.stop();
 });

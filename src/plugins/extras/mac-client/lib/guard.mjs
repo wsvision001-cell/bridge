@@ -16,17 +16,20 @@ export const msgMac = (share) => `这台 Mac 上 ${String(share || '共享').sli
 
 const PASS = Object.freeze({ block: false });
 const WARN_EVERY_MS = 60_000;
+const DEFAULT_TIMEOUT_MS = 6000;
 
 /**
  * deps：
- *   health.downFor(路径) → 管着这条路径、而且现在不通的范围（nas-health，带缓存）
+ *   health.downFor(路径, { timeoutMs }) → 管着这条路径、而且现在不通的范围（nas-health，带缓存）
+ *   health.cachedDownFor?(路径) → 仅看缓存里已确认不通的范围（超时兜底）
  *   planner.mountIssue({ device, accountId, cwd }) → { missing, share, … } | null
  *   ownDevices(身份) → 设备列表；linkOf(身份, 会话 id) → 设备 id / 'none' / undefined
- *   warn(文字)、now()
+ *   warn(文字)、now()、timeoutMs（总耗时硬上限，默认 6 秒，留足余量低于钩子超时）
  */
 export function createGuard(deps) {
   const now = deps.now || Date.now;
   const warn = deps.warn || (() => {});
+  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let lastWarn = -Infinity;
   const complain = (e) => {
     if (now() - lastWarn < WARN_EVERY_MS) return;
@@ -43,7 +46,8 @@ export function createGuard(deps) {
     const p = parsePath(text);
     if (!p || p.kind === 'posix') return PASS;
 
-    if ((await deps.health.downFor(text)).length) return { block: true, kind: 'nas', reason: MSG_NAS };
+    const downOpts = timeoutMs > 0 ? { timeoutMs: Math.min(5500, timeoutMs) } : undefined;
+    if ((await deps.health.downFor(text, downOpts)).length) return { block: true, kind: 'nas', reason: MSG_NAS };
 
     if (!usesMacMounts(identity)) return PASS;
     const devices = await deps.ownDevices(identity);
@@ -60,8 +64,30 @@ export function createGuard(deps) {
 
   /** → { block: false } | { block: true, kind: 'nas' | 'mac', reason } */
   async function decide({ identity, cwd, sessionId }) {
-    try { return await check(identity, cwd, sessionId); }
-    catch (e) { complain(e); return PASS; }
+    if (!(timeoutMs > 0)) {
+      try { return await check(identity, cwd, sessionId); }
+      catch (e) { complain(e); return PASS; }
+    }
+    const TIMED_OUT = Symbol('timeout');
+    const text = String(cwd || identity?.cwd || '');
+    const live = Promise.resolve().then(() => check(identity, cwd, sessionId));
+    live.catch(() => {});
+    let handle;
+    const timeout = new Promise((resolve) => { handle = setTimeout(() => resolve(TIMED_OUT), timeoutMs); handle.unref?.(); });
+    try {
+      const res = await Promise.race([live, timeout]);
+      if (res !== TIMED_OUT) return res;
+      // 超过总耗时上限：按已有缓存状态兜底，确认不通才拦，没有证据就放行
+      const p = parsePath(text);
+      if (identity && (identity.kind === 'admin' || identity.kind === 'user') && p && p.kind !== 'posix') {
+        try {
+          if ((deps.health.cachedDownFor?.(text) || []).length) return { block: true, kind: 'nas', reason: MSG_NAS };
+        } catch {}
+      }
+      complain(new Error('拦截检查超时'));
+      return PASS;
+    } catch (e) { complain(e); return PASS; }
+    finally { clearTimeout(handle); }
   }
 
   return { decide };

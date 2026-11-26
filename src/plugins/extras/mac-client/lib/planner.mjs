@@ -76,7 +76,8 @@ export function createPlanner(deps) {
   async function loadCore() {
     if (info === undefined || info === null) info = await deps.core.usersRootInfo();
     const list = await deps.core.listAccounts();
-    if (list) accounts = list;
+    // 临时读成空表时不覆盖已有账号缓存，与 standingOf 同口径
+    if (Array.isArray(list) && list.length) accounts = list;
     return info;
   }
 
@@ -191,7 +192,8 @@ export function createPlanner(deps) {
   async function syncAccounts() {
     let list = null;
     try { list = await deps.core.listAccounts(); } catch {}
-    if (!list) return false;
+    // 账号库临时读成空表按读不到算：既不覆盖已有缓存，也不推空清单
+    if (!Array.isArray(list) || !list.length) return false;
     const sig = list.map((a) => `${a.id}:${a.tier}:${a.disabled ? 1 : 0}:${a.service ? 1 : 0}:${a.trustPending ? 1 : 0}`).sort().join(',');
     const first = tierSig === '';
     accounts = list;
@@ -243,17 +245,19 @@ export function createPlanner(deps) {
     if (st === 'disabled' || st === 'gone') return empty({ drain: true, reason: 'account-disabled' });
     if (st === 'pending') return empty({ reason: 'trust-pending' });
     if (st !== 'pro') return empty({ reason: 'unavailable' });
-    if (!c.automount || !c.enabled) return empty({ reason: 'disabled' });
-    if (!memberOn()) return empty({ reason: 'unavailable' });
+    // 管理员清除统一凭据时用显式字段通知成员 Mac 删钥匙串条目（不推卷），即使自动挂载关着也与「仅关开关」区分开
+    const clearCredential = !credRev;
+    if (!c.automount || !c.enabled) return empty({ reason: 'disabled', clearCredential });
+    if (!memberOn()) return empty({ reason: 'unavailable', clearCredential });
     const r = await memberPlanFor(id);
-    return r.ok ? buildPlan({ role: 'member', items: [r.item], credRev }) : empty({ reason: 'unavailable' });
+    return r.ok ? buildPlan({ role: 'member', items: [r.item], credRev, clearCredential }) : empty({ reason: 'unavailable', clearCredential });
   }
 
   /** 设备取清单时调：算出计划并记下这台设备拿到的修订号（之后变了才知道要推）。 */
   async function planOf(device) {
     await ready;
     const plan = await computePlan(device);
-    served.set(device.id, { owner: device.owner, name: device.name, rev: plan.rev, credRev: plan.credential?.rev || '', items: JSON.stringify(plan.items) });
+    served.set(device.id, { owner: device.owner, name: device.name, rev: plan.rev, credRev: plan.credential?.rev || '', clearCredential: !!plan.clearCredential, items: JSON.stringify(plan.items) });
     while (served.size > 1000) served.delete(served.keys().next().value);
     return plan;
   }
@@ -264,8 +268,8 @@ export function createPlanner(deps) {
       const plan = await computePlan({ id: deviceId, owner: s.owner, name: s.name });
       if (plan.rev === s.rev) continue;
       const itemsKey = JSON.stringify(plan.items);
-      const credOnly = (plan.credential?.rev || '') !== s.credRev && itemsKey === s.items;
-      served.set(deviceId, { ...s, rev: plan.rev, credRev: plan.credential?.rev || '', items: itemsKey });
+      const credOnly = ((plan.credential?.rev || '') !== s.credRev || !!plan.clearCredential !== !!s.clearCredential) && itemsKey === s.items;
+      served.set(deviceId, { ...s, rev: plan.rev, credRev: plan.credential?.rev || '', clearCredential: !!plan.clearCredential, items: itemsKey });
       toPush[credOnly ? 'credential-changed' : 'plan-changed'].push(deviceId);
     }
     for (const [reason, ids] of Object.entries(toPush)) if (ids.length) deps.channel.pushMounts(ids, reason);
@@ -344,7 +348,7 @@ export function createPlanner(deps) {
         if (ls) lastSeen.set(d.id, ls);
       }
       const p = memberPlans.get(a.id);
-      if (p?.ok) planRevs.set(a.id, buildPlan({ role: 'member', items: [p.item], credRev }).rev);
+      if (p?.ok) planRevs.set(a.id, buildPlan({ role: 'member', items: [p.item], credRev, clearCredential: !credRev }).rev);
       const m = tpl.ok ? instantiate(tpl, a.id) : null;
       if (m) macPaths.set(a.id, formatPath(m));
     }

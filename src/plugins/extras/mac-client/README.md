@@ -58,8 +58,8 @@
      插件看不出「这一轮」会不会真的碰 Mac 路径，所以是按「连着这台 Mac 且工作目录对应的盘没挂上」拦的。
 
 怎么探测（`lib/nas-health.mjs`）：先 TCP 连 NAS 的 445 端口，连不上直接判不通，一个文件系统调用都不发（SMB 卡住会占着线程池）；
-连得上再 `stat` 范围的路径，每个共享一个并发 1 的限流器、3 秒时限。结果缓存：通的 20 秒、不通的 10 秒；后台每 15 秒探一轮。
-**探测自己出错（抛了、限流器排队满）一律不拦**，只记日志。范围只含有网络位置的东西：成员目录所在的 usersRoot（或各自链到网络上的成员目录），
+连得上再 `stat` 范围的路径，每个共享一个并发 1 的限流器、2.2 秒时限（单共享名额在挂死 `stat` 返回前不提前释放，避免同一挂死共享抢光全局名额；排在自家挂死 `stat` 后的复探仍判不通）。结果缓存：通的 20 秒、不通的 10 秒；后台每 15 秒探一轮。
+钩子路径有总耗时硬上限（默认 6 秒，低于 8 秒钩子超时），超时按已有缓存兜底（已确认不通才拦，没证据放行）；**探测自己出错（抛了、限流器排队满）一律不拦**，只记日志，且不会把已确认的不通状态抹成未知。范围只含有网络位置的东西：成员目录所在的 usersRoot（或各自链到网络上的成员目录），
 和对照表里有网络位置的服务端前缀；本机盘、服务端自己的共享不管。设置页「NAS 连不上时拦下受影响的会话」（`guard`，默认开，热更新）可关掉拦截（标红和通知照旧）。
 
 **只能拦 Claude 的会话。** 做法是插件的 `ctx.claude.hook('UserPromptSubmit', …)`，返回 `{ block: true, reason }`：钩子只挂在 Claude（含 Claude 的定时任务）上，
@@ -111,6 +111,7 @@
 
 除前两行外，空清单只表示「不再挂新盘」：已经挂着的卷不动、钥匙串里的凭据不删。`drain` 进了清单的 `rev`（空清单变成「空清单 + 清盘」时 rev 也变，客户端才会取到）；`reason` 不进 `rev`。
 降档优先于总开关：自动挂载关着时普通档成员的 Mac 照样会被清盘（降档要收回凭据）。账号库被临时读成空表按读不到算（`unknown`），不会让所有成员的 Mac 一起被判「账号已删除」。
+若管理员清除了统一 NAS 凭据（而不是降档），完全信任档成员的清单会带显式字段 `clearCredential: true`（同样进入 `rev`，即使自动挂载开关关着也会推送 `credential-changed`）：客户端收到后只删除自己写进钥匙串的凭据条目，不推出已挂上的卷。
 
 ### 用法
 
@@ -226,7 +227,7 @@ IV 12 字节，AAD = rev，明文是 `{"user","password","domain"}`。响应头 
   （code：`bad-task | outside | not-dir | symlink | not-found | read-failed | write-failed | exists | busy`）。
   id 不是这台设备名下的、已过期、已用过都回 404 `unknown-probe`；格式不对 400 `bad-probe`。200：`{ v:1, ok:true }`。
 - `GET mounts?v=1&have=<planRev>`：挂载清单（普通档、待确认成员的 Mac 永远是空清单、`credential: null`，清盘与否看 `drain`，见上「什么时候叫 Mac 清盘」）。每台设备 5 秒 1 次（超了 429）；服务端自己用 `tasks` 推 `mounts` 任务时会先清掉这台设备的计时，所以推送之后马上重拉不会被自家的限频挡回；`have` 等于当前 rev 回 `{ v:1, changed:false, rev }`；
-  否则 `{ v:1, changed:true, role, rev, items:[{ id, kind, hosts[], share, path, mountPoint, method, auth, checkBridgeDir }], credential:{ rev, host } | null, retry:{ minSec, maxSec }, drain?: true, reason?: 'tier-not-allowed' | 'account-disabled' | 'trust-pending' | 'disabled' | 'unavailable' }`。
+  否则 `{ v:1, changed:true, role, rev, items:[{ id, kind, hosts[], share, path, mountPoint, method, auth, checkBridgeDir }], credential:{ rev, host } | null, retry:{ minSec, maxSec }, drain?: true, clearCredential?: true, reason?: 'tier-not-allowed' | 'account-disabled' | 'trust-pending' | 'disabled' | 'unavailable' }`。
   **清单里永远没有用户名和密码**。`auth: "keychain"`（管理员的 Mac，用钥匙串里已有的密码）或 `"bridge"`（成员的 Mac，用统一凭据）；`method: "volumes"`（挂到 /Volumes/…）或 `"dir"`（挂到用户目录下）。
 - `POST credential`（≤2 KB）：`{ v:1, rev, pub }` → `{ v:1, rev, alg, pub, salt, iv, tag, data }`（见上「凭据怎么下发」）。
 - `POST report` 另可带 `automount: { planRev, credRev, items:[{ id, state, mountPoint?, how?, bridgeDirVisible?, nextRetryAt?, rc?, at? }] }`（≤16 项，`id` 必须在这台设备当前的计划里）。

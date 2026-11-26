@@ -66,6 +66,29 @@ function fakeCtx({ devices = [], dataDir, runtime = {} }) {
 
 const cfg = (over = {}) => ({ mappings: MAPPINGS, hint: true, members: false, packageDir: '', ...over });
 
+function httpReq(url, { method = 'GET', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const data = body === undefined ? null : Buffer.from(String(body), 'utf8');
+    const hdrs = { Connection: 'close', ...(data !== null ? { 'Content-Length': String(data.length) } : {}), ...headers };
+    const req = http.request(url, { method, headers: hdrs, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        resolve({
+          status: res.statusCode,
+          headers: { get: (k) => { const v = res.headers[String(k).toLowerCase()]; return Array.isArray(v) ? v.join(', ') : (v ?? null); } },
+          text: () => Promise.resolve(buf.toString('utf8')),
+          json: () => Promise.resolve(JSON.parse(buf.toString('utf8'))),
+        });
+      });
+    });
+    req.on('error', reject);
+    if (data !== null) req.write(data);
+    req.end();
+  });
+}
+
 test('isMacDevice / targetsOf：按会话连接的设备挑要提醒的 Mac', () => {
   assert.equal(isMacDevice(MAC), true);
   assert.equal(isMacDevice(WIN), false);
@@ -192,7 +215,7 @@ test('版本接口与下载：要登录、版本比较、防穿越、状态块',
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const get = (p, auth = 'ok', extra = {}) => fetch(base + p, { headers: { ...(auth ? { Authorization: 'Bearer ' + auth } : {}), ...extra } });
+  const get = (p, auth = 'ok', extra = {}) => httpReq(base + p, { headers: { ...(auth ? { Authorization: 'Bearer ' + auth } : {}), ...extra } });
   try {
     assert.equal((await get('/api/plugin/mac-client/release', '')).status, 401);
     let r = await get('/api/plugin/mac-client/release?current=2026.11.20.0900');
@@ -226,6 +249,7 @@ test('版本接口与下载：要登录、版本比较、防穿越、状态块',
     assert.equal(st.tone, 'ok');
     assert.match(st.text, /2026\.11\.25\.1430/);
   } finally {
+    server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
     rmSync(dataDir, { recursive: true, force: true });
   }
@@ -258,16 +282,16 @@ test('设备通道：/d/<令牌>/client/mac/version 与 download', async () => {
   const pkgDir = path.join(dataDir, 'packages');
   try {
     // 还没放包：404（客户端安静不提示）
-    let r = await fetch(`${base}/d/${TOKEN}/client/mac/version?current=1.0`);
+    let r = await httpReq(`${base}/d/${TOKEN}/client/mac/version?current=1.0`);
     assert.equal(r.status, 404);
     writeFileSync(path.join(pkgDir, 'Bridge-2026.11.25.1430-mac.zip'), 'zip-bytes');
     writeFileSync(path.join(pkgDir, 'Bridge-2026.11.25.1430-mac.dmg'), 'dmg');
 
-    r = await fetch(`${base}/d/${'x'.repeat(24)}/client/mac/version`);
+    r = await httpReq(`${base}/d/${'x'.repeat(24)}/client/mac/version`);
     assert.equal(r.status, 401);
     assert.equal((await r.json()).reason, 'unknown');
 
-    r = await fetch(`${base}/d/${TOKEN}/client/mac/version?current=2026.11.20.0900`);
+    r = await httpReq(`${base}/d/${TOKEN}/client/mac/version?current=2026.11.20.0900`);
     assert.equal(r.status, 200);
     const j = await r.json();
     assert.equal(j.version, '2026.11.25.1430');
@@ -278,20 +302,21 @@ test('设备通道：/d/<令牌>/client/mac/version 与 download', async () => {
     assert.equal(j.newer, true);
     assert.equal(j.downloadUrl, undefined);
 
-    r = await fetch(`${base}/d/${TOKEN}${j.downloadPath}`);
+    r = await httpReq(`${base}/d/${TOKEN}${j.downloadPath}`);
     assert.equal(r.status, 200);
     assert.equal(await r.text(), 'zip-bytes');
-    r = await fetch(`${base}/d/${TOKEN}/client/mac/download`, { headers: { Range: 'bytes=4-' } });
+    r = await httpReq(`${base}/d/${TOKEN}/client/mac/download`, { headers: { Range: 'bytes=4-' } });
     assert.equal(r.status, 206);
     assert.equal(await r.text(), 'bytes');
-    assert.equal((await fetch(`${base}/d/${TOKEN}/client/mac/download?name=Bridge-2026.11.25.1430-mac.dmg`)).status, 200);
-    assert.equal((await fetch(`${base}/d/${TOKEN}/client/mac/download?name=..%2Fsecret.zip`)).status, 404);
+    assert.equal((await httpReq(`${base}/d/${TOKEN}/client/mac/download?name=Bridge-2026.11.25.1430-mac.dmg`)).status, 200);
+    assert.equal((await httpReq(`${base}/d/${TOKEN}/client/mac/download?name=..%2Fsecret.zip`)).status, 404);
 
     // 别的子路径、别的方法原样交给核心
-    assert.equal((await fetch(`${base}/d/${TOKEN}/client/version`)).status, 410);
-    assert.equal((await fetch(`${base}/d/${TOKEN}/client/mac/version`, { method: 'POST' })).status, 410);
-    assert.equal((await fetch(`${base}/d/short/client/mac/version`)).status, 410);
+    assert.equal((await httpReq(`${base}/d/${TOKEN}/client/version`)).status, 410);
+    assert.equal((await httpReq(`${base}/d/${TOKEN}/client/mac/version`, { method: 'POST' })).status, 410);
+    assert.equal((await httpReq(`${base}/d/short/client/mac/version`)).status, 410);
   } finally {
+    server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
     rmSync(dataDir, { recursive: true, force: true });
   }
@@ -327,9 +352,10 @@ test('还没放包：available false，不是 404', async () => {
   const server = http.createServer((req, res) => { const url = new URL(req.url, 'http://x'); reg.routes.get('GET ' + url.pathname)(req, res, url); });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   try {
-    const r = await fetch(`http://127.0.0.1:${server.address().port}/api/plugin/mac-client/release`, { headers: { Authorization: 'Bearer ok' } });
+    const r = await httpReq(`http://127.0.0.1:${server.address().port}/api/plugin/mac-client/release`, { headers: { Authorization: 'Bearer ok' } });
     assert.deepEqual(await r.json(), { available: false, version: null, files: [] });
   } finally {
+    server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
     rmSync(dataDir, { recursive: true, force: true });
   }
@@ -389,7 +415,7 @@ test('换算工具显式给 device：不是 Mac 的设备不算', async () => {
 
 function rawGet(port, p, headers = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port, path: p, method: 'GET', headers, agent: false }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port, path: p, method: 'GET', headers: { Connection: 'close', ...headers }, agent: false }, (res) => {
       let body = '';
       res.setEncoding('utf8');
       res.on('data', (c) => { body += c; });
@@ -416,7 +442,7 @@ test('NO_AUTH 实例：设备通道中间件先复核 Host 与 Origin 是回环'
   const p2 = s2.address().port;
   const at = `/d/${TOKEN}/client/mac/version`;
   try {
-    for (const host of ['evil.example', 'evil.example:' + p1, '192.168.1.5:' + p1, '127.0.0.1.evil.example']) {
+    for (const host of ['evil.example', 'evil.example:' + p1, '192.0.2.5:' + p1, '127.0.0.1.evil.example']) {
       const r = await rawGet(p1, at, { Host: host });
       assert.equal(r.status, 403, host);
     }
@@ -431,6 +457,8 @@ test('NO_AUTH 实例：设备通道中间件先复核 Host 与 Origin 是回环'
     // 有鉴权的实例不查 Host（隧道、局域网地址都是正常的）
     assert.equal((await rawGet(p2, at, { Host: 'bridge.example.com' })).status, 401);
   } finally {
+    s1.closeAllConnections?.();
+    s2.closeAllConnections?.();
     await new Promise((r) => s1.close(r));
     await new Promise((r) => s2.close(r));
     rmSync(dataDir, { recursive: true, force: true });
@@ -481,14 +509,15 @@ test('本机地址由监听地址 + ctx.runtime.port 推出，记在每次 setup
     assert.equal(hits.b, 2);
 
     // 记住的地址连不上：回 503，并且丢掉，下次重新算
+    b.closeAllConnections?.();
     await new Promise((r) => b.close(r));
     assert.equal((await ask(p1)).status, 503);
     await ask(p1);
     assert.equal(first.reg.listenReads, 3);
   } finally {
-    for (const s of servers) await new Promise((r) => s.close(r));
-    if (b.listening) await new Promise((r) => b.close(r));
-    if (a.listening) await new Promise((r) => a.close(r));
+    for (const s of servers) { s.closeAllConnections?.(); await new Promise((r) => s.close(r)); }
+    if (b.listening) { b.closeAllConnections?.(); await new Promise((r) => b.close(r)); }
+    if (a.listening) { a.closeAllConnections?.(); await new Promise((r) => a.close(r)); }
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -551,7 +580,7 @@ test('登记了「Mac 路径配对」应用（只给主机），没有声明式�
 
 const HOST_TOKEN = 'H'.repeat(32);
 const REPORT = {
-  v: 1, client: { version: '1' }, host: { names: ['Mac-mini'], addrs: ['10.0.0.20'] }, fileSharing: { on: true },
+  v: 1, client: { version: '1' }, host: { names: ['Mac-mini'], addrs: ['192.0.2.20'] }, fileSharing: { on: true },
   shares: [], mounts: [{ host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: [] }], errors: [],
 };
 
@@ -566,12 +595,12 @@ test('设备通道：新接口走同一个中间件；version / download 原样�
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
-    assert.equal((await fetch(`${base}/d/${TOKEN}/client/mac/version`)).status, 404);   // 还没放包：原有行为
-    assert.equal((await fetch(`${base}/d/${TOKEN}/client/mac/probe`, { method: 'POST', body: '{}' })).status, 403);     // 成员设备不能实测
-    assert.equal((await fetch(`${base}/d/${'x'.repeat(24)}/client/mac/report`, { method: 'POST', body: '{}' })).status, 401);
-    assert.equal((await fetch(`${base}/d/${HOST_TOKEN}/client/mac/tasks`, { method: 'POST' })).status, 405);
-    assert.equal((await fetch(`${base}/d/${HOST_TOKEN}/client/mac/other`)).status, 410, '不认识的子路径照旧放给核心');
-    const r = await fetch(`${base}/d/${HOST_TOKEN}/client/mac/report`, { method: 'POST', body: JSON.stringify(REPORT) });
+    assert.equal((await httpReq(`${base}/d/${TOKEN}/client/mac/version`)).status, 404);   // 还没放包：原有行为
+    assert.equal((await httpReq(`${base}/d/${TOKEN}/client/mac/probe`, { method: 'POST', body: '{}' })).status, 403);     // 成员设备不能实测
+    assert.equal((await httpReq(`${base}/d/${'x'.repeat(24)}/client/mac/report`, { method: 'POST', body: '{}' })).status, 401);
+    assert.equal((await httpReq(`${base}/d/${HOST_TOKEN}/client/mac/tasks`, { method: 'POST' })).status, 405);
+    assert.equal((await httpReq(`${base}/d/${HOST_TOKEN}/client/mac/other`)).status, 410, '不认识的子路径照旧放给核心');
+    const r = await httpReq(`${base}/d/${HOST_TOKEN}/client/mac/report`, { method: 'POST', body: JSON.stringify(REPORT) });
     assert.equal(r.status, 200);
     assert.equal((await r.json()).nextReportSec, 1800);
     // 已保存的自动配对行和上报对不上：状态块报 warn，并发一次提醒

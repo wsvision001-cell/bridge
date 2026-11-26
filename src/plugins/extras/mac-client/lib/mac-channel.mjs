@@ -32,12 +32,14 @@ const DEFAULTS = {
 };
 
 const send = (ctx, res, status, body) => ctx.http.json(res, status, { v: 1, ...body });
+// 提前结束 POST 请求前排空未读的请求体，避免 Windows 上对端还在发小包时直接断开触发连接重置
+const drainReq = (req) => { try { req.resume?.(); } catch {} };
 
 /**
  * ctx：插件 ctx（用 http、runtime、warn）；deviceAuth(token) → { ok, device } | { ok:false, status, body }；
  * store：键值存储（可无，无就只放内存）；opts 覆盖 DEFAULTS（单测用）、now 时钟。
  * mounts：挂载与凭据的后端（setup 接线；不给就回空清单、凭据一律 409 not-needed）：
- *   planOf(device) → { v, role, rev, items, credential, retry, drain?, reason? }（buildPlan 的结果；drain === true 才叫 Mac 清盘）；
+ *   planOf(device) → { v, role, rev, items, credential, retry, drain?, clearCredential?, reason? }（buildPlan 的结果；drain === true 清盘，clearCredential === true 只删钥匙串）；
  *   credentials.check(device) → { ok:true, accountId, rev } | { ok:false, status, code, error }（账号、设备在线且是 Mac、计划里有 bridge 项、凭据已设置）；
  *   credentials.limit(deviceId, accountId) → 0 | 要等的秒数；credentials.seal({ clientPub, rev }) → 加密响应体；
  *   credentials.delivered({ device, accountId, rev })。
@@ -149,6 +151,7 @@ export function createMacChannel({ ctx, deviceAuth, store = null, now = Date.now
     const t = now();
     const last = lastReportAt.get(device.id) || 0;
     if (t - last < L.reportMinMs) {
+      drainReq(req);
       send(ctx, res, 429, { code: 'rate-limited', retryAfterSec: Math.max(1, Math.ceil((L.reportMinMs - (t - last)) / 1000)) });
       return;
     }
@@ -269,29 +272,33 @@ export function createMacChannel({ ctx, deviceAuth, store = null, now = Date.now
   async function handle(req, res, url, match) {
     const [, token, name] = match;
     if (req.method !== METHOD[name]) {
+      drainReq(req);
       res.setHeader?.('Allow', METHOD[name]);
       send(ctx, res, 405, { code: 'method-not-allowed', error: `这个接口只收 ${METHOD[name]}` });
       return false;
     }
-    if (!alive) { send(ctx, res, 503, { code: 'restarting', error: '插件正在重启' }); return false; }
-    if (ctx.runtime?.noAuth && !noAuthRequestOk(req)) { ctx.http.text(res, 403, 'forbidden'); return false; }
+    if (!alive) { drainReq(req); send(ctx, res, 503, { code: 'restarting', error: '插件正在重启' }); return false; }
+    if (ctx.runtime?.noAuth && !noAuthRequestOk(req)) { drainReq(req); ctx.http.text(res, 403, 'forbidden'); return false; }
     const wait = preAuthLimited(token);
-    if (wait) { send(ctx, res, 429, { code: 'rate-limited', retryAfterSec: wait }); return false; }
+    if (wait) { drainReq(req); send(ctx, res, 429, { code: 'rate-limited', retryAfterSec: wait }); return false; }
     let auth;
     try { auth = await deviceAuth(token); } catch { auth = { ok: false, status: 503, body: { v: 1, code: 'busy', error: '暂时核验不了设备，请稍后再试' } }; }
-    if (!alive) { send(ctx, res, 503, { code: 'restarting', error: '插件正在重启' }); return false; }
-    if (!auth.ok) { ctx.http.json(res, auth.status, auth.body); return false; }
+    if (!alive) { drainReq(req); send(ctx, res, 503, { code: 'restarting', error: '插件正在重启' }); return false; }
+    if (!auth.ok) { drainReq(req); ctx.http.json(res, auth.status, auth.body); return false; }
     const device = auth.device;
     const role = roleOf(device);
     if (!role) {
+      drainReq(req);
       send(ctx, res, 403, { code: 'not-host-device', error: '这台设备的主人不能用 Mac 客户端的路径配对与挂载' });
       return false;
     }
     if (name === 'probe' && role !== 'admin') {
+      drainReq(req);
       send(ctx, res, 403, { code: 'not-host-device', error: '只有服务器主机本人的设备能用路径配对' });
       return false;
     }
     if (name === 'credential' && role !== 'member') {
+      drainReq(req);
       send(ctx, res, 403, { code: 'not-member-device', error: '只有成员的设备取这份凭据' });
       return false;
     }

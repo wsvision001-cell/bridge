@@ -89,15 +89,15 @@ test('超时、连不上：回 503，并通知调用方丢掉记住的地址', a
 });
 
 test('isLocalAddress：回环与本机网卡地址算，别的不算', () => {
-  const ifaces = { eth0: [{ address: '10.1.2.3' }, { address: 'fe80::1' }] };
-  for (const h of ['localhost', '127.0.0.1', '127.9.9.9', '::1', '[::1]', '10.1.2.3', '[fe80::1]']) assert.equal(isLocalAddress(h, ifaces), true, h);
-  for (const h of ['', '10.1.2.4', 'example.com', '127.0.0.1.example.com', '0.0.0.0']) assert.equal(isLocalAddress(h, ifaces), false, h);
+  const ifaces = { eth0: [{ address: '198.51.100.3' }, { address: 'fe80::1' }] };
+  for (const h of ['localhost', '127.0.0.1', '127.9.9.9', '::1', '[::1]', '198.51.100.3', '[fe80::1]']) assert.equal(isLocalAddress(h, ifaces), true, h);
+  for (const h of ['', '198.51.100.4', 'example.com', '127.0.0.1.example.com', '0.0.0.0']) assert.equal(isLocalAddress(h, ifaces), false, h);
 });
 
 test('noAuthRequestOk：与核心 NO_AUTH 守卫同一个标准', () => {
   const ok = (host, origin) => noAuthRequestOk({ headers: { host, ...(origin !== undefined ? { origin } : {}) } });
   for (const h of ['127.0.0.1', '127.0.0.1:8080', 'localhost:1', 'LOCALHOST', '[::1]:9', '[::1]']) assert.equal(ok(h), true, h);
-  for (const h of ['', 'evil.example', '192.168.1.5:80', '127.0.0.1.evil.example', '127.0.0.2', 'localhost.evil']) assert.equal(ok(h), false, h);
+  for (const h of ['', 'evil.example', '192.0.2.5:80', '127.0.0.1.evil.example', '127.0.0.2', 'localhost.evil']) assert.equal(ok(h), false, h);
   assert.equal(ok('127.0.0.1', 'http://localhost:5173'), true);
   assert.equal(ok('127.0.0.1', 'https://evil.example'), false);
   assert.equal(ok('127.0.0.1', 'null'), false);
@@ -132,8 +132,8 @@ test('loopbackOrigin：任意地址 / 回环 / 主机名用 127.0.0.1；只听�
   for (const h of ['', null, undefined, '0.0.0.0', '::', '[::]', 'localhost', 'LOCALHOST', 'bridge.example.com']) assert.equal(loopbackOrigin(h, 8787), 'http://127.0.0.1:8787', String(h));
   assert.equal(loopbackOrigin('127.0.0.1', 8787), 'http://127.0.0.1:8787');
   assert.equal(loopbackOrigin('::1', 8787), 'http://[::1]:8787');
-  assert.equal(loopbackOrigin('192.168.1.20', 8787), 'http://192.168.1.20:8787');
-  assert.equal(loopbackOrigin('fd00::5', 8787), 'http://[fd00::5]:8787');
+  assert.equal(loopbackOrigin('192.0.2.20', 8787), 'http://192.0.2.20:8787');
+  assert.equal(loopbackOrigin('2001:db8::5', 8787), 'http://[2001:db8::5]:8787');
   assert.equal(loopbackOrigin('0.0.0.0', 0), '');
 });
 

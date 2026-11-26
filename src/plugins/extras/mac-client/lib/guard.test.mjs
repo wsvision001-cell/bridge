@@ -114,3 +114,36 @@ test('不是管理员也不是成员（快照、分享、沙箱）：不管', as
   assert.equal((await g.decide({ identity: { kind: 'snap' }, cwd: 'D:\\x', sessionId: 's' })).block, false);
   assert.equal((await g.decide({ identity: null, cwd: 'D:\\x', sessionId: 's' })).block, false);
 });
+
+test('钩子总耗时有硬上限：超时按缓存兜底（有确认不通的缓存就拦，没有就放行并记日志）', async () => {
+  const hang = () => new Promise(() => {});
+  const warns = [];
+  const noCache = createGuard({
+    health: { downFor: hang, cachedDownFor: () => [] },
+    planner: { mountIssue: async () => null },
+    ownDevices: async () => [MAC],
+    linkOf: async () => undefined,
+    warn: (m) => warns.push(m),
+    timeoutMs: 40,
+  });
+  const t0 = Date.now();
+  const r0 = await noCache.decide({ identity: ADMIN, cwd: 'D:\\work', sessionId: 's' });
+  assert.equal(r0.block, false);
+  assert.ok(Date.now() - t0 < 500);
+  assert.equal(warns.length, 1);
+
+  const withCache = createGuard({
+    health: { downFor: hang, cachedDownFor: () => [{ id: 'members' }] },
+    planner: { mountIssue: async () => null },
+    ownDevices: async () => [MAC],
+    linkOf: async () => undefined,
+    warn: () => {},
+    timeoutMs: 40,
+  });
+  const t1 = Date.now();
+  const r1 = await withCache.decide({ identity: ADMIN, cwd: 'D:\\users\\bob', sessionId: 's' });
+  assert.equal(r1.block, true);
+  assert.equal(r1.kind, 'nas');
+  assert.equal(r1.reason, MSG_NAS);
+  assert.ok(Date.now() - t1 < 500);
+});

@@ -11,7 +11,7 @@ const CRED_REV = 'Hk2m9QxTzv0aB1cD';
 
 // ---- 共用样例 1（设计稿 §8.7）：成员 Mac 与管理员 Mac 的计划 ----
 const MEMBER_ITEM = {
-  id: 'm-7d1e09aa', kind: 'member', hosts: ['nas', 'nas.local', '10.0.0.6'], share: 'Projects', path: 'bridge-users/alice-7k3m',
+  id: 'm-7d1e09aa', kind: 'member', hosts: ['nas', 'nas.local', '192.0.2.6'], share: 'Projects', path: 'bridge-users/alice-7k3m',
   mountPoint: '/Volumes/alice-7k3m', method: 'volumes', auth: 'bridge', checkBridgeDir: true,
 };
 const MEMBER_PLAN = { v: 1, changed: true, role: 'member', rev: '3f9c2a1b7d004e11', items: [MEMBER_ITEM], credential: { rev: CRED_REV, host: 'nas' }, retry: { minSec: 15, maxSec: 600 } };
@@ -110,7 +110,7 @@ function makeEnv(opts = {}) {
   const dns = {
     async lookup(host) {
       if (env.dnsDown.has('*') || env.dnsDown.has(host)) throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' });
-      return [{ address: '10.0.0.6', family: 4 }];
+      return [{ address: '192.0.2.6', family: 4 }];
     },
   };
 
@@ -870,7 +870,7 @@ test('NAS 不可达：连着失败 3 次才弹一条通知（说明哪个共享�
   assert.match(n.body, /连不上 NAS/);
   assert.match(n.body, /检查 NAS/);
   assert.match(n.body, /联系管理员/);
-  for (const secret of ['10.0.0.6', 'alice', 'bridge-users', PW]) assert.ok(!(n.title + n.body).includes(secret), secret);
+  for (const secret of ['192.0.2.6', 'alice', 'bridge-users', PW]) assert.ok(!(n.title + n.body).includes(secret), secret);
   await env.clock.advance(3 * 3600_000);
   env.am.onWake();
   await env.clock.advance(3 * 3600_000);
@@ -1131,4 +1131,132 @@ test('密码很短（1–3 个字符）时不做逐字替换（会把日志抹�
   await long.start();
   assert.ok(long.logs.some((l) => l.includes('***')));
   assert.ok(!long.logs.join('\n').includes('SECRET'));
+});
+
+// ---- revoke 前置加载与换服竞态 ----
+
+test('revoke：在 start / load 之前调用也要先读本地缓存，推出上次落盘的 own 卷，不动用户自己挂的卷', async () => {
+  const other = { host: 'other', share: 'Docs', sub: '', mountPoint: '/Volumes/Docs', byMe: true };
+  const env = makeEnv({
+    files: { [STATE_FILE]: cacheOf(MEMBER_PLAN, { own: ['/Volumes/alice-7k3m'] }) },
+    volumes: [memberRow('/Volumes/alice-7k3m'), other],
+    kc: { rev: CRED_REV, account: 'bridge-member', password: PW },
+  });
+  // 注意：没有调 env.start()，直接 revoke()
+  const r = await env.am.revoke();
+  assert.equal(r.unmounted, 1);
+  assert.deepEqual(env.umountCalls, ['/Volumes/alice-7k3m']);
+  assert.ok(env.volumes.some((v) => v.mountPoint === '/Volumes/Docs'));
+  assert.equal(env.keychain.item, null);
+  assert.ok(!(STATE_FILE in env.files));
+});
+
+test('revoke 与新账号 sync 并发：先完成旧清理再跑新 sync，绝不删掉新账号写入的钥匙串和本地缓存', async () => {
+  const NEW_CRED_REV = 'NewRev1234567890';
+  const NEW_PLAN = {
+    v: 1, changed: true, role: 'member', rev: '9999999999999999',
+    items: [{ ...MEMBER_ITEM, id: 'm-88888888', path: 'bridge-users/bob', mountPoint: '/Volumes/bob' }],
+    credential: { rev: NEW_CRED_REV, host: 'nas' }, retry: { minSec: 15, maxSec: 600 },
+  };
+  let releaseUmount;
+  const umountGate = new Promise((r) => { releaseUmount = r; });
+  let slowUmount = false;
+  const { createAutomount: mk } = require('./mac-automount.cjs');
+  const clock = makeClock();
+  const files = { [STATE_FILE]: cacheOf(MEMBER_PLAN, { own: ['/Volumes/alice-7k3m'] }) };
+  let volumes = [memberRow('/Volumes/alice-7k3m')];
+  let kcItem = { rev: CRED_REV, account: 'old-member', password: 'old-password' };
+  const events = [];
+  const am = mk({
+    fetchPlan: async () => { events.push('fetchPlan'); return { ok: true, body: NEW_PLAN }; },
+    fetchCred: async () => { events.push('fetchCred'); return { ok: true, cred: { user: 'new-member', password: 'new-password', domain: '' } }; },
+    keychain: {
+      hasItem: async () => (kcItem ? { rev: kcItem.rev, account: kcItem.account } : null),
+      read: async () => (kcItem ? kcItem.password : null),
+      write: async (arg) => { events.push('kc:write:' + arg.user); kcItem = { rev: arg.rev, account: arg.user, password: arg.password }; return true; },
+      removeAll: async () => { events.push('kc:removeAll'); kcItem = null; return 1; },
+    },
+    netfs: {
+      ...realNetfs,
+      mount: async (item) => { events.push('mount:' + item.mountPoint); volumes.push({ host: item.host, share: item.share, sub: item.path, mountPoint: item.mountPoint, byMe: true }); return { rc: 0, points: [item.mountPoint] }; },
+      unmount: async (p) => { events.push('unmount:start:' + p); if (slowUmount) await umountGate; volumes = volumes.filter((v) => v.mountPoint !== p); events.push('unmount:end:' + p); return true; },
+      mountSmbfsFallback: async () => ({ rc: null, err: 'unsupported' }),
+    },
+    mounts: { list: async () => volumes.map((v) => ({ ...v })) },
+    fs: {
+      readFile: async (p) => { if (p in files) return files[p]; throw enoent(); },
+      writeFile: async (p, d) => { files[p] = String(d); },
+      rename: async (a, b) => { events.push('persist'); files[b] = files[a]; delete files[a]; },
+      unlink: async (p) => { events.push('unlink'); delete files[p]; },
+      lstat: async () => { throw enoent(); }, readdir: async () => { throw enoent(); },
+      mkdir: async () => {}, access: async () => { throw enoent(); },
+    },
+    dns: { lookup: async () => [{ address: '192.0.2.6', family: 4 }] },
+    os: { homedir: () => '/Users/me', userInfo: () => ({ username: 'me' }) },
+    reach: async () => true, stateFile: STATE_FILE, timers: clock, log: () => {}, platform: 'darwin',
+  });
+  am.start();
+  // 先直接卡在 revoke 的 unmount 上，模拟换账号时旧清理进行中
+  slowUmount = true;
+  const revP = am.revoke();
+  await flush();
+  // revoke 还在卸载旧卷，此时换账号的 sync('start') 进来
+  const syncP = am.sync('start');
+  await flush();
+  assert.ok(!events.includes('kc:write:new-member'), 'revoke 未完成前不能提前写入新账号钥匙串');
+  releaseUmount();
+  await revP;
+  await syncP;
+  await clock.advance(0);
+  assert.equal(kcItem?.account, 'new-member', '新账号钥匙串条目必须完好保留');
+  assert.equal(kcItem?.rev, NEW_CRED_REV);
+  assert.ok(STATE_FILE in files, '新账号本地缓存必须完好保留');
+  assert.equal(JSON.parse(files[STATE_FILE]).plan.rev, NEW_PLAN.rev);
+  assert.ok(events.indexOf('unlink') < events.indexOf('persist'), '旧缓存删除必须早于新缓存写入');
+  assert.ok(events.indexOf('kc:removeAll') < events.indexOf('kc:write:new-member'), '旧钥匙串删除必须早于新钥匙串写入');
+  am.stop();
+});
+
+// ---- 管理员清除统一凭据（clearCredential: true） ----
+
+test('clearCredential: true：成员删钥匙串条目但不推出已挂上的卷（无论清单有项还是 automount 关着）', async () => {
+  // 1) 清单有项 + clearCredential: true
+  const env = makeEnv();
+  await env.start();
+  assert.equal(itemOf(env).state, 'ok');
+  assert.ok(env.keychain.item);
+  env.plan = { ...MEMBER_PLAN, rev: '1234567890abcdef', credential: null, clearCredential: true };
+  await env.am.sync('task');
+  await env.clock.advance(0);
+  assert.equal(env.keychain.item, null, '钥匙串条目必须删除');
+  assert.equal(env.umountCalls.length, 0, '已挂上的卷不推出');
+  assert.ok(env.volumes.some((v) => v.mountPoint === '/Volumes/alice-7k3m'));
+  assert.deepEqual(JSON.parse(env.files[STATE_FILE]).own, ['/Volumes/alice-7k3m'], 'own 保留，将来降档仍推得出');
+
+  // 2) automount 关着（items: [], reason: 'disabled'）+ clearCredential: true
+  const env2 = makeEnv();
+  await env2.start();
+  assert.ok(env2.keychain.item);
+  env2.plan = { v: 1, changed: true, role: 'member', rev: 'fedcba0987654321', items: [], credential: null, clearCredential: true, reason: 'disabled', retry: { minSec: 15, maxSec: 600 } };
+  await env2.am.sync('task');
+  await env2.clock.advance(0);
+  assert.equal(env2.keychain.item, null, '关自动挂载时管理员清凭据也必须删钥匙串');
+  assert.equal(env2.umountCalls.length, 0, '仍不推出卷');
+  assert.deepEqual(JSON.parse(env2.files[STATE_FILE]).own, ['/Volumes/alice-7k3m']);
+});
+
+test('clearCredential: true 遇到钥匙串被锁：5 分钟后重试直到删掉；字符串 "true" 不认', async () => {
+  assert.equal(normalizePlan({ ...MEMBER_PLAN, credential: null, clearCredential: 'true' }, '/Users/me').clearCredential, false);
+  assert.equal(normalizePlan({ ...MEMBER_PLAN, credential: null, clearCredential: true }, '/Users/me').clearCredential, true);
+  const env = makeEnv();
+  await env.start();
+  env.kcRemoveFails = true;
+  env.plan = { ...MEMBER_PLAN, rev: '1111222233334444', credential: null, clearCredential: true };
+  await env.am.sync('task');
+  await env.clock.advance(0);
+  assert.ok(env.keychain.item, '第一次被锁没删掉');
+  env.kcRemoveFails = false;
+  await env.clock.advance(5 * 60_000 + 1000);
+  assert.equal(env.keychain.item, null, '解锁后重试删掉');
+  assert.equal(env.umountCalls.length, 0);
 });

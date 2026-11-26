@@ -85,7 +85,7 @@ test('buildScript：导入 NetFS 失败时脚本自己回 err:import，挂载抛
 
 test('urlOf：共享与子路径逐段编码，不带用户和密码', () => {
   assert.equal(netfs.urlOf({ host: 'nas', share: 'My Share', path: 'bridge-users/alice 7' }), 'smb://nas/My%20Share/bridge-users/alice%207');
-  assert.equal(netfs.urlOf({ host: '10.0.0.6', share: 'Projects', path: '' }), 'smb://10.0.0.6/Projects');
+  assert.equal(netfs.urlOf({ host: '192.0.2.6', share: 'Projects', path: '' }), 'smb://192.0.2.6/Projects');
   assert.equal(netfs.urlOf({ host: 'nas', share: '中文', path: '' }), 'smb://nas/' + encodeURIComponent('中文'));
 });
 

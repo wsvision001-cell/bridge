@@ -3,18 +3,18 @@ import assert from 'node:assert/strict';
 import { aliases, hostsMatch, suffixInfo, pairOne, explain, MESSAGES, macSideIssues, normAddr } from './pairing.mjs';
 import { normalizeRules } from './paths.mjs';
 
-const SERVER = { names: ['SRV'], addrs: ['10.0.0.5'] };
+const SERVER = { names: ['SRV'], addrs: ['192.0.2.5'] };
 const DEVICE = { id: 'd-mac001', name: 'MacBook', online: true };
 const REPORT = {
   client: { version: '1' },
-  host: { names: ['Mac-mini', 'Mac-mini.local'], netbios: 'MACMINI', addrs: ['10.0.0.20', 'fd00::20'] },
+  host: { names: ['Mac-mini', 'Mac-mini.local'], netbios: 'MACMINI', addrs: ['192.0.2.20', '2001:db8::20'] },
   fileSharing: { on: true },
   shares: [{ name: 'bridge-ws', path: '/Volumes/SSD/bridge-ws' }],
   mounts: [
-    { host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: ['10.0.0.6'] },
-    { host: '10.0.0.6', share: 'My Share', sub: '', mountPoint: '/Volumes/My Share', addrs: [] },
+    { host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: ['192.0.2.6'] },
+    { host: '192.0.2.6', share: 'My Share', sub: '', mountPoint: '/Volumes/My Share', addrs: [] },
     { host: 'srv', share: 'data', sub: 'sub/dir', mountPoint: '/Users/me/mnt/data', addrs: [] },
-    { host: 'srv.local', share: 'proj', sub: '', mountPoint: '/Volumes/proj', addrs: ['10.0.0.5'] },
+    { host: 'srv.local', share: 'proj', sub: '', mountPoint: '/Volumes/proj', addrs: ['192.0.2.5'] },
   ],
   errors: [],
 };
@@ -39,9 +39,9 @@ test('hostsMatch：NetBIOS 名 15 字符截断、IP 写法和名字写法靠 add
   assert.equal(hostsMatch(aliases('short-name'), aliases('short-nam')), false);
   assert.equal(hostsMatch(aliases('x', [], 'MACMINI'), aliases('macmini.local')), true);
   // 一边写名字（带解析出的地址），另一边写 IP
-  assert.equal(hostsMatch(aliases('nas', ['10.0.0.6']), aliases('10.0.0.6')), true);
-  assert.equal(hostsMatch(aliases('nas', ['10.0.0.6']), aliases('10.0.0.7')), false);
-  assert.equal(hostsMatch(aliases('a', ['::ffff:10.0.0.6']), aliases('b', ['10.0.0.6%en0'])), true);
+  assert.equal(hostsMatch(aliases('nas', ['192.0.2.6']), aliases('192.0.2.6')), true);
+  assert.equal(hostsMatch(aliases('nas', ['192.0.2.6']), aliases('192.0.2.7')), false);
+  assert.equal(hostsMatch(aliases('a', ['::ffff:192.0.2.6']), aliases('b', ['192.0.2.6%en0'])), true);
   assert.equal(normAddr('fe80::1%en0'), 'fe80::1');
 });
 
@@ -49,20 +49,20 @@ test('情况 A：第三方主机，找主机和共享都对得上的挂载，挂
   const r = pair(unc('NAS', 'projects', ['p1', 'src']));
   assert.deepEqual(r, { ok: true, case: 'A', via: 'mount', mountPoint: '/Volumes/Projects', mac: '/Volumes/Projects/p1/src' });
   // 共享名带空格、主机写 IP
-  assert.equal(pair(unc('10.0.0.6', 'my share')).mac, '/Volumes/My Share');
+  assert.equal(pair(unc('192.0.2.6', 'my share')).mac, '/Volumes/My Share');
   // 服务端写的是名字，Mac 挂的是 IP：靠解析出的地址对上
-  assert.equal(pair(unc('nas2', 'My Share', [], { hostAddrs: ['10.0.0.6'] })).mac, '/Volumes/My Share');
+  assert.equal(pair(unc('nas2', 'My Share', [], { hostAddrs: ['192.0.2.6'] })).mac, '/Volumes/My Share');
 });
 
 test('情况 B：主机就是这台 Mac，用 Mac 自己共享的本地路径', () => {
   assert.deepEqual(pair(unc('mac-mini.local', 'bridge-ws', ['demo'])), { ok: true, case: 'B', via: 'share', mac: '/Volumes/SSD/bridge-ws/demo' });
   assert.equal(pair(unc('MACMINI', 'BRIDGE-WS')).mac, '/Volumes/SSD/bridge-ws');
   // 写 IP 也行
-  assert.equal(pair(unc('10.0.0.20', 'bridge-ws', ['a'])).mac, '/Volumes/SSD/bridge-ws/a');
+  assert.equal(pair(unc('192.0.2.20', 'bridge-ws', ['a'])).mac, '/Volumes/SSD/bridge-ws/a');
 });
 
 test('情况 C：服务端本机共享，挂载的主机要对上服务端自己', () => {
-  const l = { ...unc('SRV', 'proj', ['a']), kind: 'server-share', via: 'server-share', hostAddrs: ['10.0.0.5'] };
+  const l = { ...unc('SRV', 'proj', ['a']), kind: 'server-share', via: 'server-share', hostAddrs: ['192.0.2.5'] };
   assert.deepEqual(pair(l), { ok: true, case: 'C', via: 'mount', mountPoint: '/Volumes/proj', mac: '/Volumes/proj/a' });
   // 用 UNC 直接写服务端名字，也按服务端本机处理
   assert.equal(pair(unc('srv', 'proj')).case, 'C');

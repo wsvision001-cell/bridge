@@ -17,7 +17,7 @@ const ACCOUNTS = [
   { id: ALICE, name: 'alice', disabled: false, tier: 'pro', service: false },
   { id: 'carol-9x', name: 'carol', disabled: false, tier: 'user', service: false },
 ];
-const UL = (host, share, segs = []) => ({ kind: 'unc', unc: { host, share, segs }, uncText: `\\\\${host}\\${share}`, via: 'symlink', reachable: true, hostAddrs: ['10.0.0.6'] });
+const UL = (host, share, segs = []) => ({ kind: 'unc', unc: { host, share, segs }, uncText: `\\\\${host}\\${share}`, via: 'symlink', reachable: true, hostAddrs: ['192.0.2.6'] });
 const LOCS = {
   [ROOT]: UL('nas', 's', ['users']), [SYS]: UL('nas', 's', ['users', '_system']),
   [ROOT + '\\' + ALICE]: UL('nas', 's', ['users', ALICE]), [ROOT + '\\carol-9x']: UL('nas', 's', ['users', 'carol-9x']),
@@ -71,6 +71,29 @@ function fakeCtx(dataDir, over = {}) {
 const files = () => { const m = new Map(); return { readSecrets: (d) => JSON.parse(m.get(d) || '{}'), writeSecrets: (d, v) => m.set(d, JSON.stringify(v)) }; };
 const cfg = (over = {}) => ({ mappings: MAP, hint: true, members: false, packageDir: '', automount: true, memberRule: { enabled: true, mac: '/Volumes/{账号}', wide: false }, ...over });
 
+function httpReq(url, { method = 'GET', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const data = body === undefined ? null : Buffer.from(String(body), 'utf8');
+    const hdrs = { Connection: 'close', ...(data !== null ? { 'Content-Length': String(data.length) } : {}), ...headers };
+    const req = http.request(url, { method, headers: hdrs, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        resolve({
+          status: res.statusCode,
+          headers: { get: (k) => { const v = res.headers[String(k).toLowerCase()]; return Array.isArray(v) ? v.join(', ') : (v ?? null); } },
+          text: () => Promise.resolve(buf.toString('utf8')),
+          json: () => Promise.resolve(JSON.parse(buf.toString('utf8'))),
+        });
+      });
+    });
+    req.on('error', reject);
+    if (data !== null) req.write(data);
+    req.end();
+  });
+}
+
 async function boot(over = {}) {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-guard-'));
   const { ctx, reg } = fakeCtx(dataDir, { devices: (who) => (who?.user === ALICE ? [MAC_A] : who?.user ? [] : [HOST_MAC]), ...over });
@@ -85,7 +108,7 @@ async function boot(over = {}) {
   const api = setup(ctx, over.config || cfg(), {
     sessionLink: async () => over.link, healthIntervalMs: 0, probe: async (scope) => (down.has(scope.share) || down.has('*') ? 'down' : 'ok'),
     isHost: async (w) => w?.kind === 'admin', core, secrets, plannerIntervalMs: 0, deviceAuth,
-    locate: async (p) => LOCS[p] ?? { kind: 'invalid', code: 'not-found' }, serverIdentity: () => ({ names: ['SRV'], addrs: ['10.0.0.5'] }),
+    locate: async (p) => LOCS[p] ?? { kind: 'invalid', code: 'not-found' }, serverIdentity: () => ({ names: ['SRV'], addrs: ['192.0.2.5'] }),
   });
   await api.planner.ready;
   const server = http.createServer(async (req, res) => {
@@ -95,7 +118,7 @@ async function boot(over = {}) {
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const call = (token, method, p, body) => fetch(`${base}/d/${token}/client/mac/${p}`, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const call = (token, method, p, body) => httpReq(`${base}/d/${token}/client/mac/${p}`, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
   const done = async () => { reg.disposers.forEach((f) => f()); server.closeAllConnections?.(); await new Promise((r) => server.close(r)); rmSync(dataDir, { recursive: true, force: true }); };
   const hook = reg.hooks.find((h) => h.event === 'UserPromptSubmit');
   const tool = reg.tools[0];

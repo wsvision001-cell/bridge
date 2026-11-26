@@ -4,8 +4,10 @@
 // 保护服务端：
 //   · 先用 TCP 445 问主机在不在——不在就直接判不通，一个文件系统调用都不发
 //     （SMB 卡住时 stat 会一直占着 libuv 线程池，见 locate.mjs 的说明；NAS 关机是最常见的情形，正好绕开）；
-//   · 通了再 stat，每个共享各用一个并发 1 的限流器、3 秒时限，一个共享卡死不拖别的共享。
-// 检查自己出错（探测抛了、限流器排队满）一律是 unknown：不拦人，也不算失败、不报警。
+//   · 通了再 stat，每个共享各用一个并发 1 的限流器、2.2 秒时限，一个共享卡死不拖别的共享；
+//     单共享限流器会等到挂死的底层 stat 真正返回才还名额，防止同一个挂死共享在复探时抢占全局名额；
+//     排在自家挂死 stat 后面超时的复探仍算不通（down），只有排在全局限流器后面被别的共享拖住才算 unknown。
+// 检查自己出错（探测抛了、限流器排队满）一律是 unknown：不拦人、不算失败、不报警，且不会覆盖已经确认的 down。
 
 import net from 'node:net';
 import fsp from 'node:fs/promises';
@@ -13,7 +15,7 @@ import { parsePath, isWithinParsed } from './paths.mjs';
 import { createLimiter } from './locate.mjs';
 
 export const NAS_DOWN_TEXT = '工作空间所在的 NAS 无法访问，请管理员检查';
-const DEFAULTS = { ttlOkMs: 20_000, ttlDownMs: 10_000, confirmFails: 2, intervalMs: 15_000 };
+const DEFAULTS = { ttlOkMs: 20_000, ttlDownMs: 10_000, confirmFails: 2, intervalMs: 15_000, downBudgetMs: 5500 };
 const shareKey = (s) => String(s || '').toLowerCase();
 
 /**
@@ -54,8 +56,8 @@ export function tcpReach(hosts, port, ms, connect = net.createConnection) {
 export function makeProbe(deps = {}) {
   const tcp = deps.tcp || tcpReach;
   const stat = deps.stat || ((p) => fsp.stat(p));
-  const tcpMs = deps.tcpMs ?? 1500;
-  const statMs = deps.statMs ?? 3000;
+  const tcpMs = deps.tcpMs ?? 1200;
+  const statMs = deps.statMs ?? 2200;
   const limiters = new Map();
   // 所有共享合起来的 stat 并发上限：每个共享各有一个并发 1 的限流器，好几个共享同时「445 通但 SMB 协议层挂死」时
   // 不叠加这一层，会同时挂着好几个 stat 占满 libuv 线程池（默认 4 个），连累服务端别的磁盘读写
@@ -75,14 +77,25 @@ export function makeProbe(deps = {}) {
       try { reach = await tcp([...(scope.addrs || []).slice(0, 2), host], 445, tcpMs); } catch { reach = null; }
       if (reach === false) return 'down';
     }
+    let enteredShare = false;
     let started = false;
     try {
       const limit = limiterFor(shareKey(scope.share));
-      await limit(() => global(() => { started = true; return stat(scope.path); }, statMs), statMs);
+      await limit(() => {
+        enteredShare = true;
+        let inner;
+        const gp = global(() => {
+          started = true;
+          inner = Promise.resolve().then(() => stat(scope.path));
+          return inner;
+        }, statMs);
+        // 底层 stat 一旦发出，单共享名额要占到 stat 自己返回为止，防止同一个挂死共享在复探时抢走第二个全局名额
+        return gp.catch((e) => { if (inner) return inner; throw e; });
+      }, statMs);
       return 'ok';
     } catch (e) {
-      if (e && e.code === 'EBUSY' && e.message === 'busy') return 'unknown';   // 限流器排队满了：是我们自己忙
-      if (e && e.code === 'ETIMEOUT' && !started) return 'unknown';             // 全局名额被别的共享的挂死 stat 占满，没轮到它：不是它不通
+      if (e && e.code === 'EBUSY' && e.message === 'busy') return 'unknown';              // 限流器排队满了：是我们自己忙
+      if (e && e.code === 'ETIMEOUT' && enteredShare && !started) return 'unknown';       // 全局名额被别的共享的挂死 stat 占满，没轮到它：不是它不通
       return e && typeof e.code === 'string' ? 'down' : 'unknown';
     }
   };
@@ -141,6 +154,8 @@ export function createNasHealth(deps) {
 
   function record(id, result) {
     const prev = stateOf(id);
+    // 已知不通时不让后续的 unknown（限流器排队忙 / 探测抛错）抹成不知道，保留原状态与时间戳以便到期继续探恢复
+    if (result === 'unknown' && prev.state === 'down') return prev;
     const rec = { ...prev, state: result, at: now() };
     if (result === 'down') { rec.fails = prev.fails + 1; rec.downSince = prev.downSince || now(); }
     else if (result === 'ok') { rec.fails = 0; rec.downSince = 0; }
@@ -171,19 +186,39 @@ export function createNasHealth(deps) {
     return scopeList().filter((s) => [s.path, ...(s.alts || [])].some((x) => isWithinParsed(parsePath(String(x || '')), p)));
   }
 
+  /** 只看缓存里已经确认不通的范围（不发起探测），供钩子超时兜底。 */
+  function cachedDownFor(pathText) {
+    return scopesFor(pathText).filter((s) => {
+      const r = stateOf(s.id);
+      return r.state === 'down' && r.fails >= o.confirmFails;
+    });
+  }
+
   /**
    * 管着这条路径、而且现在不通的范围（会现查，走缓存）。
    * 只探到一次不通（fails 没到 confirmFails）时先马上复探一次再下结论：拦人和通知管理员用同一道门槛（连着两次不通），
    * 偶发的一次抖动不拦人；复探仍不通就是第二次失败，同时满足通知的条件。已经确认不通的走缓存，不再复探。
+   * 整次调用有硬耗时上限（默认 downBudgetMs），超时按已有缓存兜底：缓存已确认不通就拦，没有证据则放行。
    */
-  async function downFor(pathText) {
+  async function downFor(pathText, { timeoutMs = o.downBudgetMs } = {}) {
     const list = scopesFor(pathText);
-    const rs = await Promise.all(list.map(async (s) => {
+    if (!list.length) return [];
+    const live = Promise.all(list.map(async (s) => {
       let r = await check(s.id);
       if (r.state === 'down' && r.fails < o.confirmFails) r = await check(s.id, { force: true });
       return r;
-    }));
-    return list.filter((s, i) => rs[i].state === 'down' && rs[i].fails >= o.confirmFails);
+    })).then((rs) => list.filter((s, i) => rs[i].state === 'down' && rs[i].fails >= o.confirmFails));
+    if (!(timeoutMs > 0)) return live;
+    live.catch(() => {});
+    const TIMED_OUT = Symbol('timeout');
+    let handle;
+    const timeout = new Promise((resolve) => { handle = setTimeout(() => resolve(TIMED_OUT), timeoutMs); handle.unref?.(); });
+    try {
+      const res = await Promise.race([live, timeout]);
+      return res === TIMED_OUT ? cachedDownFor(pathText) : res;
+    } finally {
+      clearTimeout(handle);
+    }
   }
 
   /** 后台一轮：每个范围都重新探一次，清掉已经不存在的范围的记录。 */
@@ -218,5 +253,5 @@ export function createNasHealth(deps) {
 
   function dispose() { disposed = true; if (timer) clearInterval(timer); timer = null; }
 
-  return { check, scopesFor, downFor, tick, snapshot, stateOf, start, dispose };
+  return { check, scopesFor, downFor, cachedDownFor, tick, snapshot, stateOf, start, dispose };
 }

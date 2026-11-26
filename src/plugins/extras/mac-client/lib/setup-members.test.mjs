@@ -20,7 +20,7 @@ const ACCOUNTS = [
   { id: ALICE, name: 'alice', disabled: false, tier: 'pro', service: false },
   { id: 'bob', name: 'bob', disabled: false, tier: 'pro', service: false },
 ];
-const UL = (host, share, segs = []) => ({ kind: 'unc', unc: { host, share, segs }, uncText: `\\\\${host}\\${share}`, via: 'symlink', reachable: true, hostAddrs: ['10.0.0.6'] });
+const UL = (host, share, segs = []) => ({ kind: 'unc', unc: { host, share, segs }, uncText: `\\\\${host}\\${share}`, via: 'symlink', reachable: true, hostAddrs: ['192.0.2.6'] });
 const LOCS = {
   [ROOT]: UL('nas', 's', ['users']), [SYS]: UL('nas', 's', ['users', '_system']),
   [ROOT + '\\' + ALICE]: UL('nas', 's', ['users', ALICE]), [ROOT + '\\bob']: UL('nas', 's', ['users', 'bob']),
@@ -60,6 +60,29 @@ const cfg = (over = {}) => ({
   memberRule: { enabled: true, mac: '/Volumes/{账号}', wide: false }, ...over,
 });
 
+function httpReq(url, { method = 'GET', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const data = body === undefined ? null : Buffer.from(String(body), 'utf8');
+    const hdrs = { Connection: 'close', ...(data !== null ? { 'Content-Length': String(data.length) } : {}), ...headers };
+    const req = http.request(url, { method, headers: hdrs, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        resolve({
+          status: res.statusCode,
+          headers: { get: (k) => { const v = res.headers[String(k).toLowerCase()]; return Array.isArray(v) ? v.join(', ') : (v ?? null); } },
+          text: () => Promise.resolve(buf.toString('utf8')),
+          json: () => Promise.resolve(JSON.parse(buf.toString('utf8'))),
+        });
+      });
+    });
+    req.on('error', reject);
+    if (data !== null) req.write(data);
+    req.end();
+  });
+}
+
 async function boot(over = {}) {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-members-'));
   const { ctx, reg, store } = fakeCtx(dataDir, { devices: over.devices || ((who) => (who?.user === ALICE ? [MAC_A] : who?.user === 'bob' ? [MAC_B] : [HOST_MAC])) });
@@ -73,7 +96,7 @@ async function boot(over = {}) {
   setup(ctx, over.config || cfg(), {
     sessionLink: async () => over.link, healthIntervalMs: 0, probe: over.probe || (async () => 'ok'), isHost: async (w) => w?.kind === 'admin', core, secrets, plannerIntervalMs: 0, deviceAuth,
     locate: async (p) => over.locs?.[p] ?? LOCS[p] ?? { kind: 'invalid', code: 'not-found' },
-    serverIdentity: () => ({ names: ['SRV'], addrs: ['10.0.0.5'] }),
+    serverIdentity: () => ({ names: ['SRV'], addrs: ['192.0.2.5'] }),
   });
   const tool = reg.tools[0];
   const server = http.createServer(async (req, res) => {
@@ -83,7 +106,7 @@ async function boot(over = {}) {
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const call = (token, method, p, body) => fetch(`${base}/d/${token}/client/mac/${p}`, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const call = (token, method, p, body) => httpReq(`${base}/d/${token}/client/mac/${p}`, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
   const done = async () => { reg.disposers.forEach((f) => f()); server.closeAllConnections?.(); await new Promise((r) => server.close(r)); rmSync(dataDir, { recursive: true, force: true }); };
   const app = reg.apps[0];
   return { ctx, reg, tool, call, done, app, secrets };
@@ -188,7 +211,6 @@ test('配置热更新：memberRule / automount 原地生效；members / hint / p
     assert.equal(up({ ...cur, packageDir: 'D:\\pk' }, cur), false);
     // 热更新之后计划跟着变：automount 关了，成员清单为空
     up({ ...cur, automount: false }, cur);
-    await new Promise((r) => setTimeout(r, 700));
     assert.deepEqual((await (await t.call(TA, 'GET', 'mounts')).json()).items, []);
   } finally { await t.done(); }
 });
@@ -208,10 +230,9 @@ test('设备通道：成员的 Mac 拿自己的清单，管理员的 Mac 拿管�
     assert.equal(adm.role, 'admin');
     assert.equal(adm.items[0].mountPoint, '/Volumes/Projects');
     assert.equal(adm.items[0].auth, 'keychain');
-    // 管理员配了凭据：alice 的 Mac 收到 credential-changed 任务
+    // 管理员配了凭据：长轮询等防抖刷新后收到 credential-changed 任务，不靠死等固定毫秒数
     await t.app.actions.setCred({ kind: 'admin' }, { args: { values: { user: 'bridge-member', password: PASSWORD, domain: '' } }, state: {} });
-    await new Promise((r) => setTimeout(r, 900));
-    const tasks = await (await t.call(TA, 'GET', 'tasks?wait=2')).json();
+    const tasks = await (await t.call(TA, 'GET', 'tasks?wait=5')).json();
     assert.deepEqual(tasks.tasks, [{ type: 'mounts', reason: 'credential-changed' }]);
   } finally { await t.done(); }
 });
