@@ -54,6 +54,7 @@ function makeEnv(opts = {}) {
     clock, logs: [], volumes: [...(opts.volumes || [])], files: { ...(opts.files || {}) }, existing: new Set(opts.existing || []),
     mountCalls: [], umountCalls: [], planCalls: [], credCalls: [], kcCalls: [], mkdirCalls: [], accessCalls: [], notices: [], changes: 0,
     umountOk: true,
+    listFails: false, lstatHang: false, readdirHang: false, dangling: new Set(opts.dangling || []),
     kcRemoveFails: false,
     plan: opts.plan === undefined ? MEMBER_PLAN : opts.plan,
     planResponse: opts.planResponse || null,
@@ -99,8 +100,9 @@ function makeEnv(opts = {}) {
     async writeFile(p, data) { env.files[p] = String(data); },
     async rename(a, b) { env.files[b] = env.files[a]; delete env.files[a]; },
     async unlink(p) { if (!(p in env.files)) throw enoent(); delete env.files[p]; },
-    async stat(p) { if (env.existing.has(p)) return {}; throw enoent(); },
-    async readdir(p) { if (env.existing.has(p)) return opts.dirEntries || []; throw enoent(); },
+    async stat(p) { if (env.existing.has(p)) return {}; throw enoent(); },   // 悬空符号链接：stat 找不到、lstat 找得到
+    async lstat(p) { if (env.lstatHang) return new Promise(() => {}); if (env.existing.has(p) || env.dangling.has(p)) return {}; throw enoent(); },
+    async readdir(p) { if (env.readdirHang) return new Promise(() => {}); if (env.existing.has(p)) return opts.dirEntries || []; throw enoent(); },
     async mkdir(p) { env.mkdirCalls.push(p); env.existing.add(p); },
     async access(p) { env.accessCalls.push(p); if (env.bridgeVisible && p.endsWith('/.bridge')) return; throw enoent(); },
   };
@@ -126,7 +128,7 @@ function makeEnv(opts = {}) {
       return { ok: true, cred: { user: 'bridge-member', password: PW, domain: '' } };
     },
     keychain, netfs,
-    mounts: { list: async () => env.volumes.map((v) => ({ ...v })) },
+    mounts: { list: async () => { if (env.listFails) throw new Error('mount timeout'); return env.volumes.map((v) => ({ ...v })); } },
     fs, dns, os: { homedir: () => opts.home || '/Users/me', userInfo: () => ({ username: 'me' }) },
     notify: opts.notify === null ? null : (opts.notify || ((n) => { env.notices.push(n); })),
     reach: async () => env.reachable,
@@ -146,13 +148,50 @@ const memberRow = (mountPoint, byMe = true) => ({ host: 'nas', share: 'Projects'
 
 // ---- 启动与计划 ----
 
-test('启动：本地有缓存时不用等服务端就先挂一轮（服务端请求一直挂着）', async () => {
-  const cached = JSON.stringify({ v: 1, plan: { rev: MEMBER_PLAN.rev, role: 'member', items: [MEMBER_ITEM], credential: MEMBER_PLAN.credential, retry: MEMBER_PLAN.retry }, own: [] });
-  const env = makeEnv({ files: { [STATE_FILE]: cached }, planResponse: () => new Promise(() => {}), kc: { rev: CRED_REV, account: 'bridge-member', password: PW } });
+const cacheOf = (plan, extra = {}) => JSON.stringify({ v: 1, plan: { rev: plan.rev, role: plan.role, items: plan.items, credential: plan.credential, retry: plan.retry, ...(plan.drain ? { drain: true, reason: plan.reason } : {}) }, own: [], ...extra });
+
+test('启动：管理员的缓存清单不用等服务端就先挂一轮（服务端请求一直挂着），再刷新', async () => {
+  const env = makeEnv({ files: { [STATE_FILE]: cacheOf(ADMIN_PLAN) }, planResponse: () => new Promise(() => {}) });
   await env.start();
   assert.equal(env.mountCalls.length, 1);
-  assert.equal(itemOf(env).state, 'ok');
-  assert.equal(itemOf(env).how, 'mounted');
+  assert.equal(env.am.status().items[0].state, 'ok');
+  assert.equal(env.am.status().items[0].how, 'mounted');
+});
+
+test('启动：成员的缓存清单先联网确认再挂——服务端请求挂着（3–5 秒超时）时不挂成员项，一直挂着也不挂', async () => {
+  const env = makeEnv({ files: { [STATE_FILE]: cacheOf(MEMBER_PLAN) }, planResponse: () => new Promise(() => {}), kc: { rev: CRED_REV, account: 'bridge-member', password: PW } });
+  await env.start();
+  assert.equal(env.mountCalls.length, 0, '没等到服务端确认之前不挂');
+  await env.clock.advance(6000);
+  assert.equal(env.mountCalls.length, 0, '超时以后也不挂');
+  assert.notEqual(itemOf(env).state, 'ok');
+});
+
+test('启动：成员的缓存清单遇到服务端不可达（网络错）/ 404：不挂成员项；服务端回来以后（60 秒重试）才挂', async () => {
+  for (const down of [{ ok: false }, { ok: false, status: 404 }]) {
+    let up = false;
+    const env = makeEnv({
+      files: { [STATE_FILE]: cacheOf(MEMBER_PLAN) }, kc: { rev: CRED_REV, account: 'bridge-member', password: PW },
+      planResponse: async (have) => (up ? { ok: true, body: { v: 1, changed: false, rev: have } } : down),
+    });
+    await env.start();
+    assert.equal(env.mountCalls.length, 0, JSON.stringify(down));
+    up = true;
+    await env.clock.advance(31 * 60_000);
+    assert.equal(env.mountCalls.length, 1, JSON.stringify(down));
+    assert.equal(itemOf(env).state, 'ok');
+  }
+});
+
+test('启动：成员的缓存清单联网确认没变（changed:false）就挂；服务端回了降档的清单就一次都不挂、直接清理', async () => {
+  const same = makeEnv({ files: { [STATE_FILE]: cacheOf(MEMBER_PLAN) }, kc: { rev: CRED_REV, account: 'bridge-member', password: PW } });
+  await same.start();
+  assert.equal(same.mountCalls.length, 1);
+  assert.equal(itemOf(same).state, 'ok');
+  const demoted = makeEnv({ files: { [STATE_FILE]: cacheOf(MEMBER_PLAN) }, plan: EMPTY_MEMBER, kc: { rev: CRED_REV, account: 'bridge-member', password: PW } });
+  await demoted.start();
+  assert.equal(demoted.mountCalls.length, 0);
+  assert.equal(demoted.keychain.item, null);
 });
 
 test('启动：没有缓存时先取清单，再按清单挂；挂上以后写本地缓存（缓存里没有密码）', async () => {
@@ -516,11 +555,10 @@ test('刷新清单：have 带当前 rev，changed:false 时什么都不变', asy
   assert.equal(env.am.status().planRev, MEMBER_PLAN.rev);
 });
 
-test('服务端没有这个接口（404）：继续用缓存的清单，30 分钟内不再问', async () => {
-  const cached = JSON.stringify({ v: 1, plan: { rev: MEMBER_PLAN.rev, role: 'member', items: [MEMBER_ITEM], credential: MEMBER_PLAN.credential, retry: MEMBER_PLAN.retry }, own: [] });
-  const env = makeEnv({ files: { [STATE_FILE]: cached }, plan: null, kc: { rev: CRED_REV, account: 'bridge-member', password: PW } });
+test('服务端没有这个接口（404）：管理员继续用缓存的清单，30 分钟内不再问', async () => {
+  const env = makeEnv({ files: { [STATE_FILE]: cacheOf(ADMIN_PLAN) }, plan: null });
   await env.start();
-  assert.equal(itemOf(env).state, 'ok');
+  assert.equal(env.am.status().items[0].state, 'ok');
   env.am.onWake();
   await env.clock.advance(9000);
   assert.equal(env.planCalls.length, 1);
@@ -672,7 +710,7 @@ test('停用：stop 之后定时器全部收掉，不再有任何动作', async 
 
 // ---- 降档：成员收到空清单 ----
 
-const EMPTY_MEMBER = { v: 1, changed: true, role: 'member', rev: 'cccccccccccccccc', items: [], credential: null, retry: { minSec: 15, maxSec: 600 } };
+const EMPTY_MEMBER = { v: 1, changed: true, role: 'member', rev: 'cccccccccccccccc', items: [], credential: null, drain: true, reason: 'tier-not-allowed', retry: { minSec: 15, maxSec: 600 } };
 
 test('降档：成员收到空清单 → 推出自己挂的盘、删自己写的钥匙串条目；用户自己挂的别的卷不碰；以后不再重复', async () => {
   const other = { host: 'other', share: 'Docs', sub: '', mountPoint: '/Volumes/Docs', byMe: true };
@@ -732,7 +770,7 @@ test('降档：推不出（卷在用）就留着，5 分钟后再试；钥匙串
 });
 
 test('降档：重启后缓存里已经是空清单、还记着我们挂的盘，照样推出', async () => {
-  const cached = JSON.stringify({ v: 1, plan: { rev: EMPTY_MEMBER.rev, role: 'member', items: [], credential: null, retry: EMPTY_MEMBER.retry }, own: ['/Volumes/alice-7k3m'], drain: true });
+  const cached = JSON.stringify({ v: 1, plan: { rev: EMPTY_MEMBER.rev, role: 'member', items: [], credential: null, retry: EMPTY_MEMBER.retry, drain: true, reason: 'tier-not-allowed' }, own: ['/Volumes/alice-7k3m'], drain: true });
   const env = makeEnv({ files: { [STATE_FILE]: cached }, plan: EMPTY_MEMBER, volumes: [memberRow('/Volumes/alice-7k3m')] });
   await env.start();
   assert.deepEqual(env.umountCalls, ['/Volumes/alice-7k3m']);
@@ -892,4 +930,205 @@ test('通知函数抛错或没给，都不影响挂载流程', async () => {
   await none.start();
   await none.clock.advance(60_000);
   assert.equal(itemOf(none).state, 'host-unreachable');
+});
+
+// ---- 只有明确的降档 / 停用（drain: true）才清盘 ----
+
+test('normalizePlan：drain 只认布尔 true（字符串 / 数字都不算）；reason 只收小写短横线短文字', () => {
+  const home = '/Users/me';
+  assert.equal(normalizePlan(EMPTY_MEMBER, home).drain, true);
+  assert.equal(normalizePlan(EMPTY_MEMBER, home).reason, 'tier-not-allowed');
+  for (const bad of ['true', 1, null, undefined, {}]) assert.equal(normalizePlan({ ...EMPTY_MEMBER, drain: bad }, home).drain, false, String(bad));
+  assert.equal(normalizePlan({ ...EMPTY_MEMBER, reason: 'x y; rm -rf' }, home).reason, '');
+  assert.equal(normalizePlan(MEMBER_PLAN, home).drain, false);
+});
+
+test('空清单没有 drain（老服务端 / 关了自动挂载 / 成员规则关闭 / 定位暂时失败 / 完全信任待确认）：已挂的卷不推、钥匙串不删、凭据不丢，恢复后不用重新要凭据', async () => {
+  for (const reason of [undefined, 'disabled', 'unavailable', 'trust-pending']) {
+    const env = makeEnv();
+    await env.start();
+    assert.equal(itemOf(env).state, 'ok');
+    env.plan = { ...EMPTY_MEMBER, rev: 'dddddddddddddddd', drain: undefined, reason };
+    await env.am.sync('task');
+    await env.clock.advance(0);
+    assert.deepEqual(env.am.status().items, [], String(reason));
+    assert.equal(env.umountCalls.length, 0, String(reason));
+    assert.ok(env.keychain.item, String(reason));
+    assert.equal(env.kcCalls.filter((c) => c[0] === 'removeAll').length, 0, String(reason));
+    assert.ok(env.volumes.some((v) => v.mountPoint === '/Volumes/alice-7k3m'), String(reason));
+    await env.clock.advance(3600_000);
+    env.am.onWake();
+    await env.clock.advance(60_000);
+    assert.equal(env.umountCalls.length, 0, String(reason));
+    assert.equal(env.kcCalls.filter((c) => c[0] === 'removeAll').length, 0, String(reason));
+    env.plan = MEMBER_PLAN;
+    await env.am.sync('task');
+    await env.clock.advance(0);
+    assert.equal(itemOf(env).state, 'ok', String(reason));
+    assert.equal(env.credCalls.length, 1, '钥匙串里的凭据还在，不用重新向服务端要');
+  }
+});
+
+test('drain 为字符串 "true" 之类不算：不清盘', async () => {
+  const env = makeEnv();
+  await env.start();
+  env.plan = { ...EMPTY_MEMBER, rev: 'eeeeeeeeeeeeeeee', drain: 'true' };
+  await env.am.sync('task');
+  await env.clock.advance(0);
+  assert.equal(env.umountCalls.length, 0);
+  assert.ok(env.keychain.item);
+});
+
+test('账号停用（drain + account-disabled）同样清盘：推出自己挂的卷、删钥匙串条目', async () => {
+  const env = makeEnv();
+  await env.start();
+  env.plan = { ...EMPTY_MEMBER, rev: 'ffffffffffffffff', reason: 'account-disabled' };
+  await env.am.sync('task');
+  await env.clock.advance(0);
+  assert.deepEqual(env.umountCalls, ['/Volumes/alice-7k3m']);
+  assert.equal(env.keychain.item, null);
+});
+
+test('重启后缓存里是没有 drain 的空清单：什么都不清，钥匙串还在', async () => {
+  const quiet = { ...EMPTY_MEMBER, drain: false, reason: 'disabled' };
+  const env = makeEnv({ files: { [STATE_FILE]: cacheOf(quiet, { own: ['/Volumes/alice-7k3m'] }) }, plan: quiet, volumes: [memberRow('/Volumes/alice-7k3m')], kc: { rev: CRED_REV, account: 'bridge-member', password: PW } });
+  await env.start();
+  assert.equal(env.umountCalls.length, 0);
+  assert.ok(env.keychain.item);
+});
+
+// ---- 429 补拉 ----
+
+test('推送触发的拉清单撞上服务端 429：按 retryAfterSec 到点自动补拉（不等下一次唤醒），补到降档清单就清理', async () => {
+  let n = 0;
+  const env = makeEnv({
+    planResponse: async () => { n++; if (n === 1) return { ok: true, body: MEMBER_PLAN }; if (n === 2) return { ok: false, status: 429, retryAfterSec: 8 }; return { ok: true, body: EMPTY_MEMBER }; },
+  });
+  await env.start();
+  assert.equal(itemOf(env).state, 'ok');
+  await env.am.sync('task');
+  await env.clock.advance(0);
+  assert.equal(n, 2);
+  assert.equal(itemOf(env).state, 'ok');
+  await env.clock.advance(7000);
+  assert.equal(n, 2);
+  await env.clock.advance(2000);
+  assert.equal(n, 3);
+  assert.deepEqual(env.am.status().items, []);
+  assert.deepEqual(env.umountCalls, ['/Volumes/alice-7k3m']);
+  assert.equal(env.keychain.item, null);
+});
+
+test('补拉又撞 429：继续按新的等待时间补，不会就此不管', async () => {
+  let n = 0;
+  const env = makeEnv({
+    planResponse: async () => { n++; if (n === 1) return { ok: true, body: MEMBER_PLAN }; if (n <= 3) return { ok: false, status: 429, retryAfterSec: 10 }; return { ok: true, body: EMPTY_MEMBER }; },
+  });
+  await env.start();
+  await env.am.sync('task');
+  await env.clock.advance(11_000);
+  assert.equal(n, 3);
+  await env.clock.advance(11_000);
+  assert.equal(n, 4);
+  assert.equal(env.keychain.item, null);
+});
+
+test('凭据 403 后复拉清单撞 429 / 网络错：按短退避补拉，不封 6 小时；补到降档清单后清理', async () => {
+  for (const fail of [{ ok: false, status: 429, retryAfterSec: 10 }, { ok: false }]) {
+    let n = 0;
+    const env = makeEnv({
+      credResponse: async () => ({ ok: false, status: 403, code: 'tier-not-allowed' }),
+      planResponse: async () => { n++; if (n === 1) return { ok: true, body: MEMBER_PLAN }; if (n === 2) return fail; return { ok: true, body: EMPTY_MEMBER }; },
+    });
+    await env.start();
+    assert.equal(env.mountCalls.length, 0);
+    assert.equal(n, 2, JSON.stringify(fail));
+    await env.clock.advance(61_000);
+    assert.equal(n, 3, JSON.stringify(fail));
+    assert.deepEqual(env.am.status().items, [], JSON.stringify(fail));
+    assert.equal(env.keychain.item, null, JSON.stringify(fail));
+    assert.equal(env.notices.length, 0);
+  }
+});
+
+test('凭据 403 后复拉清单撞 429、补拉回来清单没变：才按 6 小时封住', async () => {
+  let n = 0;
+  const env = makeEnv({
+    credResponse: async () => ({ ok: false, status: 403, code: 'tier-not-allowed' }),
+    planResponse: async (have) => { n++; if (n === 2) return { ok: false, status: 429, retryAfterSec: 10 }; return n === 1 ? { ok: true, body: MEMBER_PLAN } : { ok: true, body: { v: 1, changed: false, rev: have } }; },
+  });
+  await env.start();
+  await env.clock.advance(30_000);
+  assert.ok(n >= 3);
+  assert.equal(itemOf(env).state, 'no-credential');
+  const credCalls = env.credCalls.length;
+  await env.clock.advance(5 * 3600_000);
+  assert.equal(env.credCalls.length, credCalls);
+});
+
+// ---- 挂载表读取失败 / 挂载点探测卡死 / 悬空链接 ----
+
+test('读挂载表失败（mount 命令超时 / 出错）：不当成空表去探挂载点或挂载，状态 pending 并退避；恢复后再挂', async () => {
+  const env = makeEnv({ existing: ['/Volumes/alice-7k3m'] });
+  env.listFails = true;
+  await env.start();
+  assert.equal(env.mountCalls.length, 0);
+  assert.equal(itemOf(env).state, 'pending');
+  assert.ok(itemOf(env).nextRetryAt);
+  assert.equal(env.notices.length, 0);
+  env.listFails = false;
+  env.existing.clear();
+  await env.clock.advance(16_000);
+  assert.equal(env.mountCalls.length, 1);
+  assert.equal(itemOf(env).state, 'ok');
+});
+
+test('挂载点探测卡死（挂死的 SMB 卷）：lstat 超时就当「被占着」，不挂、队列不停住；dir 方式读目录卡死同理', async () => {
+  const env = makeEnv();
+  env.lstatHang = true;
+  await env.start();
+  await env.clock.advance(3000);
+  assert.equal(itemOf(env).state, 'mountpoint-taken');
+  assert.equal(env.mountCalls.length, 0);
+  const item = { ...ADMIN_ITEM, method: 'dir', mountPoint: '/Users/me/mnt/Projects' };
+  const dir = makeEnv({ plan: { ...ADMIN_PLAN, items: [item] } });
+  dir.readdirHang = true;
+  await dir.start();
+  await dir.clock.advance(3000);
+  assert.equal(dir.am.status().items[0].state, 'mountpoint-taken');
+  assert.equal(dir.mountCalls.length, 0);
+});
+
+test('挂载点是悬空符号链接（stat 找不到、lstat 找得到）：当被占着，不去挂（挂了只会得到 -1）', async () => {
+  const env = makeEnv({ dangling: ['/Volumes/alice-7k3m'] });
+  await env.start();
+  assert.equal(itemOf(env).state, 'mountpoint-taken');
+  assert.equal(env.mountCalls.length, 0);
+});
+
+test('挂完发现同一个源已经有 -1 的挂载（并发造成）：状态如实报 duplicate 并带全部挂载点，但我们挂的这个记进 own（以后能清理）', async () => {
+  const env = makeEnv();
+  env.mountImpl = async (item, cred, e) => { e.volumes.push(memberRow('/Volumes/alice-7k3m-1', true)); return null; };
+  await env.start();
+  assert.equal(itemOf(env).state, 'duplicate');
+  assert.deepEqual(itemOf(env).mountPoints, ['/Volumes/alice-7k3m-1', '/Volumes/alice-7k3m']);
+  assert.ok(JSON.parse(env.files[STATE_FILE]).own.includes('/Volumes/alice-7k3m'));
+  assert.equal(env.umountCalls.length, 0);
+});
+
+// ---- 日志抹密：短密码不做逐字替换 ----
+
+test('密码很短（1–3 个字符）时不做逐字替换（会把日志抹成一片），含密码的整行日志不写；够长的密码仍照旧抹成 ***', async () => {
+  const short = makeEnv({ credResponse: async () => ({ ok: true, cred: { user: 'bridge-member', password: 'a', domain: '' } }) });
+  short.mountImpl = async () => { throw Object.assign(new Error('x'), { code: 'zzaZZ' }); };
+  await short.start();
+  const text = short.logs.join('\n');
+  assert.ok(!text.includes('zzaZZ'), '含密码的行不写');
+  assert.ok(!text.includes('***'), '不做逐字替换');
+  assert.ok(short.logs.length > 0, '不含密码的行照常写');
+  const long = makeEnv();
+  long.mountImpl = async () => { throw Object.assign(new Error('x'), { code: PW }); };
+  await long.start();
+  assert.ok(long.logs.some((l) => l.includes('***')));
+  assert.ok(!long.logs.join('\n').includes('SECRET'));
 });

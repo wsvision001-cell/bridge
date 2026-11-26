@@ -160,3 +160,20 @@ test('run 自己抛错也归类成 keychain-error，不把原始错误文字带�
     (e) => e.code === 'keychain-error' && !String(e.message).includes('boom') && !String(e.message).includes('p a'),
   );
 });
+
+test('hasItem：账号含非 ASCII 字符时 security 输出十六进制 blob，要解成 UTF-8（否则读不到条目、反复重拉凭据）', async () => {
+  const out = ATTRS.replace('"acct"<blob>="bridge-member"', '"acct"<blob>=0xE4B8ADE69687E8B4A6E58FB7  "\\344\\270\\255\\346\\226\\207\\350\\264\\246\\345\\217\\267"');
+  const { run } = makeRun({ 'find-internet-password': () => ({ code: 0, stdout: out }) });
+  const r = await kc.createKeychain({ run }).hasItem({ host: 'nas' });
+  assert.equal(r.account, '中文账号');
+  assert.equal(r.rev, 'Hk2m9QxTzv0aB1cD');
+});
+
+test('hasItem：引号串里的 \\" 与 \\\\ 要反转义；<NULL> 的账号回退到调用方给的账号', async () => {
+  const esc = ATTRS.replace('"acct"<blob>="bridge-member"', '"acct"<blob>="a\\"b\\\\c"');
+  const r1 = await kc.createKeychain({ run: makeRun({ 'find-internet-password': () => ({ code: 0, stdout: esc }) }).run }).hasItem({ host: 'nas' });
+  assert.equal(r1.account, 'a"b\\c');
+  const nul = ATTRS.replace('"acct"<blob>="bridge-member"', '"acct"<blob>=<NULL>');
+  const r2 = await kc.createKeychain({ run: makeRun({ 'find-internet-password': () => ({ code: 0, stdout: nul }) }).run }).hasItem({ host: 'nas', user: 'u', domain: 'D' });
+  assert.equal(r2.account, 'D;u');
+});

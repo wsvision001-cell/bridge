@@ -2,13 +2,17 @@
 
 // macOS：按服务端下发的挂载清单自动挂 SMB 共享（设计稿 §4）。
 // 清单里每一项是「主机 + 共享 + 子路径 → 固定挂载点」，客户端随登录启动后：
-//   · 先按本地缓存的清单挂一轮（缓存里没有密码），服务端没起来也能挂；同时去服务端取最新清单；
+//   · 管理员的 Mac 先按本地缓存的清单挂一轮（缓存里没有密码），服务端没起来也能挂；同时去服务端取最新清单；
+//     成员的 Mac 先联网确认清单（3–5 秒超时）再挂：离线期间可能已被降档，拿不到确认就不挂成员项（管理员项仍是先挂后刷新）；
 //   · 已经挂着的（不管当初是谁挂的）直接复用；同一个源挂成 X-1 之类的重复挂载只识别并报告，不推出用户自己挂的卷；
 //   · 网络不通 / NAS 没起来按项退避重试；睡眠唤醒、网络切换后清零退避重新检查；
 //   · 统一账号（auth:'bridge'）的凭据由服务端经加密通道下发，存进登录钥匙串后用它挂载；auth-failed 不按退避重试，
 //     免得多台 Mac 一起输错把 NAS 上这个账号锁掉。
-//   · 成员降档（普通档不挂 NAS）：服务端对他的 Mac 回空清单。收到空清单就推出由本客户端自己挂上的卷、删掉本客户端写进钥匙串的那一条，
-//     用户自己挂的卷和钥匙串里别的条目一概不碰；推不出（卷在用）或钥匙串被锁就留着，隔几分钟再试；管理员的空清单仍是「不再管」，什么都不推。
+//   · 成员降档 / 账号停用：服务端对他的 Mac 回空清单并带 drain: true。收到它才推出由本客户端自己挂上的卷、删掉本客户端写进钥匙串的那一条，
+//     用户自己挂的卷和钥匙串里别的条目一概不碰；推不出（卷在用）或钥匙串被锁就留着，隔几分钟再试。
+//     空清单但没有 drain（老服务端、关了自动挂载总开关、成员规则临时关闭、服务端定位暂时失败、完全信任待管理员确认）只是不再挂新盘：
+//     已挂着的卷不动、凭据不删；管理员的空清单同样是「不再管」。
+//   · 服务端限频（429）或网络错时清单没拉成：记下重试时间，到点自己补拉，不等下一次唤醒。
 //   · 应挂的盘一直挂不上（连着退避失败几次，或者认证被拒这类不会自动重试的）时弹一条系统通知，同一原因只弹一次，恢复后不再弹。
 //   · 绝不在 /Volumes 下建目录或写文件：挂载点目录由系统挂载时自己建；要读挂载点下面的东西（.bridge 检查）之前，
 //     先确认挂载表里确实有这个 smbfs 卷，没有就当「没挂载」，不去碰。
@@ -40,6 +44,10 @@ const LADDER_SEC = [15, 30, 60, 120, 300, 600];
 const MAX_REPORT_POINTS = 4;
 const DRAIN_RETRY_MS = 5 * 60_000;
 const NOTIFY_AFTER_FAILURES = 3;
+const MEMBER_CONFIRM_MS = 4000;       // 启动时成员的缓存清单要先联网确认，最多等这么久
+const PLAN_SHORT_RETRY_MS = 15_000;   // 凭据被拒后核对清单没核成（限频 / 网络错）：隔这么久补拉
+const PROBE_TIMEOUT_MS = 2000;        // 探挂载点（lstat / 读目录 / 看 .bridge）的上限：挂死的 SMB 卷会让它一直不返回
+const SHORT_SECRET = 4;               // 短于这个长度的密码不做逐字替换
 
 // 值得弹通知的状态与原因（文字里不放主机、地址、用户名、挂载点，只说共享名）
 const NOTIFY_REASONS = {
@@ -118,11 +126,16 @@ function normalizePlan(body, home) {
   if (c && typeof c === 'object' && typeof c.rev === 'string' && REV_RE.test(c.rev) && typeof c.host === 'string' && HOST_RE.test(c.host)) credential = { rev: c.rev, host: c.host };
   const minSec = clamp(Number(body.retry?.minSec) || LADDER_SEC[0], 5, 60);
   const maxSec = clamp(Number(body.retry?.maxSec) || LADDER_SEC[LADDER_SEC.length - 1], 60, 3600);
-  return { rev: body.rev, role: body.role === 'member' ? 'member' : 'admin', items, credential, retry: { minSec, maxSec } };
+  // drain 只认布尔 true：服务端明确说「档位被降为普通档 / 账号被停用或删除」才清盘；老服务端没有这个字段，一律不清
+  const reason = typeof body.reason === 'string' && /^[a-z][a-z-]{0,39}$/.test(body.reason) ? body.reason : '';
+  return { rev: body.rev, role: body.role === 'member' ? 'member' : 'admin', items, credential, retry: { minSec, maxSec }, drain: body.drain === true, reason };
 }
 
-/** 成员的空清单 = 这个成员现在不该有任何自动挂载（普通档）；管理员的空清单只是「不再管」。 */
-const isDrainPlan = (p) => !!p && p.role === 'member' && p.items.length === 0;
+/**
+ * 成员收到 drain: true = 这个成员现在不该有任何自动挂载（降为普通档 / 账号停用）：推出自己挂的卷、删钥匙串条目。
+ * 光是清单为空不算：关了自动挂载总开关、成员规则临时关闭、服务端定位暂时失败，服务端也回空清单，那些情形已挂着的卷和凭据都不动。
+ */
+const isDrainPlan = (p) => !!p && p.role === 'member' && p.drain === true && p.items.length === 0;
 
 // ---- 主体 ----
 
@@ -162,6 +175,9 @@ function createAutomount({
   let planFetchedAt = 0;
   let planBlockedUntil = 0;
   let planFailures = 0;
+  let planRetryAt = 0;        // 清单没拉成（限频 / 凭据被拒后核对不上）：到这个时间自己补拉
+  let planConfirmed = false;  // 本次启动已经联网拿到过服务端对清单的确认（成员的缓存清单没确认前不挂）
+  let lastPlanFail = null;    // 最近一次拉清单失败且可以稍后再试：{ retryMs }；成功 / 服务端明说没有这个接口时为 null
   let wakeTimer = null;
   let netTimer = null;
   let nextTimer = null;
@@ -171,12 +187,19 @@ function createAutomount({
   let drainPending = false;   // 成员收到空清单：还没把自己挂的盘推干净、钥匙串条目还没删掉（落盘）
   const secrets = new Set();  // 见过的密码：日志里出现就抹掉（兜底，正常路径本来就不会写进去）
 
+  // 够长的密码出现在文字里就抹成 ***；太短的（1–3 个字符）逐字替换会把日志抹成一片，改为含它的整行不写
   const scrub = (text) => {
     let s = String(text ?? '');
-    for (const secret of secrets) if (secret && s.includes(secret)) s = s.split(secret).join('***');
+    for (const secret of secrets) if (secret.length >= SHORT_SECRET && s.includes(secret)) s = s.split(secret).join('***');
     return s;
   };
-  const say = (message) => { try { log('[automount] ' + scrub(message)); } catch { /* 日志出错不影响主流程 */ } };
+  const leaksShort = (text) => { for (const secret of secrets) if (secret && secret.length < SHORT_SECRET && text.includes(secret)) return true; return false; };
+  const say = (message) => {
+    try {
+      const text = scrub(message);
+      log('[automount] ' + (leaksShort(text) ? '（这一行含凭据，已略去）' : text));
+    } catch { /* 日志出错不影响主流程 */ }
+  };
 
   const state = (id) => {
     let s = rt.get(id);
@@ -207,7 +230,7 @@ function createAutomount({
     if (!stateFile) return;
     try {
       const tmp = stateFile + '.tmp';
-      const data = { v: STATE_VERSION, plan: plan ? { rev: plan.rev, role: plan.role, items: plan.items, credential: plan.credential, retry: plan.retry } : null, own: [...own], drain: drainPending };
+      const data = { v: STATE_VERSION, plan: plan ? { rev: plan.rev, role: plan.role, items: plan.items, credential: plan.credential, retry: plan.retry, drain: plan.drain, reason: plan.reason } : null, own: [...own], drain: drainPending };
       const json = JSON.stringify(data);
       if (json === lastPersisted) return;
       await fs.writeFile(tmp, json, { mode: 0o600 });
@@ -368,9 +391,9 @@ function createAutomount({
     return { kind: 'elsewhere', found, points };
   }
 
+  /** 读挂载表失败就抛出去（由调用方退避重试）：不能当成空表，否则会误判没挂载、去探挂载点甚至重复挂载。 */
   async function snapshot(item, ctx) {
-    let rows = [];
-    try { rows = (await listMounts()) || []; } catch { rows = []; }
+    const rows = (await listMounts()) || [];
     await ctx.prime([...item.hosts, ...rows.map((r) => r.host)]);
     return { rows, found: macMounts.findMounts(rows, item, (h) => ctx.aliasesOf(h)) };
   }
@@ -379,15 +402,19 @@ function createAutomount({
   async function bridgeVisible(item, mountPoint, rows) {
     if (!item.checkBridgeDir) return undefined;
     if (!(rows || []).some((r) => lcNfc(r.mountPoint) === lcNfc(mountPoint))) return undefined;
-    try { await fs.access(nodePath.posix.join(mountPoint, '.bridge')); return true; } catch { return false; }
+    const seen = await withTimer(Promise.resolve().then(() => fs.access(nodePath.posix.join(mountPoint, '.bridge'))).then(() => true, () => false), PROBE_TIMEOUT_MS);
+    return seen === null ? undefined : seen;   // 超时 = 不知道
   }
 
+  /** 挂载点上有东西吗（含悬空符号链接）。用 lstat、带超时：挂死的 SMB 卷上 stat 会一直不返回，把整个挂载队列堵住；超时按「被占着」处理。 */
   async function exists(path) {
-    try { await fs.stat(path); return true; } catch { return false; }
+    const found = await withTimer(Promise.resolve().then(() => fs.lstat(path)).then(() => true, (error) => !(error?.code === 'ENOENT' || error?.code === 'ENOTDIR')), PROBE_TIMEOUT_MS);
+    return found === null ? true : found;
   }
 
   async function dirBusy(path) {
-    try { return (await fs.readdir(path)).length > 0; } catch { return false; }
+    const busy = await withTimer(Promise.resolve().then(() => fs.readdir(path)).then((list) => list.length > 0, () => false), PROBE_TIMEOUT_MS);
+    return busy === null ? true : busy;
   }
 
   /** 取这一项要用的凭据：钥匙串里有当前 rev 就读，没有就向服务端要、写进钥匙串。回 { cred } 或 { fail:{ state, ... } }。 */
@@ -427,7 +454,8 @@ function createAutomount({
     const s = state(item.id);
     if (item.invalid) { setCur(item, { state: item.invalid }); return; }
 
-    const snap = await snapshot(item, ctx);
+    let snap;
+    try { snap = await snapshot(item, ctx); } catch { if (myGen === gen) { backoff(item, { state: 'pending' }); say(`${item.id} 读不到挂载表，稍后重试`); } return; }
     if (myGen !== gen) return;
     const verdict = classify(item, snap.found);
     const report = { mountPoints: verdict.points.slice(0, MAX_REPORT_POINTS) };
@@ -475,6 +503,15 @@ function createAutomount({
         if (f.refreshPlan && depth === 0) {
           const changed = await refreshPlan({ force: true });
           if (myGen !== gen) return;
+          if (!changed && f.onlyIfChanged && lastPlanFail) {
+            // 没核对成（撞上服务端限频 / 网络错），不能当作「清单没变」去封 6 小时：短退避后补拉，补拉到降档清单就清理
+            const until = clock.now() + lastPlanFail.retryMs;
+            planRetryAt = until;
+            s.block = { kind: 'backoff', until };
+            setCur(item, { state: 'pending', nextRetryAt: until });
+            say(`${item.id} 凭据被拒，但还没核对上清单（限频或网络），稍后补拉`);
+            return;
+          }
           if (changed || !f.onlyIfChanged) {
             const fresh = plan?.items.find((i) => i.id === item.id);
             if (fresh) return doItem(fresh, ctx, myGen, depth + 1);   // 清单里已经没有这一项了就收手，后面按新清单处理
@@ -523,13 +560,26 @@ function createAutomount({
     }
 
     // 挂后复查：落在 -1 上的（并发造成的）把刚由我们挂上的那个推出
-    const after = await snapshot(item, ctx);
+    let after;
+    try { after = await snapshot(item, ctx); } catch {
+      // 挂上了但读不到挂载表：记下 NetFS 报的这个挂载点（以后才推得出），稍后重查
+      if (result.points?.some((p) => lcNfc(p) === lcNfc(item.mountPoint))) own.add(item.mountPoint);
+      if (myGen === gen) backoff(item, { state: 'pending' });
+      return;
+    }
     if (myGen !== gen) return;
     const post = classify(item, after.found);
     const fresh = after.found.filter((r) => !before.has(lcNfc(r.mountPoint)));
-    if (post.kind === 'present' || (post.kind === 'duplicate' && fresh.some((r) => lcNfc(r.mountPoint) === lcNfc(item.mountPoint)))) {
+    const mountedHere = fresh.some((r) => lcNfc(r.mountPoint) === lcNfc(item.mountPoint));
+    if (post.kind === 'present' || (post.kind === 'duplicate' && mountedHere)) {
       s.failures = 0; s.block = null; s.wasOk = true;
       own.add(item.mountPoint);
+      if (post.kind === 'duplicate') {
+        // 我们挂上的这个在，但同一个源已经有别的挂载（比如并发时用户在访达里也挂了一个）：如实报 duplicate，不冒充 ok
+        setCur(item, { state: 'duplicate', mountPoints: after.found.map((r) => r.mountPoint).slice(0, MAX_REPORT_POINTS) });
+        say(`${item.id} 已挂上，但同一个共享还有别的挂载`);
+        return;
+      }
       setCur(item, { state: 'ok', how: 'mounted', mountPoint: item.mountPoint, bridgeDirVisible: await bridgeVisible(item, item.mountPoint, after.rows) });
       say(`${item.id} 已挂上`);
       return;
@@ -546,35 +596,47 @@ function createAutomount({
 
   // ---- 清单 ----
 
-  /** 取最新清单；回是否换了清单。 */
-  async function refreshPlan({ force = false } = {}) {
+  /** 取最新清单；回是否换了清单。timeoutMs：最多等这么久（超时按失败算）。 */
+  async function refreshPlan({ force = false, timeoutMs = 0 } = {}) {
     const now = clock.now();
     if (!force && plan && now - planFetchedAt < PLAN_MIN_INTERVAL_MS) return false;
     if (!force && now < planBlockedUntil) return false;
     planFetchedAt = now;
+    planRetryAt = 0;
+    lastPlanFail = null;
     const myGen = gen;
     let r;
-    try { r = await fetchPlan(plan?.rev || ''); } catch { r = { ok: false }; }
+    try {
+      const pending = Promise.resolve().then(() => fetchPlan(plan?.rev || ''));
+      pending.catch(() => {});   // 超时以后它才失败也别变成未处理的拒绝
+      r = timeoutMs ? await withTimer(pending, timeoutMs) : await pending;
+    } catch { r = null; }
     if (myGen !== gen) return false;
     if (!r?.ok) {
       if ([403, 404, 410, 501].includes(r?.status)) planBlockedUntil = now + PLAN_ABSENT_MS;
-      else if (r?.status === 429) planBlockedUntil = now + clamp(Number(r.retryAfterSec) || 30, 5, 600) * 1000;
-      else { planFailures += 1; planBlockedUntil = 0; }
+      else if (r?.status === 429) {
+        // 服务端限频（连它自己主动推的 mounts 任务也会撞上）：到点自己补拉，不然所有项都 ok 时没有任何定时器会再来问
+        const waitMs = clamp(Number(r.retryAfterSec) || 30, 5, 600) * 1000;
+        planBlockedUntil = now + waitMs;
+        planRetryAt = now + waitMs;
+        lastPlanFail = { retryMs: waitMs };
+      } else { planFailures += 1; planBlockedUntil = 0; lastPlanFail = { retryMs: PLAN_SHORT_RETRY_MS }; }
       return false;
     }
     planFailures = 0;
-    if (r.body?.changed === false) return false;
+    if (r.body?.changed === false) { planConfirmed = true; return false; }
     const next = normalizePlan(r.body, home);
     if (!next) { say('服务端给的挂载清单形状不对，忽略'); return false; }
-    if (plan && plan.rev === next.rev) return false;
+    planConfirmed = true;
+    if (plan && plan.rev === next.rev && plan.drain === next.drain) return false;
     const prev = plan;
     plan = next;
     clearPlanBlocks();
     const known = new Set(next.items.map((i) => i.id));
     for (const id of [...rt.keys()]) if (!known.has(id)) rt.delete(id);
     for (const id of [...notified.keys()]) if (!known.has(id)) notified.delete(id);
-    // 成员的空清单（降成普通档）走下面的整体清理；管理员 / 有项的清单里凭据没了，只删钥匙串条目
-    if (prev?.credential && !next.credential && keychain && !isDrainPlan(next)) { try { await keychain.removeAll(); } catch { /* 钥匙串锁着：下次再删 */ } }
+    // 成员的 drain 清单（降成普通档 / 账号停用）走下面的整体清理；成员的别的空清单（关了自动挂载等）不动凭据；管理员清单里凭据没了，只删钥匙串条目
+    if (prev?.credential && !next.credential && keychain && next.role !== 'member') { try { await keychain.removeAll(); } catch { /* 钥匙串锁着：下次再删 */ } }
     if (isDrainPlan(next)) { if (!isDrainPlan(prev)) drainPending = true; } else drainPending = false;
     await persist();
     say(`挂载清单更新：${next.items.length} 项`);
@@ -629,11 +691,15 @@ function createAutomount({
   }
 
   async function runRound() {
-    if (!canRun() || !plan) return;
+    if (!canRun()) return;
+    if (!plan) { schedule(); return; }
     const myGen = gen;
     const roundPlan = plan;
     const ctx = makeCtx();
-    for (const item of roundPlan.items) {
+    // 成员的缓存清单没联网确认过就不挂：离线期间可能已被降档，挂了再推出有一段暴露窗口
+    const unconfirmed = roundPlan.role === 'member' && !planConfirmed;
+    if (unconfirmed && roundPlan.items.length) say('成员的挂载清单还没联网确认，先不挂');
+    for (const item of unconfirmed ? [] : roundPlan.items) {
       if (!canRun() || myGen !== gen || plan !== roundPlan) break;
       try { await doItem(item, ctx, myGen); } catch (error) {
         setCur(item, { state: 'mount-failed' });
@@ -653,14 +719,17 @@ function createAutomount({
 
   function schedule() {
     if (nextTimer) { clock.clearTimeout(nextTimer); nextTimer = null; }
-    if (!canRun() || !plan) return;
+    if (!canRun()) return;
+    const now = clock.now();
     let at = Infinity;
-    for (const item of plan.items) {
+    for (const item of plan?.items || []) {
       const b = state(item.id).block;
       if (b && b.until !== Infinity) at = Math.min(at, b.until);
     }
-    if (planFailures > 0 && plan) at = Math.min(at, clock.now() + PLAN_RETRY_MS);
-    if (drainPending && isDrainPlan(plan)) at = Math.min(at, clock.now() + DRAIN_RETRY_MS);
+    if (planFailures > 0) at = Math.min(at, now + PLAN_RETRY_MS);
+    if (planRetryAt > 0) at = Math.min(at, planRetryAt);
+    if (plan?.role === 'member' && !planConfirmed) at = Math.min(at, Math.max(planBlockedUntil, now + PLAN_RETRY_MS));
+    if (drainPending && isDrainPlan(plan)) at = Math.min(at, now + DRAIN_RETRY_MS);
     if (at === Infinity) return;
     const myGen = gen;
     nextTimer = clock.setTimeout(() => { nextTimer = null; if (myGen === gen) sync('timer').catch(() => {}); }, Math.max(1000, at - clock.now()));
@@ -671,12 +740,21 @@ function createAutomount({
     if (!canRun()) return;
     await load();
     if (reason === 'start' && plan) {
+      if (plan.role === 'member') {
+        // 成员：先联网确认缓存的清单还有效（拿不到就不挂成员项，runRound 里把关；确认前若已被降档会直接拿到 drain 清单）
+        planConfirmed = false;
+        await refreshPlan({ force: true, timeoutMs: MEMBER_CONFIRM_MS });
+        await runRound();
+        return;
+      }
       await runRound();
       if (await refreshPlan()) await runRound();
       return;
     }
-    const wantFresh = reason === 'start' || reason === 'task' || reason === 'wake' || reason === 'network' || !plan;
-    if (wantFresh) await refreshPlan({ force: reason === 'task' });
+    const due = planRetryAt > 0 && clock.now() >= planRetryAt;
+    const wantFresh = reason === 'start' || reason === 'task' || reason === 'wake' || reason === 'network' || !plan
+      || planFailures > 0 || due || (plan.role === 'member' && !planConfirmed);
+    if (wantFresh) await refreshPlan({ force: reason === 'task' || due });
     await runRound();
   }
 
@@ -701,6 +779,7 @@ function createAutomount({
     if (active) return;
     active = true;
     gen++;
+    planConfirmed = false;
     sync('start').catch(() => {});
   }
 
@@ -731,10 +810,13 @@ function createAutomount({
     const myGen = ++gen;
     for (const t of [wakeTimer, netTimer, nextTimer]) if (t) clock.clearTimeout(t);
     wakeTimer = netTimer = nextTimer = null;
+    // 内存里的状态先同步清空再去做外部清理：换服务器时新清单可能马上就到，不能被后面的清理盖掉
+    const mine = new Set([...own].map(lcNfc));
+    plan = null; loaded = true; own.clear(); rt.clear(); secrets.clear(); notified.clear(); drainPending = false; lastStatusJson = '';
+    planFetchedAt = 0; planBlockedUntil = 0; planFailures = 0; planRetryAt = 0; planConfirmed = false; lastPlanFail = null;
     let unmounted = 0;
     try {
       const rows = (await listMounts()) || [];
-      const mine = new Set([...own].map(lcNfc));
       for (const r of rows) {
         if (r.byMe === false || !mine.has(lcNfc(r.mountPoint))) continue;
         if (await netfs.unmount(r.mountPoint, {})) unmounted++;
@@ -742,8 +824,7 @@ function createAutomount({
     } catch { /* 取不到挂载列表：不推 */ }
     try { await keychain?.removeAll(); } catch { /* 钥匙串锁着也只能算了 */ }
     if (stateFile) { try { await fs.unlink(stateFile); } catch { /* 本来就没有 */ } }
-    plan = null; loaded = true; own.clear(); rt.clear(); secrets.clear(); notified.clear(); drainPending = false; lastStatusJson = ''; lastPersisted = '';
-    planFetchedAt = 0; planBlockedUntil = 0; planFailures = 0;
+    lastPersisted = '';
     say('账号已停用或设备被吊销，已清理本机的挂载与凭据');
     return { unmounted, gen: myGen };
   }

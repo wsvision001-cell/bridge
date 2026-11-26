@@ -85,7 +85,8 @@ async function mount(item, cred, { run = secureRun } = {}) {
   return { rc: parsed.rc, points };
 }
 
-const AUTH_RC = new Set([80, 13, -128]);                      // EAUTH、EACCES、用户取消
+// EAUTH、EACCES、用户取消；NetFS 的 -6003 账号受限 / -6004 需先改密码 / -6005 不符合密码策略（都是服务端拒了这个账号，重试只会把它锁掉）
+const AUTH_RC = new Set([80, 13, -128, -6003, -6004, -6005]);
 const UNREACHABLE_RC = new Set([60, 64, 65, 50, 51, 61]);     // 超时、主机关机、主机不可达、网络断、网络不可达、拒绝连接
 
 /** NetFS 的返回码（或 mount 的 err）→ 状态：ok / exists / auth-failed / path-missing / host-unreachable / unsupported / mount-failed。 */

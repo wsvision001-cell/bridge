@@ -102,3 +102,12 @@ test('明文缺用户名或密码时抛错', () => {
 test('没有 rev 不让建请求', () => {
   assert.throws(() => makeRequest({}), /rev/);
 });
+
+test('X25519 共享秘密全零（对端给了小阶点）一律拒绝，不继续派生密钥；错误文字里没有明文', () => {
+  const real = crypto.diffieHellman;
+  crypto.diffieHellman = () => Buffer.alloc(32);
+  try {
+    const req = makeRequest({ rev: REV, keyPair: keyOf(CLIENT_D) });
+    assert.throws(() => req.open(VECTOR), (e) => /共享秘密/.test(e.message) && !e.message.includes('中文'));
+  } finally { crypto.diffieHellman = real; }
+});

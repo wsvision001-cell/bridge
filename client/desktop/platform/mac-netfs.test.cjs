@@ -168,6 +168,10 @@ test('rcToState：返回码映射', () => {
   assert.equal(netfs.rcToState(null, 'parse'), 'mount-failed');
 });
 
+test('rcToState：NetAuth 的负认证错误码（账号受限 / 需改密码 / 不符合密码策略）按认证失败处理，不进普通退避', () => {
+  for (const rc of [-6003, -6004, -6005]) assert.equal(netfs.rcToState(rc), 'auth-failed', String(rc));
+});
+
 test('unmount：/sbin/umount 不加 -f；路径必须是绝对路径', async () => {
   const calls = [];
   const run = async (file, args) => { calls.push([file, ...args]); return { code: 0, stdout: '' }; };
