@@ -5,7 +5,7 @@
 // 只发这个目录第一层里的普通文件：子目录、符号链接、点开头的文件一律不列，下载也只认列出来的名字。
 
 import { createReadStream } from 'node:fs';
-import { readdir, readFile, realpath, lstat } from 'node:fs/promises';
+import { readdir, readFile, realpath, lstat, open } from 'node:fs/promises';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { compareVersions, validVersion, versionFromName } from './versions.mjs';
@@ -143,32 +143,51 @@ export function dispositionOf(name) {
 }
 
 /**
- * 发一个包：先确认它真在包目录里（realpath 过，挡住换成链接的情况），再按 Range 流式发。
- * 文件在发的途中被换掉 / 删掉：还没发头就回 503，发了一半就掐断——别挂着、也别冒成未捕获异常。
+ * 发一个包。列表是先前扫的，从扫到发之间文件可能被换掉，所以发之前对着真实文件再核一遍：
+ *   · lstat 不跟链接：必须是普通文件，扫完以后被换成符号链接（哪怕指向包目录里的隐藏文件）也不发；
+ *   · realpath 以后的文件必须直接在包目录里，文件名仍过 safeName；
+ *   · 打开文件后用这个句柄的 fstat 现读大小算 Range 与 Content-Length（不用扫描时记下的大小），
+ *     并确认打开的就是刚才 lstat 的那个文件（dev + ino），中间被换掉就回 503 让客户端重试。
+ * 发到一半文件出错就掐断连接——别挂着、也别冒成未捕获异常。
  */
 export async function sendPackage(req, res, dir, pkg) {
-  let realDir, realFile;
-  try { realDir = await realpath(dir); realFile = await realpath(pkg.file); }
-  catch { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('not found'); return; }
-  if (!isInside(realDir, realFile) || path.dirname(realFile) !== realDir) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('not found'); return;
+  const plain = (status, text, extra = {}) => {
+    if (res.headersSent) { res.destroy(); return; }
+    res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8', ...extra }); res.end(text);
+  };
+  const changed = () => plain(503, 'package changed, retry', { 'Retry-After': '30' });
+  let st, realDir, realFile;
+  try {
+    st = await lstat(pkg.file, { bigint: true });
+    realDir = await realpath(dir);
+    realFile = await realpath(pkg.file);
+  } catch { plain(404, 'not found'); return; }
+  if (!st.isFile() || !isInside(realDir, realFile) || path.dirname(realFile) !== realDir || !safeName(path.basename(realFile))) {
+    plain(404, 'not found'); return;
   }
-  const r = parseRange(req.headers.range, pkg.size);
-  if (r.invalid) { res.writeHead(416, { 'Content-Range': `bytes */${pkg.size}` }); res.end(); return; }
+  let fh;
+  try { fh = await open(realFile, 'r'); } catch { changed(); return; }
+  let size;
+  try {
+    const fst = await fh.stat({ bigint: true });
+    if (!fst.isFile() || fst.dev !== st.dev || fst.ino !== st.ino) throw new Error('swapped');
+    size = Number(fst.size);
+  } catch { await fh.close().catch(() => {}); changed(); return; }
+  const r = parseRange(req.headers.range, size);
+  if (r.invalid) { await fh.close().catch(() => {}); res.writeHead(416, { 'Content-Range': `bytes */${size}` }); res.end(); return; }
   const headers = {
     'Content-Type': pkg.kind === 'dmg' ? 'application/x-apple-diskimage' : 'application/zip',
-    'Content-Length': pkg.size ? r.end - r.start + 1 : 0,
+    'Content-Length': size ? r.end - r.start + 1 : 0,
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'private, no-store',
     'Content-Disposition': dispositionOf(pkg.name),
-    ...(r.partial ? { 'Content-Range': `bytes ${r.start}-${r.end}/${pkg.size}` } : {}),
+    ...(r.partial ? { 'Content-Range': `bytes ${r.start}-${r.end}/${size}` } : {}),
   };
-  if (req.method === 'HEAD' || !pkg.size) { res.writeHead(r.partial ? 206 : 200, headers); res.end(); return; }
-  const stream = createReadStream(realFile, { start: r.start, end: r.end });
-  stream.on('error', () => {
-    if (!res.headersSent) { try { res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '30' }); res.end('package changed, retry'); } catch {} }
-    else res.destroy();
-  });
+  if (req.method === 'HEAD' || !size) { await fh.close().catch(() => {}); res.writeHead(r.partial ? 206 : 200, headers); res.end(); return; }
+  // 句柄交给流：读完、出错、被 destroy 时由流关掉
+  const stream = fh.createReadStream({ start: r.start, end: r.end });
+  stream.on('error', () => res.destroy());
   res.on('close', () => stream.destroy());
-  stream.once('open', () => { res.writeHead(r.partial ? 206 : 200, headers); stream.pipe(res); });
+  res.writeHead(r.partial ? 206 : 200, headers);
+  stream.pipe(res);
 }

@@ -20,14 +20,21 @@ const MAPPINGS = [
   { server: 'E:\\other', mac: '/Volumes/other', device: 'd-zzzzzz' },   // 别人的设备
 ];
 
-function fakeCtx({ devices = [], dataDir }) {
-  const reg = { options: [], tools: [], routes: new Map(), middleware: [], status: null, logs: [] };
+function fakeCtx({ devices = [], dataDir, runtime = {}, whoami = null }) {
+  const reg = { options: [], tools: [], routes: new Map(), middleware: [], status: null, logs: [], whoamiCalls: 0 };
   const deny = (res, code) => { res.writeHead(code, { 'Content-Type': 'text/plain' }); res.end(String(code)); return null; };
   const ctx = {
-    id: 'mac-client', dataDir,
+    id: 'mac-client', dataDir, runtime,
     has: () => true,
     log: (...a) => reg.logs.push(a.join(' ')), warn: (...a) => reg.logs.push(a.join(' ')),
-    ops: { call: async (name, args, opts) => { assert.equal(name, 'devices.list'); reg.lastWho = opts?.who; return { devices }; } },
+    ops: {
+      call: async (name, args, opts) => {
+        if (name === 'whoami') { reg.whoamiCalls++; if (!whoami) throw new Error('no whoami'); return whoami; }
+        assert.equal(name, 'devices.list');
+        reg.lastWho = opts?.who;
+        return { devices: typeof devices === 'function' ? devices(opts?.who) : devices };
+      },
+    },
     claude: { options: (fn, opts) => reg.options.push({ fn, opts }) },
     tools: { add: (spec) => reg.tools.push(spec) },
     route: (method, p, handler) => { for (const m of [].concat(method)) reg.routes.set(m + ' ' + p, handler); },
@@ -37,6 +44,7 @@ function fakeCtx({ devices = [], dataDir }) {
       user: (req, res) => (req.headers.authorization === 'Bearer ok' || req.headers.authorization === 'Bearer host' ? { kind: 'user' } : deny(res, 401)),
       host: (req, res) => (req.headers.authorization === 'Bearer host' ? { kind: 'admin' } : deny(res, 403)),
       json: (res, status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); },
+      text: (res, status, str) => { res.writeHead(status, { 'Content-Type': 'text/plain' }); res.end(String(str)); },
     },
   };
   return { ctx, reg };
@@ -57,9 +65,10 @@ test('isMacDevice / targetsOf：按会话连接的设备挑要提醒的 Mac', ()
   assert.deepEqual(targetsOf([MAC, WIN], undefined), [MAC]);     // 自动且好几台在线：只点出 Mac
 });
 
-test('rulesFor：别人设备的规则永远对不上', () => {
+test('rulesFor：别人设备的规则永远对不上；设备名只对主机算数', () => {
   const { rules } = normalizeRules(MAPPINGS);
-  assert.deepEqual(rulesFor(rules, [MAC]).map((r) => r.n), [1, 2]);
+  assert.deepEqual(rulesFor(rules, [MAC], { byName: true }).map((r) => r.n), [1, 2]);
+  assert.deepEqual(rulesFor(rules, [MAC]).map((r) => r.n), [1]);
   assert.deepEqual(rulesFor(rules, [MAC_OFF]).map((r) => r.n), [1]);
   assert.deepEqual(rulesFor(rules, []).map((r) => r.n), [1]);
 });
@@ -67,7 +76,7 @@ test('rulesFor：别人设备的规则永远对不上', () => {
 test('macHint：不是 Mac 一字不加；是 Mac 就几行要点加对照表', () => {
   const { rules } = normalizeRules(MAPPINGS);
   assert.equal(macHint([], rules), '');
-  const text = macHint([MAC], rules, { tool: 'mcp__mac-client__translate_path' });
+  const text = macHint([MAC], rules, { tool: 'mcp__mac-client__translate_path', byName: true });
   assert.match(text, /「MacBook」是 macOS/);
   assert.match(text, /zsh/);
   assert.match(text, /不能桌面操控/);
@@ -79,6 +88,8 @@ test('macHint：不是 Mac 一字不加；是 Mac 就几行要点加对照表', 
   const withDesktop = macHint([{ ...MAC, caps: ['desktop'] }], rules);
   assert.doesNotMatch(withDesktop, /桌面操控/);
   assert.match(macHint([MAC], []), /还没配路径对照表/);
+  // 成员的会话（缺省）：按名字写的规则不出现
+  assert.doesNotMatch(macHint([MAC], rules), /nas/);
 });
 
 test('每轮参数：只在会话用到 Mac 时追加提示', async () => {
@@ -300,6 +311,165 @@ test('还没放包：available false，不是 404', async () => {
     assert.deepEqual(await r.json(), { available: false, version: null, files: [] });
   } finally {
     await new Promise((r) => server.close(r));
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+// ── 成员同名设备：限定了设备的规则在成员的会话里只按设备 id 认 ──
+
+test('成员的会话：同名设备拿不到写给主机那台的规则；按 id 写给成员的拿得到；主机按名字照样能用', async () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
+  try {
+    const TWIN = { id: 'd-eeeeee', name: 'macbook', online: true, os: 'Darwin 24.1.0', caps: [] };   // 成员把自己的 Mac 改成了同名
+    const mappings = [
+      { server: 'D:\\work', mac: '/Volumes/work' },
+      { server: 'D:\\host-only', mac: '/Volumes/secret', device: 'MacBook' },
+      { server: 'D:\\member', mac: '/Volumes/member', device: TWIN.id },
+    ];
+    const hostWho = { kind: 'admin' };
+    const memberWho = { kind: 'user', id: 'u-1' };
+    const { ctx, reg } = fakeCtx({ devices: (who) => (who === hostWho ? [MAC] : [TWIN]), dataDir });
+    setup(ctx, cfg({ mappings, members: true }), { sessionLink: async () => undefined, isHost: async (who) => who === hostWho });
+    const tool = reg.tools[0];
+
+    const member = { ctx: memberWho, sessionId: 's-m' };
+    assert.deepEqual((await tool.handler({}, member)).rules.map((r) => r.rule), ['D:\\work ↔ /Volumes/work', 'D:\\member ↔ /Volumes/member']);
+    assert.equal((await tool.handler({ path: 'D:\\host-only\\a' }, member)).ok, false);
+    assert.equal((await tool.handler({ path: '/Volumes/secret/a', to: 'server' }, member)).ok, false);
+    assert.equal((await tool.handler({ path: 'D:\\host-only\\a', device: 'MacBook' }, member)).ok, false);
+    assert.equal((await tool.handler({ path: 'D:\\member\\a' }, member)).result, '/Volumes/member/a');
+    const mHint = (await reg.options[0].fn(member)).append;
+    assert.match(mHint, /\/Volumes\/member/);
+    assert.doesNotMatch(mHint, /host-only|secret/);
+
+    const host = { ctx: hostWho, sessionId: 's-h' };
+    assert.deepEqual((await tool.handler({}, host)).rules.map((r) => r.rule), ['D:\\work ↔ /Volumes/work', 'D:\\host-only ↔ /Volumes/secret']);
+    assert.equal((await tool.handler({ path: 'D:\\host-only\\a' }, host)).result, '/Volumes/secret/a');
+    assert.match((await reg.options[0].fn(host)).append, /\/Volumes\/secret（只限设备「MacBook」）/);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test('换算工具显式给 device：不是 Mac 的设备不算', async () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
+  try {
+    const { ctx, reg } = fakeCtx({ devices: [MAC, WIN], dataDir });
+    setup(ctx, cfg(), { sessionLink: async () => undefined });
+    const tool = reg.tools[0];
+    const turn = { ctx: { kind: 'admin' } };
+    for (const ref of ['PC', WIN.id]) {
+      const r = await tool.handler({ path: 'D:\\work\\x', device: ref }, turn);
+      assert.equal(r.ok, false, ref);
+      assert.match(r.message, /Mac 设备/);
+    }
+    assert.equal((await tool.handler({ path: 'D:\\work\\x', device: MAC.id }, turn)).result, '/Volumes/work/x');
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+// ── 设备通道中间件：NO_AUTH 本机实例的 Host 复核、本机地址不跨实例记 ──
+
+function rawGet(port, p, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: p, method: 'GET', headers, agent: false }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('NO_AUTH 实例：设备通道中间件先复核 Host 与 Origin 是回环', async () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
+  let calls = 0;
+  const deviceAuth = async () => { calls++; return { ok: false, status: 401, body: { error: 'x', reason: 'unknown' } }; };
+  const guarded = fakeCtx({ devices: [], dataDir, runtime: { noAuth: true } });
+  setup(guarded.ctx, cfg(), { sessionLink: async () => undefined, deviceAuth });
+  const open = fakeCtx({ devices: [], dataDir, runtime: { noAuth: false } });
+  setup(open.ctx, cfg(), { sessionLink: async () => undefined, deviceAuth });
+  const s1 = deviceServer(guarded.reg);
+  const s2 = deviceServer(open.reg);
+  await new Promise((r) => s1.listen(0, '127.0.0.1', r));
+  await new Promise((r) => s2.listen(0, '127.0.0.1', r));
+  const p1 = s1.address().port;
+  const p2 = s2.address().port;
+  const at = `/d/${TOKEN}/client/mac/version`;
+  try {
+    for (const host of ['evil.example', 'evil.example:' + p1, '192.168.1.5:' + p1, '127.0.0.1.evil.example']) {
+      const r = await rawGet(p1, at, { Host: host });
+      assert.equal(r.status, 403, host);
+    }
+    assert.equal((await rawGet(p1, at, { Host: '127.0.0.1:' + p1, Origin: 'https://evil.example' })).status, 403);
+    assert.equal(calls, 0, '没过守卫就不去核令牌');
+    for (const host of ['127.0.0.1:' + p1, 'localhost:' + p1, '[::1]:' + p1]) {
+      assert.equal((await rawGet(p1, at, { Host: host })).status, 401, host);
+    }
+    assert.equal((await rawGet(p1, at, { Host: 'localhost', Origin: 'http://localhost:5173' })).status, 401);
+    // 别的路径照旧交给核心（核心自己的守卫管）
+    assert.equal((await rawGet(p1, `/d/${TOKEN}/client/version`, { Host: 'evil.example' })).status, 410);
+    // 有鉴权的实例不查 Host（隧道、局域网地址都是正常的）
+    assert.equal((await rawGet(p2, at, { Host: 'bridge.example.com' })).status, 401);
+  } finally {
+    await new Promise((r) => s1.close(r));
+    await new Promise((r) => s2.close(r));
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('本机地址记在每次 setup 自己的闭包里：插件重载、端口变了都不沿用旧值', async () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
+  const hits = { a: 0, b: 0 };
+  const whoamiServer = (tag) => http.createServer((req, res) => {
+    hits[tag]++;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ device: { id: 'd-' + tag } }));
+  });
+  const a = whoamiServer('a');
+  const b = whoamiServer('b');
+  await new Promise((r) => a.listen(0, '127.0.0.1', r));
+  await new Promise((r) => b.listen(0, '127.0.0.1', r));
+  const originA = `http://127.0.0.1:${a.address().port}`;
+  const originB = `http://127.0.0.1:${b.address().port}`;
+  const servers = [];
+  const serve = async (reg) => {
+    const s = deviceServer(reg);
+    servers.push(s);
+    await new Promise((r) => s.listen(0, '127.0.0.1', r));
+    return s.address().port;
+  };
+  const ask = (port) => rawGet(port, `/d/${TOKEN}/client/mac/version`);
+  try {
+    const first = fakeCtx({ devices: [], dataDir, runtime: { port: 1 }, whoami: { server: { local: originA } } });
+    setup(first.ctx, cfg(), { sessionLink: async () => undefined });
+    const p1 = await serve(first.reg);
+    assert.equal((await ask(p1)).status, 404);   // 核过了，只是还没放包
+    assert.equal((await ask(p1)).status, 404);
+    assert.equal(hits.a, 2);
+    assert.equal(first.reg.whoamiCalls, 1, '同一次 setup 里记住地址');
+
+    // 重新加载（新的 setup），本机地址变了：必须问新的
+    const second = fakeCtx({ devices: [], dataDir, runtime: { port: 2 }, whoami: { server: { local: originB } } });
+    setup(second.ctx, cfg(), { sessionLink: async () => undefined });
+    const p2 = await serve(second.reg);
+    assert.equal((await ask(p2)).status, 404);
+    assert.equal(hits.b, 1);
+    assert.equal(hits.a, 2);
+
+    // 端口变了也重新问
+    first.ctx.runtime.port = 3;
+    await ask(p1);
+    assert.equal(first.reg.whoamiCalls, 2);
+
+    // 记住的地址连不上：回 503，并且丢掉，下次重新问
+    await new Promise((r) => a.close(r));
+    assert.equal((await ask(p1)).status, 503);
+    await ask(p1);
+    assert.equal(first.reg.whoamiCalls, 3);
+  } finally {
+    for (const s of servers) await new Promise((r) => s.close(r));
+    await new Promise((r) => b.close(r));
+    if (a.listening) await new Promise((r) => a.close(r));
     rmSync(dataDir, { recursive: true, force: true });
   }
 });

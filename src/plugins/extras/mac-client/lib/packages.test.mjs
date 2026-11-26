@@ -148,3 +148,74 @@ test('sendPackage：文件不在包目录里（列表被篡改）回 404', async
     rmSync(other, { recursive: true, force: true });
   }
 });
+
+// ── 扫描之后文件变了：发的时候按当时重新取的大小算 Range 与长度，换成链接的不发 ──
+
+async function serveOnce(dir, pkg, fn) {
+  const server = http.createServer((req, res) => { sendPackage(req, res, dir, pkg); });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try { return await fn(`http://127.0.0.1:${server.address().port}/`); } finally { await new Promise((r) => server.close(r)); }
+}
+
+test('sendPackage：扫描后文件变小了，按新大小发（整份、HEAD、越界 Range 回 416）', async () => {
+  const dir = tmp();
+  try {
+    const file = path.join(dir, 'Bridge-1.0.zip');
+    writeFileSync(file, crypto.randomBytes(5000));
+    const { packages } = await scanPackages(dir);
+    const pkg = packages[0];
+    assert.equal(pkg.size, 5000);
+    const now = Buffer.from('shrunk to this');
+    writeFileSync(file, now);
+    await serveOnce(dir, pkg, async (base) => {
+      let r = await fetch(base);
+      assert.equal(r.status, 200);
+      assert.equal(Number(r.headers.get('content-length')), now.length);
+      assert.ok(Buffer.from(await r.arrayBuffer()).equals(now));
+      r = await fetch(base, { method: 'HEAD' });
+      assert.equal(Number(r.headers.get('content-length')), now.length);
+      r = await fetch(base, { headers: { Range: 'bytes=1000-1999' } });
+      assert.equal(r.status, 416);
+      assert.equal(r.headers.get('content-range'), `bytes */${now.length}`);
+      r = await fetch(base, { headers: { Range: 'bytes=2-' } });
+      assert.equal(r.status, 206);
+      assert.equal(r.headers.get('content-range'), `bytes 2-${now.length - 1}/${now.length}`);
+      assert.ok(Buffer.from(await r.arrayBuffer()).equals(now.subarray(2)));
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('sendPackage：扫描后包被换成符号链接（指向目录里的隐藏文件或别的包）回 404（能建链接的系统上才测）', async (t) => {
+  const dir = tmp();
+  try {
+    const file = path.join(dir, 'Bridge-1.0.zip');
+    writeFileSync(file, 'real');
+    writeFileSync(path.join(dir, '.secret.zip'), 'secret');
+    writeFileSync(path.join(dir, 'Bridge-0.9.zip'), 'other');
+    const { packages } = await scanPackages(dir);
+    const pkg = packages.find((p) => p.name === 'Bridge-1.0.zip');
+    rmSync(file);
+    try { symlinkSync(path.join(dir, '.secret.zip'), file); } catch { t.skip('这台机器建不了符号链接'); return; }
+    await serveOnce(dir, pkg, async (base) => {
+      const r = await fetch(base);
+      assert.equal(r.status, 404);
+      assert.doesNotMatch(await r.text(), /secret/);
+    });
+    rmSync(file);
+    symlinkSync(path.join(dir, 'Bridge-0.9.zip'), file);
+    await serveOnce(dir, pkg, async (base) => {
+      const r = await fetch(base);
+      assert.equal(r.status, 404);
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('sendPackage：扫描后包被删了回 404', async () => {
+  const dir = tmp();
+  try {
+    writeFileSync(path.join(dir, 'Bridge-1.0.zip'), 'x');
+    const { packages } = await scanPackages(dir);
+    rmSync(path.join(dir, 'Bridge-1.0.zip'));
+    await serveOnce(dir, packages[0], async (base) => assert.equal((await fetch(base)).status, 404));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

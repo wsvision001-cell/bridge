@@ -9,21 +9,11 @@ import { macHint } from './hint.mjs';
 import { scanPackages, latestRelease, findPackage, sendPackage, sha256Of } from './packages.mjs';
 import { isNewer, validVersion } from './versions.mjs';
 import { sessionDeviceLink } from './session-link.mjs';
-import { makeDeviceAuth } from './device-auth.mjs';
+import { makeDeviceAuth, makeLocalOrigin, noAuthRequestOk } from './device-auth.mjs';
+import { isServerHost } from './host-check.mjs';
 
 export const TOOL = 'translate_path';
 export const DEVICE_PATH_RE = /^\/d\/([A-Za-z0-9_-]{20,})\/client\/mac\/(version|download)$/;
-
-// 本机 bridge 的地址（自己问自己用）：whoami 操作里的 server.local，问不到退回回环 + 端口。成功一次就记住。
-let localCache = '';
-export async function localOriginOf(ctx) {
-  if (localCache) return localCache;
-  try {
-    const w = await ctx.ops.call('whoami', {});
-    if (w?.server?.local && /^http:\/\//.test(w.server.local)) return (localCache = w.server.local);
-  } catch {}
-  return ctx.runtime?.port ? `http://127.0.0.1:${ctx.runtime.port}` : '';
-}
 
 /** 包目录：没填 = 插件数据目录下的 packages/；填了必须是绝对路径。 */
 export function packageDirOf(ctx, config) {
@@ -35,6 +25,10 @@ export function packageDirOf(ctx, config) {
 
 export function setup(ctx, config, deps = {}) {
   const linkOf = deps.sessionLink || sessionDeviceLink;
+  const isHost = deps.isHost || isServerHost;
+  // 规则里写的设备名算不算数：成员的会话只认设备 id（见 paths.ruleFitsDevice）。
+  // 「成员的会话也给」关着时，核心只把提示和工具交给服务器主机本人的会话，不用再问。
+  const byNameFor = async (identity) => !config.members || !!(await isHost(identity));
   const { rules, problems } = normalizeRules(config.mappings);
   const who = config.members ? 'members' : 'host';
   const base = `/api/plugin/${ctx.id}`;
@@ -49,7 +43,7 @@ export function setup(ctx, config, deps = {}) {
       const devices = await ownDevices(ctx.ops, turn.ctx);
       if (!devices.some(isMacDevice)) return undefined;
       const link = await linkOf(turn.ctx, turn.sessionId);
-      const text = macHint(targetsOf(devices, link), rules, { tool: `mcp__${ctx.id}__${TOOL}` });
+      const text = macHint(targetsOf(devices, link), rules, { tool: `mcp__${ctx.id}__${TOOL}`, byName: await byNameFor(turn.ctx) });
       return text ? { append: text } : undefined;
     }, { who });
   }
@@ -65,14 +59,14 @@ export function setup(ctx, config, deps = {}) {
     params: {
       path: { type: 'string', desc: '要换算的绝对路径：服务端的 D:\\…、\\\\主机\\共享\\…，或 Mac 上的 /Volumes/…' },
       to: { type: 'string', enum: ['auto', 'mac', 'server'], default: 'auto', desc: 'mac = 换成 Mac 路径；server = 换回服务端路径；auto 按路径样子判断' },
-      device: { type: 'string', desc: '设备名或 id；不给时按你自己的 Mac 设备筛规则' },
+      device: { type: 'string', desc: '你自己的某台 Mac 的设备名或 id；不给时按你自己的所有 Mac 设备筛规则' },
     },
     handler: async (args, turn) => {
-      const devices = await ownDevices(ctx.ops, turn?.ctx);
-      const want = args.device ? findDevice(devices, args.device) : null;
-      if (args.device && !want) return { ok: false, message: `找不到设备「${String(args.device).slice(0, 40)}」` };
-      const scope = want ? [want] : devices.filter(isMacDevice);
-      const usable = rulesFor(rules, scope);
+      // 只在自己的 Mac 里找：指名一台 Windows 设备换出来的 Mac 路径没有意义
+      const macs = (await ownDevices(ctx.ops, turn?.ctx)).filter(isMacDevice);
+      const want = args.device ? findDevice(macs, args.device) : null;
+      if (args.device && !want) return { ok: false, message: `找不到 Mac 设备「${String(args.device).slice(0, 40)}」` };
+      const usable = rulesFor(rules, want ? [want] : macs, { byName: await byNameFor(turn?.ctx) });
       if (!args.path) return { rules: usable.map((r) => ({ rule: describeRule(r), device: r.device || '所有 Mac', ...(r.note ? { note: r.note } : {}) })) };
       return translatePath(args.path, usable, { to: args.to || 'auto' });
     },
@@ -114,10 +108,13 @@ export function setup(ctx, config, deps = {}) {
   // ── 3b. 同一份包，走 Mac 客户端的设备通道：/d/<设备令牌>/client/mac/version、/client/mac/download ──
   // 核心在 /d/<令牌>/ 下挂的是一个中间件（routes/devices.mjs），认不出的子路径一律回 410。插件的中间件排在它前面
   //（order 小的先跑；公网预览接管在 -200，排在它后面），只接这两条路径，别的原样放行给核心。
-  const deviceAuth = deps.deviceAuth || makeDeviceAuth({ localOrigin: () => localOriginOf(ctx) });
+  const localOrigin = makeLocalOrigin(ctx);
+  const deviceAuth = deps.deviceAuth || makeDeviceAuth({ localOrigin, onUnreachable: localOrigin.reset });
   ctx.router.use(async (req, res, url) => {
     const m = DEVICE_PATH_RE.exec(url.pathname);
     if (!m || (req.method !== 'GET' && req.method !== 'HEAD')) return undefined;
+    // 免鉴权的本机实例：核心的回环守卫排在这个中间件后面，这里先按同一标准查（见 device-auth.noAuthRequestOk）
+    if (ctx.runtime?.noAuth && !noAuthRequestOk(req)) { ctx.http.text(res, 403, 'forbidden'); return false; }
     const auth = await deviceAuth(m[1]);
     if (!auth.ok) { ctx.http.json(res, auth.status, auth.body); return false; }
     const { packages } = await listing();
@@ -153,7 +150,7 @@ export function setup(ctx, config, deps = {}) {
     const dev = url.searchParams.get('device') || '';
     const devices = await ownDevices(ctx.ops, me);
     const want = dev ? findDevice(devices, dev) || { id: dev, name: dev } : null;
-    const usable = want ? rulesFor(rules, [want]) : rules;
+    const usable = want ? rulesFor(rules, [want], { byName: true }) : rules;
     ctx.http.json(res, 200, p ? translatePath(p, usable, { to }) : { rules: usable.map((r) => ({ rule: describeRule(r), device: r.device, note: r.note })), problems });
   });
   ctx.route('GET', `${base}/hint`, async (req, res, url) => {
@@ -162,7 +159,7 @@ export function setup(ctx, config, deps = {}) {
     const devices = await ownDevices(ctx.ops, me);
     const sid = url.searchParams.get('session') || '';
     const link = sid ? await linkOf(me, sid) : undefined;
-    ctx.http.json(res, 200, { enabled: !!config.hint, link: link || null, text: config.hint ? macHint(targetsOf(devices, link), rules, { tool: `mcp__${ctx.id}__${TOOL}` }) : '' });
+    ctx.http.json(res, 200, { enabled: !!config.hint, link: link || null, text: config.hint ? macHint(targetsOf(devices, link), rules, { tool: `mcp__${ctx.id}__${TOOL}`, byName: true }) : '' });
   });
 
   // ── 5. 设置页状态块 ──
