@@ -1,6 +1,6 @@
 {
   "name": "Mac client support",
-  "description": "For the macOS thin client: a table that maps server paths to the paths where the same shares are mounted on a Mac, plus a conversion tool; a short note for Claude when a session uses a Mac device; version info and downloads for the Mac client package; and a \"Mac path pairing\" app that picks a server folder, finds its network location, pairs it with what the Mac reports (mounted SMB shares, shared folders) and saves the row only after a two-way read/write test passes (manual entry stays as a fallback).",
+  "description": "For the macOS thin client: a table that maps server paths to the paths where the same shares are mounted on a Mac, plus a conversion tool; a short note for Claude when a session uses a Mac device; version info and downloads for the Mac client package; and a \"Mac path pairing\" app that picks a server folder, finds its network location, pairs it with what the Mac reports (mounted SMB shares, shared folders) and saves the row only after a two-way read/write test passes (manual entry stays as a fallback); plus a \"Member workspace\" page: members get a single general rule, their Mac mounts their own folder at login, and the shared NAS credential is set by the admin, stored encrypted and delivered encrypted.",
   "config": {
     "mappings": {
       "label": "Path mappings",
@@ -11,9 +11,25 @@
           "server": { "label": "Server path", "desc": "e.g. D:\\work or \\\\nas\\share" },
           "mac": { "label": "Path on the Mac", "desc": "e.g. /Volumes/share" },
           "device": { "label": "Device", "desc": "Empty = every Mac device. To limit it to one Mac, enter its device ID. For a member's device, enter the device ID (device names only count for the server host's own devices)" },
-          "note": { "label": "Note" }
+          "note": { "label": "Note" },
+          "mount": { "label": "Auto-mount", "desc": "Let the Mac client mount the SMB share this row needs at login (admin Macs; uses the password already in that Mac's keychain). Off = path conversion only." }
         }
       }
+    },
+    "memberRule": {
+      "label": "Member workspace rule",
+      "section": "Member workspace",
+      "desc": "Members get a single general rule: the server side is the member folder (the folder named after the account ID under usersRoot), you only write the path template on the Mac. Best set in the \"Mac path pairing\" app (Member workspace page), where the NAS credential is entered too.",
+      "fields": {
+        "enabled": { "label": "Enabled" },
+        "mac": { "label": "Path template on the Mac", "desc": "Must contain {账号} (or {account}), e.g. /Volumes/{账号} or /Volumes/<share>/bridge-users/{账号}. The account ID is substituted." },
+        "wide": { "label": "Let members' Macs mount the whole share", "desc": "Only needed when the template does not end with {账号}. Before turning it on, make sure the members' NAS account cannot read _system or other members' folders." }
+      }
+    },
+    "automount": {
+      "label": "Auto-mount on the Mac client",
+      "section": "Auto-mount",
+      "desc": "Admin Macs mount the SMB shares the mapping table needs; members' Macs mount only their own folder. Off = the mount list sent to clients is empty (the client does not eject volumes that are already mounted)."
     },
     "hint": {
       "label": "Tell Claude when a Mac device is used",

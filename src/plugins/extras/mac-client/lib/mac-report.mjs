@@ -47,14 +47,76 @@ function cleanHost(v) {
 
 const absPath = (v) => { const s = clean(v, REPORT_LIMITS.pathLen); return s.startsWith('/') ? s : ''; };
 
+export const AUTOMOUNT_STATES = Object.freeze([
+  'ok', 'pending', 'auth-failed', 'auth-needed', 'host-unreachable', 'path-missing', 'suffixed', 'duplicate', 'elsewhere',
+  'mountpoint-taken', 'mountpoint-not-allowed', 'keychain-locked', 'keychain-error', 'no-credential', 'unsupported', 'ejected', 'mount-failed',
+]);
+const ITEM_ID_RE = /^m-[0-9a-f]{8}$/;
+const PLAN_REV_RE = /^[0-9a-f]{16}$/;
+const CRED_REV_RE = /^[A-Za-z0-9_-]{1,40}$/;
+const isoOk = (v) => (typeof v === 'string' && v.length <= 40 && !Number.isNaN(Date.parse(v)) ? v : '');
+
+/**
+ * 挂载状态：最多 16 项；id 要合格、而且（给了 planIds 时）是这台设备当前计划里的；状态要认识。
+ * pending 才有 nextRetryAt，mount-failed 才有整数 rc；用户名、密码、钥匙串里别的条目、别的挂载一概不收（字段白名单）。
+ */
+export function sanitizeAutomount(raw, { planIds = null } = {}) {
+  if (!isObj(raw)) return undefined;
+  const items = [];
+  for (const it of Array.isArray(raw.items) ? raw.items : []) {
+    if (items.length >= 16) break;
+    if (!isObj(it) || typeof it.id !== 'string' || !ITEM_ID_RE.test(it.id)) continue;
+    if (planIds && !planIds.has(it.id)) continue;
+    if (!AUTOMOUNT_STATES.includes(it.state)) continue;
+    const out = { id: it.id, state: it.state };
+    const pts = (Array.isArray(it.mountPoint) ? it.mountPoint : [it.mountPoint]).map(absPath).filter(Boolean).slice(0, 4);
+    if (pts.length) { out.mountPoint = pts[0]; out.mountPoints = pts; }
+    if (it.how === 'mounted' || it.how === 'present') out.how = it.how;
+    if (typeof it.bridgeDirVisible === 'boolean') out.bridgeDirVisible = it.bridgeDirVisible;
+    if (it.state === 'pending' && isoOk(it.nextRetryAt)) out.nextRetryAt = it.nextRetryAt;
+    if (it.state === 'mount-failed' && Number.isInteger(it.rc) && Math.abs(it.rc) < 2 ** 31) out.rc = it.rc;
+    if (isoOk(it.at)) out.at = it.at;
+    items.push(out);
+  }
+  return {
+    planRev: typeof raw.planRev === 'string' && PLAN_REV_RE.test(raw.planRev) ? raw.planRev : '',
+    credRev: typeof raw.credRev === 'string' && CRED_REV_RE.test(raw.credRev) ? raw.credRev : '',
+    items,
+  };
+}
+
+function cleanErrors(list) {
+  const L = REPORT_LIMITS;
+  const errors = [];
+  for (const e of Array.isArray(list) ? list : []) {
+    if (errors.length >= L.errors) break;
+    if (!isObj(e)) continue;
+    const message = clean(e.message, L.errorLen);
+    if (!message) continue;
+    errors.push({ source: ERROR_SOURCES.includes(e.source) ? e.source : 'unknown', message });
+  }
+  return errors;
+}
+
 /**
  * 清洗一份上报。→ { report } | { error, code: 'bad-report' | 'bad-version' }。
- * report = { client: { version }, host: { names, netbios?, addrs }, fileSharing: { on: true|false|null }, shares, mounts, errors }。
+ * 主机的设备（默认）：report = { client: { version }, host: { names, netbios?, addrs }, fileSharing: { on: true|false|null }, shares, mounts, errors, automount? }。
+ * 成员的设备（opts.role === 'member'）：只留 { client, role:'member', automount?, errors }，主机名、共享、挂载一概不存。
+ * opts.planIds：这台设备当前计划里的项 id（Set），automount 里不在其中的项丢掉。
  */
-export function sanitizeReport(raw) {
+export function sanitizeReport(raw, opts = {}) {
   if (!isObj(raw)) return { error: '上报不是 JSON 对象', code: 'bad-report' };
   if (raw.v !== 1) return { error: '不认识的上报版本', code: 'bad-version' };
   const L = REPORT_LIMITS;
+  const automount = sanitizeAutomount(raw.automount, { planIds: opts.planIds || null });
+  if (opts.role === 'member') {
+    return {
+      report: {
+        client: { version: clean(isObj(raw.client) ? raw.client.version : '', 40) }, role: 'member',
+        ...(automount ? { automount } : {}), errors: cleanErrors(raw.errors),
+      },
+    };
+  }
   const host = isObj(raw.host) ? raw.host : {};
   const names = [];
   for (const n of Array.isArray(host.names) ? host.names : []) {
@@ -84,14 +146,7 @@ export function sanitizeReport(raw) {
     mounts.push({ host: h, share, sub: clean(m.sub, L.pathLen).replace(/^\/+/, ''), mountPoint, addrs: addrs(m.addrs, L.mountAddrs) });
   }
 
-  const errors = [];
-  for (const e of Array.isArray(raw.errors) ? raw.errors : []) {
-    if (errors.length >= L.errors) break;
-    if (!isObj(e)) continue;
-    const message = clean(e.message, L.errorLen);
-    if (!message) continue;
-    errors.push({ source: ERROR_SOURCES.includes(e.source) ? e.source : 'unknown', message });
-  }
+  const errors = cleanErrors(raw.errors);
 
   const on = isObj(raw.fileSharing) && typeof raw.fileSharing.on === 'boolean' ? raw.fileSharing.on : null;
   return {
@@ -100,6 +155,7 @@ export function sanitizeReport(raw) {
       host: { names, ...(netbios ? { netbios } : {}), addrs: addrs(host.addrs, L.hostAddrs) },
       fileSharing: { on },
       shares, mounts, errors,
+      ...(automount ? { automount } : {}),
     },
   };
 }

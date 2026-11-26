@@ -6,7 +6,11 @@
 //   · state 由前端保管、不可信，只放「在哪一屏、选了哪个路径」这类显示用的字段；动作里一律重新解析路径、重新查，不信 state；
 //   · 每个 view / 动作开头都查一次是不是服务器主机（核心也按 who:'host' 过滤了一道）。
 //
-// 动作：home / rescan / browse{path} / up / manual{values:{path}} / pick{path} / refresh / setUnc{value} / test{deviceId} / back。
+// 顶层两个标签页：「管理员工作空间」（前一轮的选文件夹 → 自动配对 → 两边实测）和「成员工作空间」（成员总规则、NAS 统一凭据、成员状态表）。
+//
+// 动作：home / rescan / browse{path} / up / manual{values:{path}} / pick{path} / refresh / setUnc{value} / test{deviceId} / back，
+// 以及 tab{tab} / saveMemberRule{values:{mac}} / setMemberEnabled{value} / setWide{value} / setCred{values} / clearCred / refreshMembers。
+// 凭据：密码只经 setCred 的表单参数进来、直接交给加密存储；不进 state、不进 toast、不进错误文字（运行时会把错误文字写进日志）。
 
 import { parsePath, formatPath, normalizeRules } from './paths.mjs';
 import { locate as realLocate, serverIdentity as realIdentity } from './locate.mjs';
@@ -14,9 +18,19 @@ import { listDirs as realListDirs, listDrives as realListDrives, candidates as r
 import { ownDevices as realOwnDevices, isMacDevice } from './devices.mjs';
 import { pairOne, explain, AUTO_NOTE, isAutoNote } from './pairing.mjs';
 import { testPairing as realTestPairing, probeMessage } from './probe.mjs';
+import { parseTemplate } from './member-rule.mjs';
+import { MEMBER_MESSAGES } from './member-status.mjs';
 
 export const APP_ID = 'pair';
 const SCREENS = ['home', 'browse', 'result'];
+export const RISK_LINES = Object.freeze([
+  '统一账号意味着成员之间在 NAS 上无法互相隔离：拿到这个账号密码的人（成员能在自己的钥匙串里看到它）可以自己挂上别人的目录。只在成员彼此可信时使用。',
+  '请在 NAS 上让成员用的这个账号读不到 _system 和每个成员目录里的 .bridge（设为拒绝）；更稳妥的是不要把整个 usersRoot 放在这个账号看得见的共享里，比如一人一个共享，配合模板 /Volumes/{账号}。',
+  '服务端自己访问 NAS 请用另一个账号（服务端进程登录 NAS 用的那个），不要用这个统一账号。',
+  '凭据经局域网 HTTP 下发给成员的 Mac：已做一次性密钥加密，防得住旁路抓包，防不住能篡改流量的中间人。录入密码时最好在服务端本机上操作。',
+  '要撤销某人的访问：先在 NAS 上改密码，再回到这里更新。',
+]);
+const WIDE_CONFIRM = '成员的 Mac 会挂上整个共享。请确认 NAS 上成员账号读不到 _system 和别人的目录。继续吗？';
 const REFRESH_WAIT_MS = 8000;
 const CAND_TTL_MS = 120_000;
 const VIA_TEXT = { unc: '直接是网络路径', symlink: '经目录符号链接', mapped: '经映射盘符', 'server-share': '服务端本机共享' };
@@ -35,7 +49,10 @@ function ago(ms) {
 /** state 来自前端，不可信：只收白名单字段、截断长度。 */
 export function cleanState(raw) {
   const s = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  return { screen: SCREENS.includes(s.screen) ? s.screen : 'home', browse: clip(s.browse, 400), path: clip(s.path, 400), unc: s.unc !== false };
+  return {
+    screen: SCREENS.includes(s.screen) ? s.screen : 'home', browse: clip(s.browse, 400), path: clip(s.path, 400), unc: s.unc !== false,
+    ...(s.tab === 'members' ? { tab: 'members' } : {}),   // 缺省是管理员页，不写进 state
+  };
 }
 
 /**
@@ -57,7 +74,7 @@ const forbidden = () => Object.assign(new Error('只有服务器主机能用路�
  * deps（单测注入，缺省用真的）：locate、candidates、listDirs、listDrives、ownDevices、testPairing、serverIdentity、now、refresh(who)。
  * 其它：ctx（ui / ops / setConfig / warn）、channel（mac-channel）、getMappings()（当前配置里的 mappings）、isHost(who)。
  */
-export function createPairApp({ ctx, channel, getMappings, isHost, deps = {} }) {
+export function createPairApp({ ctx, channel, getMappings, isHost, members = null, deps = {} }) {
   const D = {
     locate: realLocate, candidates: realCandidates, listDirs: realListDirs, listDrives: realListDrives,
     ownDevices: (who) => realOwnDevices(ctx.ops, who), testPairing: realTestPairing, serverIdentity: realIdentity, now: Date.now,
@@ -106,6 +123,7 @@ export function createPairApp({ ctx, channel, getMappings, isHost, deps = {} }) 
     if (!(await isHost(who))) return [];
     lastWho = who;
     const st = cleanState(state);
+    if (st.tab === 'members') return membersView(who, st);
     if (st.screen === 'browse') return browseView(who, st);
     if (st.screen === 'result') return resultView(who, st);
     return homeView(who, st);
@@ -117,6 +135,7 @@ export function createPairApp({ ctx, channel, getMappings, isHost, deps = {} }) 
     const reports = channel.listReports();
     const now = D.now();
     return [
+      tabsBlock(st),
       { type: 'text', text: '选一个服务端文件夹，自动查出它在 Mac 上的路径，两边实测读写通过后再存进路径对照表。', tone: 'muted' },
       {
         type: 'section', title: '已保存的对照', desc: rows.length ? `共 ${rows.length} 条；自动配对的行在设置页里也能手改。` : '',
@@ -124,7 +143,7 @@ export function createPairApp({ ctx, channel, getMappings, isHost, deps = {} }) 
           type: 'list', empty: '还没有对照行',
           items: rows.slice(0, 50).map((r, i) => ({
             id: 'row' + i, title: `${clip(String(r.server || ''), 80)} ↔ ${clip(String(r.mac || ''), 80)}`,
-            desc: `${r.device ? '设备 ' + clip(String(r.device), 40) : '所有 Mac'}${r.note ? ' · ' + clip(String(r.note), 60) : ''}`,
+            desc: `${r.device ? '设备 ' + clip(String(r.device), 40) : '所有 Mac'}${r.note ? ' · ' + clip(String(r.note), 60) : ''}${mountTags(i + 1)}`,
             ...(isAutoNote(r.note) ? { badge: '自动配对' } : {}),
           })),
         }],
@@ -160,6 +179,96 @@ export function createPairApp({ ctx, channel, getMappings, isHost, deps = {} }) 
         }],
       },
     ];
+  }
+
+  // ── 标签页与挂载状态小标签 ────────────────────────────────
+  const tabsBlock = (st) => ({
+    type: 'tabs', value: st.tab === 'members' ? 'members' : 'admin', action: 'tab',
+    items: [{ id: 'admin', label: '管理员工作空间' }, { id: 'members', label: '成员工作空间' }],
+  });
+
+  // 已保存的行在每台管理员 Mac 上的自动挂载情况：「 · 自动挂载：MacBook 已挂上」
+  function mountTags(n) {
+    let tags = [];
+    try { tags = members?.planner?.adminTags?.(n) || []; } catch { tags = []; }
+    if (!tags.length) return '';
+    const text = (state) => (state === 'ok' ? '已挂上' : state === 'own-share' ? '不用挂（Mac 自己的共享）' : (MEMBER_MESSAGES[state]?.({}).message || state).split('（')[0]);
+    return ' · 自动挂载：' + tags.slice(0, 4).map((t) => `${clip(String(t.device), 20)} ${clip(text(t.state), 30)}`).join('；');
+  }
+
+  // ── 成员工作空间 ──────────────────────────────────────────
+  function membersView(who, st) {
+    const out = [tabsBlock(st)];
+    if (!members) return [...out, { type: 'empty', title: '成员工作空间在这台 bridge 上不可用', desc: '插件没有拿到成员工作空间的后端', icon: 'folder' }];
+    const snap = members.planner.snapshot();
+    const rule = members.getRule();
+    const cred = members.creds.info();
+    out.push({ type: 'section', title: '启用前请先读', children: [{ type: 'text', tone: 'warn', text: RISK_LINES.map((x) => '· ' + x).join('\n') }] });
+    const netText = snap.usersRootNetwork ? snap.usersRootNetwork : snap.networkProblem ? explain(snap.networkProblem, {}).message : '正在查询';
+    out.push({
+      type: 'section', title: '总规则', desc: '服务端一侧固定是成员目录（usersRoot\\<账号 id>），不用填；这里只写 Mac 上的路径模板，必须含 {账号}。',
+      children: [
+        { type: 'list', items: [
+          { id: 'enabled', title: '启用成员工作空间', desc: '启用后成员的 Mac 开机自动挂上他自己的文件夹，成员会话里的路径换算也只认他自己的目录', trailing: { type: 'switch', value: rule.enabled === true, action: 'setMemberEnabled' } },
+          {
+            id: 'wide', title: '允许成员的 Mac 挂上整个共享', desc: '模板不是以 {账号} 结尾（或一人一个共享以外的写法）时才需要；打开前请确认 NAS 上成员账号读不到 _system 和别人的目录',
+            trailing: { type: 'switch', value: rule.wide === true, action: rule.wide === true ? 'setWide' : { name: 'setWide', confirm: WIDE_CONFIRM } },
+          },
+        ] },
+        {
+          type: 'form', id: 'memberRule', value: { mac: clip(String(rule.mac || ''), 400) },
+          fields: { mac: { type: 'string', label: 'Mac 上的路径模板', placeholder: '/Volumes/{账号}', desc: '如 /Volumes/{账号} 或 /Volumes/<共享名>/bridge-users/{账号}', required: true } },
+          submit: { label: '保存模板', action: 'saveMemberRule' },
+        },
+        { type: 'text', tone: 'muted', text: `服务端一侧：${snap.usersRoot || '（读不到）'}（自动读取，不能改）；网络位置：${netText}` },
+        ...(snap.templateProblem && rule.mac ? [{ type: 'text', tone: 'warn', text: '模板不合法：' + snap.templateProblem }] : []),
+        ...(rule.wide === true ? [{ type: 'text', tone: 'error', text: '「允许挂上整个共享」开着：模板挂的范围可能包含 _system 和别人的目录，成员拿到统一账号后能直接看到它们。' }] : []),
+        ...(!snap.coreOk ? [{ type: 'text', tone: 'error', text: MEMBER_MESSAGES['users-root-unknown']({}).message + '：' + MEMBER_MESSAGES['users-root-unknown']({}).hint }] : []),
+      ],
+    });
+    const credLine = !cred.available ? '这台 bridge 不支持加密保存凭据，没法设置（不会明文保存）'
+      : cred.set ? `已设置：用户名 ${clip(String(cred.user), 64)}${cred.domain ? '，域 ' + clip(String(cred.domain), 64) : ''}，更新于 ${ago(D.now() - cred.updatedAt)}，已下发到 ${members.deliveredDevices()} 台 Mac`
+        : '还没有设置';
+    out.push({
+      type: 'section', title: 'NAS 统一凭据', desc: '成员登录 NAS 用的统一账号。服务端加密保存，不回显；下发给已登记、属于本人账号的在线 Mac，由客户端存入登录钥匙串。',
+      children: [
+        { type: 'text', text: credLine, tone: cred.set ? 'ok' : 'muted' },
+        {
+          type: 'form', id: 'cred',
+          fields: {
+            user: { type: 'string', label: '用户名', required: true },
+            password: { type: 'string', label: '密码', widget: 'password', required: true },
+            domain: { type: 'string', label: '域（可选）', placeholder: 'WORKGROUP' },
+          },
+          submit: { label: cred.set ? '更新凭据' : '保存凭据', action: 'setCred' },
+        },
+        ...(cred.set ? [{ type: 'button', label: '清除凭据', style: 'danger', action: { name: 'clearCred', confirm: '清除后成员的 Mac 不能再取凭据，已挂着的卷不受影响。继续吗？' } }] : []),
+        { type: 'text', tone: 'muted', text: '凭据经局域网 HTTP 下发（已加密，防不住能改流量的中间人）；成员下发过一次就当他已经知道，真正撤销只能在 NAS 上改密码。' },
+      ],
+    });
+    out.push({
+      type: 'section', title: '成员状态', desc: snap.rows.length ? `共 ${snap.counts.total} 位：${snap.counts.ok} 位已挂上，${snap.counts.bad} 位没挂上` : '',
+      children: [
+        { type: 'buttons', items: [{ label: '刷新', action: 'refreshMembers', style: 'secondary' }] },
+        ...(snap.exposed ? [{ type: 'text', tone: 'error', text: `${snap.exposed} 位「普通」档成员在 Mac 上看得到自己目录里的 .bridge，可以借此绕过档位和额度；请在 NAS 上对成员账号拒绝 .bridge。` }] : []),
+        {
+          type: 'table', empty: '还没有成员，或读不到账号列表',
+          columns: [
+            { key: 'member', label: '成员' }, { key: 'tier', label: '档位' }, { key: 'mac', label: 'Mac' }, { key: 'online', label: '在线' },
+            { key: 'path', label: 'Mac 上的路径' }, { key: 'status', label: '状态' }, { key: 'reason', label: '原因与处理' }, { key: 'cred', label: '凭据' },
+          ],
+          rows: snap.rows.slice(0, 200).map((r) => ({
+            id: r.id, member: `${r.name}（${r.id}）`, tier: r.tierText, mac: r.device, online: r.device ? (r.online ? '在线' : '离线') : '',
+            path: r.macPath, status: r.status, reason: r.message + (r.hint ? '。' + r.hint : ''), cred: r.credText,
+          })),
+        },
+      ],
+    });
+    out.push({
+      type: 'section', title: '迁移成员目录',
+      children: [{ type: 'list', items: [{ id: 'migrate', title: '迁移成员目录到…', desc: '把 usersRoot 搬到 NAS 上（后续提供）', badge: '以后', tone: 'muted' }] }],
+    });
+    return out;
   }
 
   function browseView(who, st) {
@@ -234,7 +343,79 @@ export function createPairApp({ ctx, channel, getMappings, isHost, deps = {} }) 
     return { state: next(st, { screen: 'result', path, unc: true }) };
   }
 
+  // 保存成员总规则的某几个字段：先过模板检查，再写配置（热更新，不重启）
+  async function saveRule(st, patch, okToast) {
+    const cur = members.getRule();
+    const next = { enabled: cur.enabled === true, mac: String(cur.mac || ''), wide: cur.wide === true, ...patch };
+    if (patch.mac !== undefined || patch.enabled === true) {
+      const t = parseTemplate(next.mac);
+      if (!t.ok) return { state: st, toast: patch.enabled === true && patch.mac === undefined ? '先填好路径模板再启用：' + t.problem : '模板不合法，没有保存：' + t.problem };
+    }
+    try { await ctx.setConfig({ memberRule: next }); }
+    catch (e) { return { state: st, toast: '保存失败：' + clip(String(e?.message || e), 120) }; }
+    return { state: st, toast: okToast };
+  }
+
+  const scrub = (text, secret) => (secret ? String(text).split(secret).join('…') : String(text));
+
   const actions = {
+    async tab(who, { args, state }) {
+      await needHost(who);
+      const to = (args?.tab ?? args?.id ?? args?.value) === 'members' ? 'members' : 'admin';
+      const base = cleanState(state);
+      delete base.tab;
+      return { state: to === 'members' ? { ...base, screen: 'home', tab: 'members' } : { ...base, screen: 'home' } };
+    },
+
+    async saveMemberRule(who, { args, state }) {
+      await needHost(who);
+      if (!members) return { state: cleanState(state), toast: '这台 bridge 上成员工作空间不可用' };
+      return saveRule(cleanState(state), { mac: clip(String(args?.values?.mac ?? args?.mac ?? '').trim(), 400) }, '模板已保存');
+    },
+
+    async setMemberEnabled(who, { args, state }) {
+      await needHost(who);
+      if (!members) return { state: cleanState(state), toast: '这台 bridge 上成员工作空间不可用' };
+      const on = args?.value === true;
+      return saveRule(cleanState(state), { enabled: on }, on ? '已启用成员工作空间' : '已停用成员工作空间');
+    },
+
+    async setWide(who, { args, state }) {
+      await needHost(who);
+      if (!members) return { state: cleanState(state), toast: '这台 bridge 上成员工作空间不可用' };
+      const on = args?.value === true;
+      return saveRule(cleanState(state), { wide: on }, on ? '已允许挂上整个共享（请确认 NAS 上的权限）' : '已关闭「允许挂上整个共享」');
+    },
+
+    async setCred(who, { args, state }) {
+      await needHost(who);
+      const st = cleanState(state);
+      if (!members) return { state: st, toast: '这台 bridge 上成员工作空间不可用' };
+      const v = args?.values && typeof args.values === 'object' ? args.values : {};
+      const secret = typeof v.password === 'string' ? v.password : '';
+      try { members.creds.set({ user: v.user, password: secret, domain: v.domain }); }
+      catch (e) { return { state: st, toast: '没有保存：' + clip(scrub(e?.message || e, secret), 120) }; }
+      try { members.onCredChanged(); } catch {}
+      return { state: st, toast: '凭据已保存' };
+    },
+
+    async clearCred(who, { state }) {
+      await needHost(who);
+      const st = cleanState(state);
+      if (!members) return { state: st, toast: '这台 bridge 上成员工作空间不可用' };
+      try { members.creds.clear(); } catch (e) { return { state: st, toast: '没有清除：' + clip(String(e?.message || e), 120) }; }
+      try { members.onCredChanged(); } catch {}
+      return { state: st, toast: '凭据已清除' };
+    },
+
+    async refreshMembers(who, { state }) {
+      await needHost(who);
+      const st = cleanState(state);
+      if (!members) return { state: st, toast: '这台 bridge 上成员工作空间不可用' };
+      const r = await members.planner.refreshMembers({ waitMs: REFRESH_WAIT_MS });
+      return { state: st, toast: r.asked ? `已让 ${r.asked} 台在线的成员 Mac 重新检查，${r.answered} 台已回报` : '没有在线的成员 Mac；已重新查询服务端那一侧' };
+    },
+
     async home(who, { state }) { await needHost(who); return { state: next(state, { screen: 'home' }) }; },
     async back(who, { state }) { await needHost(who); return { state: next(state, { screen: 'home' }) }; },
 
@@ -336,6 +517,8 @@ export function registerPairApp(ctx, opts) {
   if (!ctx.has?.('ui.app.view') || typeof ctx.ui?.app !== 'function') return null;
   const app = createPairApp({ ctx, ...opts });
   ctx.ui.app({ id: APP_ID, title: 'Mac 路径配对', titleEn: 'Mac path pairing', icon: 'folder', who: 'host', view: app.view, actions: app.actions, state: app.state });
-  opts.channel.onReport(() => { try { ctx.ui.refresh(APP_ID, app.lastWho() ? { who: app.lastWho() } : {}); } catch {} });
+  const push = () => { try { ctx.ui.refresh(APP_ID, app.lastWho() ? { who: app.lastWho() } : {}); } catch {} };
+  opts.channel.onReport(push);
+  opts.channel.onAutomount?.(push);
   return app;
 }

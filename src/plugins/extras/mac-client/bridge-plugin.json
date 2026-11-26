@@ -2,7 +2,7 @@
   "id": "mac-client",
   "name": "Mac 客户端适配",
   "version": "0.1.0",
-  "description": "给 macOS 瘦客户端用：服务端路径与 Mac 上挂载路径的对照表和换算工具、会话用到 Mac 设备时给 Claude 的简短提示、Mac 客户端包的版本查询与下载；还有「Mac 路径配对」应用：选一个服务端文件夹，自动查出它的网络位置，对着 Mac 上报的挂载与共享配出对照行，两边实测通过才保存（手填方式仍保留）。",
+  "description": "给 macOS 瘦客户端用：服务端路径与 Mac 上挂载路径的对照表和换算工具、会话用到 Mac 设备时给 Claude 的简短提示、Mac 客户端包的版本查询与下载；还有「Mac 路径配对」应用：选一个服务端文件夹，自动查出它的网络位置，对着 Mac 上报的挂载与共享配出对照行，两边实测通过才保存（手填方式仍保留）；还有「成员工作空间」：成员只写一条总规则，成员的 Mac 开机自动挂上他自己的文件夹，NAS 统一凭据由管理员配、加密保存、加密下发。",
   "author": "claude-bridge",
   "category": "devices",
   "entry": "index.mjs",
@@ -21,9 +21,28 @@
           "server": { "type": "string", "label": "服务端路径", "required": true, "max": 400, "desc": "如 D:\\work 或 \\\\nas\\share" },
           "mac": { "type": "string", "label": "Mac 上的路径", "required": true, "max": 400, "desc": "如 /Volumes/share" },
           "device": { "type": "string", "label": "设备", "default": "", "max": 80, "desc": "留空 = 所有 Mac 设备；只对某一台生效时填它的设备 id。要给成员的某台设备，请填设备 id（设备名只对服务器主机自己的设备算数）" },
-          "note": { "type": "string", "label": "备注", "default": "", "max": 120 }
+          "note": { "type": "string", "label": "备注", "default": "", "max": 120 },
+          "mount": { "type": "boolean", "label": "自动挂载", "default": true, "desc": "Mac 客户端开机时自动挂上这一行用到的 SMB 共享（管理员的 Mac；用这台 Mac 钥匙串里已有的密码）。关掉就只做路径换算。" }
         }
       }
+    },
+    "memberRule": {
+      "type": "object",
+      "label": "成员工作空间总规则",
+      "section": "成员工作空间",
+      "desc": "成员只写一条总规则：服务端一侧自动取成员目录（usersRoot 下以账号 id 命名的文件夹），这里只写 Mac 上的路径模板。推荐在主页的「Mac 路径配对」应用的「成员工作空间」页里设置，NAS 凭据也在那里填。",
+      "fields": {
+        "enabled": { "type": "boolean", "label": "启用", "default": false },
+        "mac": { "type": "string", "label": "Mac 上的路径模板", "default": "", "max": 400, "desc": "必须含 {账号}，如 /Volumes/{账号} 或 /Volumes/<共享名>/bridge-users/{账号}（代入的是账号 id）" },
+        "wide": { "type": "boolean", "label": "允许成员的 Mac 挂上整个共享", "default": false, "desc": "模板不是以 {账号} 结尾时才需要。打开前请确认 NAS 上成员账号读不到 _system 和别人的目录" }
+      }
+    },
+    "automount": {
+      "type": "boolean",
+      "label": "Mac 客户端开机自动挂载",
+      "section": "自动挂载",
+      "default": true,
+      "desc": "管理员的 Mac 按对照表挂需要的 SMB 共享；成员的 Mac 只挂他自己的文件夹。关掉后下发的挂载清单是空的（客户端不会推出已经挂着的卷）。"
     },
     "hint": {
       "type": "boolean",
