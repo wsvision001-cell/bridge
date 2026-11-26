@@ -84,11 +84,15 @@ test('应用菜单：英文下没有一个中文字', () => {
   });
 });
 
-test('platform/mac-*.cjs 里的 t() / tc() 字面量全部有英文', () => {
+// platform/ 下所有带界面文字的模块（不只 mac-*：window-chrome.cjs 的窗控提示用 tc()，别的模块用 t()）
+test('platform/*.cjs 里的 t() / mt() / tc() 字面量全部有英文', () => {
   const missing = [];
-  for (const f of fs.readdirSync(__dirname).filter((n) => /^mac-.*\.cjs$/.test(n) && !n.endsWith('.test.cjs'))) {
+  for (const f of fs.readdirSync(__dirname).filter((n) => /\.cjs$/.test(n) && !n.endsWith('.test.cjs'))) {
     const src = fs.readFileSync(path.join(__dirname, f), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
     for (const m of src.matchAll(/\bt\(\s*'((?:\\.|[^'\\])*)'/g)) if (!(m[1] in i18n.EN)) missing.push(`${f}: ${m[1]}`);
+    for (const m of src.matchAll(/\btc\(\s*'([^']+)'\s*,\s*'((?:\\.|[^'\\])*)'/g)) {
+      if (!(`${m[1]}::${m[2]}` in i18n.EN)) missing.push(`${f}: ${m[1]}::${m[2]}`);
+    }
     for (const m of src.matchAll(/\bmt\(\s*'((?:\\.|[^'\\])*)'/g)) {
       // 每个文件的 mt() 绑的语境不同：以它自己的 const MENU 为准
       const ctx = (/\bconst\s+MENU\s*=\s*'([^']+)'/.exec(src) || [])[1] || shell.MENU_CONTEXT;

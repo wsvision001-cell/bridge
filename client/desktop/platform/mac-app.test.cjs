@@ -35,7 +35,8 @@ class FakeWindow extends EventEmitter {
   isAlwaysOnTop() { return this.top; }
   isFocused() { return this.focused; }
   isFullScreen() { return this.full; }
-  setFullScreen(v) { this.full = v; if (!v) setImmediate(() => this.emit('leave-full-screen')); }
+  // 退全屏的动画结束由用例显式 emit('leave-full-screen')：不靠真实的事件循环先后，并发负载下也不会偶发
+  setFullScreen(v) { this.full = v; }
   hide() { this.hides += 1; this.visible = false; }
   focus() { this.focuses += 1; }
 }
@@ -51,7 +52,8 @@ function fakeApp() {
   };
   return app;
 }
-const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+// 计时一律用 node:test 的假时钟（t.mock.timers）推进；异步回调之间用真的 setImmediate 让微任务跑完
+const flush = () => new Promise((r) => setImmediate(r));
 
 test('非 macOS：每个入口都不碰 Electron、回 false / null', () => {
   const calls = [];
@@ -79,55 +81,65 @@ test('hideWindow：Windows 上就是 hide，全屏也不管', () => {
   assert.equal(w.full, true);
 });
 
-test('hideWindow：macOS 全屏窗口先退全屏、退完再收（不在那个空间留一屏黑）', async () => {
+test('hideWindow：macOS 全屏窗口先退全屏、退完再收（不在那个空间留一屏黑）', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const w = new FakeWindow({ visible: true, full: true });
   macApp.hideWindow(w, 'darwin', { settleMs: 20 });
   assert.equal(w.hides, 0);
   assert.equal(w.full, false);
-  await tick(10);
+  t.mock.timers.tick(10);
+  assert.equal(w.hides, 0, '动画还没走完');
+  w.emit('leave-full-screen');
   assert.equal(w.hides, 1);
-  await tick(30);
+  t.mock.timers.tick(30);
   assert.equal(w.hides, 1, '兜底计时不再收第二次');
   const plain = new FakeWindow({ visible: true });
   macApp.hideWindow(plain, 'darwin');
   assert.equal(plain.hides, 1);
 });
 
-test('hideWindow：退全屏没回事件也照收', async () => {
+test('hideWindow：退全屏没回事件也照收', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const w = new FakeWindow({ visible: true, full: true });
   w.setFullScreen = () => {};   // 动画半路：既没退成也没回事件
   macApp.hideWindow(w, 'darwin', { settleMs: 5 });
-  await tick(20);
+  t.mock.timers.tick(4);
+  assert.equal(w.hides, 0);
+  t.mock.timers.tick(1);
   assert.equal(w.hides, 1);
 });
 
-test('hideWindow：窗口在退全屏的动画里被叫回来（cancelHide）→ 到点不再收', async () => {
+test('hideWindow：窗口在退全屏的动画里被叫回来（cancelHide）→ 到点不再收', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const w = new FakeWindow({ visible: true, full: true });
   macApp.hideWindow(w, 'darwin', { settleMs: 20 });
   macApp.cancelHide(w);   // 主窗被快捷键 / 程序坞叫回来
-  await tick(40);
+  w.emit('leave-full-screen');
+  t.mock.timers.tick(40);
   assert.equal(w.hides, 0);
   assert.equal(w.listenerCount('leave-full-screen'), 0, '监听器也摘干净');
 });
 
-test('hideWindow：兜底计时走完要把 leave-full-screen 监听摘掉（反复关窗不攒监听器）', async () => {
+test('hideWindow：兜底计时走完要把 leave-full-screen 监听摘掉（反复关窗不攒监听器）', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const w = new FakeWindow({ visible: true, full: true });
   w.setFullScreen = () => {};
   for (let i = 0; i < 3; i += 1) {
     macApp.hideWindow(w, 'darwin', { settleMs: 5 });
-    await tick(15);
+    t.mock.timers.tick(5);
   }
   assert.equal(w.hides, 3);
   assert.equal(w.listenerCount('leave-full-screen'), 0);
 });
 
-test('hideWindow：连点两次关闭只留一份等待', async () => {
+test('hideWindow：连点两次关闭只留一份等待', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const w = new FakeWindow({ visible: true, full: true });
   w.setFullScreen = () => {};
   macApp.hideWindow(w, 'darwin', { settleMs: 10 });
   macApp.hideWindow(w, 'darwin', { settleMs: 10 });
   assert.equal(w.listenerCount('leave-full-screen'), 1);
-  await tick(30);
+  t.mock.timers.tick(30);
   assert.equal(w.hides, 1);
 });
 
@@ -252,7 +264,8 @@ test('menubar-icon 的文件名与 nativeImage 的 @2x / Template 约定一致',
   ]);
 });
 
-test('watchManualUpdate：macOS 首次延迟后查一次、之后按间隔再查；出错只记日志不中断；dispose 后停', async () => {
+test('watchManualUpdate：macOS 首次延迟后查一次、之后按间隔再查；出错只记日志不中断；dispose 后停', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let runs = 0;
   const logs = [];
   const w = macApp.watchManualUpdate({
@@ -260,19 +273,29 @@ test('watchManualUpdate：macOS 首次延迟后查一次、之后按间隔再查
     log: (m) => logs.push(m), firstDelayMs: 5, everyMs: 10, platform: 'darwin',
   });
   assert.equal(runs, 0, '不在启动路径上立刻查');
-  await tick(60);
-  assert.ok(runs >= 3, '失败后下一轮照查，实际 ' + runs);
+  t.mock.timers.tick(4);
+  assert.equal(runs, 0);
+  t.mock.timers.tick(1);
+  assert.equal(runs, 1);
+  await flush();                       // run 的失败落地、排下一轮
   assert.match(logs[0], /网络不通/);
+  t.mock.timers.tick(10);
+  assert.equal(runs, 2, '失败后下一轮照查');
+  await flush();
+  t.mock.timers.tick(10);
+  assert.equal(runs, 3);
+  await flush();
   w.dispose();
-  const seen = runs;
-  await tick(40);
-  assert.equal(runs, seen);
+  t.mock.timers.tick(100);
+  await flush();
+  assert.equal(runs, 3);
 });
 
-test('watchManualUpdate：非 macOS 不排任何计时', async () => {
+test('watchManualUpdate：非 macOS 不排任何计时', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let runs = 0;
   const w = macApp.watchManualUpdate({ run: () => { runs += 1; }, firstDelayMs: 1, platform: 'win32' });
-  await tick(15);
+  t.mock.timers.tick(15);
   assert.equal(runs, 0);
   w.dispose();
 });

@@ -10,7 +10,8 @@
 //   · 页面里的小部件：位置跟页面同一帧排版，-webkit-app-region:no-drag 在页面的拖拽条上挖洞；样式走可构造样式表、
 //     图标用 createElementNS，页面的 CSP / Trusted Types 都拦不到；封闭 Shadow DOM 让页面的样式与脚本碰不到它。
 //   · 整页导航时它随页面重建（每次文档创建预载都会再跑），页面加载失败、渲染进程崩溃、或被导航到不受信任的地址（拿不到初始化）时，
-//     主进程把系统红绿灯放出来兜底，窗口永远关得掉。
+//     主进程把系统红绿灯放出来兜底，窗口永远关得掉。首次加载卡住（预载迟迟不跑）时也一样：建窗后过一小会儿还没报到，
+//     先放出红绿灯，报到了再藏回去。
 
 const path = require('node:path');
 const i18n = require('../i18n.cjs');
@@ -18,10 +19,15 @@ const chrome = require('./window-chrome.cjs');
 
 const PRELOAD_ID = 'bridge-mac-window-chrome';
 const PRELOAD_PATH = path.join(__dirname, 'mac-window-chrome-preload.cjs');
+// 建窗后等预载报到的时限：正常的本地页几十毫秒就报到；过了这个时限还没有，多半是首次加载卡住了
+const INIT_WAIT_MS = 2500;
 
-function createMacWindowChrome({ BrowserWindow, ipcMain, height = 40, platform = process.platform, preloadPath = PRELOAD_PATH, log = () => {} } = {}) {
+function createMacWindowChrome({
+  BrowserWindow, ipcMain, height = 40, platform = process.platform, preloadPath = PRELOAD_PATH, log = () => {},
+  initWaitMs = INIT_WAIT_MS, setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout,
+} = {}) {
   const mac = platform === 'darwin';
-  const windows = new WeakMap();   // BrowserWindow -> { colors, ready }
+  const windows = new WeakMap();   // BrowserWindow -> { colors, ready, initTimer }
   let installed = false;
 
   const alive = (w) => Boolean(w) && !(typeof w.isDestroyed === 'function' && w.isDestroyed());
@@ -68,7 +74,9 @@ function createMacWindowChrome({ BrowserWindow, ipcMain, height = 40, platform =
     ipcMain.on('mac-chrome:init', (e) => {
       const w = ownerOf(e);
       if (!w) { e.returnValue = null; return; }
-      windows.get(w).ready = true;
+      const st = windows.get(w);
+      st.ready = true;
+      clearInitTimer(st);
       nativeButtons(w, false);
       e.returnValue = {
         inset: chrome.INSET,
@@ -100,15 +108,35 @@ function createMacWindowChrome({ BrowserWindow, ipcMain, height = 40, platform =
     return true;
   }
 
+  function clearInitTimer(st) {
+    if (!st.initTimer) return;
+    try { clearTimeoutFn(st.initTimer); } catch { /* 已触发 */ }
+    st.initTimer = null;
+  }
+
   /** 建窗后调一次。只接管 macOS 上走无标题栏（__hasWco）的窗口。 */
   function attach(w) {
     if (!mac || !alive(w) || !chrome.customControls(platform, w.__hasWco)) return false;
     let bg = '';
     try { bg = w.getBackgroundColor(); } catch { bg = ''; }
-    const st = { colors: chrome.initialColors(bg), ready: false };
+    const st = { colors: chrome.initialColors(bg), ready: false, initTimer: null };
     windows.set(w, st);
     nativeButtons(w, false);
-    for (const ev of ['focus', 'blur', 'enter-full-screen', 'leave-full-screen']) w.on(ev, () => push(w));
+    // 自绘三键要等预载跑完才出现；首次加载卡住时预载一直不跑，窗口上就什么按钮都没有：到点还没报到先放出红绿灯
+    st.initTimer = setTimeoutFn(() => {
+      st.initTimer = null;
+      if (!st.ready && alive(w)) nativeButtons(w, true);
+    }, initWaitMs);
+    st.initTimer?.unref?.();
+    w.on('closed', () => clearInitTimer(st));
+    for (const ev of ['focus', 'blur']) w.on(ev, () => push(w));
+    // 退出原生全屏时系统会把红绿灯重置成可见：自绘三键在场时再藏一次，免得左上红绿灯与右上三键并存
+    for (const ev of ['enter-full-screen', 'leave-full-screen']) {
+      w.on(ev, () => {
+        if (st.ready) nativeButtons(w, false);
+        push(w);
+      });
+    }
     const wc = w.webContents;
     // 换文档：等新页面的预载来报到；报到之前旧按钮还在，不急着放红绿灯
     wc.on('did-start-navigation', (event, _url, legacyInPlace, legacyMainFrame) => {
@@ -138,13 +166,24 @@ function createMacWindowChrome({ BrowserWindow, ipcMain, height = 40, platform =
     return true;
   }
 
+  /** 页面救不回来（加载看门狗放弃了）：放出系统红绿灯，窗口至少关得掉。新页面报到时会再藏回去。 */
+  function fallback(w) {
+    if (!mac || !alive(w) || !windows.has(w)) return false;
+    const st = windows.get(w);
+    st.ready = false;
+    clearInitTimer(st);
+    nativeButtons(w, true);
+    return true;
+  }
+
   return {
     install,
     attach,
     setColors,
+    fallback,
     /** 建窗选项：非 macOS 原样返回（Windows 的 titleBarOverlay 不变），macOS 去掉 titleBarOverlay。 */
     frameOptions: (opts) => chrome.frameOptions(opts, platform),
   };
 }
 
-module.exports = { createMacWindowChrome, PRELOAD_ID, PRELOAD_PATH };
+module.exports = { createMacWindowChrome, PRELOAD_ID, PRELOAD_PATH, INIT_WAIT_MS };

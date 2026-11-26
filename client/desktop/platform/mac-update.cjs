@@ -38,6 +38,18 @@ function compareVersions(a, b) {
   return 0;
 }
 
+// 能力基址形如 <服务器>/d/<令牌>：令牌就是访问凭据，凡是写日志、给用户看的错误文字都要先抹掉
+const TOKEN_SEGMENT = /\/d\/[^/?#\s"'<>)]+/g;
+
+/** 抹掉文字里的 /d/<令牌> 段；baseUrl 给了的话，它里面的令牌在别处单独出现（被转义、截断成别的形状）也抹掉。 */
+function redact(text, baseUrl = '') {
+  let s = String(text ?? '');
+  const token = (/\/d\/([^/?#\s]+)/.exec(String(baseUrl || '')) || [])[1] || '';
+  // 太短的令牌按字面替换会误伤正常文字；正常配对出来的令牌都很长
+  if (token.length >= 8) s = s.split(token).join('…');
+  return s.replace(TOKEN_SEGMENT, '/d/…');
+}
+
 /** 服务端回包 → 规整的发布信息；形状不对（没版本号等）回 null。下载地址只收 https 直链或站内相对路径，别的一律丢掉。 */
 function parseRelease(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -45,9 +57,15 @@ function parseRelease(raw) {
   if (!/^[\w.+-]{1,40}$/.test(version)) return null;
   const out = { version };
   if (typeof raw.downloadUrl === 'string' && raw.downloadUrl.length <= 2048) {
-    try { if (new URL(raw.downloadUrl).protocol === 'https:') out.downloadUrl = raw.downloadUrl; } catch { /* 不是网址 */ }
+    try {
+      // 直链要交给浏览器：带账号密码的不收（会进浏览器历史，也可能是伪装成别的站点）
+      const u = new URL(raw.downloadUrl);
+      if (u.protocol === 'https:' && !u.username && !u.password) out.downloadUrl = raw.downloadUrl;
+    } catch { /* 不是网址 */ }
   }
-  if (typeof raw.downloadPath === 'string' && /^\/[\w\-./%]{0,200}$/.test(raw.downloadPath) && !raw.downloadPath.includes('..') && !raw.downloadPath.includes('//')) {
+  // 站内路径只收 /client/mac/ 下面的：基址带着令牌，不能让回包把这次请求引到能力基址下的别的接口；
+  // 不收 %（编码过的 ../ 、/ 能绕过下面的检查）
+  if (typeof raw.downloadPath === 'string' && /^\/client\/mac\/[\w\-./]{1,200}$/.test(raw.downloadPath) && !raw.downloadPath.includes('..') && !raw.downloadPath.includes('//')) {
     out.downloadPath = raw.downloadPath;
   }
   if (typeof raw.fileName === 'string' && /^[\w][\w. +-]{0,100}$/.test(raw.fileName)) out.fileName = raw.fileName;
@@ -85,33 +103,74 @@ function httpJson({ base, fetchImpl = globalThis.fetch, timeoutMs = 12_000 }) {
   };
 }
 
-/** 下载目录里挑一个没被占的名字：Bridge.zip → Bridge (2).zip …… */
-function freeName(dir, name) {
+const NAME_LIMIT = 1000;
+
+/**
+ * 下载目录里挑一个没被占的名字：Bridge.zip → Bridge (2).zip ……
+ * 同名的 .partial 也算占用（可能是另一次正在进行的下载）。候选用完回 null，绝不回一个已经存在的名字。
+ */
+function freeName(dir, name, { limit = NAME_LIMIT } = {}) {
   const ext = path.extname(name);
   const stem = name.slice(0, name.length - ext.length);
-  let candidate = name;
-  for (let n = 2; fs.existsSync(path.join(dir, candidate)) && n < 1000; n++) candidate = `${stem} (${n})${ext}`;
-  return candidate;
+  const taken = (c) => fs.existsSync(path.join(dir, c)) || fs.existsSync(path.join(dir, c + '.partial'));
+  if (!taken(name)) return name;
+  for (let n = 2; n < limit; n++) {
+    const candidate = `${stem} (${n})${ext}`;
+    if (!taken(candidate)) return candidate;
+  }
+  return null;
 }
 
-/** 把 url 下到 dir（先写 .partial，校验通过再改名）。回最终文件路径；失败不留半截文件。 */
+const tooMany = () => new Error(mt('下载文件夹里同名的文件太多，请清理后再试'));
+
+/**
+ * 把校验过的 .partial 落成正式文件，不覆盖任何已有文件：
+ * 硬链接遇到同名会失败（EEXIST）而不是覆盖，挑完名字到落盘之间被人占了就换个名字再来；
+ * 不支持硬链接的卷（exFAT 等）退回「先看一眼没有再改名」。
+ */
+function settle(partial, dir, name, first) {
+  let target = first;
+  for (let i = 0; i < 5 && target; i++) {
+    try {
+      fs.linkSync(partial, target);
+      fs.rmSync(partial, { force: true });
+      return target;
+    } catch (error) {
+      if (error?.code !== 'EEXIST' && !fs.existsSync(target)) {
+        fs.renameSync(partial, target);
+        return target;
+      }
+      const next = freeName(dir, name);
+      target = next && path.join(dir, next);
+    }
+  }
+  throw tooMany();
+}
+
+/**
+ * 把 url 下到 dir（先写 .partial，校验通过再落成正式文件）。回 { file, verified }：
+ * verified = 按服务端给的 sha256 校验过；没给 sha256 时为 false（调用方要如实告诉用户）。失败不留半截文件。
+ */
 async function downloadFile({ fetchImpl = globalThis.fetch, url, dir, name, sha256 = '', timeoutMs = DOWNLOAD_TIMEOUT_MS }) {
   fs.mkdirSync(dir, { recursive: true });
-  const final = path.join(dir, freeName(dir, name));
+  const picked = freeName(dir, name);
+  if (!picked) throw tooMany();
+  const final = path.join(dir, picked);
   const partial = final + '.partial';
   const res = await fetchImpl(url, { cache: 'no-store', signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok || !res.body) throw new Error(mt('服务器返回 {status}', { status: res.status }));
+  // wx：.partial 若在等响应期间被别人建了，宁可失败也不写进别人的文件；失败时也就不去删它
+  const fd = fs.openSync(partial, 'wx');
   const hash = crypto.createHash('sha256');
   const tap = new Transform({ transform(chunk, _enc, done) { hash.update(chunk); done(null, chunk); } });
   try {
-    await pipeline(Readable.fromWeb(res.body), tap, fs.createWriteStream(partial));
+    await pipeline(Readable.fromWeb(res.body), tap, fs.createWriteStream(null, { fd }));
     if (sha256 && hash.digest('hex') !== sha256) throw new Error(mt('下载的文件校验没有通过'));
-    fs.renameSync(partial, final);
+    return { file: settle(partial, dir, name, final), verified: Boolean(sha256) };
   } catch (error) {
     fs.rmSync(partial, { force: true });
     throw error;
   }
-  return final;
 }
 
 const noopFlow = () => ({
@@ -119,6 +178,7 @@ const noopFlow = () => ({
   trayItem: () => null,
   open: async () => ({ ok: false }),
   checkNow: async () => ({ ok: false }),
+  registerIpc: () => false,
 });
 
 /**
@@ -126,7 +186,7 @@ const noopFlow = () => ({
  *   state()    当前的更新状态（main 的 updateState）；record(check, { quiet }) = macApp.manualUpdate 套上 set / notify 的那一份
  *   version()  本机版本；base() 能力基址（空 = 还没配对）
  *   dialog / shell / app：Electron 的；onQuit 点「退出 Bridge」；onChange 状态有变（刷新菜单栏面板）
- * 回 { poll(), trayItem(), open(), checkNow() }：
+ * 回 { poll(), trayItem(), open(), checkNow(), registerIpc(ipcMain) }：
  *   poll      后台定时查（有新版会记状态并发一次通知，没有 Mac 版信息时安静）
  *   trayItem  菜单栏面板里那一条提示，没有新版回 null
  *   open      点了通知 / 面板那条以后：讲清楚怎么替换，用户点「下载新版」才去下载
@@ -150,8 +210,14 @@ function createFlow({
     return st.state === 'manual' && !stale(st.release) ? st.release : null;
   };
 
+  // 后台定时检查（watchManualUpdate）和网页的更新入口都只拿 error.message 写日志 / 回给调用方，
+  // 不知道里面带着能力基址：在这里就把令牌抹掉再往外抛，调用方怎么用都不会漏
   async function poll() {
-    return record(async () => toCheck(await look()), { quiet: false });
+    try {
+      return await record(async () => toCheck(await look()), { quiet: false });
+    } catch (error) {
+      throw new Error(errText(error));
+    }
   }
 
   function trayItem() {
@@ -166,61 +232,92 @@ function createFlow({
     };
   }
 
-  async function fetchToDownloads(release) {
+  // 错误文字里可能带着完整的下载 / 查询地址（fetch 的报错会原样带上 URL），令牌段一律抹掉
+  const errText = (error) => redact(error?.message || error, base());
+
+  async function failBox(message, detail) {
+    await box({ type: 'error', message, detail, buttons: [mt('好')] });
+  }
+
+  async function fetchToDownloads(release, origin) {
+    // 真正开始下载的地方再判一次：两条入口（通知、面板）各自走到这里时只放行一个
+    if (downloading) return { ok: true, busy: true };
     downloading = true;
     onChange();
     try {
-      const file = await downloadFile({
+      const { file, verified } = await downloadFile({
         fetchImpl,
-        url: base() + release.downloadPath,
+        url: origin + release.downloadPath,
         dir: app.getPath('downloads'),
         name: release.fileName || `Bridge-${release.version}.zip`,
         sha256: release.sha256 || '',
       });
+      if (!verified) log('[update] 服务端没有提供 sha256，未校验：' + path.basename(file));
       electronShell.showItemInFolder(file);
       const buttons = onQuit ? [mt('退出 {name}', { name }), mt('好')] : [mt('好')];
+      const steps = mt('新版已在访达中显示。请先退出 {name}，再把新的 Bridge.app 拖进“应用程序”文件夹，选择“替换”覆盖旧版。', { name });
       const r = await box({
         message: mt('{name} {version} 已下载', { name, version: release.version }),
-        detail: mt('新版已在访达中显示。请先退出 {name}，再把新的 Bridge.app 拖进“应用程序”文件夹，选择“替换”覆盖旧版。', { name }),
+        detail: verified ? steps : steps + '\n\n' + mt('服务器没有提供校验码，这个文件没有经过完整性校验。'),
         buttons, defaultId: buttons.length - 1, cancelId: buttons.length - 1,
       });
       if (onQuit && r.response === 0) onQuit();
-      return { ok: true, file };
+      return { ok: true, file, verified };
     } catch (error) {
-      log('[update] 下载新版失败：' + (error?.message || error));
-      await box({ type: 'error', message: mt('下载没有成功'), detail: String(error?.message || error), buttons: [mt('好')] });
-      return { ok: false, error: String(error?.message || error) };
+      const text = errText(error);
+      log('[update] 下载新版失败：' + text);
+      await failBox(mt('下载没有成功'), text);
+      return { ok: false, error: text };
     } finally {
       downloading = false;
       onChange();
     }
   }
 
+  let prompting = false;   // 「现已推出」弹窗开着：通知、面板、菜单再点都不再叠一个
+
   async function open() {
-    if (downloading) return { ok: true, busy: true };
+    if (downloading || prompting) return { ok: true, busy: true };
     const release = pending();
     // 状态过期了（已经换上新版，或还没查过）：重新查一遍再说
     if (!release) return checkNow();
-    const downloadable = Boolean(release.downloadUrl || (release.downloadPath && base()));
+    // 弹窗之前记下当时连的服务器：用户在弹窗开着时换了服务器 / 断开，不能拿旧服务器的发布信息去新基址下载
+    const origin = base();
+    const downloadable = Boolean(release.downloadUrl || (release.downloadPath && origin));
     const buttons = downloadable ? [mt('下载新版'), mt('稍后')] : [mt('好')];
-    const r = await box({
-      message: mt('{name} {version} 现已推出', { name, version: release.version }),
-      detail: (downloadable ? '' : mt('服务器还没有提供这一版的下载。') + '\n\n') + replaceSteps(),
-      buttons, defaultId: 0, cancelId: buttons.length - 1,
-    });
+    let r;
+    prompting = true;
+    try {
+      r = await box({
+        message: mt('{name} {version} 现已推出', { name, version: release.version }),
+        detail: (downloadable ? '' : mt('服务器还没有提供这一版的下载。') + '\n\n') + replaceSteps(),
+        buttons, defaultId: 0, cancelId: buttons.length - 1,
+      });
+    } finally { prompting = false; }
     if (!downloadable || r.response !== 0) return { ok: true, started: false };
     if (release.downloadUrl) {
-      try { await electronShell.openExternal(release.downloadUrl); } catch (error) { log('[update] 打开下载地址失败：' + (error?.message || error)); return { ok: false }; }
+      try { await electronShell.openExternal(release.downloadUrl); } catch (error) { log('[update] 打开下载地址失败：' + errText(error)); return { ok: false }; }
       return { ok: true, started: true };
     }
-    return fetchToDownloads(release);
+    const now = base();
+    if (!now) {
+      await failBox(mt('下载没有成功'), mt('现在没有连接服务器。连上以后再从菜单栏点这条更新提示。'));
+      return { ok: false, error: 'not-connected' };
+    }
+    if (now !== origin) {
+      await failBox(mt('下载没有成功'), mt('连接的服务器已经换了。请在应用菜单里重新“检查更新…”，再下载新服务器提供的版本。'));
+      return { ok: false, error: 'server-changed' };
+    }
+    return fetchToDownloads(release, now);
   }
 
   async function checkNow() {
     let result;
     try { result = await look(); } catch (error) {
-      await box({ type: 'error', message: mt('检查更新失败'), detail: String(error?.message || error), buttons: [mt('好')] });
-      return { ok: false, error: String(error?.message || error) };
+      const text = errText(error);
+      log('[update] 检查更新失败：' + text);
+      await failBox(mt('检查更新失败'), text);
+      return { ok: false, error: text };
     }
     if (result.status === 'available') {
       await record(async () => toCheck(result), { quiet: true });   // 用户正看着，不再另发一条通知
@@ -234,10 +331,16 @@ function createFlow({
     return { ok: true, status: result.status };
   }
 
-  return { poll, trayItem, open, checkNow };
+  /** 网页里的「检查更新」走这条（只有 macOS 的 preload 暴露它）：要如实说查到了什么，而不是「已是最新」。 */
+  function registerIpc(ipcMain) {
+    ipcMain.handle('mac-update:check', () => checkNow());
+    return true;
+  }
+
+  return { poll, trayItem, open, checkNow, registerIpc };
 }
 
 module.exports = {
   MAC_VERSION_PATH, ITEM_ID, MENU_CONTEXT: MENU,
-  compareVersions, parseRelease, lookup, toCheck, httpJson, freeName, downloadFile, createFlow,
+  compareVersions, parseRelease, redact, lookup, toCheck, httpJson, freeName, downloadFile, createFlow,
 };

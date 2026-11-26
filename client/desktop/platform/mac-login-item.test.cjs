@@ -82,3 +82,27 @@ test('引导文案英文下不漏中文', async () => {
     for (const s of [seen.message, seen.detail, ...seen.buttons]) assert.ok(!/[一-鿿]/.test(s), s);
   } finally { i18n.setLang('zh'); }
 });
+
+test('startHidden：--hidden 直接静默、不碰 app（Windows 原样）；非 macOS 没参数就不静默', () => {
+  const calls = [];
+  const spy = new Proxy({}, { get: (_t, k) => () => { calls.push(k); return {}; } });
+  assert.equal(login.startHidden({ app: spy, argv: ['x', '--hidden'], platform: 'win32' })(), true);
+  assert.equal(login.startHidden({ app: spy, argv: ['x'], platform: 'win32' })(), false);
+  assert.equal(login.startHidden({ app: spy, argv: ['x', '--hidden'], platform: 'darwin' })(), true);
+  assert.deepEqual(calls, []);
+});
+
+test('startHidden：macOS 在 app ready 之前不读登录项（读了不准），ready 之后读一次并记住', () => {
+  let ready = false, reads = 0;
+  const app = {
+    isReady: () => ready,
+    getLoginItemSettings() { reads += 1; if (!ready) throw new Error('not ready'); return { wasOpenedAtLogin: true }; },
+  };
+  const hidden = login.startHidden({ app, argv: ['x'], platform: 'darwin' });
+  assert.equal(hidden(), false, 'ready 之前只看命令行');
+  assert.equal(reads, 0, 'ready 之前不去读');
+  ready = true;
+  assert.equal(hidden(), true, '被登录拉起：静默');
+  assert.equal(hidden(), true);
+  assert.equal(reads, 1, '读一次就记住');
+});

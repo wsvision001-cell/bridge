@@ -8,6 +8,27 @@
 //   3. 全屏中收集 Esc 分发后的事实交给主进程判断要不要退全屏（规则见 window-chrome.cjs 的 escExitsFullscreen）。
 // 不往页面暴露任何东西：页面拿不到这个部件，也没有新的 IPC 入口；主进程只回应自绘窗主框架里受信任页面的请求。
 
+// 三键的宿主必须是 <html> 的最后一个元素：拖拽区按文档顺序叠加、同 z-index 时后来者盖在上面，
+// 后挂到 <html> 末尾的节点（比如主窗口切服务端页面时的入场覆盖层，同样是最大 z-index）会把三键整个盖住。
+// 但页面里若还有一个也想当「最后一个」的节点，两边互相往后挪就是死循环：同一时间窗里挪的次数有上限，用完就让一让，
+// 过了时间窗再争一次——最坏也只是低频地来回，不会卡住页面。
+const MOUNT_MAX_MOVES = 6;
+const MOUNT_WINDOW_MS = 1000;
+
+/**
+ * 让 host 当 html 的最后一个元素。纯逻辑（DOM 节点与时钟由调用方给，单测用假节点）。
+ * moves：最近挪过的时刻（调用方持有，跨调用累计）。回 'ok' 已经是最后一个 | 'moved' 刚挪过去 | 'yield' 这一阵挪得太多，先让着。
+ */
+function keepLast({ html, host, moves, now, maxMoves = MOUNT_MAX_MOVES, windowMs = MOUNT_WINDOW_MS }) {
+  if (!html || !host) return 'ok';
+  if (host.parentNode === html && html.lastElementChild === host) return 'ok';
+  while (moves.length && now - moves[0] >= windowMs) moves.shift();
+  if (moves.length >= maxMoves) return 'yield';
+  moves.push(now);
+  html.appendChild(host);
+  return 'moved';
+}
+
 (function macWindowChrome() {
   if (process.platform !== 'darwin' || !process.argv.includes('--bridge-wco')) return;
   try { if (window.top !== window) return; } catch { return; }
@@ -101,13 +122,18 @@
   }
   apply(state);
 
-  // 挂到 <html> 的最后一个子节点：拖拽区按文档顺序叠加，排在页面拖拽条之后的 no-drag 才挖得掉它。
-  // 等解析完再挂，否则解析器会把 <body> 接在它后面。页面若整个换掉 <html> 或把它摘掉，再挂回去。
+  // 挂到 <html> 的最后一个元素：拖拽区按文档顺序叠加，排在页面拖拽条之后的 no-drag 才挖得掉它（规则见 keepLast）。
+  // 等解析完再挂，否则解析器会把 <body> 接在它后面。页面若整个换掉 <html>、把它摘掉、或在它后面又挂了节点，再挪回最后。
   const keeper = new MutationObserver(() => mount());
+  const moves = [];
+  let retry = null;
   function mount() {
     const html = document.documentElement;
     if (!html) return;
-    if (host.parentNode !== html) html.appendChild(host);
+    // 让着的那一阵过去后再争一次（有别的节点在跟它抢时，频率也被时间窗压住）
+    if (keepLast({ html, host, moves, now: Date.now() }) === 'yield' && !retry) {
+      retry = setTimeout(() => { retry = null; mount(); }, MOUNT_WINDOW_MS);
+    }
     keeper.observe(html, { childList: true });
   }
   const start = () => {
@@ -164,3 +190,6 @@
     if (pending && pending.event === e) pending.reached = true;
   });
 })();
+
+// 单测用（沙箱预载里没有 module 时什么都不做）
+if (typeof module === 'object' && module && module.exports) module.exports = { keepLast, MOUNT_MAX_MOVES, MOUNT_WINDOW_MS };
