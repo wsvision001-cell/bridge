@@ -1,0 +1,51 @@
+{
+  "id": "mac-client",
+  "name": "Mac 客户端适配",
+  "version": "0.1.0",
+  "description": "给 macOS 瘦客户端用：服务端路径与 Mac 上挂载路径的对照表和换算工具、会话用到 Mac 设备时给 Claude 的简短提示、Mac 客户端包的版本查询与下载。",
+  "author": "claude-bridge",
+  "category": "devices",
+  "entry": "index.mjs",
+  "engines": { "pluginApi": 3 },
+  "permissions": ["routes", "claude.tools", "claude.control", "ops"],
+  "config": {
+    "mappings": {
+      "type": "array",
+      "label": "路径对照表",
+      "section": "路径对照",
+      "desc": "同一个共享文件夹在服务端和 Mac 上的两种写法。只写前缀：子目录、文件自动跟着换。",
+      "max": 100,
+      "items": {
+        "type": "object",
+        "fields": {
+          "server": { "type": "string", "label": "服务端路径", "required": true, "max": 400, "desc": "如 D:\\work 或 \\\\nas\\share" },
+          "mac": { "type": "string", "label": "Mac 上的路径", "required": true, "max": 400, "desc": "如 /Volumes/share" },
+          "device": { "type": "string", "label": "设备", "default": "", "max": 80, "desc": "留空 = 所有 Mac 设备；只对某一台生效时填它的设备名或设备 id" },
+          "note": { "type": "string", "label": "备注", "default": "", "max": 120 }
+        }
+      }
+    },
+    "hint": {
+      "type": "boolean",
+      "label": "用到 Mac 设备时提醒 Claude",
+      "section": "给 agent",
+      "default": true,
+      "desc": "会话连的是 Mac 设备时，在系统提示里加几行：zsh、路径写法、没有桌面操控、对照表。不是 Mac 时一字不加。"
+    },
+    "members": {
+      "type": "boolean",
+      "label": "成员的会话也给",
+      "section": "给 agent",
+      "default": false,
+      "desc": "关着时只有服务器主机本人的会话有提示和换算工具。打开后成员也有，但只看得到「所有 Mac」的规则和写给他自己设备的规则。"
+    },
+    "packageDir": {
+      "type": "string",
+      "label": "Mac 包目录",
+      "section": "Mac 客户端包",
+      "default": "",
+      "max": 400,
+      "desc": "留空 = 数据根下 plugin-data/mac-client/packages。把构建好的 zip / dmg 放进去，文件名带版本号（如 Bridge-2026.11.25.1430-mac.zip）。"
+    }
+  }
+}
