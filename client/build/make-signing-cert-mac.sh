@@ -32,7 +32,7 @@ command -v security >/dev/null 2>&1 || die "缺少系统工具：security"
 [ -f "$KEYCHAIN" ] || die "找不到登录钥匙串：$KEYCHAIN"
 
 if security find-certificate -c "$NAME" "$KEYCHAIN" >/dev/null 2>&1; then
-  echo "钥匙串里已经有「$NAME」，什么都没改。"
+  echo "钥匙串里已经有「${NAME}」，什么都没改。"
   echo "签名时用：BRIDGE_MAC_SIGN_IDENTITY=\"$NAME\" bash client/build/stage-mac.sh"
   exit 0
 fi
@@ -40,7 +40,7 @@ fi
 cat <<EOF
 
 这个脚本将：
-  1. 生成一张名为「$NAME」的自签名代码签名证书（RSA 2048，有效期 10 年）；
+  1. 生成一张名为「${NAME}」的自签名代码签名证书（RSA 2048，有效期 10 年）；
   2. 把它和私钥导入你的登录钥匙串：
      $KEYCHAIN
   3. 允许 codesign 使用这把私钥（不用每次签名都输密码）。
@@ -79,7 +79,7 @@ security import "$WORK/id.p12" -k "$KEYCHAIN" -P "$P12PASS" -T /usr/bin/codesign
   || die "导入钥匙串失败。"
 
 echo
-echo "完成。用 security find-identity -p codesigning 可以看到「$NAME」"
+echo "完成。用 security find-identity -p codesigning 可以看到「${NAME}」"
 echo "（自签名证书会显示 CSSMERR_TP_NOT_TRUSTED，这是正常的：codesign 照样能用它签名）。"
 echo "签名时用：BRIDGE_MAC_SIGN_IDENTITY=\"$NAME\" bash client/build/stage-mac.sh"
 echo "第一次签名时系统若问「codesign 想使用钥匙串里的密钥」，选「始终允许」。"

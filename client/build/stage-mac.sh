@@ -108,7 +108,7 @@ done
 [ -f "$REPO/package-lock.json" ]       || die "在 $REPO 找不到 package-lock.json。"
 for f in "$CLIENT_ROOT/desktop/main.cjs" "$CLIENT_ROOT/agent/config-store.cjs" "$CLIENT_ROOT/web-bridge/manifest.json" \
          "$SCRIPT_DIR/mac-device-runtime.txt" "$SCRIPT_DIR/assets/bridge-mac-icon-1024.png" "$SCRIPT_DIR/fetch-electron.ps1"; do
-  [ -f "$f" ] || die "缺文件：$f（工作副本不完整？）"
+  [ -f "$f" ] || die "缺文件：${f}（工作副本不完整？）"
 done
 case "$BUNDLE_ID" in *[!A-Za-z0-9.-]*|"") die "BRIDGE_MAC_BUNDLE_ID 只能含字母、数字、点和连字符：$BUNDLE_ID" ;; esac
 case "$PRODUCT" in *[!A-Za-z0-9\ ]*|"") die "BRIDGE_MAC_PRODUCT_NAME 只能含字母、数字和空格：$PRODUCT" ;; esac
@@ -132,7 +132,7 @@ BUILD_ID="$CLIENT_VERSION"; [ -z "$COMMIT" ] || BUILD_ID="$CLIENT_VERSION+$COMMI
 # CFBundleVersion 只认用点分开的整数：应用版本号 . 日期 . 时分（时分去掉前导零）
 BUNDLE_VERSION="$APP_VERSION_CODE.$BUILD_DATE.$((10#$BUILD_HM))"
 
-say "Electron v$ELECTRON_VERSION（darwin-arm64）、应用 $APP_VERSION_NAME（$APP_VERSION_CODE）、构建 $BUILD_ID"
+say "Electron v${ELECTRON_VERSION}（darwin-arm64）、应用 ${APP_VERSION_NAME}（${APP_VERSION_CODE}）、构建 $BUILD_ID"
 
 mkdir -p "$CACHE_DIR"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/bridge-stage-mac.XXXXXX")"
@@ -184,11 +184,11 @@ else
   fi
 fi
 EL_GOT="$(sha256_of "$EL_ZIP")"
-[ "$EL_GOT" = "$EL_SHA" ] || die "Electron 包的 SHA-256 对不上（$EL_ZIP）
-  期望 $EL_SHA（来自$EL_SHA_SRC）
+[ "$EL_GOT" = "$EL_SHA" ] || die "Electron 包的 SHA-256 对不上（${EL_ZIP}）
+  期望 ${EL_SHA}（来自${EL_SHA_SRC}）
   实际 $EL_GOT
   文件损坏或被换过；删掉重下。确认要用这一份的话，设 BRIDGE_ELECTRON_SHA256 覆盖。"
-say "SHA-256 通过（$EL_SHA_SRC）"
+say "SHA-256 通过（${EL_SHA_SRC}）"
 
 # ── 3. node-pty（不用 npm：直接下 npm 包的 tarball，按 package-lock.json 校验） ─
 step "取得 node-pty"
@@ -221,10 +221,10 @@ else
   fi
 fi
 PTY_GOT="$(integrity_of "$PTY_TGZ")"
-[ "$PTY_GOT" = "$PTY_INTEGRITY" ] || die "node-pty 包的完整性校验对不上（$PTY_TGZ）
-  期望 $PTY_INTEGRITY（package-lock.json）
+[ "$PTY_GOT" = "$PTY_INTEGRITY" ] || die "node-pty 包的完整性校验对不上（${PTY_TGZ}）
+  期望 ${PTY_INTEGRITY}（package-lock.json）
   实际 $PTY_GOT
-  版本要和根 package-lock.json 锁的一致（$PTY_VERSION）；删掉重下。"
+  版本要和根 package-lock.json 锁的一致（${PTY_VERSION}）；删掉重下。"
 say "node-pty $PTY_VERSION 完整性校验通过"
 mkdir -p "$WORK/pty"
 tar -xzf "$PTY_TGZ" -C "$WORK/pty" package/package.json package/LICENSE package/lib package/prebuilds/darwin-arm64 \
@@ -299,7 +299,7 @@ for old in "$APP/Contents/Frameworks/"Electron\ Helper*.app; do
   oldid="$(pb_get "$hp" CFBundleIdentifier)"
   newid="${oldid/com.github.Electron/$BUNDLE_ID}"
   # 换了一版 Electron、标识符前缀对不上时，上面的替换什么都不做；不拦住的话包里会静默留下 com.github.Electron.*
-  case "$newid" in "$BUNDLE_ID".*) ;; *) die "Helper 的 CFBundleIdentifier 没能换成 $BUNDLE_ID 开头：「$oldid」→「$newid」（$hp）。Electron 的标识符前缀变了？" ;; esac
+  case "$newid" in "$BUNDLE_ID".*) ;; *) die "Helper 的 CFBundleIdentifier 没能换成 $BUNDLE_ID 开头：「${oldid}」→「${newid}」（${hp}）。Electron 的标识符前缀变了？" ;; esac
   pb_put "$hp" CFBundleName string "$newname"
   pb_put "$hp" CFBundleDisplayName string "$newname"
   pb_put "$hp" CFBundleExecutable string "$newname"
@@ -332,7 +332,7 @@ while IFS= read -r rel || [ -n "$rel" ]; do
   rel="${rel%$'\r'}"
   case "$rel" in ""|\#*) continue ;; esac
   problem="$(manifest_line_problem "$rel")"
-  [ -z "$problem" ] || die "设备运行时清单里的「$rel」$problem；每行必须是 src/ 下的相对路径。"
+  [ -z "$problem" ] || die "设备运行时清单里的「${rel}」${problem}；每行必须是 src/ 下的相对路径。"
   if src_forbidden "$rel"; then
     die "设备运行时清单里的 src/$rel 命中了禁入规则（服务端入口 / agent 驱动 / 模型与媒体驱动一类，Mac 包里不许有）。
   清单被改坏了？在开发机上执行 node client/build/mac-device-runtime.mjs 重新生成。"
@@ -382,7 +382,7 @@ for spec in 16:icon_16x16 32:icon_16x16@2x 32:icon_32x32 64:icon_32x32@2x 128:ic
             256:icon_256x256 512:icon_256x256@2x 512:icon_512x512 1024:icon_512x512@2x; do
   px="${spec%%:*}"; name="${spec#*:}"
   if [ "$px" = 1024 ]; then cp "$MASTER" "$ICONSET/$name.png"
-  else sips -z "$px" "$px" "$MASTER" --out "$ICONSET/$name.png" >/dev/null || die "sips 缩放图标失败（$px）"
+  else sips -z "$px" "$px" "$MASTER" --out "$ICONSET/$name.png" >/dev/null || die "sips 缩放图标失败（${px}）"
   fi
 done
 iconutil -c icns "$ICONSET" -o "$RES/bridge.icns" || die "iconutil 生成 .icns 失败。"
@@ -507,7 +507,7 @@ say "plutil -lint：通过"
 # 不加 --verbose：详细模式会把每个嵌套代码的 prepared / validated 都打出来，失败时真正的那一行反而被淹没
 vrc=0; vout="$(codesign --verify --deep --strict "$APP" 2>&1)" || vrc=$?
 if [ "$vrc" -ne 0 ]; then
-  die "签名完整性校验没过（codesign --verify --deep --strict，退出码 $vrc）：
+  die "签名完整性校验没过（codesign --verify --deep --strict，退出码 ${vrc}）：
 $(printf '%s\n' "$vout" | sed 's/^/    /')
   上一次的产物没有动。"
 fi
@@ -521,7 +521,7 @@ else
   case "$trc" in
     0) say "信任链：证书受系统信任。" ;;
     3) say "信任链：证书不在系统信任的链上（自签名证书的正常现象）。签名本身完好，只是别的机器上首次打开要手动放行。" ;;
-    *) say "信任链：没能判断（codesign 退出码 $trc）：$tout" ;;
+    *) say "信任链：没能判断（codesign 退出码 ${trc}）：$tout" ;;
   esac
 fi
 codesign -dv "$APP" 2>&1 | grep -E '^(Identifier|Format|Signature|TeamIdentifier)=' | sed 's/^/  /' || true
