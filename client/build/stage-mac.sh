@@ -62,6 +62,34 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# >>> manifest-rules
+# 下面两个函数的位置与这对标记会被 mac-device-runtime.test.mjs 原样摘出来，与 mac-device-runtime.mjs 的 FORBIDDEN 对照并实跑；
+# 改规则要两边一起改，别动标记行。
+# 设备运行时清单是 Mac 上唯一的输入（这里没有 Node，没法重新算闭包），所以不能盲信：按路径再拦一道。
+src_forbidden() { # 相对 src/ 的路径；命中禁入规则返回 0
+  case "$1" in
+    server.mjs|cli.mjs|app-server.mjs|\
+    agents/*|routes/*|mcp/*|plugins/*|modules/*|\
+    runtime/server-run.mjs|runtime/server-setup.mjs|\
+    runtime/remote-control-desktop*|\
+    runtime/claude-cli*|runtime/claude-account*|runtime/claude-upstream*|runtime/claude-providers*|\
+    runtime/codex-*|runtime/agy-*|runtime/vertex-*|runtime/model-hub*|\
+    runtime/imagen*|runtime/veo*|runtime/tts*|runtime/music*)
+      return 0 ;;
+  esac
+  return 1
+}
+manifest_line_problem() { # 清单里的一行；不是「src/ 下的规范相对路径」就打印原因
+  case "$1" in
+    /*|[A-Za-z]:*)           echo "是绝对路径" ;;
+    *\\*)                    echo "含反斜杠" ;;
+    ..|../*|*/..|*/../*)     echo "含 .." ;;
+    ./*|*/./*|*//*|*/)       echo "不是规范的相对路径" ;;
+    *[[:space:]]*)           echo "含空白字符" ;;
+  esac
+}
+# <<< manifest-rules
+
 case "${1:-}" in
   -h|--help) sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
@@ -258,7 +286,7 @@ for key in NSCameraUsageDescription NSBluetoothAlwaysUsageDescription NSBluetoot
 done
 plutil -lint "$PLIST" >/dev/null || die "主包 Info.plist 改坏了。"
 
-# Helper：目录名、MacOS 下的可执行文件名、CFBundleName / CFBundleExecutable / 标识符一起改
+# Helper：目录名、MacOS 下的可执行文件名、CFBundleName / CFBundleDisplayName / CFBundleExecutable / 标识符一起改
 helper_count=0
 for old in "$APP/Contents/Frameworks/"Electron\ Helper*.app; do
   [ -d "$old" ] || continue
@@ -269,9 +297,13 @@ for old in "$APP/Contents/Frameworks/"Electron\ Helper*.app; do
   mv "$new/Contents/MacOS/$oldname" "$new/Contents/MacOS/$newname"
   hp="$new/Contents/Info.plist"
   oldid="$(pb_get "$hp" CFBundleIdentifier)"
+  newid="${oldid/com.github.Electron/$BUNDLE_ID}"
+  # 换了一版 Electron、标识符前缀对不上时，上面的替换什么都不做；不拦住的话包里会静默留下 com.github.Electron.*
+  case "$newid" in "$BUNDLE_ID".*) ;; *) die "Helper 的 CFBundleIdentifier 没能换成 $BUNDLE_ID 开头：「$oldid」→「$newid」（$hp）。Electron 的标识符前缀变了？" ;; esac
   pb_put "$hp" CFBundleName string "$newname"
+  pb_put "$hp" CFBundleDisplayName string "$newname"
   pb_put "$hp" CFBundleExecutable string "$newname"
-  pb_put "$hp" CFBundleIdentifier string "${oldid/com.github.Electron/$BUNDLE_ID}"
+  pb_put "$hp" CFBundleIdentifier string "$newid"
   plutil -lint "$hp" >/dev/null || die "Helper 的 Info.plist 改坏了：$hp"
   helper_count=$((helper_count + 1))
 done
@@ -287,10 +319,11 @@ copy_tree() { # 源 目标 [tar 的排除项...]
   mkdir -p "$dst"
   (cd "$src" && tar -cf - "${args[@]}" .) | (cd "$dst" && tar -xf -)
 }
-copy_tree "$CLIENT_ROOT/desktop" "$RES/app" '*.test.cjs'
+# node_modules 一律不带：包里唯一的第三方代码是下面设备运行时里的 node-pty，由脚本单独放
+copy_tree "$CLIENT_ROOT/desktop" "$RES/app" '*.test.*' node_modules
 mkdir -p "$RES/agent"
 cp "$CLIENT_ROOT/agent/config-store.cjs" "$RES/agent/config-store.cjs"
-copy_tree "$CLIENT_ROOT/web-bridge" "$RES/web-bridge" '*.test.*'
+copy_tree "$CLIENT_ROOT/web-bridge" "$RES/web-bridge" '*.test.*' node_modules
 
 # 设备运行时：清单由 build/mac-device-runtime.mjs 算好提交进仓库，这里照单拷贝（Mac 上没有 Node 算不了）
 DR="$RES/device-runtime"
@@ -298,6 +331,13 @@ n=0
 while IFS= read -r rel || [ -n "$rel" ]; do
   rel="${rel%$'\r'}"
   case "$rel" in ""|\#*) continue ;; esac
+  problem="$(manifest_line_problem "$rel")"
+  [ -z "$problem" ] || die "设备运行时清单里的「$rel」$problem；每行必须是 src/ 下的相对路径。"
+  if src_forbidden "$rel"; then
+    die "设备运行时清单里的 src/$rel 命中了禁入规则（服务端入口 / agent 驱动 / 模型与媒体驱动一类，Mac 包里不许有）。
+  清单被改坏了？在开发机上执行 node client/build/mac-device-runtime.mjs 重新生成。"
+  fi
+  [ ! -L "$REPO/src/$rel" ] || die "设备运行时清单里的 src/$rel 是符号链接，不拷。"
   [ -f "$REPO/src/$rel" ] || die "设备运行时清单里的 src/$rel 不存在。服务端源码变了而清单没更新？
   在开发机上执行 node client/build/mac-device-runtime.mjs 重新生成并提交。"
   mkdir -p "$DR/src/$(dirname "$rel")"
@@ -310,7 +350,7 @@ say "设备运行时：$n 个文件"
 PTY_DST="$DR/node_modules/node-pty"
 mkdir -p "$PTY_DST"
 cp "$WORK/pty/package/package.json" "$WORK/pty/package/LICENSE" "$PTY_DST/"
-copy_tree "$WORK/pty/package/lib" "$PTY_DST/lib" '*.test.js' '*.map'
+copy_tree "$WORK/pty/package/lib" "$PTY_DST/lib" '*.test.*' '*.map'
 copy_tree "$WORK/pty/package/prebuilds/darwin-arm64" "$PTY_DST/prebuilds/darwin-arm64"
 chmod +x "$PTY_DST/prebuilds/darwin-arm64/spawn-helper"
 
@@ -350,28 +390,67 @@ iconutil -c icns "$ICONSET" -o "$RES/bridge.icns" || die "iconutil 生成 .icns 
 # ── 8. 自查：包里绝不能有服务端 / agent 运行时 ─────────────────────────────
 step "核对包的内容"
 bad=0
+# 先收集再截取：find | head 在 pipefail 下命中多于上限时 find 会吃 SIGPIPE，整个脚本静默退出、反而看不到命中项
+report() { # 描述 命中列表（换行分隔，可为空）
+  [ -n "$2" ] || return 0
+  printf '  不该有：%s\n%s\n' "$1" "$(printf '%s\n' "$2" | awk 'NR <= 5 {print "    " $0} NR == 6 {print "    …（还有更多）"}')" >&2
+  bad=1
+}
 forbid() { # 描述 find 的参数...
   local desc="$1"; shift
-  local hits; hits="$(find "$APP" "$@" 2>/dev/null | head -5)"
-  if [ -n "$hits" ]; then printf '  不该有：%s\n%s\n' "$desc" "$(printf '%s\n' "$hits" | sed 's/^/    /')" >&2; bad=1; fi
+  report "$desc" "$(find "$APP" "$@" 2>/dev/null || true)"
 }
+# 二进制名：普通文件和符号链接都查；除了精确名，还认带平台 / 架构后缀的变体（codex-aarch64-apple-darwin、claude-darwin-arm64……）。
+# 只认带这些后缀的，不误伤 runtime/claude-browser.mjs（浏览器实例池，必须带）和 Electron 自己的 Helper / Framework。
+banned_bin_name() { # 小写的基本名
+  local n="$1" base rest
+  case "$n" in cloudflared*) return 0 ;; esac
+  for base in claude codex agy rg; do
+    case "$n" in
+      "$base"|"$base.exe") return 0 ;;
+      "$base"-*|"$base"_*)
+        rest="${n#"$base"?}"
+        case "$rest" in
+          *darwin*|*macos*|*osx*|*linux*|*win32*|*windows*|*aarch64*|*arm64*|*x64*|*x86_64*|*x86-64*|*amd64*|*apple*|*musl*|*gnu*|*universal*) return 0 ;;
+        esac ;;
+    esac
+  done
+  return 1
+}
+bin_hits=""
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  if banned_bin_name "$(basename "$f" | tr '[:upper:]' '[:lower:]')"; then bin_hits="$bin_hits$f"$'\n'; fi
+done < <(find "$APP" ! -type d \( -iname 'claude*' -o -iname 'codex*' -o -iname 'agy*' -o -iname 'rg*' -o -iname 'cloudflared*' \) 2>/dev/null || true)
+report "agent 运行时与二进制（Claude Code / Codex / agy / rg / cloudflared，含带平台后缀的变体；文件或符号链接）" "${bin_hits%$'\n'}"
 forbid "服务端入口 / 启动脚本" \( -name server.mjs -o -name server-run.mjs -o -name server-setup.mjs -o -name cli.mjs -o -name app-server -o -name app-server.mjs \)
 forbid "服务端目录（routes / agents / mcp / plugins / modules / harness / public）" -type d \( -name routes -o -name agents -o -name mcp -o -name plugins -o -name modules -o -name harness -o -name public \)
-forbid "agent 运行时与二进制（Claude Code / Codex / agy / rg）" \( -iname claude -o -iname 'claude.exe' -o -iname codex -o -iname 'codex.exe' -o -iname agy -o -iname 'agy.exe' -o -iname rg -o -iname 'rg.exe' \) -type f
-forbid "便携 Node" \( -name node -o -name node.exe \) -type f
+forbid "便携 Node（文件或符号链接）" ! -type d \( -name node -o -name node.exe \)
 forbid "sharp / @anthropic-ai / agent SDK" \( -name sharp -o -name '@anthropic-ai' -o -name '@img' -o -name 'claude-agent-sdk*' \)
 forbid "Windows 桌面控制实现" -name remote-control-desktop.mjs
 forbid "服务端构建信息" -name bridge-build.json
+# node_modules：app 与 web-bridge 里不许有（拷贝时已排除，这里防回归）；整个包里只有 device-runtime/node_modules（node-pty）可以有
+for nm in "$RES/app/node_modules" "$RES/web-bridge/node_modules"; do
+  if [ -e "$nm" ] || [ -L "$nm" ]; then printf '  不该有：%s\n' "${nm#"$APP"/}" >&2; bad=1; fi
+done
+forbid "node_modules（只有 device-runtime/node_modules 里的 node-pty 可以有）" -name node_modules -not -path "$DR/node_modules"
+forbid "测试文件" -name '*.test.*'
 agent_files="$(cd "$RES/agent" && find . -type f | sort)"
 [ "$agent_files" = "./config-store.cjs" ] || { printf '  agent/ 里应该只有 config-store.cjs，实际：\n%s\n' "$agent_files" >&2; bad=1; }
 pkgs="$(cd "$DR/node_modules" && ls)"
 [ "$pkgs" = "node-pty" ] || { printf '  device-runtime/node_modules 里应该只有 node-pty，实际：%s\n' "$pkgs" >&2; bad=1; }
-have="$(cd "$DR/src" && find . -type f | sed 's#^\./##' | LC_ALL=C sort)"
+have="$(cd "$DR/src" && find . ! -type d | sed 's#^\./##' | LC_ALL=C sort)"
 want="$(tr -d '\r' < "$SCRIPT_DIR/mac-device-runtime.txt" | grep -v '^#' | grep -v '^$' | LC_ALL=C sort)"
 [ "$have" = "$want" ] || { printf '  device-runtime/src 与清单不一致。\n' >&2; bad=1; }
-[ -z "$(find "$APP" -name '*.test.cjs' -o -name '*.test.mjs' -o -name '*.test.js' | head -1)" ] || { printf '  包里还有测试文件。\n' >&2; bad=1; }
+# 清单只是输入，不能盲信：包里实际放进去的每个文件再按路径规则过一遍
+src_hits=""
+while IFS= read -r rel; do
+  [ -n "$rel" ] || continue
+  if src_forbidden "$rel"; then src_hits="$src_hits$rel"$'\n'; fi
+done <<< "$have"
+report "device-runtime/src 里的服务端 / agent 驱动 / 模型与媒体驱动文件" "${src_hits%$'\n'}"
 [ "$bad" -eq 0 ] || die "包的内容不合规（见上）。"
-say "通过：没有服务端、agent 运行时、便携 Node、sharp、@anthropic-ai"
+say "通过：没有服务端、agent 运行时、便携 Node、sharp、@anthropic-ai、node_modules（node-pty 除外）"
 
 # ── 9. 签名（由内向外；不用已不推荐的 --deep 来签） ────────────────────────
 step "签名（身份：$([ "$SIGN_ID" = "-" ] && echo "ad-hoc 临时签名" || echo "$SIGN_ID")）"
@@ -379,53 +458,94 @@ step "签名（身份：$([ "$SIGN_ID" = "-" ] && echo "ad-hoc 临时签名" || 
 xattr -cr "$APP"
 find "$APP" -name .DS_Store -delete
 
-sign() {
-  codesign --force --sign "$SIGN_ID" --timestamp=none "$@" || {
-    printf '\n签名失败：%s\n' "$*" >&2
-    [ "$SIGN_ID" = "-" ] || printf '  找不到身份「%s」？用 security find-identity -p codesigning 看钥匙串里有哪些；证书用 make-signing-cert-mac.sh 建。\n' "$SIGN_ID" >&2
+sign() { # 路径...；成功时安静，失败时打印路径、codesign 的原话和提示再退出
+  local out
+  if ! out="$(codesign --force --sign "$SIGN_ID" --timestamp=none "$@" 2>&1)"; then
+    {
+      printf '\n签名失败：%s\n' "$*"
+      printf '  codesign 的原始输出：\n%s\n' "$(printf '%s\n' "$out" | sed 's/^/    /')"
+      if [ "$SIGN_ID" = "-" ]; then
+        printf '  这是临时签名（ad-hoc），不依赖钥匙串；多半是文件带了签不了的内容或磁盘 / 权限有问题，按上面的原话排查。\n'
+      else
+        printf '  身份是「%s」：用 security find-identity -p codesigning 看钥匙串里有没有它；证书用 make-signing-cert-mac.sh 建；\n' "$SIGN_ID"
+        printf '  系统问「codesign 想使用钥匙串里的密钥」时要选「始终允许」。\n'
+      fi
+    } >&2
     exit 1
-  }
+  fi
 }
 # 不开 hardened runtime（不带 --options runtime）：自用的临时 / 自签名包用不着它，也就不需要 JIT 等 entitlements；
 # 将来要公证再加。
-is_macho() { file -b "$1" 2>/dev/null | grep -q 'Mach-O'; }
+is_macho() { # 用 case 匹配而不是 file | grep -q：后者在 pipefail 下会因 grep 提前退出而吃到 SIGPIPE
+  case "$(file -b "$1" 2>/dev/null || true)" in *Mach-O*) return 0 ;; esac
+  return 1
+}
 
 # (1) 散放在包里的原生代码：node-pty 的 spawn-helper 与 pty.node，Framework 里的 dylib / crashpad / ShipIt
 signed=0
 while IFS= read -r -d '' f; do
-  if is_macho "$f"; then sign "$f" >/dev/null 2>&1 || sign "$f"; signed=$((signed + 1)); fi
+  if is_macho "$f"; then sign "$f"; signed=$((signed + 1)); fi
 done < <(find "$DR/node_modules" "$APP/Contents/Frameworks" -type f \( -path '*/Libraries/*' -o -path '*/Helpers/*' -o -path '*/Resources/*' -o -path '*/prebuilds/*' \) -print0)
 say "散放的原生代码：$signed 个"
 # (2) Frameworks
-for fw in "$APP/Contents/Frameworks/"*.framework; do sign "$fw" >/dev/null 2>&1 || sign "$fw"; done
+for fw in "$APP/Contents/Frameworks/"*.framework; do sign "$fw"; done
 say "Frameworks：已签"
 # (3) Helper 应用
-for h in "$APP/Contents/Frameworks/"*.app; do sign "$h" >/dev/null 2>&1 || sign "$h"; done
+for h in "$APP/Contents/Frameworks/"*.app; do sign "$h"; done
 say "Helper：已签"
 # (4) 主包（Resources 里的文件作为资源被封进签名，所以放在最后）
-sign "$APP" >/dev/null 2>&1 || sign "$APP"
+sign "$APP"
 say "主包：已签"
 
-# ── 10. 落位、校验、体积 ───────────────────────────────────────────────────
-step "落位到 $OUT_DIR"
-rm -rf "$OUT_DIR"
-mv "$STAGE" "$OUT_DIR"
-STAGE=""
-APP="$OUT_DIR/$PRODUCT.app"
+# ── 10. 校验：全部对半成品目录做，过了才动旧产物 ───────────────────────────
+step "校验签名与 Info.plist（对半成品目录）"
+plutil -lint "$APP/Contents/Info.plist" >/dev/null || die "主包 Info.plist 没过 plutil -lint。"
+say "plutil -lint：通过"
+# 第一层：签名完整性，必须过。--deep 只是逐层检查嵌套代码，不是在签名。
+# 这一层只看签名在结构和密码学上是否完好、封进去的内容有没有被改，不按系统策略评估证书链（codesign(1)：Verification does not
+# check the signature against OS policy），所以自签名证书也该过；过不了就是真的坏了。
+# 不加 --verbose：详细模式会把每个嵌套代码的 prepared / validated 都打出来，失败时真正的那一行反而被淹没
+vrc=0; vout="$(codesign --verify --deep --strict "$APP" 2>&1)" || vrc=$?
+if [ "$vrc" -ne 0 ]; then
+  die "签名完整性校验没过（codesign --verify --deep --strict，退出码 $vrc）：
+$(printf '%s\n' "$vout" | sed 's/^/    /')
+  上一次的产物没有动。"
+fi
+say "签名完整性（codesign --verify --deep --strict）：通过"
+# 第二层：信任链，只说明、不算失败。要求 anchor trusted 时，签名完好但证书不受信的退出码是 3（codesign(1) DIAGNOSTICS：
+# 所有路径都签得对、但至少一个不满足 -R 给的要求）。
+if [ "$SIGN_ID" = "-" ]; then
+  say "信任链：临时签名没有证书链，不检查。"
+else
+  trc=0; tout="$(codesign --verify -R='anchor trusted' "$APP" 2>&1)" || trc=$?
+  case "$trc" in
+    0) say "信任链：证书受系统信任。" ;;
+    3) say "信任链：证书不在系统信任的链上（自签名证书的正常现象）。签名本身完好，只是别的机器上首次打开要手动放行。" ;;
+    *) say "信任链：没能判断（codesign 退出码 $trc）：$tout" ;;
+  esac
+fi
+codesign -dv "$APP" 2>&1 | grep -E '^(Identifier|Format|Signature|TeamIdentifier)=' | sed 's/^/  /' || true
 
+ZIP_NAME=""
 if [ "${BRIDGE_MAC_ZIP:-}" = 1 ]; then
-  ZIP="$OUT_DIR/$PRODUCT-$APP_VERSION_NAME-$CLIENT_VERSION-mac-arm64.zip"
-  rm -f "$ZIP"
-  ditto -c -k --keepParent "$APP" "$ZIP" || die "打 zip 失败。"
-  say "zip：$ZIP"
+  # zip 也在半成品目录里打好、和 .app 一起落位：打包失败时同样不动旧产物
+  ZIP_NAME="$PRODUCT-$APP_VERSION_NAME-$CLIENT_VERSION-mac-arm64.zip"
+  ditto -c -k --keepParent "$APP" "$STAGE/$ZIP_NAME" || die "打 zip 失败。"
 fi
 
-step "校验签名"
-plutil -lint "$APP/Contents/Info.plist"
-# 校验可以用 --deep（它只是逐层检查嵌套代码，不是在签名）
-codesign --verify --deep --strict --verbose=2 "$APP" || die "codesign 校验没过。"
-echo "codesign --verify --deep --strict：通过"
-codesign -dv "$APP" 2>&1 | grep -E '^(Identifier|Format|Signature|TeamIdentifier)=' | sed 's/^/  /' || true
+# ── 11. 落位、体积 ─────────────────────────────────────────────────────────
+step "落位到 $OUT_DIR"
+OLD="$OUT_DIR.old"
+rm -rf "$OLD"
+[ ! -e "$OUT_DIR" ] || mv "$OUT_DIR" "$OLD"
+if ! mv "$STAGE" "$OUT_DIR"; then
+  [ ! -e "$OLD" ] || mv "$OLD" "$OUT_DIR"
+  die "把新产物放到 $OUT_DIR 失败，旧产物已放回。"
+fi
+STAGE=""
+rm -rf "$OLD"
+APP="$OUT_DIR/$PRODUCT.app"
+[ -z "$ZIP_NAME" ] || say "zip：$OUT_DIR/$ZIP_NAME"
 
 step "完成：$APP"
 du -sh "$APP" | awk '{print "  整包体积：" $1}'

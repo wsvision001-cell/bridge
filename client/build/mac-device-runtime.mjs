@@ -24,14 +24,22 @@ export const MANIFEST_PATH = path.join(HERE, 'mac-device-runtime.txt');
 // 加了新的 importDeviceRuntime('…') 调用点，要同步加到这里。
 export const ENTRIES = ['runtime/browser-actions.mjs', 'runtime/web-bridge.mjs'];
 
-// 这些路径一旦进了闭包就说明设备运行时在往服务端里长：包里不许有服务端、agent 驱动、扩展。
-// 都是相对 src/ 的前缀（目录以 / 结尾）或精确文件名。
+// 这些路径一旦进了闭包就说明设备运行时在往服务端里长：包里不许有服务端、agent 驱动、模型 / 媒体驱动、扩展。
+// 写法同 shell 的 case 通配（* 可以跨 /），相对 src/。stage-mac.sh 的 src_forbidden() 按同一份规则再拦一道——
+// Mac 上没有 Node，只能照单拷贝清单，所以清单被人改坏时要靠那边按路径独立拦住。
+// 改这里必须同步改那边，mac-device-runtime.test.mjs 核对两边一致。
+// runtime/claude-browser.mjs 是浏览器实例池，必须带进包，规则不能误伤它。
 export const FORBIDDEN = [
   'server.mjs', 'cli.mjs', 'app-server.mjs',
-  'agents/', 'routes/', 'mcp/', 'plugins/', 'modules/',
+  'agents/*', 'routes/*', 'mcp/*', 'plugins/*', 'modules/*',
   'runtime/server-run.mjs', 'runtime/server-setup.mjs',
   // 桌面操控（看屏幕 / 键鼠）在 macOS 上这一期不做；它是 PowerShell 实现，也不该被浏览器栈带进来
-  'runtime/remote-control-desktop.mjs',
+  'runtime/remote-control-desktop*',
+  // agent 驱动、换号与供应商转接：模型请求只能从服务端发出
+  'runtime/claude-cli*', 'runtime/claude-account*', 'runtime/claude-upstream*', 'runtime/claude-providers*',
+  'runtime/codex-*', 'runtime/agy-*', 'runtime/vertex-*', 'runtime/model-hub*',
+  // 图像 / 视频 / 语音 / 音乐生成驱动
+  'runtime/imagen*', 'runtime/veo*', 'runtime/tts*', 'runtime/music*',
 ];
 
 const HEADER = [
@@ -86,10 +94,15 @@ export function scanImports(source) {
 
 const posix = (p) => p.split(path.sep).join('/');
 
-function forbiddenReason(rel) {
-  for (const f of FORBIDDEN) {
-    if (f.endsWith('/') ? rel.startsWith(f) : rel === f) return f;
-  }
+/** shell case 通配：只有 *（任意字符，含 /），其余按字面。 */
+export function globMatch(pattern, text) {
+  const re = pattern.split('*').map((p) => p.replace(/[\\^$.+?()[\]{}|]/g, '\\$&')).join('.*');
+  return new RegExp('^' + re + '$').test(text);
+}
+
+/** 命中的禁入规则；没命中返回空串。 */
+export function forbiddenReason(rel) {
+  for (const f of FORBIDDEN) if (globMatch(f, rel)) return f;
   return '';
 }
 
