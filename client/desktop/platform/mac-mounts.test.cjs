@@ -303,3 +303,86 @@ test('collectReport：非 darwin 回 null，而且不调 run', async () => {
 test('defaultRun：只收绝对路径', async () => {
   await assert.rejects(() => mm.defaultRun('mount', []), /绝对路径/);
 });
+
+// ---- 自动挂载用到的解析（设计稿 §8.7 样例 4、5） ----
+
+// 真机形态的 sharing -l（抹掉真实名字）：smb 节缩进一个 tab，节里的键缩进「4 个空格加 2 个 tab」，没有 afp 节
+const REAL_SHARING = [
+  '\t\t\tList of Share Points',
+  'name:\t\t“X”的公共文件夹',
+  'path:\t\t/Users/x/Public',
+  '\tsmb:\t{',
+  '    \t\tname:\t“X”的公共文件夹',
+  '    \t\tshared:\t1',
+  '    \t\tguest access:\t1',
+  '    \t\tread-only:\t0',
+  '    \t\tsealed:\t0',
+  '\t}',
+  '',
+].join('\n');
+
+test('parseSharingList：真机形态（smb 节缩进一个 tab、节内键缩进混用）能解析出来', () => {
+  assert.deepEqual(mm.parseSharingList(REAL_SHARING), [{ name: '“X”的公共文件夹', path: '/Users/x/Public' }]);
+});
+
+test('parseSharingList：真机形态下 shared:0 不收；只开 AFP 不收；节里缩进混用的多条记录互不串', () => {
+  const off = REAL_SHARING.replace('shared:\t1', 'shared:\t0');
+  assert.deepEqual(mm.parseSharingList(off), []);
+  const two = [
+    'name:\t\tA', 'path:\t\t/Users/x/A',
+    '\tafp:\t{', '    \t\tname:\tA', '    \t\tshared:\t1', '\t}',
+    '\tsmb:\t{', '    \t\tname:\tA', '    \t\tshared:\t0', '\t}',
+    '',
+    'name:\t\tB', 'path:\t\t/Users/x/B',
+    '\tsmb:\t{', '    \t\tname:\tB-smb', '    \t\tshared:\t1', '\t}',
+    '',
+  ].join('\n');
+  assert.deepEqual(mm.parseSharingList(two), [{ name: 'B-smb', path: '/Users/x/B' }]);
+  // 节外的 shared 不能被当成 smb 的：afp 节里的 shared:1 不算
+  const afpOnly = ['name:\t\tA', 'path:\t\t/Users/x/A', '\tafp:\t{', '    \t\tshared:\t1', '\t}', ''].join('\n');
+  assert.deepEqual(mm.parseSharingList(afpOnly), []);
+});
+
+const SAMPLE_MOUNT = [
+  '//u@nas._smb._tcp.local/Projects on /Volumes/Projects (smbfs, nodev, nosuid, mounted by me)',
+  '//bridge-member@nas/Projects/bridge-users/alice-7k3m on /Volumes/alice-7k3m (smbfs, nodev, nosuid, mounted by me)',
+  '//bridge-member@nas.local/Projects/bridge-users/alice-7k3m on /Volumes/alice-7k3m-1 (smbfs, nodev, nosuid, mounted by me)',
+  '//x@10.0.0.6/Other on /Volumes/Other (smbfs, nodev, nosuid, mounted by someoneelse)',
+].join('\n');
+
+test('parseMount：传入当前用户名时每行带 byMe，不传就没有这个键，用户名本身不进结果', () => {
+  const rows = mm.parseMount(SAMPLE_MOUNT, { me: 'me' });
+  assert.deepEqual(rows.map((r) => r.byMe), [true, true, true, false]);
+  assert.equal(rows[1].sub, 'bridge-users/alice-7k3m');
+  assert.ok(!JSON.stringify(rows).includes('someoneelse'));
+  assert.ok(!('byMe' in mm.parseMount(SAMPLE_MOUNT)[0]));
+});
+
+test('collectReport：不上报 byMe', async () => {
+  const table = norm({ ...TABLE, '/sbin/mount ': SAMPLE_MOUNT });
+  const report = await mm.collectReport({ run: makeRun(table), os: OS, dns: DNS, net: fakeNet('connect'), version: '1', platform: 'darwin' });
+  assert.ok(report.mounts.length > 0);
+  assert.ok(!JSON.stringify(report).includes('byMe'));
+});
+
+test('hostAliases：名字、去掉 Bonjour 后缀、第一个标签、解析出的地址，全部小写去重', () => {
+  assert.deepEqual(mm.hostAliases('NAS._smb._tcp.local', ['10.0.0.6']).sort(), ['10.0.0.6', 'nas', 'nas.local']);
+  assert.deepEqual(mm.hostAliases('10.0.0.6', []), ['10.0.0.6']);
+  assert.deepEqual(mm.hostAliases('nas', ['::ffff:10.0.0.6', '10.0.0.6']).sort(), ['10.0.0.6', 'nas']);
+});
+
+test('findMounts：别名相交 + 共享名与子路径相等（不分大小写、NFC）才算同一个源', () => {
+  const rows = mm.parseMount(SAMPLE_MOUNT, { me: 'me' });
+  const aliasesOf = (h) => mm.hostAliases(h, h.startsWith('nas') ? ['10.0.0.6'] : []);
+  const member = { hosts: ['nas', 'nas.local', '10.0.0.6'], share: 'projects', path: 'Bridge-Users/Alice-7k3m' };
+  const hit = mm.findMounts(rows, member, aliasesOf);
+  assert.deepEqual(hit.map((r) => r.mountPoint), ['/Volumes/alice-7k3m', '/Volumes/alice-7k3m-1']);
+  const admin = { hosts: ['nas'], share: 'Projects', path: '' };
+  assert.deepEqual(mm.findMounts(rows, admin, aliasesOf).map((r) => r.mountPoint), ['/Volumes/Projects']);
+  // 只有 IP 对得上也算（Other 是 10.0.0.6 上的另一个共享，名字不同所以不算）
+  assert.deepEqual(mm.findMounts(rows, { hosts: ['10.0.0.6'], share: 'Other', path: '' }, aliasesOf).map((r) => r.mountPoint), ['/Volumes/Other']);
+  assert.deepEqual(mm.findMounts(rows, { hosts: ['elsewhere'], share: 'Projects', path: '' }, aliasesOf), []);
+  // NFC：分解写法与合成写法等价
+  const nfd = [{ host: 'nas', share: 'é', sub: '', mountPoint: '/Volumes/é', byMe: true }];
+  assert.equal(mm.findMounts(nfd, { hosts: ['nas'], share: 'é', path: '' }, aliasesOf).length, 1);
+});
