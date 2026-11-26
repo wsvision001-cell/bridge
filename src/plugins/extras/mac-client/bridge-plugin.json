@@ -20,7 +20,7 @@
         "fields": {
           "server": { "type": "string", "label": "服务端路径", "required": true, "max": 400, "desc": "如 D:\\work 或 \\\\nas\\share" },
           "mac": { "type": "string", "label": "Mac 上的路径", "required": true, "max": 400, "desc": "如 /Volumes/share" },
-          "device": { "type": "string", "label": "设备", "default": "", "max": 80, "desc": "留空 = 所有 Mac 设备；只对某一台生效时填它的设备名或设备 id" },
+          "device": { "type": "string", "label": "设备", "default": "", "max": 80, "desc": "留空 = 所有 Mac 设备；只对某一台生效时填它的设备 id。要给成员的某台设备，请填设备 id（设备名只对服务器主机自己的设备算数）" },
           "note": { "type": "string", "label": "备注", "default": "", "max": 120 }
         }
       }
@@ -37,7 +37,7 @@
       "label": "成员的会话也给",
       "section": "给 agent",
       "default": false,
-      "desc": "关着时只有服务器主机本人的会话有提示和换算工具。打开后成员也有，但只看得到「所有 Mac」的规则和写给他自己设备的规则。"
+      "desc": "关着时只有服务器主机本人的会话有提示和换算工具。打开后成员也有，但只看得到「所有 Mac」的规则和按设备 id 写给他自己设备的规则（成员的会话里设备名不算数）。"
     },
     "packageDir": {
       "type": "string",
