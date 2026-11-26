@@ -41,12 +41,9 @@ function fakeCtx(dataDir, over = {}) {
     ops: {
       call: async (name, args, opts) => {
         reg.opsCalls.push(name);
+        // 与核心 ops-call.mjs 的 NAME_RE 一致：操作名要带点（单字的 whoami 在真实核心上恒抛 bad_args）
+        if (!/^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$/.test(name)) throw Object.assign(new Error('bad_args'), { code: 'bad_args' });
         if (name === 'devices.list') return { devices: over.devices ? over.devices(opts?.who) : [] };
-        if (name === 'whoami') {
-          const a = ACCOUNTS.find((x) => x.id === opts?.who?.user);
-          if (!a || a.disabled) throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
-          return { you: { tier: (over.tiers && over.tiers[a.id]) || a.tier } };
-        }
         throw new Error('unexpected op ' + name);
       },
     },
@@ -78,7 +75,7 @@ async function boot(over = {}) {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-guard-'));
   const { ctx, reg } = fakeCtx(dataDir, { devices: (who) => (who?.user === ALICE ? [MAC_A] : who?.user ? [] : [HOST_MAC]), ...over });
   const down = new Set(over.down || []);
-  const core = { usersRootInfo: async () => ({ root: ROOT, system: SYS }), listAccounts: async () => over.accounts || ACCOUNTS };
+  const core = { usersRootInfo: async () => ({ root: ROOT, system: SYS }), listAccounts: async () => (over.accounts || ACCOUNTS).map((a) => ({ ...a, tier: (over.tiers && over.tiers[a.id]) || a.tier })) };
   const deviceAuth = async (tok) => ({
     [TA]: { ok: true, device: { id: MAC_A.id, name: MAC_A.name, owner: 'u:' + ALICE } },
     [TC]: { ok: true, device: { id: 'd-carol', name: 'Carol-Mac', owner: 'u:carol-9x' } },
@@ -263,6 +260,9 @@ test('档位：完全信任档成员的 Mac 有清单；普通档的清单为空
     const carol = await (await t.call(TC, 'GET', 'mounts')).json();
     assert.deepEqual(carol.items, []);
     assert.equal(carol.credential, null);
+    assert.equal(carol.drain, true, '经 HTTP 响应带显式的 drain / reason');
+    assert.equal(carol.reason, 'tier-not-allowed');
+    assert.equal('drain' in mine, false);
     const pub = crypto.generateKeyPairSync('x25519').publicKey.export({ format: 'jwk' }).x;
     const rev = t.ctx.store.get('cred').rev;
     const denied = await t.call(TC, 'POST', 'credential', { v: 1, rev, pub });
@@ -276,7 +276,7 @@ test('档位：完全信任档成员的 Mac 有清单；普通档的清单为空
     assert.deepEqual(down.items, []);
     const again = await t.call(TA, 'POST', 'credential', { v: 1, rev, pub });
     assert.equal((await again.json()).code, 'tier-not-allowed');
-    assert.ok(t.reg.opsCalls.includes('whoami'), '档位是用公共的只读操作 whoami 查的');
+    assert.deepEqual(t.reg.opsCalls.filter((n) => !n.includes('.')), [], '档位读账号库，不调任何不带点的操作名（whoami）');
   } finally { await t.done(); }
 });
 

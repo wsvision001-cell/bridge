@@ -175,6 +175,22 @@ test('mounts：成员拿到自己的计划；have 命中回 changed:false；5 �
   });
 });
 
+test('mounts：服务端主动推 mounts 任务（pushMounts）以后，该设备的重拉不被自家的 5 秒限频挡回；别的设备不受影响', async () => {
+  const t = 1_000_000;
+  await withServer({ now: () => t }, async ({ call, channel }) => {
+    assert.equal((await call('GET', 'mounts')).status, 200);
+    assert.equal((await call('GET', 'mounts')).status, 429, '没推过：5 秒限频照旧');
+    assert.equal((await call('GET', 'mounts', { token: HOST_TOKEN })).status, 200);
+    channel.pushMounts([HOST_DEV.id], 'plan-changed');   // 推的是主机设备，成员设备的限频还在
+    assert.equal((await call('GET', 'mounts')).status, 429);
+    for (const reason of ['plan-changed', 'credential-changed', 'admin']) {
+      channel.pushMounts([MEMBER_DEV.id], reason);
+      assert.equal((await call('GET', 'mounts')).status, 200, reason + '：推了以后马上重拉能成');
+      assert.equal((await call('GET', 'mounts')).status, 429, reason + '：重拉之后限频恢复');
+    }
+  });
+});
+
 test('mounts：主机的 Mac 拿到管理员清单（keychain，没有凭据）；计划后端出错回 503', async () => {
   await withServer({}, async ({ call }) => {
     const j = await (await call('GET', 'mounts', { token: HOST_TOKEN })).json();

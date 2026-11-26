@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mountFrom, adminPlan, memberPlan, planRev, hostsFor, itemId, buildPlan, locKey } from './mount-plan.mjs';
+import { mountFrom, adminPlan, memberPlan, planRev, hostsFor, itemId, buildPlan, locKey, PLAN_REASONS } from './mount-plan.mjs';
 import { parseTemplate } from './member-rule.mjs';
 import { normalizeRules, parsePath } from './paths.mjs';
 
@@ -239,4 +239,20 @@ test('buildPlan：成员计划带 credential，管理员计划 credential 为 nu
   assert.ok(JSON.stringify(p).indexOf('password') < 0);
   // 计划里一个字段都不多
   assert.deepEqual(Object.keys(p.items[0]).sort(), ['auth', 'checkBridgeDir', 'hosts', 'id', 'kind', 'method', 'mountPoint', 'path', 'share']);
+});
+
+test('buildPlan：drain / reason 是显式字段；只有 drain 会让 rev 变（客户端靠 rev 才知道要清盘）；非法 reason 丢掉', () => {
+  const plain = buildPlan({ role: 'member', items: [], credRev: '' });
+  assert.equal('drain' in plain, false);
+  assert.equal('reason' in plain, false);
+  const drain = buildPlan({ role: 'member', items: [], credRev: '', drain: true, reason: 'tier-not-allowed' });
+  assert.equal(drain.drain, true);
+  assert.equal(drain.reason, 'tier-not-allowed');
+  assert.notEqual(drain.rev, plain.rev);
+  const off = buildPlan({ role: 'member', items: [], credRev: '', reason: 'disabled' });
+  assert.equal(off.rev, plain.rev, 'reason 只是说明，不影响 rev');
+  assert.equal('drain' in off, false);
+  assert.equal('reason' in buildPlan({ role: 'member', items: [], reason: 'whatever' }), false);
+  assert.equal('drain' in buildPlan({ role: 'member', items: [], drain: 'yes' }), false, '只认 === true');
+  assert.deepEqual(PLAN_REASONS, ['tier-not-allowed', 'account-disabled', 'trust-pending', 'disabled', 'unavailable']);
 });

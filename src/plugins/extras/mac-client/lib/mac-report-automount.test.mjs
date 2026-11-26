@@ -50,7 +50,7 @@ test('automount：id 不合格或不在当前计划里的项丢掉；最多 16 �
   assert.equal(sanitizeReport({ ...MEMBER_SAMPLE, automount: { ...AM, items: many } }, { role: 'member' }).report.automount.items.length, 16);
 });
 
-test('automount：字段按类型收口；pending 才有 nextRetryAt，mount-failed 才有 rc；多个挂载点最多 4 个', () => {
+test('automount：字段按类型收口；按退避重试的状态（pending / host-unreachable / mount-failed / keychain-*）才有 nextRetryAt，mount-failed 才有 rc；多个挂载点最多 4 个', () => {
   const r = sanitizeReport({ ...MEMBER_SAMPLE, automount: { planRev: 'XYZ', credRev: 'a b', items: [
     { id: 'm-00000001', state: 'pending', nextRetryAt: '2026-11-26T09:01:00Z', rc: 5, how: 'x', bridgeDirVisible: 'yes' },
     { id: 'm-00000002', state: 'mount-failed', rc: 65.5, nextRetryAt: '2026-11-26T09:01:00Z' },
@@ -63,11 +63,36 @@ test('automount：字段按类型收口；pending 才有 nextRetryAt，mount-fai
   assert.equal(a.credRev, '');
   const by = Object.fromEntries(a.items.map((x) => [x.id, x]));
   assert.deepEqual(by['m-00000001'], { id: 'm-00000001', state: 'pending', nextRetryAt: '2026-11-26T09:01:00Z' });
-  assert.deepEqual(by['m-00000002'], { id: 'm-00000002', state: 'mount-failed' });
+  // 客户端对 host-unreachable / mount-failed / keychain-locked 也上报 nextRetryAt（退避重试）；以前只留 pending 的，其余被服务端丢掉
+  assert.deepEqual(by['m-00000002'], { id: 'm-00000002', state: 'mount-failed', nextRetryAt: '2026-11-26T09:01:00Z' });
   assert.deepEqual(by['m-00000003'], { id: 'm-00000003', state: 'mount-failed', rc: 65 });
   assert.deepEqual(by['m-00000004'].mountPoints, ['/Volumes/a', '/Volumes/a-1', '/Volumes/a-2', '/Volumes/a-3']);
   assert.equal(by['m-00000004'].mountPoint, '/Volumes/a');
   assert.deepEqual(by['m-00000005'], { id: 'm-00000005', state: 'ok' });
+});
+
+test('automount：nextRetryAt 只留给会重试的状态；其余状态（ok / auth-failed / suffixed ...）带了也丢掉', () => {
+  const at = '2026-11-26T09:01:00Z';
+  const states = ['pending', 'host-unreachable', 'mount-failed', 'keychain-locked', 'keychain-error', 'ok', 'auth-failed', 'suffixed', 'ejected'];
+  const r = sanitizeReport({ ...MEMBER_SAMPLE, automount: { items: states.map((state, i) => ({ id: 'm-0000000' + i, state, nextRetryAt: at })) } }, { role: 'member' });
+  const kept = r.report.automount.items.filter((x) => x.nextRetryAt).map((x) => x.state);
+  assert.deepEqual(kept, ['pending', 'host-unreachable', 'mount-failed', 'keychain-locked', 'keychain-error']);
+});
+
+test('automount：mountPoints（实际）优先于 mountPoint（预期）；只有 mountPoint 时（老写法）照旧', () => {
+  const r = sanitizeReport({ ...MEMBER_SAMPLE, automount: { items: [
+    { id: 'm-00000001', state: 'suffixed', mountPoint: '/Volumes/a', mountPoints: ['/Volumes/a-1'] },
+    { id: 'm-00000002', state: 'duplicate', mountPoint: '/Volumes/a', mountPoints: ['/Volumes/a', '/Volumes/a-1', 'rel', 7] },
+    { id: 'm-00000003', state: 'elsewhere', mountPoint: '/Volumes/a', mountPoints: ['relative', ''] },
+    { id: 'm-00000004', state: 'suffixed', mountPoints: ['/Volumes/a-1'] },
+    { id: 'm-00000005', state: 'ok', mountPoint: '/Volumes/a' },
+  ] } }, { role: 'member' });
+  const by = Object.fromEntries(r.report.automount.items.map((x) => [x.id, x]));
+  assert.deepEqual([by['m-00000001'].mountPoint, by['m-00000001'].mountPoints], ['/Volumes/a', ['/Volumes/a-1']]);
+  assert.deepEqual(by['m-00000002'].mountPoints, ['/Volumes/a', '/Volumes/a-1']);
+  assert.deepEqual([by['m-00000003'].mountPoint, by['m-00000003'].mountPoints], ['/Volumes/a', ['/Volumes/a']], 'mountPoints 里没有合格的路径就退回 mountPoint');
+  assert.deepEqual([by['m-00000004'].mountPoint, by['m-00000004'].mountPoints], ['/Volumes/a-1', ['/Volumes/a-1']], '没有预期路径时取实际的第一个');
+  assert.deepEqual([by['m-00000005'].mountPoint, by['m-00000005'].mountPoints], ['/Volumes/a', ['/Volumes/a']]);
 });
 
 test('automount 不是对象就不要；errors 照旧清洗', () => {

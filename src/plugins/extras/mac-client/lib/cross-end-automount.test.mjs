@@ -1,0 +1,96 @@
+// 跨端联调：用客户端 createAutomount 的 status() 真实输出（不是手写样例）走服务端 sanitizeReport -> buildMemberRows。
+// 契约：客户端 status() 里每项的 mountPoint 是「计划里的预期挂载点」，mountPoints 才是「实际检测到的挂载点」（suffixed / duplicate / elsewhere 时两者不同）。
+// 服务端以前只认 mountPoint，实际路径被预期路径盖掉，状态表就把 /Volumes/alice 当成 Mac 挂出来的名字。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import { sanitizeReport } from './mac-report.mjs';
+import { buildMemberRows } from './member-status.mjs';
+
+const CLIENT = fileURLToPath(new URL('../../../../../client/desktop/platform/mac-automount.cjs', import.meta.url));
+const skip = existsSync(CLIENT) ? false : '没有客户端源码（插件单独发布时）';
+const require = createRequire(import.meta.url);
+
+const ITEM = {
+  id: 'm-7d1e09aa', kind: 'member', hosts: ['nas', 'nas.local', '10.0.0.6'], share: 'Projects', path: 'bridge-users/alice-7k3m',
+  mountPoint: '/Volumes/alice-7k3m', method: 'volumes', auth: 'bridge', checkBridgeDir: true,
+};
+const PLAN = { v: 1, changed: true, role: 'member', rev: '3f9c2a1b7d004e11', items: [ITEM], credential: { rev: 'Hk2m9QxTzv0aB1cD', host: 'nas' }, retry: { minSec: 15, maxSec: 600 } };
+const row = (mountPoint) => ({ host: 'nas', share: 'Projects', sub: 'bridge-users/alice-7k3m', mountPoint, byMe: true });
+const noEntry = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+
+// 客户端实例：假的钥匙串 / 网络 / 文件系统，已有的挂载由 volumes 给；不起任何定时器
+async function clientStatus(volumes) {
+  const { createAutomount } = require(CLIENT);
+  const realNetfs = require(path.join(path.dirname(CLIENT), 'mac-netfs.cjs'));
+  const am = createAutomount({
+    fetchPlan: async () => ({ ok: true, body: PLAN }),
+    fetchCred: async () => ({ ok: false }),
+    keychain: { hasItem: async () => null, read: async () => null, write: async () => true, removeAll: async () => 0 },
+    netfs: { ...realNetfs, mount: async () => ({ rc: 1, points: [] }), unmount: async () => true, mountSmbfsFallback: async () => ({ rc: null, err: 'unsupported' }) },
+    mounts: { list: async () => volumes.map((v) => ({ ...v })) },
+    fs: {
+      readFile: async () => { throw noEntry(); }, writeFile: async () => {}, rename: async () => {}, unlink: async () => {}, mkdir: async () => {},
+      stat: async () => { throw noEntry(); }, readdir: async () => { throw noEntry(); }, access: async () => { throw noEntry(); },
+    },
+    dns: { lookup: async () => [{ address: '10.0.0.6', family: 4 }] },
+    os: { homedir: () => '/Users/me', userInfo: () => ({ username: 'me' }) },
+    reach: async () => true, stateFile: '', log: () => {}, platform: 'darwin',
+    timers: { setTimeout: () => ({ unref() {} }), clearTimeout: () => {}, now: () => Date.now() },
+  });
+  await am.sync('start').catch(() => {});
+  am.start();
+  for (let i = 0; i < 200 && !(am.status()?.items?.[0] && am.status().items[0].state !== 'pending'); i++) await new Promise((r) => setTimeout(r, 5));
+  const st = am.status();
+  am.stop();
+  return st;
+}
+
+// 把客户端上报的 automount 原样塞进成员上报，走服务端清洗，再生成状态表那一行
+function rowFor(automount) {
+  const r = sanitizeReport({ v: 1, role: 'member', client: { version: '1.0' }, automount, errors: [] }, { role: 'member', planIds: new Set([ITEM.id]) });
+  assert.ok(r.report, '服务端清洗通过');
+  const dev = { id: 'd-alice', name: 'Alice-Mac', online: true };
+  const rows = buildMemberRows({
+    accounts: [{ id: 'alice-7k3m', name: 'alice', tier: 'pro', disabled: false, service: false }],
+    devices: new Map([['alice-7k3m', [dev]]]), reports: new Map([['d-alice', { receivedAt: 1, report: r.report }]]), lastSeen: new Map(),
+    plans: new Map([['alice-7k3m', { ok: true, item: { id: ITEM.id, mountPoint: ITEM.mountPoint } }]]), planRevs: new Map(), macPaths: new Map(), global: null,
+    credSet: true, deliveries: { lastFor: () => null }, now: 1000,
+  });
+  return { report: r.report, row: rows[0] };
+}
+
+test('suffixed：客户端 status() 的 mountPoint 是预期路径、mountPoints 是实际的 -1；服务端保留实际路径，状态表说的是实际挂出来的名字', { skip }, async () => {
+  const st = await clientStatus([row('/Volumes/alice-7k3m-1')]);
+  assert.equal(st.items[0].state, 'suffixed');
+  assert.equal(st.items[0].mountPoint, '/Volumes/alice-7k3m');
+  assert.deepEqual(st.items[0].mountPoints, ['/Volumes/alice-7k3m-1']);
+  const { report, row: r } = rowFor(st);
+  const it = report.automount.items[0];
+  assert.deepEqual(it.mountPoints, ['/Volumes/alice-7k3m-1'], '实际路径不能被预期路径盖掉');
+  assert.equal(it.mountPoint, '/Volumes/alice-7k3m', '预期的挂载点另外保留');
+  assert.equal(r.code, 'suffixed');
+  assert.match(r.message, /\/Volumes\/alice-7k3m-1/);
+});
+
+test('duplicate：两处挂载都列出来', { skip }, async () => {
+  const st = await clientStatus([row('/Volumes/alice-7k3m'), row('/Volumes/alice-7k3m-1')]);
+  assert.equal(st.items[0].state, 'duplicate');
+  const { report, row: r } = rowFor(st);
+  assert.deepEqual(report.automount.items[0].mountPoints, ['/Volumes/alice-7k3m', '/Volumes/alice-7k3m-1']);
+  assert.equal(r.code, 'duplicate');
+  assert.match(r.message, /\/Volumes\/alice-7k3m、\/Volumes\/alice-7k3m-1/);
+});
+
+test('elsewhere：挂在别处，状态表给出别处的路径', { skip }, async () => {
+  const st = await clientStatus([row('/Volumes/somewhere-else')]);
+  assert.equal(st.items[0].state, 'elsewhere');
+  const { report, row: r } = rowFor(st);
+  assert.deepEqual(report.automount.items[0].mountPoints, ['/Volumes/somewhere-else']);
+  assert.equal(r.code, 'elsewhere');
+  assert.match(r.message, /\/Volumes\/somewhere-else/);
+  assert.doesNotMatch(r.message, /alice-7k3m/);
+});

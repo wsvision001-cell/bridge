@@ -30,8 +30,30 @@ test('listAccounts：只取需要的字段，不带哈希之类', async () => {
   ] }) });
   const list = await k.listAccounts();
   assert.deepEqual(list, [
-    { id: 'alice-7k3m', name: 'Alice', disabled: false, tier: 'user', service: false },
-    { id: 'bob', name: 'bob', disabled: true, tier: 'pro', service: false },
+    { id: 'alice-7k3m', name: 'Alice', disabled: false, tier: 'user', service: false, trustPending: false },
+    { id: 'bob', name: 'bob', disabled: true, tier: 'pro', service: false, trustPending: false },
   ]);
   assert.doesNotMatch(JSON.stringify(list), /SECRET/);
+});
+
+test('listAccounts：带出 trustPending（遗留的完全信任账号还没经管理员确认）；只有 pro 档才算待确认', async () => {
+  const k = makeCoreInfo({ importer: async () => ({ listUsers: () => [
+    { id: 'old', name: 'old', tier: 'pro', trustPending: true },
+    { id: 'low', name: 'low', tier: 'user', trustPending: true },
+    { id: 'ack', name: 'ack', tier: 'pro', trustPending: false },
+  ] }) });
+  const by = Object.fromEntries((await k.listAccounts()).map((a) => [a.id, a]));
+  assert.equal(by.old.trustPending, true);
+  assert.equal(by.low.trustPending, false);
+  assert.equal(by.ack.trustPending, false);
+});
+
+test('listenHost：读核心 config 的 LISTEN_HOST（ctx.runtime 里没有）；拿不到回 null，结果缓存', async () => {
+  let n = 0;
+  const ok = makeCoreInfo({ importer: async (spec) => { n++; assert.equal(spec, '@bridge/core/config/index.mjs'); return { LISTEN_HOST: ' 192.168.1.20 ' }; } });
+  assert.equal(await ok.listenHost(), '192.168.1.20');
+  await ok.listenHost();
+  assert.equal(n, 1);
+  assert.equal(await makeCoreInfo({ importer: async () => ({}) }).listenHost(), null);
+  assert.equal(await makeCoreInfo({ importer: async () => { throw new Error('x'); } }).listenHost(), null);
 });
