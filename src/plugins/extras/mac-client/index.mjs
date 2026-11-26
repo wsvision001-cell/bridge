@@ -1,4 +1,6 @@
 // Mac 客户端适配插件：服务端路径 ↔ Mac 挂载路径的对照与换算、macOS 设备的 agent 提示、Mac 客户端包的版本与下载。
+// 还有「Mac 路径配对」应用（lib/pair-app.mjs）：自动查出服务端文件夹的网络位置，对着 Mac 的上报配出对照行，两边实测通过才保存。
+// 声明式应用（ui.app.view）是可选能力：这台 bridge 没有就不登记应用，其余功能照常。
 // 实现都在 lib/ 下，这里只做编排。
 
 import { setup } from './lib/setup.mjs';

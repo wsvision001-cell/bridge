@@ -2,18 +2,18 @@
   "id": "mac-client",
   "name": "Mac 客户端适配",
   "version": "0.1.0",
-  "description": "给 macOS 瘦客户端用：服务端路径与 Mac 上挂载路径的对照表和换算工具、会话用到 Mac 设备时给 Claude 的简短提示、Mac 客户端包的版本查询与下载。",
+  "description": "给 macOS 瘦客户端用：服务端路径与 Mac 上挂载路径的对照表和换算工具、会话用到 Mac 设备时给 Claude 的简短提示、Mac 客户端包的版本查询与下载；还有「Mac 路径配对」应用：选一个服务端文件夹，自动查出它的网络位置，对着 Mac 上报的挂载与共享配出对照行，两边实测通过才保存（手填方式仍保留）。",
   "author": "claude-bridge",
   "category": "devices",
   "entry": "index.mjs",
   "engines": { "pluginApi": 3 },
-  "permissions": ["routes", "claude.tools", "claude.control", "ops"],
+  "permissions": ["routes", "claude.tools", "claude.control", "ops", "ui", "process", "notify"],
   "config": {
     "mappings": {
       "type": "array",
       "label": "路径对照表",
       "section": "路径对照",
-      "desc": "同一个共享文件夹在服务端和 Mac 上的两种写法。只写前缀：子目录、文件自动跟着换。",
+      "desc": "同一个共享文件夹在服务端和 Mac 上的两种写法。只写前缀：子目录、文件自动跟着换。推荐在主页的「Mac 路径配对」应用里自动配（备注里带「自动配对」的行就是它写的），这里留作手填兜底。",
       "max": 100,
       "items": {
         "type": "object",

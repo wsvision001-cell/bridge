@@ -1,0 +1,193 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { locate, createLimiter, serverIdentity } from './locate.mjs';
+
+const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+const lower = (s) => String(s).toLowerCase();
+
+// 假文件系统：links = 路径 → { target, realpath? }；dirs = 存在的普通目录；realFail = realpath 一律失败（目标连不上）
+function fakeFs({ links = {}, dirs = [], realFail = false, uncOk = true } = {}) {
+  const L = new Map(Object.entries(links).map(([k, v]) => [lower(k), v]));
+  const D = new Set(dirs.map(lower));
+  const linkOf = (p) => {
+    const low = lower(p);
+    for (const [k, v] of L) if (low === k || low.startsWith(k + '\\')) return { key: k, v };
+    return null;
+  };
+  return {
+    calls: [],
+    async realpath(p) {
+      this.calls.push(['realpath', p]);
+      const hit = linkOf(p);
+      if (hit) {
+        if (realFail || !hit.v.reachable) throw enoent();
+        return hit.v.target + p.slice(hit.key.length);
+      }
+      if (D.has(lower(p)) || [...D].some((d) => lower(p).startsWith(d + '\\'))) return p;
+      throw enoent();
+    },
+    async lstat(p) {
+      this.calls.push(['lstat', p]);
+      const low = lower(p.replace(/\\$/, ''));
+      if (L.has(low)) return { isSymbolicLink: () => true };
+      if (D.has(low) || /^[a-z]:$/.test(low) && [...D].some((d) => d.startsWith(low))) return { isSymbolicLink: () => false };
+      throw enoent();
+    },
+    async readlink(p) { return L.get(lower(p)).target; },
+    async stat(p) {
+      if (String(p).startsWith('\\\\') && !uncOk) throw enoent();
+      return {};
+    },
+  };
+}
+
+const base = (over = {}) => ({
+  netUse: async () => [],
+  regShares: async () => [],
+  os: { hostname: () => 'SRV', networkInterfaces: () => ({ eth0: [{ address: '10.0.0.5', internal: false }, { address: '127.0.0.1', internal: true }] }) },
+  lookup: async () => [{ address: '10.0.0.6' }],
+  ...over,
+});
+
+test('UNC 原样返回：kind=unc、via=unc，并带上主机解析出的地址', async () => {
+  const r = await locate('\\\\nas\\Share\\a\\b', base({ fs: fakeFs() }));
+  assert.equal(r.kind, 'unc');
+  assert.equal(r.via, 'unc');
+  assert.deepEqual(r.unc, { host: 'nas', share: 'Share', segs: ['a', 'b'] });
+  assert.equal(r.uncText, '\\\\nas\\Share\\a\\b');
+  assert.equal(r.reachable, true);
+  assert.deepEqual(r.hostAddrs, ['10.0.0.6']);
+});
+
+test('UNC 打不开：reachable=false、code=server-unreachable', async () => {
+  const r = await locate('//nas/share', base({ fs: fakeFs({ uncOk: false }) }));
+  assert.equal(r.kind, 'unc');
+  assert.equal(r.reachable, false);
+  assert.equal(r.code, 'server-unreachable');
+});
+
+test('主机写 IP 时不再解析', async () => {
+  let looked = 0;
+  const r = await locate('\\\\10.0.0.9\\s', base({ fs: fakeFs(), lookup: async () => { looked++; return []; } }));
+  assert.deepEqual(r.hostAddrs, ['10.0.0.9']);
+  assert.equal(looked, 0);
+});
+
+test('符号链接加子目录：realpath 给出 UNC，via=symlink，后半截原样保留', async () => {
+  const fs = fakeFs({ links: { 'E:\\nas-projects': { target: '\\\\nas\\bridge\\projects', reachable: true } } });
+  const r = await locate('e:\\nas-projects\\p1\\src', base({ fs }));
+  assert.equal(r.kind, 'unc');
+  assert.equal(r.via, 'symlink');
+  assert.equal(r.uncText, '\\\\nas\\bridge\\projects\\p1\\src');
+  assert.deepEqual(r.chain, ['E:\\nas-projects\\p1\\src', '\\\\nas\\bridge\\projects\\p1\\src']);
+  assert.equal(r.reachable, true);
+});
+
+test('realpath 失败（目标连不上）：逐段 readlink，reachable=false 但仍说得出指向哪', async () => {
+  const fs = fakeFs({ links: { 'E:\\mac-projects': { target: '\\\\mac\\bridge-ws', reachable: false } }, dirs: ['E:'] });
+  const r = await locate('E:\\mac-projects\\demo', base({ fs, regShares: async () => [] }));
+  assert.equal(r.kind, 'unc');
+  assert.equal(r.via, 'symlink');
+  assert.equal(r.uncText, '\\\\mac\\bridge-ws\\demo');
+  assert.equal(r.reachable, false);
+  assert.equal(r.code, 'server-unreachable');
+});
+
+test('链接指向另一个盘符路径：继续往下查', async () => {
+  const links = { 'd:\\hop': 'E:\\jump', 'e:\\jump': '\\\\nas\\s\\x' };
+  const fs = {
+    realpath: async () => { throw enoent(); },
+    lstat: async (p) => {
+      const k = lower(p).replace(/\\$/, '');
+      if (links[k] || /^[de]:$/.test(k)) return { isSymbolicLink: () => !!links[k] };
+      throw enoent();
+    },
+    readlink: async (p) => links[lower(p)],
+    stat: async () => ({}),
+  };
+  const r = await locate('D:\\hop\\a', base({ fs }));
+  assert.equal(r.kind, 'unc');
+  assert.equal(r.uncText, '\\\\nas\\s\\x\\a');
+  assert.equal(r.chain[0], 'D:\\hop\\a');
+});
+
+test('映射盘：realpath 还是盘符，但 net use 里有，结果是 UNC，via=mapped', async () => {
+  const fs = fakeFs({ dirs: ['Z:\\work'] });
+  const r = await locate('Z:\\work\\p', base({ fs, netUse: async () => [{ drive: 'Z:', unc: '\\\\nas\\data' }] }));
+  assert.equal(r.kind, 'unc');
+  assert.equal(r.via, 'mapped');
+  assert.equal(r.uncText, '\\\\nas\\data\\work\\p');
+});
+
+test('映射盘 realpath 直接给 UNC：via 仍记 mapped', async () => {
+  const fs = fakeFs({ links: { 'Z:': { target: '\\\\nas\\data', reachable: true } } });
+  const r = await locate('Z:\\work', base({ fs, netUse: async () => [{ drive: 'Z:', unc: '\\\\nas\\data' }] }));
+  assert.equal(r.via, 'mapped');
+  assert.equal(r.uncText, '\\\\nas\\data\\work');
+});
+
+test('映射盘当前连不上（盘根都打不开）：用 net use 里的 UNC，reachable=false', async () => {
+  const r = await locate('Z:\\work', base({ fs: fakeFs(), netUse: async () => [{ drive: 'Z:', unc: '\\\\nas\\data' }] }));
+  assert.equal(r.uncText, '\\\\nas\\data\\work');
+  assert.equal(r.reachable, false);
+});
+
+test('盘符看不到（服务端进程会话里没有这个映射盘）：mapped-other-session', async () => {
+  const r = await locate('Y:\\work', base({ fs: fakeFs() }));
+  assert.equal(r.kind, 'invalid');
+  assert.equal(r.code, 'mapped-other-session');
+});
+
+test('本机共享：按最长前缀匹配，kind=server-share，主机取服务端名字', async () => {
+  const fs = fakeFs({ dirs: ['D:\\work\\proj\\sub'] });
+  const shares = [{ name: 'work', path: 'D:\\work' }, { name: 'proj', path: 'D:\\WORK\\proj' }, { name: 'other', path: 'D:\\work2' }];
+  const r = await locate('D:\\work\\proj\\sub', base({ fs, regShares: async () => shares }));
+  assert.equal(r.kind, 'server-share');
+  assert.deepEqual(r.unc, { host: 'SRV', share: 'proj', segs: ['sub'] });
+  assert.equal(r.uncText, '\\\\SRV\\proj\\sub');
+  assert.deepEqual(r.hostAddrs, ['10.0.0.5']);
+});
+
+test('本地没共享的回 not-network；相对路径、posix 路径回 invalid；不存在回 not-found', async () => {
+  const fs = fakeFs({ dirs: ['D:\\work'] });
+  assert.equal((await locate('D:\\work', base({ fs }))).code, 'not-network');
+  assert.equal((await locate('D:\\work', base({ fs }))).kind, 'local');
+  assert.equal((await locate('work\\a', base({ fs }))).code, 'invalid');
+  assert.equal((await locate('/Volumes/x', base({ fs }))).code, 'invalid');
+  assert.equal((await locate('', base({ fs }))).code, 'invalid');
+  assert.equal((await locate('D:\\nope\\x', base({ fs }))).code, 'not-found');
+});
+
+test('限流器：并发不超过 2，超时只是不再等、名额等底层返回才还', async () => {
+  const limit = createLimiter(2);
+  let running = 0;
+  let peak = 0;
+  const job = () => new Promise((r) => { running++; peak = Math.max(peak, running); setTimeout(() => { running--; r(1); }, 20); });
+  await Promise.all(Array.from({ length: 6 }, () => limit(job, 1000)));
+  assert.equal(peak, 2);
+
+  const lim2 = createLimiter(1);
+  let release;
+  const hang = lim2(() => new Promise((r) => { release = r; }), 30);
+  await assert.rejects(hang, (e) => e.code === 'ETIMEOUT');
+  let ran = false;
+  const second = lim2(async () => { ran = true; return 'ok'; }, 1000);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(ran, false, '挂着的调用还没返回，名额不还');
+  release();
+  assert.equal(await second, 'ok');
+});
+
+test('限流器：排队太多直接拒绝', async () => {
+  const limit = createLimiter(1, 2);
+  const hang = () => new Promise(() => {});
+  limit(hang, 100).catch(() => {});
+  limit(hang, 100).catch(() => {});
+  limit(hang, 100).catch(() => {});
+  await assert.rejects(limit(hang, 100), (e) => e.code === 'EBUSY');
+});
+
+test('serverIdentity：主机名和非回环地址', () => {
+  const id = serverIdentity({ os: base().os });
+  assert.deepEqual(id, { names: ['SRV'], addrs: ['10.0.0.5'] });
+});

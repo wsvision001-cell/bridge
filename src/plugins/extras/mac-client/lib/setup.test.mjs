@@ -21,7 +21,7 @@ const MAPPINGS = [
 ];
 
 function fakeCtx({ devices = [], dataDir, runtime = {}, whoami = null }) {
-  const reg = { options: [], tools: [], routes: new Map(), middleware: [], status: null, logs: [], whoamiCalls: 0 };
+  const reg = { options: [], tools: [], routes: new Map(), middleware: [], status: null, logs: [], whoamiCalls: 0, onConfig: [], apps: [], actions: new Map(), notices: [], disposers: [], refreshes: 0 };
   const deny = (res, code) => { res.writeHead(code, { 'Content-Type': 'text/plain' }); res.end(String(code)); return null; };
   const ctx = {
     id: 'mac-client', dataDir, runtime,
@@ -39,7 +39,13 @@ function fakeCtx({ devices = [], dataDir, runtime = {}, whoami = null }) {
     tools: { add: (spec) => reg.tools.push(spec) },
     route: (method, p, handler) => { for (const m of [].concat(method)) reg.routes.set(m + ' ' + p, handler); },
     router: { use: (fn, opts) => reg.middleware.push({ fn, opts }) },
-    status: (fn) => { reg.status = fn; },
+    status: Object.assign((fn) => { reg.status = fn; }, { refresh: () => { reg.refreshes++; } }),
+    onConfig: (fn) => reg.onConfig.push(fn),
+    onDispose: (fn) => reg.disposers.push(fn),
+    ui: { app: (spec) => reg.apps.push(spec), refresh: () => {} },
+    action: (spec) => reg.actions.set(spec.id, spec),
+    notify: (n) => reg.notices.push(n),
+    store: { get: (k, d) => d, set: () => {} },
     http: {
       user: (req, res) => (req.headers.authorization === 'Bearer ok' || req.headers.authorization === 'Bearer host' ? { kind: 'user' } : deny(res, 401)),
       host: (req, res) => (req.headers.authorization === 'Bearer host' ? { kind: 'admin' } : deny(res, 403)),
@@ -472,4 +478,117 @@ test('本机地址记在每次 setup 自己的闭包里：插件重载、端口�
     if (a.listening) await new Promise((r) => a.close(r));
     rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+// ── 路径配对：热更新、接口挂载、应用登记、状态块、重测按钮 ──
+
+test('配置热更新：只有对照表变了就原地换规则，hint / members / packageDir 变了回 false（整个重启）', async () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
+  try {
+    const { ctx, reg } = fakeCtx({ devices: [MAC], dataDir });
+    setup(ctx, cfg(), { sessionLink: async () => undefined });
+    assert.equal(reg.onConfig.length, 1, '必须登记 onConfig，不然保存配置会让插件整个重启');
+    const turn = { ctx: { kind: 'admin' } };
+    const tool = reg.tools[0];
+    assert.equal((await tool.handler({ path: 'D:\\work\\a' }, turn)).result, '/Volumes/work/a');
+
+    const next = cfg({ mappings: [{ server: 'F:\\new', mac: '/Volumes/new' }] });
+    assert.equal(reg.onConfig[0](next, cfg()), true);
+    assert.equal((await tool.handler({ path: 'F:\\new\\x' }, turn)).result, '/Volumes/new/x');
+    assert.equal((await tool.handler({ path: 'D:\\work\\a' }, turn)).ok, false, '旧规则没了');
+    assert.match((await reg.status()).items.find((i) => i.label === '路径对照').value, /^1 条可用/);
+
+    assert.equal(reg.onConfig[0](cfg({ hint: false }), cfg()), false);
+    assert.equal(reg.onConfig[0](cfg({ members: true }), cfg()), false);
+    assert.equal(reg.onConfig[0](cfg({ packageDir: 'D:\\pk' }), cfg()), false);
+    assert.equal(reg.onConfig[0](cfg(), cfg()), true);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test('热更新之后，提示里的对照表也用新规则', async () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
+  try {
+    const { ctx, reg } = fakeCtx({ devices: [MAC], dataDir });
+    setup(ctx, cfg(), { sessionLink: async () => MAC.id });
+    reg.onConfig[0](cfg({ mappings: [{ server: 'F:\\new', mac: '/Volumes/new' }] }), cfg());
+    const r = await reg.options[0].fn({ ctx: { kind: 'admin' }, sessionId: 's' });
+    assert.match(r.append, /F:\\new ↔ \/Volumes\/new/);
+    assert.doesNotMatch(r.append, /D:\\work/);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test('登记了「Mac 路径配对」应用（只给主机），没有声明式应用能力时不登记也不抛错', () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
+  try {
+    const { ctx, reg } = fakeCtx({ devices: [], dataDir });
+    setup(ctx, cfg(), { sessionLink: async () => undefined });
+    assert.equal(reg.apps.length, 1);
+    assert.equal(reg.apps[0].id, 'pair');
+    assert.equal(reg.apps[0].who, 'host');
+    assert.equal(typeof reg.apps[0].view, 'function');
+    assert.ok(reg.actions.has('retest'));
+
+    const old = fakeCtx({ devices: [], dataDir });
+    old.ctx.has = (n) => n !== 'ui.app.view';
+    assert.doesNotThrow(() => setup(old.ctx, cfg(), { sessionLink: async () => undefined }));
+    assert.equal(old.reg.apps.length, 0);
+    assert.equal(old.reg.tools.length, 1, '其余功能照常');
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+const HOST_TOKEN = 'H'.repeat(32);
+const REPORT = {
+  v: 1, client: { version: '1' }, host: { names: ['Mac-mini'], addrs: ['10.0.0.20'] }, fileSharing: { on: true },
+  shares: [], mounts: [{ host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: [] }], errors: [],
+};
+
+test('设备通道：新接口走同一个中间件；version / download 原样；成员设备回 403；上报进状态块', async () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
+  const { ctx, reg } = fakeCtx({ devices: [], dataDir });
+  ctx.http.body = async (req) => new Promise((resolve) => { let t = ''; req.on('data', (c) => { t += c; }); req.on('end', () => resolve(t ? JSON.parse(t) : {})); });
+  const deviceAuth = async (tok) => (tok === HOST_TOKEN ? { ok: true, device: { id: 'd-aaaaaa', name: 'MacBook', owner: 'admin' } } : tok === TOKEN ? { ok: true, device: { id: 'd-memb01', owner: 'u:x' } } : { ok: false, status: 401, body: { error: 'no' } });
+  setup(ctx, cfg({ mappings: [{ server: 'E:\\p', mac: '/Volumes/Gone/p', device: 'd-aaaaaa', note: '自动配对' }] }), { sessionLink: async () => undefined, deviceAuth });
+  assert.equal(reg.middleware.length, 1, '仍是同一个中间件');
+  const server = deviceServer(reg);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    assert.equal((await fetch(`${base}/d/${TOKEN}/client/mac/version`)).status, 404);   // 还没放包：原有行为
+    assert.equal((await fetch(`${base}/d/${TOKEN}/client/mac/tasks`)).status, 403);     // 成员设备
+    assert.equal((await fetch(`${base}/d/${'x'.repeat(24)}/client/mac/report`, { method: 'POST', body: '{}' })).status, 401);
+    assert.equal((await fetch(`${base}/d/${HOST_TOKEN}/client/mac/tasks`, { method: 'POST' })).status, 405);
+    assert.equal((await fetch(`${base}/d/${HOST_TOKEN}/client/mac/other`)).status, 410, '不认识的子路径照旧放给核心');
+    const r = await fetch(`${base}/d/${HOST_TOKEN}/client/mac/report`, { method: 'POST', body: JSON.stringify(REPORT) });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).nextReportSec, 1800);
+    // 已保存的自动配对行和上报对不上：状态块报 warn，并发一次提醒
+    const st = await reg.status();
+    assert.equal(st.tone, 'warn');
+    assert.match(st.text, /Gone/);
+    assert.equal(st.items.find((i) => i.label === '自动配对').value, '1 条');
+    assert.match(st.items.find((i) => i.label === 'Mac 上报').value, /MacBook：\d+ 分钟前/);
+    assert.ok(st.items.find((i) => i.label === '自动配对的行和最新上报对不上'));
+    assert.equal(reg.notices.length, 1);
+  } finally {
+    reg.disposers.forEach((f) => f());
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('重测按钮：只有主机；没有自动配对行时直接说；设备不在线说清楚；不改表', async () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'mac-setup-'));
+  try {
+    const none = fakeCtx({ devices: [MAC], dataDir });
+    setup(none.ctx, cfg(), { sessionLink: async () => undefined, isHost: async (w) => w?.kind === 'admin' });
+    const act = none.reg.actions.get('retest');
+    await assert.rejects(act.handler({ kind: 'user' }), /只有服务器主机/);
+    assert.equal(await act.handler({ kind: 'admin' }), '没有自动配对的行');
+
+    const some = fakeCtx({ devices: [{ ...MAC, online: false }], dataDir });
+    setup(some.ctx, cfg({ mappings: [{ server: 'E:\\p', mac: '/Volumes/p', device: MAC.id, note: '自动配对' }] }), { sessionLink: async () => undefined, isHost: async () => true });
+    const msg = await some.reg.actions.get('retest').handler({ kind: 'admin' });
+    assert.match(msg, /E:\\p ↔ \/Volumes\/p：设备不在线/);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });
