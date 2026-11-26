@@ -134,6 +134,15 @@ function segPrefix(prefix, segs, eq) {
 }
 
 /**
+ * p 是不是 prefix 本身或在它下面（都是 parsePath 的结果）：同一个根、前缀按整段比较（users\alice 不会配上 users\alice2）。
+ * Windows 一侧不分大小写，只有 posix 一侧区分。成员围栏（member-rule.mjs）用它。
+ */
+export function isWithinParsed(prefix, p) {
+  if (!prefix || !p || !sameRoot(prefix, p)) return false;
+  return segPrefix(prefix.segs, p.segs, prefix.kind === 'posix' ? eqCs : eqCi);
+}
+
+/**
  * 纵深防御：result 按目标系统的语义（Node 的 path.win32 / path.posix，与本文件的解析无关）规范化以后，
  * 是不是仍等于 prefix 或在它下面。Windows 不分大小写。
  */
@@ -169,7 +178,7 @@ export function normalizeRules(list) {
     if (!mac || mac.kind !== 'posix') { problems.push(`第 ${n} 条：Mac 路径「${String(raw?.mac ?? '').slice(0, 60)}」要写成 / 开头的路径，如 /Volumes/share`); return; }
     if (!mac.segs.length) { problems.push(`第 ${n} 条：Mac 路径不能是根目录 /`); return; }
     if (server.kind === 'posix' && !server.segs.length) { problems.push(`第 ${n} 条：服务端路径不能是根目录 /`); return; }
-    rules.push({ n, server, mac, device: String(raw?.device ?? '').trim(), note: String(raw?.note ?? '').trim() });
+    rules.push({ n, server, mac, device: String(raw?.device ?? '').trim(), note: String(raw?.note ?? '').trim(), mount: raw?.mount !== false });
   });
   return { rules, problems };
 }
@@ -234,6 +243,7 @@ function rank(cands) {
 const ruleOut = (r) => ({ server: formatPath(r.server), mac: formatPath(r.mac), device: r.device || '', ...(r.note ? { note: r.note } : {}), n: r.n });
 
 const INVALID = '不是绝对路径（要写成 D:\\…、\\\\主机\\共享\\… 或 /… 的形式）';
+const DENIED = '这个位置属于系统或其他成员，不换算';
 const UNSAFE = '路径里有目标系统上不能原样用的段（如 ..\\、a:b、结尾的点或空格、设备名），不换算';
 
 /**
@@ -248,9 +258,13 @@ const UNSAFE = '路径里有目标系统上不能原样用的段（如 ..\\、a:
  *     to = 'server' 时直接当 Mac 路径（UNC 不可能是 Mac 路径）；to = 'mac' 时当 UNC。
  *
  * → { ok: true, to, input, result, rule, others? }：others = 同样长、但对着别的设备换出不同结果的候选（没指定设备时会有）
- * → { ok: false, reason: 'invalid' | 'no-match', message }
+ * → { ok: false, reason: 'invalid' | 'no-match' | 'denied', message }
+ *
+ * fence：成员围栏（member-rule.fenceFor 的结果，带 denies(服务端路径对象) → boolean）。只在成员会话里给：
+ * 每个候选按它「算出来的服务端路径」查一遍，落在 _system、别人的目录、自己的 .bridge 里的候选丢掉，全丢光回 denied。
+ * 不给（主机会话）就和以前一模一样。
  */
-export function translatePath(input, rules, { to = 'auto' } = {}) {
+export function translatePath(input, rules, { to = 'auto', fence = null } = {}) {
   const list = Array.isArray(rules) ? rules : [];
   let p = parsePath(input);
   const asPosix = parsePath(input, { slashes: 'posix' });
@@ -277,6 +291,12 @@ export function translatePath(input, rules, { to = 'auto' } = {}) {
         ? '对照表里没有这个 Mac 路径对应的服务端路径'
         : '对照表里没有这个服务端路径对应的 Mac 路径（这个位置可能没共享给 Mac）',
     };
+  }
+  if (fence && typeof fence.denies === 'function') {
+    const serverSide = (c) => (dir === 'mac' ? p : { ...c.target, segs: [...c.target.segs, ...c.rest] });
+    const kept = cands.filter((c) => !fence.denies(serverSide(c)));
+    if (!kept.length) return { ok: false, reason: 'denied', message: DENIED };
+    cands = kept;
   }
   rank(cands);
   const best = cands[0];

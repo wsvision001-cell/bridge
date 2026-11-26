@@ -5,10 +5,17 @@ import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { setup, packageDirOf } from './setup.mjs';
+import { setup as realSetup, packageDirOf } from './setup.mjs';
 import { macHint } from './hint.mjs';
 import { targetsOf, isMacDevice, rulesFor } from './devices.mjs';
 import { normalizeRules } from './paths.mjs';
+
+// 单测里一律注入假的核心信息和定位：真的会去读核心的 config 模块、起 net use 子进程
+const CORE = {
+  usersRootInfo: async () => ({ root: 'D:\\bridge\\users', system: 'D:\\bridge\\users\\_system' }),
+  listAccounts: async () => [{ id: 'u-1', name: 'u1', disabled: false, tier: 'user', service: false }],
+};
+const setup = (ctx, config, deps = {}) => realSetup(ctx, config, { core: CORE, locate: async () => ({ kind: 'invalid', code: 'not-found' }), secrets: null, plannerIntervalMs: 0, ...deps });
 
 const MAC = { id: 'd-aaaaaa', name: 'MacBook', online: true, os: 'Darwin 24.1.0', caps: ['shell', 'fs', 'pty'] };
 const WIN = { id: 'd-bbbbbb', name: 'PC', online: true, os: 'Windows_NT 10.0.26100', caps: ['shell', 'fs', 'desktop'] };
@@ -105,8 +112,11 @@ test('每轮参数：只在会话用到 Mac 时追加提示', async () => {
     const { ctx, reg } = fakeCtx({ devices: [MAC, WIN], dataDir });
     setup(ctx, cfg(), { sessionLink: async () => link });
     assert.equal(reg.options.length, 1);
-    assert.equal(reg.options[0].opts.who, 'host');
+    // 登记时一律 who:'members'，谁能用由每轮的 eligible 判断（成员总规则可以热更新，不能让登记跟着变）
+    assert.equal(reg.options[0].opts.who, 'members');
     const turn = { ctx: { kind: 'admin' }, sessionId: 's-1' };
+    link = MAC.id;
+    assert.equal(await reg.options[0].fn({ ctx: { kind: 'user', user: 'u-1' }, sessionId: 's-1' }), undefined, '成员的会话：「成员也给」和成员总规则都关着，一字不加');
     link = MAC.id;
     const r = await reg.options[0].fn(turn);
     assert.match(r.append, /「MacBook」是 macOS/);
@@ -139,8 +149,11 @@ test('换算工具：只读、表空不给、按自己的 Mac 设备筛规则', 
     const tool = reg.tools[0];
     assert.equal(tool.name, 'translate_path');
     assert.equal(tool.access, 'read');
-    assert.equal(tool.when(), true);
-    const turn = { ctx: { kind: 'user' } };
+    assert.equal(tool.who, 'members');
+    assert.equal(tool.when({ ctx: { kind: 'admin' } }), true);
+    assert.equal(tool.when({ ctx: { kind: 'admin', sandbox: true } }), false);
+    assert.equal(tool.when({ ctx: { kind: 'user', user: 'u-1' } }), false, '成员：「成员也给」和成员总规则都关着');
+    const turn = { ctx: { kind: 'admin' } };
     const list = await tool.handler({}, turn);
     assert.deepEqual(list.rules.map((r) => r.rule), ['D:\\work ↔ /Volumes/work', '\\\\nas\\share ↔ /Volumes/share']);
     assert.equal((await tool.handler({ path: '\\\\nas\\share\\a b\\c.txt', to: 'auto' }, turn)).result, '/Volumes/share/a b/c.txt');
@@ -149,7 +162,7 @@ test('换算工具：只读、表空不给、按自己的 Mac 设备筛规则', 
 
     const empty = fakeCtx({ devices: [MAC], dataDir });
     setup(empty.ctx, cfg({ mappings: [] }), { sessionLink: async () => undefined });
-    assert.equal(empty.reg.tools[0].when(), false);
+    assert.equal(empty.reg.tools[0].when({ ctx: { kind: 'admin' } }), false);
   } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });
 
@@ -554,7 +567,7 @@ test('设备通道：新接口走同一个中间件；version / download 原样�
   const base = `http://127.0.0.1:${server.address().port}`;
   try {
     assert.equal((await fetch(`${base}/d/${TOKEN}/client/mac/version`)).status, 404);   // 还没放包：原有行为
-    assert.equal((await fetch(`${base}/d/${TOKEN}/client/mac/tasks`)).status, 403);     // 成员设备
+    assert.equal((await fetch(`${base}/d/${TOKEN}/client/mac/probe`, { method: 'POST', body: '{}' })).status, 403);     // 成员设备不能实测
     assert.equal((await fetch(`${base}/d/${'x'.repeat(24)}/client/mac/report`, { method: 'POST', body: '{}' })).status, 401);
     assert.equal((await fetch(`${base}/d/${HOST_TOKEN}/client/mac/tasks`, { method: 'POST' })).status, 405);
     assert.equal((await fetch(`${base}/d/${HOST_TOKEN}/client/mac/other`)).status, 410, '不认识的子路径照旧放给核心');

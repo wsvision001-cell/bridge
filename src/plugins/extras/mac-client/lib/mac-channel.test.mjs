@@ -74,7 +74,7 @@ async function withServer(opts, fn) {
   finally { s.channel.dispose(); s.server.closeAllConnections?.(); await new Promise((r) => s.server.close(r)); }
 }
 
-test('鉴权：401 / 403 透传，成员的设备回 403 not-host-device，未知令牌回 401', async () => {
+test('鉴权：401 / 403 透传，成员的设备用 probe 回 403 not-host-device，未知令牌回 401', async () => {
   await withServer({}, async ({ call }) => {
     let r = await call('POST', 'report', { token: 'Z'.repeat(32), body: REPORT });
     assert.equal(r.status, 401);
@@ -82,7 +82,7 @@ test('鉴权：401 / 403 透传，成员的设备回 403 not-host-device，未�
     r = await call('POST', 'report', { token: 'X'.repeat(32), body: REPORT });
     assert.equal(r.status, 403);
     assert.equal((await r.json()).reason, 'revoked');
-    r = await call('POST', 'report', { token: 'M'.repeat(32), body: REPORT });
+    r = await call('POST', 'probe', { token: 'M'.repeat(32), body: {} });
     assert.equal(r.status, 403);
     const j = await r.json();
     assert.equal(j.code, 'not-host-device');

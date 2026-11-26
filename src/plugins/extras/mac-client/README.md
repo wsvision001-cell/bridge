@@ -21,6 +21,8 @@
 4. **Mac 路径配对**（主页应用，只有服务器主机能开）：对照表不用再手填。
    选一个服务端文件夹 → 插件查出它真实的网络位置 → 对着 Mac 客户端上报的挂载和共享配出一行 → 两边实测读写通过才存进路径对照表。
    手填的对照表照旧保留，当兜底。
+5. **成员工作空间与开机自动挂载**：成员只写一条总规则，成员的 Mac 开机自动挂上他自己的文件夹；NAS 统一凭据由管理员配，服务端加密保存、加密下发。
+   **启用前请先读下面的「成员工作空间与自动挂载」一节里的风险**（统一账号在 NAS 上无法隔离成员、`.bridge` 暴露、HTTP 通道）。
 
 ## Mac 路径配对怎么用
 
@@ -38,6 +40,73 @@
 
 服务端怎么找网络位置：本身是 UNC 就直接用；盘符路径用 `realpath`（目录符号链接直接得到 `\\主机\共享\…`），目标连不上时逐段 `readlink` 仍能说出指向哪；
 映射盘符看 `net use`；服务端本机共享看注册表 `LanmanServer\Shares`。主机名对不上时以实测为准（名字、`.local`、NetBIOS 名、IP 都会比）。
+
+## 成员工作空间与自动挂载
+
+主页「Mac 路径配对」应用分两页：「管理员工作空间」（上面那套：选文件夹 → 自动配对 → 两边实测，逐条规则，设置页手填和按设备写的规则都保留）
+和「成员工作空间」。后者让成员的 Mac 开机自动挂上他自己的文件夹，管理员只写一条总规则。
+
+### 用法
+
+1. **启用并写模板**：在「成员工作空间」页打开「启用」，在「Mac 上的路径模板」里写含 `{账号}` 的路径，如 `/Volumes/{账号}`
+   或 `/Volumes/<共享名>/bridge-users/{账号}`（`{账号}` 代入的是账号 id，不是登录名；占位符要单独占一整段，且只能出现一次）。
+   服务端一侧不用填：插件自己读出 usersRoot（成员目录就是 `usersRoot\<账号 id>`），读不到时成员会话一条规则都不给。
+2. **配 NAS 凭据**：在同一页填成员登录 NAS 用的统一账号（用户名、密码、可选的域）。服务端加密保存（核心的 `readSecrets / writeSecrets`：
+   AES-256-GCM，数据密钥用 DPAPI 包一层，存在 `<插件数据目录>/nas-cred/`），页面从不回显；拿不到加密存储时拒绝保存，不会明文落盘。
+   凭据不放在插件配置里：配置的 `secret` 字段在磁盘上是明文。
+3. **看状态表**：每位成员一行——他的 Mac 在不在线、是不是已挂上自己的文件夹、没挂上的原因和处理办法、凭据什么时候下发过。点「刷新」让在线的成员 Mac 马上检查并回报（最多等 8 秒）。
+4. 「迁移成员目录到…」入口是灰着的占位（把 usersRoot 搬到 NAS 上，后续单独提供）。
+
+设置页里有同样的几项：`memberRule`（启用、模板、允许挂整个共享）、`automount`（开机自动挂载总开关）、对照表每行的「自动挂载」。
+都是热更新，不重启插件。老配置里没有这几个键时行为和以前完全一样；回退就是删掉这几个键（或装回旧插件），插件数据目录里的 `nas-cred/` 留着无害，不要了就手工删掉这个文件夹。
+
+### 成员的会话看到什么
+
+- 成员总规则生效时，成员会话只拿到换算到他自己目录（`usersRoot\<他的 id>` ↔ 模板代入后的路径）的规则：原写法一条，服务端目录能解析出 UNC 写法时再一条。
+- **成员围栏**：成员会话里的每次换算，都按「服务端那一侧」的路径再查一遍——落在 `_system`、别人的目录、usersRoot 本身、或他自己目录里的 `.bridge` 的，一律回 `denied`
+  （「这个位置属于系统或其他成员，不换算」）。管理员写给「所有 Mac」或按设备 id 写给他的规则同样要过围栏，所以就算写过 `\\nas\share ↔ /Volumes/share`
+  而 usersRoot 恰好在这个共享下面，成员也换不出 `_system` 或别人的目录。读不到 usersRoot 时围栏是「全部拒绝」。
+- 换算工具对成员多一个字段 `macMounted`（`true` / `false` / `null` = 没有上报），`false` 时提醒他先在 Mac 上打开 Bridge 等它自动挂上。
+- 管理员自查：`GET /api/plugin/mac-client/translate?as=<账号 id>&path=…` 预览某个成员会话会拿到的规则和换算结果。
+
+### 自动挂载做什么
+
+- 管理员的 Mac：按对照表里「自动挂载」没关的行，挂它们用到的 SMB 共享（按共享去重；服务端路径的主机就是这台 Mac 自己的行不用挂；用这台 Mac 钥匙串里用户自己存过的密码，服务端不发任何凭据）。
+- 成员的 Mac：只挂他自己的文件夹，用统一凭据。**只挂子目录**（NetFS 的「允许挂共享下的子目录」），成员的 Mac 不挂整个共享；模板要求挂整个共享（或挂的范围包含 usersRoot / `_system`）时
+  默认拒绝（状态表报 `wide-blocked`），要管理员显式打开「允许成员的 Mac 挂上整个共享」，打开后页面和状态块常驻红色警告。
+- 成员的 Mac 不挂管理员按设备写给他的规则（替成员挂别的共享等于替他做决定）；那些规则的路径换算照常可用。
+- 挂载点名字固定；同一共享已挂在那儿就复用，出现 `X-1` 这类重复挂载由客户端识别并上报（状态表给出处理办法），不会自动推出用户自己挂的卷。
+- 网络暂时不通、NAS 还没起来时客户端退避重试；睡眠唤醒、网络切换后重新检查。`auth-failed` 不按退避重试（多台 Mac 反复输错可能把统一账号锁掉）。
+
+### 风险与必须做的事（请先读）
+
+页面上「启用前请先读」一直显示下面几条：
+
+- **统一账号意味着成员之间在 NAS 上无法互相隔离**：拿到这个账号密码的人（成员能在自己的钥匙串里看到它）可以自己挂上别人的目录。只在成员彼此可信时使用。
+  真正的隔离要「每人一个 NAS 账号」（存储结构留了位置，本轮没做）。
+- **请在 NAS 上让成员用的这个账号读不到 `_system` 和每个成员目录里的 `.bridge`（设为拒绝）**；更稳妥的是不要把整个 usersRoot 放在这个账号看得见的共享里，
+  比如一人一个共享，配合模板 `/Volumes/{账号}`。
+  `.bridge` 里有定时任务（`routines.json`）、对话记录等，服务端只挡 agent 的写工具，挡不住成员在 Mac 上经 SMB 直写；改它们能绕开档位和额度。
+  客户端挂上后会检查 `<挂载点>/.bridge` 看不看得到，看得到就在状态表里标出来（「普通」档成员标红）。
+- **服务端自己访问 NAS 请用另一个账号**（服务端进程登录 NAS 用的那个），不要用这个统一账号。
+- **凭据经局域网 HTTP 明文通道下发**：已做一次性密钥加密（见下），防得住旁路抓包，防不住能篡改流量的中间人（HTTP 上客户端没法验证服务端是谁；设备令牌本身也走这条通道）。
+  录入密码时浏览器到服务端这一段同样是明文，最好在服务端本机上操作。连公网隧道（HTTPS）时这一路有 TLS。
+- **撤销某人的访问只能在 NAS 上改密码**，再回到这里更新：凭据下发过一次，就当作这位成员已经知道它了。改完以后所有成员的 Mac 会在下一次挂载时自动拿到新密码；
+  客户端立刻删掉旧的钥匙串条目，已经挂着的卷不推出（SMB 会话还在，照常能用）。
+
+### 凭据怎么下发（只在需要时、只给该给的设备）
+
+`POST <能力基址>/client/mac/credential`，条件按顺序检查，第一个不满足的回对应的码：令牌有效 → 设备属于成员（否则 403 `not-member-device`）→ 账号存在、没停用、不是服务账号 →
+这台设备在他自己的设备列表里、在线、是 Mac（否则 403 `not-mac-device`）→ 他当前的计划里有要用统一凭据的项（否则 409 `not-needed`）→ 凭据已设置（否则 404 `no-credential`）→
+请求里的 `rev` 等于当前 rev（否则 409 `stale-rev`，体里带当前 rev）→ `pub` 是合法的 X25519 公钥（否则 400 `bad-request`）→ 限频：每台设备每小时 6 次、每个账号 10 次、全局 60 次（否则 429 `rate-limited`）。
+
+加密：客户端每次现生成一对 X25519 密钥发来公钥，服务端也现生成一对，ECDH 得共享秘密，HKDF-SHA256（salt 16 字节随机，info = `bridge-mac-credential/v1/` + rev）派生 AES-256-GCM 密钥，
+IV 12 字节，AAD = rev，明文是 `{"user","password","domain"}`。响应头 `Cache-Control: no-store`。客户端存进登录钥匙串后就不再要；`rev` 是新的随机数（不从密码派生），改了凭据才会变。
+每次下发留一条记录（设备、账号、rev、时间，不带任何秘密），日志只写「已向成员 X 的设备 Y 下发 NAS 凭据」。
+
+凭据不出现在：日志、错误文字、设置页、应用页面的 state 与提示、配置文件、上报、挂载清单。如果你在这些地方看到了密码，请当作 bug 报告。
+
+如果要手工删掉已保存的凭据：先在应用里点「清除凭据」；不行就停掉插件，删除 `<数据根>/plugin-data/mac-client/nas-cred/` 和 `store.json` 里的 `cred` 键。
 
 ## 安装
 
@@ -66,14 +135,24 @@
   - 插件没装或关着时，核心对这个路径回 410。
 - `GET|HEAD <能力基址>/client/mac/download[?name=<文件名>]`：不带 name 发版本信息里那个文件；支持 `Range: bytes=…`（206）。
 
-### 路径配对通道（Mac 客户端用，带设备令牌，只认服务器主机本人的设备）
+### 路径配对与挂载通道（Mac 客户端用，带设备令牌）
 
-都在 `<能力基址>/client/mac/` 下，请求和响应都是 JSON，带 `"v": 1`。成员的设备回 403 `{ code: "not-host-device" }`；
+都在 `<能力基址>/client/mac/` 下，请求和响应都是 JSON，带 `"v": 1`。按设备主人分角色：
+
+| 接口 | 主机的设备 | 成员的设备 |
+|---|---|---|
+| `tasks`（GET） | 是 | 是（只会收到 `mounts` 任务） |
+| `report`（POST） | 完整上报 | 只存最小形态（`client`、`role`、`automount`、`errors`），别的字段丢掉 |
+| `probe`（POST） | 是 | 403 `not-host-device` |
+| `mounts`（GET） | 是 | 是 |
+| `credential`（POST） | 403 `not-member-device` | 是（条件见上） |
+
 令牌无效回核心原样的 401；NO_AUTH 本机实例上非回环的请求回 403 纯文本 `forbidden`；方法不对回 405。
 
 - `GET tasks?wait=<1..25>&v=1`：长轮询，最多挂 `wait` 秒（缺省 25）。有任务立刻回，没有回 `{ v:1, tasks: [] }`。
   - `Task = { type: "report", reason: "admin" }`：马上上报一次。
   - `Task = { type: "probe", id: "<22 位 base64url>", dir: "<Mac 绝对路径>", expiresAt: "<ISO 时间>" }`：做一次实测。**不下发 secret**。
+  - `Task = { type: "mounts", reason: "plan-changed" | "admin" | "credential-changed" }`：马上重新取挂载清单做一轮（成员设备只会收到这一种）。
   - 同一台设备再来一条，旧的立刻回空；插件停用或重启时挂着的请求回 503 `restarting`；全局最多挂 50 条，超了回 503 `busy`。
 - `POST report`（≤32 KB）：`{ v:1, client:{version}, host:{names,netbios?,addrs}, fileSharing:{on}, shares:[{name,path}], mounts:[{host,share,sub,mountPoint,addrs}], errors:[{source,message}] }`。
   服务端逐字段清洗（超长截断、超数量丢弃、类型不对的条目丢掉、不收 `user@`）。同一台设备 5 秒内一次，超了回 429 `{ code: "rate-limited", retryAfterSec }`；
@@ -81,6 +160,13 @@
 - `POST probe`（≤4 KB）：成功 `{ v:1, id, ok:true, read, nonce }`，失败 `{ v:1, id, ok:false, code, message, read }`
   （code：`bad-task | outside | not-dir | symlink | not-found | read-failed | write-failed | exists | busy`）。
   id 不是这台设备名下的、已过期、已用过都回 404 `unknown-probe`；格式不对 400 `bad-probe`。200：`{ v:1, ok:true }`。
+- `GET mounts?v=1&have=<planRev>`：挂载清单。每台设备 5 秒 1 次（超了 429）；`have` 等于当前 rev 回 `{ v:1, changed:false, rev }`；
+  否则 `{ v:1, changed:true, role, rev, items:[{ id, kind, hosts[], share, path, mountPoint, method, auth, checkBridgeDir }], credential:{ rev, host } | null, retry:{ minSec, maxSec } }`。
+  **清单里永远没有用户名和密码**。`auth: "keychain"`（管理员的 Mac，用钥匙串里已有的密码）或 `"bridge"`（成员的 Mac，用统一凭据）；`method: "volumes"`（挂到 /Volumes/…）或 `"dir"`（挂到用户目录下）。
+- `POST credential`（≤2 KB）：`{ v:1, rev, pub }` → `{ v:1, rev, alg, pub, salt, iv, tag, data }`（见上「凭据怎么下发」）。
+- `POST report` 另可带 `automount: { planRev, credRev, items:[{ id, state, mountPoint?, how?, bridgeDirVisible?, nextRetryAt?, rc?, at? }] }`（≤16 项，`id` 必须在这台设备当前的计划里）。
+  `state` 取值：`ok pending auth-failed auth-needed host-unreachable path-missing suffixed duplicate elsewhere mountpoint-taken mountpoint-not-allowed keychain-locked keychain-error no-credential unsupported ejected mount-failed`。
+  不上报用户名、密码、钥匙串里别的条目、别的挂载。
 - 鉴权前按令牌的哈希限频（每分钟 30 次，表最多 200 条），超了回 429；日志里不写令牌也不写上报里的地址。
 
 ### 登录态（网页、手机 App、插件页面）
@@ -93,19 +179,28 @@
 
 - `GET /api/plugin/mac-client/translate?path=<路径>&to=auto|mac|server&device=<设备>`：不给 path 列出规则与有问题的行。
 - `GET /api/plugin/mac-client/hint?session=<会话 id>`：看自己的会话会拿到什么提示。
+- `translate` 另有 `as=<账号 id>`：预览这个成员会话拿到的规则（含成员总规则、过了围栏的管理员规则）和换算结果。
 
 ## 已知局限
 
 - 路径配对：
-  - 只配服务器主机本人的 Mac；成员的 Mac 还是在设置页手填设备 id。
+  - 逐条配对（选文件夹、实测）只配服务器主机本人的 Mac；成员的 Mac 用「成员工作空间」页的总规则，或在设置页手填设备 id。
   - 映射盘符只认服务端进程自己登录会话里的；以服务账号运行时看不到交互用户映射的盘（会提示改用目录符号链接或 UNC）。
   - 挂成 X-1、或同一共享挂了两次的，不自动保存，只说明原因和处理办法；之后挂载变了只在状态块报 warn 加通知一次，不自动改表。
   - 应用里的文字只有中文，英文界面下只有应用标题是英文（view 拿不到界面语言）。
   - Mac 自己的共享（Mac 当服务器）要求服务端连得上 Mac 的 445 端口，Mac 睡眠时会报「服务端连不上」。
   - Mac 写到 SMB 上的探测文件可能带出 `._` 伴随文件，插件一并清理；共享不允许删除时在提示里点名，请手动删。
-  - 设置页保存对照表走热更新（不重启插件）；改 `hint` / `members` / `packageDir` 仍会重启插件。
+  - 设置页保存对照表、成员总规则、自动挂载开关走热更新（不重启插件）；改 `hint` / `members` / `packageDir` 仍会重启插件。
   - 服务端读 `reg` / `net` 的输出按 UTF-8、再按 GB18030 解码；本机共享的路径含其它代码页的字符时可能认不出，此时手填。
 
+- 成员工作空间与自动挂载：
+  - **统一账号下成员之间在 NAS 上无法隔离**（见上「风险」）；`.bridge` 只能靠 NAS 权限挡，插件不能改核心，没法把它挪出成员目录，客户端只能检测、报警。
+  - **局域网 HTTP 防不住能改流量的中间人**：凭据的一次性密钥加密只防被动抓包。
+  - usersRoot 靠动态 `import('@bridge/core/config/index.mjs')` 读（`ctx.runtime` 里没有；详情页「清单体检」会提示用了内部接口），账号列表同理读 `@bridge/core/users.mjs` 的 `listUsers`，
+    加密存储读 `@bridge/core/extension-secrets.mjs`。读不到时成员相关功能一律关（围栏全拒绝、成员规则不给、凭据不能保存）。
+  - NetFS 子目录挂载、JXA 调 NetFS、`security -i` 的转义、NoUI 下是否自动查钥匙串等客户端做法，依据和待真机验证项见设计稿；这些不成立时对应状态表报 `unsupported`。
+  - 成员的 Mac 自动挂载不单独征求本人同意：前提是成员自己把设备连到了 bridge（设备档位不是「关闭」），挂的只是他自己的文件夹。
+  - 用户把卷推出以后，到下一次唤醒或网络变化之前不会重挂（刻意的）；Mac 上的 `-1` 卷不会被自动推出，要人去处理。
 - 「会话连接了哪台设备」插件公共接口里没有，借了核心内部函数 `@bridge/core/runtime/chat-prefs.mjs` 的 `deviceLinkFor`（详情页「清单体检」会提示）。
   拿不到时退回「自动」：恰好一台在线就看它，好几台在线就只点出其中的 Mac。新会话第一条消息时也是「自动」。
 - macOS 提示只给 Claude（每轮参数能 await 查设备；给别的 agent 的提示只能同步算）。换算工具各 agent 都有。
