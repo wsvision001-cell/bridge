@@ -6,11 +6,15 @@
 //
 // 这不是通用读写通道：文件名写死、只读一个不超过 128 字节的普通文件、只写一个全新的小文件，
 // 而且只在「本机刚上报的 SMB 挂载点或共享路径」里面动手（realpath 前缀检查 + O_NOFOLLOW + O_EXCL）。
+// 动手之前还要用当下的挂载表确认：落在上报挂载点里的，该路径必须真的在一个 smbfs 卷上；落在 /Volumes 下的共享路径，
+// 必须在一个真实的卷上（不是启动盘上的空目录）。NAS 没挂上时 /Volumes 下可能只剩一个本机空目录，写进去就写到本机盘了。
+// 挂载表读不出来就当没挂载。
 // 非 darwin 上一律回 bad-task，什么文件都不碰。
 
 const nodeFs = require('node:fs');
 const nodeCrypto = require('node:crypto');
 const path = require('node:path');
+const macMounts = require('./mac-mounts.cjs');
 
 const ID_RE = /^[A-Za-z0-9_-]{22}$/;
 const MAX_DIR_LEN = 1024;
@@ -30,7 +34,9 @@ const MESSAGES = {
   busy: '上一个实测还没做完',
 };
 
-const fail = (id, code, read = null) => ({ v: 1, id, ok: false, code, message: MESSAGES[code], read });
+const NOT_MOUNTED = '目录所在的卷没有挂载（不是已挂载的 SMB 卷），没有读写任何文件';
+
+const fail = (id, code, read = null, message = MESSAGES[code]) => ({ v: 1, id, ok: false, code, message, read });
 
 /** 任务形状检查：回 { ok:true, id, dir } 或 { ok:false, code:'bad-task', message }。 */
 function validateTask(task, now = Date.now()) {
@@ -54,21 +60,38 @@ async function realpathOrNull(fsp, p) {
   try { return await fsp.realpath(p); } catch { return null; }
 }
 
-/** dir 的真实路径是否落在上报的某个挂载点或共享路径之内。 */
-async function insideReported(fsp, dir, report) {
-  if (!report || typeof report !== 'object') return false;
+const underVolumes = (p) => /^\/Volumes(\/|$)/.test(p);
+
+/**
+ * dir 的真实路径是否落在上报的某个挂载点或共享路径之内，而且那里现在确实是个挂着的卷。
+ * 回 'ok' | 'outside'（不在上报范围里）| 'not-mounted'（在范围里，但挂载表说它没挂着）。
+ */
+async function checkReported(fsp, dir, report, getTable) {
+  if (!report || typeof report !== 'object') return 'outside';
+  const clean = (list, key) => (Array.isArray(list) ? list.map((x) => x?.[key]) : []).filter((p) => typeof p === 'string' && p.startsWith('/'));
   const roots = [
-    ...(Array.isArray(report.mounts) ? report.mounts.map((m) => m?.mountPoint) : []),
-    ...(Array.isArray(report.shares) ? report.shares.map((s) => s?.path) : []),
-  ].filter((p) => typeof p === 'string' && p.startsWith('/'));
-  if (!roots.length) return false;
+    ...clean(report.mounts, 'mountPoint').map((p) => ({ p, smb: true })),
+    ...clean(report.shares, 'path').map((p) => ({ p, smb: false })),
+  ];
+  if (!roots.length) return 'outside';
   const real = await realpathOrNull(fsp, dir);
-  if (!real) return false;
+  if (!real) return 'outside';
+  let table;
+  const tableOnce = async () => {
+    if (table === undefined) { try { table = await getTable(); } catch { table = null; } }
+    return Array.isArray(table) ? table : null;
+  };
+  let verdict = 'outside';
   for (const root of roots) {
-    const realRoot = await realpathOrNull(fsp, root);
-    if (realRoot && within(realRoot, real)) return true;
+    const realRoot = await realpathOrNull(fsp, root.p);
+    if (!realRoot || !within(realRoot, real)) continue;
+    verdict = 'not-mounted';
+    if (!root.smb && !underVolumes(real)) return 'ok';    // 用户主目录等本机位置里的共享：本来就是本机目录，不涉及挂载
+    const owner = macMounts.mountOwning(real, await tableOnce());
+    if (!owner) continue;
+    if (root.smb ? owner.fstype === 'smbfs' : owner.mountPoint !== '/') return 'ok';
   }
-  return false;
+  return verdict;
 }
 
 /** 读一个小文件：不跟链接、不会卡在 FIFO 上、只收 128 字节以内的普通文件。回 { text } 或 { code:'not-found' | 'read-failed' }。 */
@@ -102,7 +125,7 @@ let running = false;
  * random(n) → Buffer；now() → 毫秒；timers 用于 120 秒后的自清理。
  */
 async function runProbe(task, {
-  fs = nodeFs, collect, random = (n) => nodeCrypto.randomBytes(n), now = Date.now, timers = { setTimeout, clearTimeout }, platform = process.platform,
+  fs = nodeFs, collect, mountTable = () => macMounts.mountTable(), random =(n) => nodeCrypto.randomBytes(n), now = Date.now, timers = { setTimeout, clearTimeout }, platform = process.platform,
 } = {}) {
   const idOf = typeof task?.id === 'string' ? task.id : null;
   if (platform !== 'darwin') return fail(idOf, 'bad-task');
@@ -116,7 +139,9 @@ async function runProbe(task, {
     const fsp = fs.promises;
     let report = null;
     try { report = typeof collect === 'function' ? await collect() : null; } catch { /* 采不到就当不在范围里 */ }
-    if (!(await insideReported(fsp, dir, report))) return fail(id, 'outside');
+    const where = await checkReported(fsp, dir, report, mountTable);
+    if (where === 'outside') return fail(id, 'outside');
+    if (where === 'not-mounted') return fail(id, 'outside', null, NOT_MOUNTED);
 
     let st;
     try { st = await fsp.lstat(dir); } catch { return fail(id, 'not-dir'); }

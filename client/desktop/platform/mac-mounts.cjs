@@ -101,6 +101,38 @@ function parseMount(text, { me = '' } = {}) {
   return rows;
 }
 
+// ---- 全部挂载点的表（确认「这个路径真的落在一个已挂载的卷上」用，不限文件系统） ----
+
+const ANY_MOUNT_LINE = /^.+? on (\/.*) \(([A-Za-z0-9_]+)[,)]/;
+
+/** mount 的输出 → [{ mountPoint, fstype }]（所有文件系统）。 */
+function parseMountTable(text) {
+  if (typeof text !== 'string') return [];
+  const rows = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = ANY_MOUNT_LINE.exec(line);
+    if (m) rows.push({ mountPoint: nfc(m[1]), fstype: m[2].toLowerCase() });
+  }
+  return rows;
+}
+
+/** 路径落在哪个挂载点上：取最长的挂载点前缀（按整段比较，不分大小写）；表里一条都不沾就回 null。 */
+function mountOwning(path, table) {
+  const p = lc(path);
+  let best = null;
+  for (const row of table || []) {
+    const mp = lc(row.mountPoint).replace(/\/+$/, '');
+    const hit = mp === '' || p === mp || p.startsWith(mp + '/');
+    if (hit && (!best || mp.length > lc(best.mountPoint).replace(/\/+$/, '').length)) best = row;
+  }
+  return best;
+}
+
+/** 现在所有挂载点的表；跑不出来就抛错（调用方一律当「没挂载」处理，不能当成通过）。 */
+async function mountTable({ run = defaultRun } = {}) {
+  return parseMountTable(await run(MOUNT, []));
+}
+
 // ---- 已有挂载的匹配（自动挂载用） ----
 
 /** 一个主机的各种叫法：原名、去掉 Bonjour 后缀的名字、第一个标签、解析出的地址；小写去重。 */
@@ -382,5 +414,5 @@ async function collectReport({
 
 module.exports = {
   defaultRun, parseMount, parseSharingList, parseDsclSharePoint, parseDefaultsValue, bonjourHost, collectReport, hostAliases, findMounts,
-  usableAddr, normalizeAddr, LIMITS,
+  parseMountTable, mountOwning, mountTable, usableAddr, normalizeAddr, LIMITS,
 };

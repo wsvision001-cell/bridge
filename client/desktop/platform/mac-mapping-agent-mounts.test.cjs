@@ -373,3 +373,17 @@ test('没给 stateDir 也没注入 automount 就不建（原有行为不变）�
   run('darwin', { stateDir: '/tmp/x' });
   assert.equal(built, 1);
 });
+
+test('notify 原样交给 automount（弹系统通知的事由入口那一层的薄函数做）；没给就是 null', () => {
+  const clock = makeClock();
+  const seen = [];
+  const make = (extra) => createAgent({
+    base: () => BASE, fetchImpl: () => new Promise(() => {}), platform: 'darwin', timers: clock, watch: () => ({ close() {} }), collect: async () => REPORT_BODY,
+    stateDir: '/tmp/x', createAutomount: (deps) => { seen.push(deps); return fakeAutomount(); }, ...extra,
+  });
+  const notify = () => {};
+  const a = make({ notify }); a.start(); a.stop();
+  const b = make({}); b.start(); b.stop();
+  assert.equal(seen[0].notify, notify);
+  assert.equal(seen[1].notify, null);
+});
