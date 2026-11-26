@@ -71,7 +71,7 @@ function makeEnv(opts = {}) {
     credential: script(opts.credential || [{ status: 404, body: { v: 1, code: 'no-credential' } }]),
   };
   const power = new EventEmitter();
-  const osFake = { ifaces: { en0: [{ address: '10.0.0.20', internal: false, family: 'IPv4' }] }, networkInterfaces() { return this.ifaces; } };
+  const osFake = { ifaces: { en0: [{ address: '192.0.2.20', internal: false, family: 'IPv4' }] }, networkInterfaces() { return this.ifaces; } };
   const am = opts.am || fakeAutomount({ role: opts.role, status: opts.status });
   const env = { clock, calls, logs, state, power, osFake, am, deps: null, collectCalls: 0, watchCb: null };
   const fetchImpl = (url, init) => new Promise((resolve, reject) => {
@@ -128,7 +128,7 @@ test('每 20 秒看一次网络指纹，变了才调 onNetwork；回环 / 内部
   env.agent.start();
   await env.clock.advance(61_000);
   assert.equal(env.amCalls('onNetwork').length, 0);
-  env.osFake.ifaces = { en0: [{ address: '10.0.1.7', internal: false, family: 'IPv4' }] };
+  env.osFake.ifaces = { en0: [{ address: '198.51.100.7', internal: false, family: 'IPv4' }] };
   await env.clock.advance(20_000);
   assert.equal(env.amCalls('onNetwork').length, 1);
   await env.clock.advance(60_000);
@@ -414,4 +414,39 @@ test('notify 原样交给 automount（弹系统通知的事由入口那一层的
   const b = make({}); b.start(); b.stop();
   assert.equal(seen[0].notify, notify);
   assert.equal(seen[1].notify, null);
+});
+
+test('revoke() 进行中即使基址已换、/Volumes 触发或轮询醒来，也不在清理完成前触发新的 sync 或 onVolumes', async () => {
+  let releaseRevoke;
+  const gate = new Promise((r) => { releaseRevoke = r; });
+  const am = fakeAutomount();
+  const origRevoke = am.revoke;
+  am.revoke = async () => {
+    am.calls.push(['revoke:start']);
+    await gate;
+    am.calls.push(['revoke:end']);
+    return origRevoke();
+  };
+  const env = makeEnv({ am });
+  env.agent.start();
+  await env.clock.advance(100);
+  env.am.calls.length = 0;
+
+  // 换服务器/账号：基址立刻变了，同时调 revoke()
+  env.state.base = 'https://other.invalid/d/Token2ABCDEF0123456789xyz';
+  const revP = env.agent.revoke();
+  await flush();
+  // revoke 还没做完时，/Volumes 触发、时间推进到轮询与防抖都到点
+  env.watchCb();
+  await env.clock.advance(30_000);
+  assert.equal(env.amCalls('sync').length, 0, 'revoke 完成前绝不能调 sync');
+  assert.equal(env.amCalls('onVolumes').length, 0, 'revoke 完成前绝不能调 onVolumes');
+
+  releaseRevoke();
+  await revP;
+  await env.clock.advance(0);
+  const seq = env.am.calls.map((c) => c[0]);
+  assert.ok(seq.indexOf('revoke:end') >= 0);
+  assert.ok(seq.indexOf('sync') > seq.indexOf('revoke:end'), 'revoke 完成后才按新基址触发 sync(start)');
+  env.agent.stop();
 });

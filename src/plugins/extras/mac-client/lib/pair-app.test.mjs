@@ -10,13 +10,13 @@ const MAC = { id: 'd-mac001', name: 'MacBook', online: true, os: 'Darwin 24.1.0'
 const WIN = { id: 'd-win001', name: 'PC', online: true, os: 'Windows_NT 10.0' };
 const REPORT = {
   client: { version: '1' },
-  host: { names: ['Mac-mini'], netbios: '', addrs: ['10.0.0.20'] },
+  host: { names: ['Mac-mini'], netbios: '', addrs: ['192.0.2.20'] },
   fileSharing: { on: true },
   shares: [{ name: 'bridge-ws', path: '/Volumes/SSD/bridge-ws' }],
-  mounts: [{ host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: ['10.0.0.6'] }],
+  mounts: [{ host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: ['192.0.2.6'] }],
   errors: [],
 };
-const LOC_NAS = { input: 'E:\\nas-projects\\p1', kind: 'unc', unc: { host: 'nas', share: 'Projects', segs: ['p1'] }, uncText: '\\\\nas\\Projects\\p1', via: 'symlink', chain: ['E:\\nas-projects\\p1', '\\\\nas\\Projects\\p1'], reachable: true, hostAddrs: ['10.0.0.6'] };
+const LOC_NAS = { input: 'E:\\nas-projects\\p1', kind: 'unc', unc: { host: 'nas', share: 'Projects', segs: ['p1'] }, uncText: '\\\\nas\\Projects\\p1', via: 'symlink', chain: ['E:\\nas-projects\\p1', '\\\\nas\\Projects\\p1'], reachable: true, hostAddrs: ['192.0.2.6'] };
 
 function build(over = {}) {
   const log = { saved: [], probes: [], refreshes: [], locates: [], requested: [] };
@@ -43,7 +43,7 @@ function build(over = {}) {
       listDirs: async (p) => over.listing?.(p) || { ok: true, path: p, parent: '', dirs: [{ name: 'p1', path: p.replace(/\\$/, '') + '\\p1' }, { name: 'lnk', path: p.replace(/\\$/, '') + '\\lnk', link: true }], truncated: false },
       listDrives: async () => [{ path: 'C:\\', name: 'C:' }, { path: 'E:\\', name: 'E:' }],
       ownDevices: async () => over.devices || [MAC, WIN],
-      serverIdentity: () => ({ names: ['SRV'], addrs: ['10.0.0.5'] }),
+      serverIdentity: () => ({ names: ['SRV'], addrs: ['192.0.2.5'] }),
       testPairing: async (a) => { log.probes.push(a); return over.tested || { ok: true, leftovers: [] }; },
       refresh: (who) => log.refreshes.push(['pair', who]),
     },

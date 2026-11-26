@@ -44,8 +44,8 @@ function fakeFs({ links = {}, dirs = [], realFail = false, uncOk = true } = {}) 
 const base = (over = {}) => ({
   netUse: async () => [],
   regShares: async () => [],
-  os: { hostname: () => 'SRV', networkInterfaces: () => ({ eth0: [{ address: '10.0.0.5', internal: false }, { address: '127.0.0.1', internal: true }] }) },
-  lookup: async () => [{ address: '10.0.0.6' }],
+  os: { hostname: () => 'SRV', networkInterfaces: () => ({ eth0: [{ address: '192.0.2.5', internal: false }, { address: '127.0.0.1', internal: true }] }) },
+  lookup: async () => [{ address: '192.0.2.6' }],
   ...over,
 });
 
@@ -56,7 +56,7 @@ test('UNC 原样返回：kind=unc、via=unc，并带上主机解析出的地址'
   assert.deepEqual(r.unc, { host: 'nas', share: 'Share', segs: ['a', 'b'] });
   assert.equal(r.uncText, '\\\\nas\\Share\\a\\b');
   assert.equal(r.reachable, true);
-  assert.deepEqual(r.hostAddrs, ['10.0.0.6']);
+  assert.deepEqual(r.hostAddrs, ['192.0.2.6']);
 });
 
 test('UNC 打不开：reachable=false、code=server-unreachable', async () => {
@@ -68,8 +68,8 @@ test('UNC 打不开：reachable=false、code=server-unreachable', async () => {
 
 test('主机写 IP 时不再解析', async () => {
   let looked = 0;
-  const r = await locate('\\\\10.0.0.9\\s', base({ fs: fakeFs(), lookup: async () => { looked++; return []; } }));
-  assert.deepEqual(r.hostAddrs, ['10.0.0.9']);
+  const r = await locate('\\\\192.0.2.9\\s', base({ fs: fakeFs(), lookup: async () => { looked++; return []; } }));
+  assert.deepEqual(r.hostAddrs, ['192.0.2.9']);
   assert.equal(looked, 0);
 });
 
@@ -145,7 +145,7 @@ test('本机共享：按最长前缀匹配，kind=server-share，主机取服务
   assert.equal(r.kind, 'server-share');
   assert.deepEqual(r.unc, { host: 'SRV', share: 'proj', segs: ['sub'] });
   assert.equal(r.uncText, '\\\\SRV\\proj\\sub');
-  assert.deepEqual(r.hostAddrs, ['10.0.0.5']);
+  assert.deepEqual(r.hostAddrs, ['192.0.2.5']);
 });
 
 test('本地没共享的回 not-network；相对路径、posix 路径回 invalid；不存在回 not-found', async () => {
@@ -189,5 +189,5 @@ test('限流器：排队太多直接拒绝', async () => {
 
 test('serverIdentity：主机名和非回环地址', () => {
   const id = serverIdentity({ os: base().os });
-  assert.deepEqual(id, { names: ['SRV'], addrs: ['10.0.0.5'] });
+  assert.deepEqual(id, { names: ['SRV'], addrs: ['192.0.2.5'] });
 });

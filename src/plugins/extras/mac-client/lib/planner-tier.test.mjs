@@ -6,7 +6,7 @@ import { normalizeRules, parsePath } from './paths.mjs';
 
 const ROOT = 'D:\\bridge\\users';
 const SYS = ROOT + '\\_system';
-const UL = (host, share, segs = [], extra = {}) => ({ kind: 'unc', unc: { host, share, segs }, uncText: `\\\\${host}\\${share}`, via: 'symlink', reachable: true, hostAddrs: ['10.0.0.6'], ...extra });
+const UL = (host, share, segs = [], extra = {}) => ({ kind: 'unc', unc: { host, share, segs }, uncText: `\\\\${host}\\${share}`, via: 'symlink', reachable: true, hostAddrs: ['192.0.2.6'], ...extra });
 const ACCOUNTS = [
   { id: 'alice-7k3m', name: 'alice', disabled: false, tier: 'pro', service: false },
   { id: 'bob', name: 'bob', disabled: false, tier: 'pro', service: false },
@@ -34,7 +34,7 @@ function build(over = {}) {
     getConfig: () => state.config,
     core: { usersRootInfo: async () => ({ root: ROOT, system: SYS }), listAccounts: async () => { if (state.listFails) throw new Error('boom'); return state.listNull ? null : state.accounts; } },
     locate: async (p) => locs[p] || { kind: 'invalid', code: 'not-found' },
-    serverIdentity: () => ({ names: ['SRV'], addrs: ['10.0.0.5'] }),
+    serverIdentity: () => ({ names: ['SRV'], addrs: ['192.0.2.5'] }),
     ownDevices: async (who) => (who.user === 'alice-7k3m' ? [MAC_A] : []),
     channel: {
       getReport: (id) => adminReports[id] || null,
@@ -406,4 +406,65 @@ test('mountGate（换算工具用）：按规则看一组 Mac：有一台挂着�
   await t.setItems((id) => [{ id, state: 'ok' }]);
   assert.equal((await t.planner.mountGate({ rule, devices: [DEV] })).mounted, true);
   t.planner.dispose();
+});
+
+test('清除统一凭据：完全信任档成员收到 clearCredential: true（不含 drain），即使自动挂载关着也能推 credential-changed', async () => {
+  const { planner, state, pushes } = build();
+  await planner.ready;
+  const p0 = await planner.planOf(MEMBER_DEV);
+  assert.equal(p0.clearCredential, undefined);
+  assert.ok(p0.credential);
+
+  // 自动挂载开着时清除凭据
+  state.credRev = '';
+  await planner.refresh();
+  assert.deepEqual(pushes.at(-1), [['d-alice'], 'credential-changed']);
+  const p1 = await planner.planOf(MEMBER_DEV);
+  assert.equal(p1.clearCredential, true);
+  assert.equal(p1.drain, undefined);
+  assert.equal(p1.credential, null);
+  assert.equal(p1.items.length, 1);
+
+  // 重新设置凭据后再关自动挂载：此时不清凭据
+  state.credRev = 'CREDREV2';
+  state.config.automount = false;
+  await planner.refresh();
+  const pOff = await planner.planOf(MEMBER_DEV);
+  assert.deepEqual(pOff.items, []);
+  assert.equal(pOff.reason, 'disabled');
+  assert.equal(pOff.clearCredential, undefined, '凭据还在，关自动挂载不能要求删钥匙串');
+  assert.equal(pOff.drain, undefined);
+
+  // 自动挂载关着时管理员点清除凭据：仍要下发 clearCredential: true 并推 credential-changed
+  pushes.length = 0;
+  state.credRev = '';
+  await planner.refresh();
+  assert.deepEqual(pushes, [[['d-alice'], 'credential-changed']]);
+  const pOffClear = await planner.planOf(MEMBER_DEV);
+  assert.deepEqual(pOffClear.items, []);
+  assert.equal(pOffClear.reason, 'disabled');
+  assert.equal(pOffClear.clearCredential, true);
+  assert.equal(pOffClear.drain, undefined);
+  assert.notEqual(pOffClear.rev, pOff.rev);
+  planner.dispose();
+});
+
+test('syncAccounts：账号库临时读成空表 [] 时当作读不到，不覆盖缓存也不推空清单', async () => {
+  const { planner, state, pushes } = build();
+  await planner.ready;
+  await planner.planOf(MEMBER_DEV);
+  await planner.syncAccounts();
+  pushes.length = 0;
+  assert.equal(planner.memberRulesOf('alice-7k3m').length, 2);
+
+  state.accounts = [];
+  assert.equal(await planner.syncAccounts(), false, '临时空表不能算账号变化');
+  assert.deepEqual(pushes, [], '不能给设备推空清单');
+  assert.equal(planner.accounts().length, 2, '原有账号缓存不能被临时空表冲掉');
+  assert.equal(planner.memberRulesOf('alice-7k3m').length, 2, '成员规则不能被误清空');
+
+  // 即使随后调用 refresh，临时空表也不应冲掉已有账号缓存
+  await planner.refresh();
+  assert.equal(planner.accounts().length, 2);
+  planner.dispose();
 });

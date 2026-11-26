@@ -101,6 +101,7 @@ function createAgent({
   const inflight = new Set();  // 还在飞的请求
   let automount = null;        // 先留空，等下面的函数都声明完再建（建它要用到 call / fireReport）
   let amWasEnabled = false;
+  let revokingCount = 0;       // revoke 清理进行中：拦住新基址的 syncBase / 轮询 / /Volumes 触发，等清理完再切过去
   let netFingerprint = '';
   const powerHandlers = [];
 
@@ -128,6 +129,7 @@ function createAgent({
   const sleep = (ms) => new Promise((resolve) => { after(ms, resolve, resolve); });
 
   function syncBase() {
+    if (revokingCount > 0) return;
     const b = baseNow();
     if (b === curBase) return;
     curBase = b;
@@ -141,14 +143,16 @@ function createAgent({
     }
   }
 
-  /** 自动挂载现在能不能跑：已配对、档位不是关闭、没被 401 停掉。挂载本身不需要服务端在线，所以不看退避。 */
+  /** 自动挂载现在能不能跑：已配对、档位不是关闭、没被 401 停掉、没在清理旧账号。挂载本身不需要服务端在线，所以不看退避。 */
   function automountEnabled() {
+    if (revokingCount > 0) return false;
     syncBase();
     return !!curBase && modeNow() !== 'off' && !halted;
   }
 
   /** 现在能不能发请求；不能就回要等多少毫秒（0 = 可以）。 */
   function gate() {
+    if (revokingCount > 0) return RETRY_MIN_MS;
     syncBase();
     if (!curBase || modeNow() === 'off' || halted) return GATE_CHECK_MS;
     return Math.max(0, blockedUntil - clock.now());
@@ -347,7 +351,10 @@ function createAgent({
     after(NETWORK_POLL_MS, () => {
       if (!active || myGen !== gen) return;
       const now = networkFingerprint();
-      if (now !== netFingerprint) { netFingerprint = now; Promise.resolve(automount?.onNetwork()).catch(() => {}); }
+      if (now !== netFingerprint) {
+        netFingerprint = now;
+        if (revokingCount === 0) Promise.resolve(automount?.onNetwork()).catch(() => {});
+      }
       scheduleNetworkPoll(myGen);
     });
   }
@@ -419,6 +426,7 @@ function createAgent({
         cancel(debounceTimer);
         debounceTimer = after(VOLUMES_DEBOUNCE_MS, () => {
           debounceTimer = null;
+          if (revokingCount > 0) return;
           fireReport('volumes');
           if (automount) Promise.resolve(automount.onVolumes()).catch(() => {});
         });
@@ -432,7 +440,7 @@ function createAgent({
       netFingerprint = networkFingerprint();
       scheduleNetworkPoll(myGen);
       for (const ev of ['resume', 'unlock-screen']) {
-        const handler = () => { if (active) Promise.resolve(automount.onWake()).catch(() => {}); };
+        const handler = () => { if (active && revokingCount === 0) Promise.resolve(automount.onWake()).catch(() => {}); };
         try { powerMonitor?.on?.(ev, handler); powerHandlers.push([ev, handler]); } catch { /* 订阅失败就只剩网络指纹那条路 */ }
       }
     }
@@ -468,8 +476,17 @@ function createAgent({
   async function revoke() {
     if (!automount) automount = buildAutomount();
     if (!automount) return {};
-    const r = await Promise.resolve(automount.revoke());
-    if (active) syncBase();
+    // 清理完成前拦住一切基于新 / 旧基址的 sync、上报、轮询和事件触发，并中止还在飞的旧请求，避免与换服 / 换账号竞态
+    revokingCount++;
+    for (const ac of inflight) { try { ac.abort(); } catch { /* 忽略 */ } }
+    inflight.clear();
+    let r;
+    try {
+      r = await Promise.resolve(automount.revoke());
+    } finally {
+      revokingCount--;
+    }
+    if (active && revokingCount === 0) syncBase();
     return r || {};
   }
 

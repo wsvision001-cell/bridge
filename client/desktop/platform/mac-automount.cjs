@@ -127,8 +127,12 @@ function normalizePlan(body, home) {
   const minSec = clamp(Number(body.retry?.minSec) || LADDER_SEC[0], 5, 60);
   const maxSec = clamp(Number(body.retry?.maxSec) || LADDER_SEC[LADDER_SEC.length - 1], 60, 3600);
   // drain 只认布尔 true：服务端明确说「档位被降为普通档 / 账号被停用或删除」才清盘；老服务端没有这个字段，一律不清
+  // clearCredential 只认布尔 true：管理员清除了统一凭据，只删钥匙串条目，不推卷
   const reason = typeof body.reason === 'string' && /^[a-z][a-z-]{0,39}$/.test(body.reason) ? body.reason : '';
-  return { rev: body.rev, role: body.role === 'member' ? 'member' : 'admin', items, credential, retry: { minSec, maxSec }, drain: body.drain === true, reason };
+  const role = body.role === 'member' ? 'member' : 'admin';
+  const drain = body.drain === true;
+  const clearCredential = role === 'member' && !credential && !drain && body.clearCredential === true;
+  return { rev: body.rev, role, items, credential, retry: { minSec, maxSec }, drain, clearCredential, reason };
 }
 
 /**
@@ -136,6 +140,7 @@ function normalizePlan(body, home) {
  * 光是清单为空不算：关了自动挂载总开关、成员规则临时关闭、服务端定位暂时失败，服务端也回空清单，那些情形已挂着的卷和凭据都不动。
  */
 const isDrainPlan = (p) => !!p && p.role === 'member' && p.drain === true && p.items.length === 0;
+const isClearCredPlan = (p) => !!p && p.role === 'member' && !isDrainPlan(p) && p.clearCredential === true;
 
 // ---- 主体 ----
 
@@ -169,7 +174,10 @@ function createAutomount({
   let gen = 0;
   let plan = null;
   let loaded = false;
+  let loading = null;
   let running = null;
+  let revoking = null;        // 正在执行 revoke 清理：期间的新 sync 顺延到清理完成之后，绝不竞态
+  let afterRevoke = null;     // revoke 期间到来的 sync 原因
   let again = null;           // 本轮进行中又来了新的触发：做完补一轮
   let lastStatusJson = '';
   let planFetchedAt = 0;
@@ -185,6 +193,7 @@ function createAutomount({
   const own = new Set();      // 本客户端自己挂上的挂载点（落盘，revoke 时只推这些）
   const notified = new Map(); // 挂载项 id → 恢复前已经弹过通知的状态（同一原因只弹一次；变成 ok 就清掉）
   let drainPending = false;   // 成员收到空清单：还没把自己挂的盘推干净、钥匙串条目还没删掉（落盘）
+  let credClearPending = false; // 管理员清除了统一凭据：只删钥匙串条目、不推卷（落盘）
   const secrets = new Set();  // 见过的密码：日志里出现就抹掉（兜底，正常路径本来就不会写进去）
 
   // 够长的密码出现在文字里就抹成 ***；太短的（1–3 个字符）逐字替换会把日志抹成一片，改为含它的整行不写
@@ -211,29 +220,41 @@ function createAutomount({
 
   // ---- 本地缓存（里面没有密码） ----
 
-  async function load() {
-    if (loaded) return;
-    loaded = true;
-    if (!stateFile) return;
-    try {
-      const data = JSON.parse(await fs.readFile(stateFile, 'utf8'));
-      if (data?.v !== STATE_VERSION) return;
-      const cached = normalizePlan(data.plan, home);
-      if (cached) plan = cached;
-      for (const p of Array.isArray(data.own) ? data.own.slice(0, 32) : []) if (typeof p === 'string' && p.startsWith('/')) own.add(p);
-      drainPending = data.drain === true && isDrainPlan(plan);
-    } catch { /* 没有缓存或坏了：当作第一次 */ }
+  function load() {
+    if (loaded) return Promise.resolve();
+    if (loading) return loading;
+    loading = (async () => {
+      if (stateFile) {
+        try {
+          const data = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+          if (data?.v === STATE_VERSION) {
+            const cached = normalizePlan(data.plan, home);
+            if (cached) plan = cached;
+            for (const p of Array.isArray(data.own) ? data.own.slice(0, 32) : []) if (typeof p === 'string' && p.startsWith('/')) own.add(p);
+            drainPending = data.drain === true && isDrainPlan(plan);
+            credClearPending = data.clearCred === true && isClearCredPlan(plan);
+          }
+        } catch { /* 没有缓存或坏了：当作第一次 */ }
+      }
+      loaded = true;
+    })().finally(() => { loading = null; });
+    return loading;
   }
 
   let lastPersisted = '';
-  async function persist() {
-    if (!stateFile) return;
+  async function persist(expectedGen = gen) {
+    if (!stateFile || revoking || expectedGen !== gen) return;
     try {
       const tmp = stateFile + '.tmp';
-      const data = { v: STATE_VERSION, plan: plan ? { rev: plan.rev, role: plan.role, items: plan.items, credential: plan.credential, retry: plan.retry, drain: plan.drain, reason: plan.reason } : null, own: [...own], drain: drainPending };
+      const data = {
+        v: STATE_VERSION,
+        plan: plan ? { rev: plan.rev, role: plan.role, items: plan.items, credential: plan.credential, retry: plan.retry, drain: plan.drain, clearCredential: plan.clearCredential, reason: plan.reason } : null,
+        own: [...own], drain: drainPending, clearCred: credClearPending,
+      };
       const json = JSON.stringify(data);
       if (json === lastPersisted) return;
       await fs.writeFile(tmp, json, { mode: 0o600 });
+      if (revoking || expectedGen !== gen) { try { await fs.unlink(tmp); } catch {} return; }
       lastPersisted = json;
       await fs.rename(tmp, stateFile);
     } catch (error) { say('写本地缓存失败：' + String(error?.code || 'error')); }
@@ -443,6 +464,7 @@ function createAutomount({
     }
     const cred = r.cred;
     secrets.add(cred.password);
+    if (myGen !== gen || revoking) return { fail: { state: 'pending', abort: true } };
     try { await keychain.write({ host: info.host, user: cred.user, domain: cred.domain || '', password: cred.password, rev: info.rev }); } catch (error) {
       return { fail: { state: error?.code === 'keychain-locked' ? 'keychain-locked' : 'keychain-error' } };
     }
@@ -562,9 +584,10 @@ function createAutomount({
     // 挂后复查：落在 -1 上的（并发造成的）把刚由我们挂上的那个推出
     let after;
     try { after = await snapshot(item, ctx); } catch {
+      if (myGen !== gen) return;
       // 挂上了但读不到挂载表：记下 NetFS 报的这个挂载点（以后才推得出），稍后重查
       if (result.points?.some((p) => lcNfc(p) === lcNfc(item.mountPoint))) own.add(item.mountPoint);
-      if (myGen === gen) backoff(item, { state: 'pending' });
+      backoff(item, { state: 'pending' });
       return;
     }
     if (myGen !== gen) return;
@@ -628,17 +651,31 @@ function createAutomount({
     const next = normalizePlan(r.body, home);
     if (!next) { say('服务端给的挂载清单形状不对，忽略'); return false; }
     planConfirmed = true;
-    if (plan && plan.rev === next.rev && plan.drain === next.drain) return false;
+    if (plan && plan.rev === next.rev && plan.drain === next.drain && plan.clearCredential === next.clearCredential) return false;
     const prev = plan;
     plan = next;
     clearPlanBlocks();
     const known = new Set(next.items.map((i) => i.id));
     for (const id of [...rt.keys()]) if (!known.has(id)) rt.delete(id);
     for (const id of [...notified.keys()]) if (!known.has(id)) notified.delete(id);
-    // 成员的 drain 清单（降成普通档 / 账号停用）走下面的整体清理；成员的别的空清单（关了自动挂载等）不动凭据；管理员清单里凭据没了，只删钥匙串条目
-    if (prev?.credential && !next.credential && keychain && next.role !== 'member') { try { await keychain.removeAll(); } catch { /* 钥匙串锁着：下次再删 */ } }
-    if (isDrainPlan(next)) { if (!isDrainPlan(prev)) drainPending = true; } else drainPending = false;
-    await persist();
+    // 成员的 drain 清单（降成普通档 / 账号停用）走整体清理；clearCredential: true 只删钥匙串不推卷；
+    // 成员别的空清单（关了自动挂载等）不动凭据；管理员清单里凭据没了，只删钥匙串条目
+    if (isDrainPlan(next)) {
+      if (!isDrainPlan(prev)) drainPending = true;
+      credClearPending = false;
+    } else {
+      drainPending = false;
+      if (next.role === 'member') {
+        if (next.clearCredential && !prev?.clearCredential) credClearPending = true;
+        else if (prev?.credential && !next.credential && next.items.length > 0) credClearPending = true;
+        else if (next.credential) credClearPending = false;
+      } else {
+        credClearPending = false;
+        if (prev?.credential && !next.credential && keychain) { try { await keychain.removeAll(); } catch { /* 钥匙串锁着：下次再删 */ } }
+      }
+    }
+    if (myGen !== gen || revoking) return false;
+    await persist(myGen);
     say(`挂载清单更新：${next.items.length} 项`);
     return true;
   }
@@ -711,8 +748,15 @@ function createAutomount({
     if (myGen !== gen) return;
     if (plan !== roundPlan && !again) again = 'plan';   // 清单在这一轮里换了：按新清单再做一轮
     if (isDrainPlan(plan) && (drainPending || own.size > 0)) { drainPending = true; await drain(myGen); }
+    else if (plan.role === 'member' && !isDrainPlan(plan) && credClearPending) {
+      let keyDone = true;
+      try { await keychain?.removeAll(); } catch { keyDone = false; }
+      if (myGen !== gen) return;
+      credClearPending = !keyDone;
+      say(credClearPending ? '钥匙串被锁，统一凭据条目还没删掉，稍后再试' : '已按服务端要求删掉钥匙串里的统一凭据条目（已挂的卷不动）');
+    }
     if (myGen !== gen) return;
-    await persist();
+    await persist(myGen);
     emitIfChanged();
     schedule();
   }
@@ -730,6 +774,7 @@ function createAutomount({
     if (planRetryAt > 0) at = Math.min(at, planRetryAt);
     if (plan?.role === 'member' && !planConfirmed) at = Math.min(at, Math.max(planBlockedUntil, now + PLAN_RETRY_MS));
     if (drainPending && isDrainPlan(plan)) at = Math.min(at, now + DRAIN_RETRY_MS);
+    if (credClearPending && plan?.role === 'member' && !isDrainPlan(plan)) at = Math.min(at, now + DRAIN_RETRY_MS);
     if (at === Infinity) return;
     const myGen = gen;
     nextTimer = clock.setTimeout(() => { nextTimer = null; if (myGen === gen) sync('timer').catch(() => {}); }, Math.max(1000, at - clock.now()));
@@ -737,38 +782,51 @@ function createAutomount({
   }
 
   async function cycle(reason) {
-    if (!canRun()) return;
+    if (!canRun() || revoking) return;
+    const myGen = gen;
     await load();
+    if (myGen !== gen || revoking || !canRun()) return;
     if (reason === 'start' && plan) {
       if (plan.role === 'member') {
         // 成员：先联网确认缓存的清单还有效（拿不到就不挂成员项，runRound 里把关；确认前若已被降档会直接拿到 drain 清单）
         planConfirmed = false;
         await refreshPlan({ force: true, timeoutMs: MEMBER_CONFIRM_MS });
+        if (myGen !== gen || revoking) return;
         await runRound();
         return;
       }
       await runRound();
-      if (await refreshPlan()) await runRound();
+      if (myGen !== gen || revoking) return;
+      if (await refreshPlan()) { if (myGen === gen && !revoking) await runRound(); }
       return;
     }
     const due = planRetryAt > 0 && clock.now() >= planRetryAt;
     const wantFresh = reason === 'start' || reason === 'task' || reason === 'wake' || reason === 'network' || !plan
       || planFailures > 0 || due || (plan.role === 'member' && !planConfirmed);
     if (wantFresh) await refreshPlan({ force: reason === 'task' || due });
+    if (myGen !== gen || revoking) return;
     await runRound();
   }
 
+  const HIGH_REASONS = ['start', 'task', 'wake', 'network'];
+  const pickReason = (cur, next) => (HIGH_REASONS.includes(cur) ? cur : next);
+
   function sync(reason = 'manual') {
     if (!active) return Promise.resolve();
-    // 本轮进行中又来了触发：做完补一轮；已经记着要刷新清单的触发（task / wake / network）不被后来的 volumes / timer 盖掉
-    if (running) { if (!['task', 'wake', 'network'].includes(again)) again = reason; return running; }
+    // 清理进行中时把新的同步排到清理完成之后，避免换服 / 换账号时旧清理删掉新账号刚写入的钥匙串与缓存
+    if (revoking) {
+      afterRevoke = pickReason(afterRevoke, reason);
+      return revoking.then(() => (active && running ? running : undefined));
+    }
+    // 本轮进行中又来了触发：做完补一轮；已经记着要刷新清单的触发（start / task / wake / network）不被后来的 volumes / timer 盖掉
+    if (running) { again = pickReason(again, reason); return running; }
     running = (async () => {
       let r = reason;
       do {
         again = null;
         try { await cycle(r); } catch (error) { say('这一轮出错：' + String(error?.code || error?.name || 'error')); }
         r = again;
-      } while (r && active);
+      } while (r && active && !revoking);
     })().finally(() => { running = null; });
     return running;
   }
@@ -803,30 +861,47 @@ function createAutomount({
   const onVolumes = () => { if (active) sync('volumes').catch(() => {}); };
 
   /**
-   * 账号被停用 / 删除、设备被吊销：推出本客户端自己挂上的卷（不加 -f，失败就算了）、删钥匙串条目、删本地缓存，然后什么都不再做。
-   * 账号不在了，别的卷（用户自己挂的）一概不碰。
+   * 账号被停用 / 删除、设备被吊销、或换服务器 / 换账号：先读本地缓存确保拿到上次落盘的 own 卷，
+   * 再推出本客户端自己挂上的卷（不加 -f，失败就算了）、删钥匙串条目、删本地缓存；期间到来的新 sync 顺延到清理完成之后。
+   * 别的卷（用户自己挂的）一概不碰。
    */
-  async function revoke() {
+  function revoke() {
+    const prev = revoking;
     const myGen = ++gen;
     for (const t of [wakeTimer, netTimer, nextTimer]) if (t) clock.clearTimeout(t);
     wakeTimer = netTimer = nextTimer = null;
-    // 内存里的状态先同步清空再去做外部清理：换服务器时新清单可能马上就到，不能被后面的清理盖掉
-    const mine = new Set([...own].map(lcNfc));
-    plan = null; loaded = true; own.clear(); rt.clear(); secrets.clear(); notified.clear(); drainPending = false; lastStatusJson = '';
-    planFetchedAt = 0; planBlockedUntil = 0; planFailures = 0; planRetryAt = 0; planConfirmed = false; lastPlanFail = null;
-    let unmounted = 0;
-    try {
-      const rows = (await listMounts()) || [];
-      for (const r of rows) {
-        if (r.byMe === false || !mine.has(lcNfc(r.mountPoint))) continue;
-        if (await netfs.unmount(r.mountPoint, {})) unmounted++;
-      }
-    } catch { /* 取不到挂载列表：不推 */ }
-    try { await keychain?.removeAll(); } catch { /* 钥匙串锁着也只能算了 */ }
-    if (stateFile) { try { await fs.unlink(stateFile); } catch { /* 本来就没有 */ } }
-    lastPersisted = '';
-    say('账号已停用或设备被吊销，已清理本机的挂载与凭据');
-    return { unmounted, gen: myGen };
+    again = null;
+    const p = (async () => {
+      if (prev) { try { await prev; } catch {} }
+      // 尚未 load() 时先读缓存，免得在首次 start / load 前调用 revoke 漏掉上次落盘的 own 卷
+      if (!loaded) await load();
+      const mine = new Set([...own].map(lcNfc));
+      plan = null; loaded = true; own.clear(); rt.clear(); secrets.clear(); notified.clear();
+      drainPending = false; credClearPending = false; lastStatusJson = '';
+      planFetchedAt = 0; planBlockedUntil = 0; planFailures = 0; planRetryAt = 0; planConfirmed = false; lastPlanFail = null;
+      let unmounted = 0;
+      try {
+        const rows = (await listMounts()) || [];
+        for (const r of rows) {
+          if (r.byMe === false || !mine.has(lcNfc(r.mountPoint))) continue;
+          if (await netfs.unmount(r.mountPoint, {})) unmounted++;
+        }
+      } catch { /* 取不到挂载列表：不推 */ }
+      try { await keychain?.removeAll(); } catch { /* 钥匙串锁着也只能算了 */ }
+      if (stateFile) { try { await fs.unlink(stateFile); } catch { /* 本来就没有 */ } }
+      lastPersisted = '';
+      say('账号已停用或设备被吊销，已清理本机的挂载与凭据');
+      return { unmounted, gen: myGen };
+    })();
+    revoking = p;
+    p.finally(() => {
+      if (revoking !== p) return;
+      revoking = null;
+      const next = afterRevoke;
+      afterRevoke = null;
+      if (next && active) sync(next).catch(() => {});
+    });
+    return p;
   }
 
   return { start, stop, sync, onWake, onNetwork, onVolumes, revoke, status, role: () => plan?.role || '' };

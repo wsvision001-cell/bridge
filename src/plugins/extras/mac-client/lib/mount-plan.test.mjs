@@ -66,17 +66,17 @@ test('mountFrom：dir 方式（挂到用户主目录下）；不在主目录下�
 });
 
 test('hostsFor：Mac 已有挂载的写法排第一，再 H、H.local、IPv4，去重，最多 6 个', () => {
-  const report = { mounts: [{ host: 'nas.local', share: 'Share', sub: '', mountPoint: '/Volumes/Share', addrs: ['10.0.0.6'] }] };
-  assert.deepEqual(hostsFor('nas', report, ['10.0.0.6', 'fd00::6'], 'Share'), ['nas.local', 'nas', '10.0.0.6']);
-  assert.deepEqual(hostsFor('nas', null, ['10.0.0.6'], 'Share'), ['nas', 'nas.local', '10.0.0.6']);
-  assert.deepEqual(hostsFor('10.0.0.6', null, ['10.0.0.6'], 'S'), ['10.0.0.6']);
+  const report = { mounts: [{ host: 'nas.local', share: 'Share', sub: '', mountPoint: '/Volumes/Share', addrs: ['192.0.2.6'] }] };
+  assert.deepEqual(hostsFor('nas', report, ['192.0.2.6', '2001:db8::6'], 'Share'), ['nas.local', 'nas', '192.0.2.6']);
+  assert.deepEqual(hostsFor('nas', null, ['192.0.2.6'], 'Share'), ['nas', 'nas.local', '192.0.2.6']);
+  assert.deepEqual(hostsFor('192.0.2.6', null, ['192.0.2.6'], 'S'), ['192.0.2.6']);
   assert.deepEqual(hostsFor('nas.example.lan', null, [], 'S'), ['nas.example.lan']);
-  assert.equal(hostsFor('nas', null, ['10.0.0.1', '10.0.0.2', '10.0.0.3', '10.0.0.4', '10.0.0.5', '10.0.0.6'], 'S').length, 6);
+  assert.equal(hostsFor('nas', null, ['192.0.2.1', '192.0.2.2', '192.0.2.3', '192.0.2.4', '192.0.2.5', '192.0.2.6'], 'S').length, 6);
   assert.deepEqual(hostsFor('nas', { mounts: [{ host: 'x._smb._tcp.local', share: 'Other', mountPoint: '/Volumes/o', addrs: [] }] }, [], 'Share'), ['nas', 'nas.local']);
 });
 
-const MAC_REPORT = { host: { names: ['Mac-mini'], addrs: ['10.0.0.20'], netbios: '' }, mounts: [{ host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: ['10.0.0.6'] }], shares: [] };
-const SERVER = { names: ['SRV'], addrs: ['10.0.0.5'] };
+const MAC_REPORT = { host: { names: ['Mac-mini'], addrs: ['192.0.2.20'], netbios: '' }, mounts: [{ host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: ['192.0.2.6'] }], shares: [] };
+const SERVER = { names: ['SRV'], addrs: ['192.0.2.5'] };
 const DEV = { id: 'd-mac001', name: 'MacBook' };
 
 function locs(rules, map) {
@@ -87,7 +87,7 @@ function locs(rules, map) {
   }
   return m;
 }
-const UL = (host, share, segs = [], extra = {}) => ({ kind: 'unc', unc: { host, share, segs }, uncText: `\\\\${host}\\${share}`, reachable: true, hostAddrs: ['10.0.0.6'], ...extra });
+const UL = (host, share, segs = [], extra = {}) => ({ kind: 'unc', unc: { host, share, segs }, uncText: `\\\\${host}\\${share}`, reachable: true, hostAddrs: ['192.0.2.6'], ...extra });
 
 test('adminPlan：按共享去重、跳过 mount:false 和别人设备的行、跳过情况 B', () => {
   const { rules } = normalizeRules([
@@ -100,7 +100,7 @@ test('adminPlan：按共享去重、跳过 mount:false 和别人设备的行、�
   ]);
   const located = locs(rules, {
     1: UL('nas', 'Projects', ['p1']), 2: UL('nas', 'Projects', ['p2']), 3: UL('nas', 'Other', ['x']), 4: UL('nas', 'Else', ['x']),
-    5: UL('Mac-mini', 'Public', ['x'], { hostAddrs: ['10.0.0.20'] }),
+    5: UL('Mac-mini', 'Public', ['x'], { hostAddrs: ['192.0.2.20'] }),
     6: { kind: 'local', code: 'not-network' },
   });
   const r = adminPlan({ rules, device: DEV, report: MAC_REPORT, located, server: SERVER });
@@ -127,7 +127,7 @@ test('adminPlan：没有上报也能出计划；服务端本机共享（情况 C
     { server: '\\\\nas\\S\\p', mac: '/Volumes/wrong/p' },
   ]);
   const located = locs(rules, {
-    1: { kind: 'server-share', unc: { host: 'SRV', share: 'pub', segs: ['a'] }, reachable: true, hostAddrs: ['10.0.0.5'] },
+    1: { kind: 'server-share', unc: { host: 'SRV', share: 'pub', segs: ['a'] }, reachable: true, hostAddrs: ['192.0.2.5'] },
     2: UL('nas', 'S', ['p']),
   });
   const r = adminPlan({ rules, device: DEV, report: null, located, server: SERVER });
@@ -255,4 +255,23 @@ test('buildPlan：drain / reason 是显式字段；只有 drain 会让 rev 变�
   assert.equal('reason' in buildPlan({ role: 'member', items: [], reason: 'whatever' }), false);
   assert.equal('drain' in buildPlan({ role: 'member', items: [], drain: 'yes' }), false, '只认 === true');
   assert.deepEqual(PLAN_REASONS, ['tier-not-allowed', 'account-disabled', 'trust-pending', 'disabled', 'unavailable']);
+});
+
+test('buildPlan：clearCredential 只在成员无凭据且非 drain 时生效并进入 rev，与「关自动挂载」区分开', () => {
+  const m = { id: 'm-00000001', kind: 'member', hosts: ['nas'], share: 's', path: 'p', mountPoint: '/Volumes/p', method: 'volumes', auth: 'bridge', checkBridgeDir: true };
+  const plainEmpty = buildPlan({ role: 'member', items: [], credRev: '', reason: 'disabled' });
+  const clearedEmpty = buildPlan({ role: 'member', items: [], credRev: '', clearCredential: true, reason: 'disabled' });
+  assert.equal('clearCredential' in plainEmpty, false);
+  assert.equal(clearedEmpty.clearCredential, true);
+  assert.equal('drain' in clearedEmpty, false);
+  assert.notEqual(clearedEmpty.rev, plainEmpty.rev, '清凭据必须改变 rev，客户端才会取到');
+  const clearedWithItem = buildPlan({ role: 'member', items: [m], credRev: '', clearCredential: true });
+  assert.equal(clearedWithItem.clearCredential, true);
+  assert.equal(clearedWithItem.credential, null);
+  assert.notEqual(clearedWithItem.rev, buildPlan({ role: 'member', items: [m], credRev: '' }).rev);
+  // 有凭据、管理员、drain、非布尔值都不带 clearCredential
+  assert.equal('clearCredential' in buildPlan({ role: 'member', items: [m], credRev: 'REV1', clearCredential: true }), false);
+  assert.equal('clearCredential' in buildPlan({ role: 'admin', items: [], credRev: '', clearCredential: true }), false);
+  assert.equal('clearCredential' in buildPlan({ role: 'member', items: [], credRev: '', drain: true, clearCredential: true }), false);
+  assert.equal('clearCredential' in buildPlan({ role: 'member', items: [], credRev: '', clearCredential: 'yes' }), false);
 });

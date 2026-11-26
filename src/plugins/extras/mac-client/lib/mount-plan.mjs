@@ -179,11 +179,13 @@ export function memberPlan({ id, tpl, wide = false, located, areas = {}, home = 
 const canon = (it) => JSON.stringify(Object.fromEntries(Object.keys(it).sort().map((k) => [k, it[k]])));
 
 /** 计划的修订号：items 和凭据的 rev 规范化以后取 sha256 前 16 位；条目顺序无关。 */
-export function planRev(items, credRev = '', drain = false) {
+export function planRev(items, credRev = '', drain = false, clearCredential = false) {
   const lines = [...(items || [])].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(canon);
-  // drain 只在为真时才进哈希：没有清盘要求的计划 rev 与加这个字段之前完全一样；
-  // 进哈希是因为「空清单 -> 空清单 + 清盘」items 没变，客户端不换 rev 就永远拿不到清盘要求
-  return createHash('sha256').update(lines.join('\n') + '\n#' + String(credRev || '') + (drain ? '\n#drain' : '')).digest('hex').slice(0, 16);
+  // drain / clearCredential 只在为真时才进哈希：没带这两个标记的计划 rev 与之前完全一样；
+  // 进哈希是因为「空清单 -> 空清单 + 清盘 / 清凭据」items 没变，客户端不换 rev 就永远拿不到要求
+  return createHash('sha256')
+    .update(lines.join('\n') + '\n#' + String(credRev || '') + (drain ? '\n#drain' : '') + (clearCredential ? '\n#clear-cred' : ''))
+    .digest('hex').slice(0, 16);
 }
 
 // 空清单的原因（只是说明，客户端只认 drain === true 才清盘）：
@@ -195,15 +197,18 @@ export const PLAN_REASONS = Object.freeze(['tier-not-allowed', 'account-disabled
 /**
  * 下发给客户端的计划（不含 changed）。credRev 是当前统一凭据的 rev（没配就空）。
  * credential 只在「成员计划里有 bridge 项、而且凭据已设置」时给，永远没有密码。
- * drain（只认 === true）：叫这台 Mac 推出自己挂的盘并删钥匙串条目；reason 见 PLAN_REASONS，不认识的丢掉。
+ * drain（只认 === true）：叫这台 Mac 推出自己挂的盘并删钥匙串条目；
+ * clearCredential（只认 === true，且仅成员无凭据非 drain 时有效）：叫成员 Mac 只删钥匙串里的统一凭据条目，不推卷；
+ * reason 见 PLAN_REASONS，不认识的丢掉。
  */
-export function buildPlan({ role, items, credRev = '', drain = false, reason = '' }) {
+export function buildPlan({ role, items, credRev = '', drain = false, clearCredential = false, reason = '' }) {
   const list = (items || []).slice(0, MAX_ITEMS);
   const bridge = list.find((x) => x.auth === 'bridge');
   const credential = role === 'member' && bridge && credRev ? { rev: credRev, host: bridge.hosts[0] || '' } : null;
   const clear = drain === true;
+  const clearCred = !clear && role === 'member' && clearCredential === true && !credential;
   return {
-    v: 1, role, rev: planRev(list, credential ? credRev : '', clear), items: list, credential, retry: { ...RETRY },
-    ...(clear ? { drain: true } : {}), ...(PLAN_REASONS.includes(reason) ? { reason } : {}),
+    v: 1, role, rev: planRev(list, credential ? credRev : '', clear, clearCred), items: list, credential, retry: { ...RETRY },
+    ...(clear ? { drain: true } : {}), ...(clearCred ? { clearCredential: true } : {}), ...(PLAN_REASONS.includes(reason) ? { reason } : {}),
   };
 }

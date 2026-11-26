@@ -9,7 +9,7 @@ const mm = require('./mac-mounts.cjs');
 const MOUNT_OUT = [
   '/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)',
   '//admin@nas._smb._tcp.local/Projects on /Volumes/Projects (smbfs, nodev, nosuid, mounted by me)',
-  '//WORKGROUP;me@10.0.0.6/My%20Share on /Volumes/My Share (smbfs, nodev, nosuid, mounted by me)',
+  '//WORKGROUP;me@192.0.2.6/My%20Share on /Volumes/My Share (smbfs, nodev, nosuid, mounted by me)',
   '//me@nas/Projects on /Volumes/Projects-1 (smbfs, nodev, nosuid, mounted by me)',
   '//me@srv/data/sub/dir on /Users/me/mnt/data (smbfs, nodev, nosuid, mounted by me)',
   'map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)',
@@ -81,7 +81,7 @@ test('parseMount：设计稿样例逐条对上，非 smbfs 忽略，用户名与
   const rows = mm.parseMount(MOUNT_OUT);
   assert.deepEqual(rows, [
     { host: 'nas._smb._tcp.local', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects' },
-    { host: '10.0.0.6', share: 'My Share', sub: '', mountPoint: '/Volumes/My Share' },
+    { host: '192.0.2.6', share: 'My Share', sub: '', mountPoint: '/Volumes/My Share' },
     { host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects-1' },
     { host: 'srv', share: 'data', sub: 'sub/dir', mountPoint: '/Users/me/mnt/data' },
   ]);
@@ -92,7 +92,7 @@ test('parseMount：设计稿样例逐条对上，非 smbfs 忽略，用户名与
 test('parseMount：端口、方括号 IPv6、没有用户的写法，坏行跳过', () => {
   const rows = mm.parseMount([
     '//u@host:445/s on /Volumes/s (smbfs, nodev)',
-    '//u@[fd00::20]/v6 on /Volumes/v6 (smbfs)',
+    '//u@[2001:db8::20]/v6 on /Volumes/v6 (smbfs)',
     '//guest@h/%E4%B8%AD%E6%96%87 on /Volumes/中文 (smbfs, nodev)',
     '//h/plain on /Volumes/plain (smbfs, nodev)',
     '//h on /Volumes/x (smbfs)',
@@ -101,7 +101,7 @@ test('parseMount：端口、方括号 IPv6、没有用户的写法，坏行跳�
   ].join('\n'));
   assert.deepEqual(rows.map((r) => [r.host, r.share, r.mountPoint]), [
     ['host', 's', '/Volumes/s'],
-    ['fd00::20', 'v6', '/Volumes/v6'],
+    ['2001:db8::20', 'v6', '/Volumes/v6'],
     ['h', '中文', '/Volumes/中文'],
     ['h', 'plain', '/Volumes/plain'],
     ['h', '%ZZ', '/Volumes/bad'],
@@ -120,7 +120,7 @@ test('bonjourHost：去掉 ._smb._tcp，别的原样', () => {
   assert.equal(mm.bonjourHost('nas._smb._tcp.local'), 'nas.local');
   assert.equal(mm.bonjourHost('NAS._SMB._TCP.local'), 'NAS.local');
   assert.equal(mm.bonjourHost('nas.local'), 'nas.local');
-  assert.equal(mm.bonjourHost('10.0.0.6'), '10.0.0.6');
+  assert.equal(mm.bonjourHost('192.0.2.6'), '192.0.2.6');
 });
 
 test('parseSharingList：只收开了 SMB 的，AFP-only 与 shared:0 不收，名字取 smb 的', () => {
@@ -179,15 +179,15 @@ const OS = {
   networkInterfaces: () => ({
     lo0: [{ address: '127.0.0.1', internal: true }, { address: '::1', internal: true }],
     en0: [
-      { address: '10.0.0.20', internal: false },
+      { address: '192.0.2.20', internal: false },
       { address: 'fe80::1%en0', internal: false },
-      { address: 'fd00::20', internal: false },
+      { address: '2001:db8::20', internal: false },
       { address: '169.254.7.7', internal: false },
       { address: '127.0.0.2', internal: false },
     ],
   }),
 };
-const DNS = { lookup: async (host) => (host === 'nas.local' || host === 'nas' ? [{ address: '10.0.0.6', family: 4 }] : (() => { throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' }); })()) };
+const DNS = { lookup: async (host) => (host === 'nas.local' || host === 'nas' ? [{ address: '192.0.2.6', family: 4 }] : (() => { throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' }); })()) };
 function fakeNet(outcome) {
   return {
     createConnection() {
@@ -215,16 +215,16 @@ test('collectReport：完整采集，字段符合设计稿 §8.3', async () => {
   assert.deepEqual(report.client, { version: '2026.11.26.1315' });
   assert.deepEqual(report.host.names, ['Mac-mini', 'Mac-mini.local']);
   assert.equal(report.host.netbios, 'MACMINI');
-  assert.deepEqual(report.host.addrs, ['10.0.0.20', 'fd00::20']);
+  assert.deepEqual(report.host.addrs, ['192.0.2.20', '2001:db8::20']);
   assert.deepEqual(report.fileSharing, { on: true });
   assert.deepEqual(report.shares, [
     { name: 'bridge-ws', path: '/Volumes/SSD/bridge-ws' },
     { name: 'Second Share', path: '/Users/me/Second Share' },
   ]);
   assert.deepEqual(report.mounts, [
-    { host: 'nas.local', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: ['10.0.0.6'] },
-    { host: '10.0.0.6', share: 'My Share', sub: '', mountPoint: '/Volumes/My Share', addrs: ['10.0.0.6'] },
-    { host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects-1', addrs: ['10.0.0.6'] },
+    { host: 'nas.local', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: ['192.0.2.6'] },
+    { host: '192.0.2.6', share: 'My Share', sub: '', mountPoint: '/Volumes/My Share', addrs: ['192.0.2.6'] },
+    { host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects-1', addrs: ['192.0.2.6'] },
     { host: 'srv', share: 'data', sub: 'sub/dir', mountPoint: '/Users/me/mnt/data', addrs: [] },
   ]);
   // srv 解析失败：记成一条 dns 错误，不影响其它字段
@@ -279,11 +279,11 @@ test('collectReport：数量与长度上限，整体不超过 32 KB', async () =
   const shareLines = [];
   for (let i = 0; i < 100; i++) shareLines.push(`name:\t\tn${i}`, `path:\t\t/p/${'x'.repeat(900)}${i}`, 'smb:\t\t{', `\tname:\t\tn${i}`, '\tshared:\t\t1', '}', '');
   const many = {
-    interfaces: Object.fromEntries([['en0', Array.from({ length: 40 }, (_, i) => ({ address: `10.1.0.${i + 1}`, internal: false }))]]),
+    interfaces: Object.fromEntries([['en0', Array.from({ length: 40 }, (_, i) => ({ address: `198.51.100.${i + 1}`, internal: false }))]]),
   };
   const table = norm({ ...TABLE, '/sbin/mount ': lines.join('\n'), '/usr/sbin/sharing -l': shareLines.join('\n') });
   const report = await mm.collectReport({
-    run: makeRun(table), os: { hostname: OS.hostname, networkInterfaces: () => many.interfaces }, dns: { lookup: async () => [{ address: '10.0.0.9' }] }, net: fakeNet('connect'), version: '1', platform: 'darwin',
+    run: makeRun(table), os: { hostname: OS.hostname, networkInterfaces: () => many.interfaces }, dns: { lookup: async () => [{ address: '192.0.2.9' }] }, net: fakeNet('connect'), version: '1', platform: 'darwin',
   });
   assert.ok(report.mounts.length <= 64);
   assert.ok(report.shares.length <= 64);
@@ -347,7 +347,7 @@ const SAMPLE_MOUNT = [
   '//u@nas._smb._tcp.local/Projects on /Volumes/Projects (smbfs, nodev, nosuid, mounted by me)',
   '//bridge-member@nas/Projects/bridge-users/alice-7k3m on /Volumes/alice-7k3m (smbfs, nodev, nosuid, mounted by me)',
   '//bridge-member@nas.local/Projects/bridge-users/alice-7k3m on /Volumes/alice-7k3m-1 (smbfs, nodev, nosuid, mounted by me)',
-  '//x@10.0.0.6/Other on /Volumes/Other (smbfs, nodev, nosuid, mounted by someoneelse)',
+  '//x@192.0.2.6/Other on /Volumes/Other (smbfs, nodev, nosuid, mounted by someoneelse)',
 ].join('\n');
 
 test('parseMount：传入当前用户名时每行带 byMe，不传就没有这个键，用户名本身不进结果', () => {
@@ -366,21 +366,21 @@ test('collectReport：不上报 byMe', async () => {
 });
 
 test('hostAliases：名字、去掉 Bonjour 后缀、第一个标签、解析出的地址，全部小写去重', () => {
-  assert.deepEqual(mm.hostAliases('NAS._smb._tcp.local', ['10.0.0.6']).sort(), ['10.0.0.6', 'nas', 'nas.local']);
-  assert.deepEqual(mm.hostAliases('10.0.0.6', []), ['10.0.0.6']);
-  assert.deepEqual(mm.hostAliases('nas', ['::ffff:10.0.0.6', '10.0.0.6']).sort(), ['10.0.0.6', 'nas']);
+  assert.deepEqual(mm.hostAliases('NAS._smb._tcp.local', ['192.0.2.6']).sort(), ['192.0.2.6', 'nas', 'nas.local']);
+  assert.deepEqual(mm.hostAliases('192.0.2.6', []), ['192.0.2.6']);
+  assert.deepEqual(mm.hostAliases('nas', ['::ffff:192.0.2.6', '192.0.2.6']).sort(), ['192.0.2.6', 'nas']);
 });
 
 test('findMounts：别名相交 + 共享名与子路径相等（不分大小写、NFC）才算同一个源', () => {
   const rows = mm.parseMount(SAMPLE_MOUNT, { me: 'me' });
-  const aliasesOf = (h) => mm.hostAliases(h, h.startsWith('nas') ? ['10.0.0.6'] : []);
-  const member = { hosts: ['nas', 'nas.local', '10.0.0.6'], share: 'projects', path: 'Bridge-Users/Alice-7k3m' };
+  const aliasesOf = (h) => mm.hostAliases(h, h.startsWith('nas') ? ['192.0.2.6'] : []);
+  const member = { hosts: ['nas', 'nas.local', '192.0.2.6'], share: 'projects', path: 'Bridge-Users/Alice-7k3m' };
   const hit = mm.findMounts(rows, member, aliasesOf);
   assert.deepEqual(hit.map((r) => r.mountPoint), ['/Volumes/alice-7k3m', '/Volumes/alice-7k3m-1']);
   const admin = { hosts: ['nas'], share: 'Projects', path: '' };
   assert.deepEqual(mm.findMounts(rows, admin, aliasesOf).map((r) => r.mountPoint), ['/Volumes/Projects']);
-  // 只有 IP 对得上也算（Other 是 10.0.0.6 上的另一个共享，名字不同所以不算）
-  assert.deepEqual(mm.findMounts(rows, { hosts: ['10.0.0.6'], share: 'Other', path: '' }, aliasesOf).map((r) => r.mountPoint), ['/Volumes/Other']);
+  // 只有 IP 对得上也算（Other 是 192.0.2.6 上的另一个共享，名字不同所以不算）
+  assert.deepEqual(mm.findMounts(rows, { hosts: ['192.0.2.6'], share: 'Other', path: '' }, aliasesOf).map((r) => r.mountPoint), ['/Volumes/Other']);
   assert.deepEqual(mm.findMounts(rows, { hosts: ['elsewhere'], share: 'Projects', path: '' }, aliasesOf), []);
   // NFC：分解写法与合成写法等价
   const nfd = [{ host: 'nas', share: 'é', sub: '', mountPoint: '/Volumes/é', byMe: true }];

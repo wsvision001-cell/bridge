@@ -6,10 +6,10 @@ import { sanitizeReport } from './mac-report.mjs';
 const SAMPLE = {
   v: 1,
   client: { version: '1.0.0' },
-  host: { names: ['Mac-mini', 'Mac-mini.local'], netbios: 'MACMINI', addrs: ['10.0.0.20', 'fd00::20'] },
+  host: { names: ['Mac-mini', 'Mac-mini.local'], netbios: 'MACMINI', addrs: ['192.0.2.20', '2001:db8::20'] },
   fileSharing: { on: true },
   shares: [{ name: 'bridge-ws', path: '/Volumes/SSD/bridge-ws' }],
-  mounts: [{ host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: ['10.0.0.6'] }],
+  mounts: [{ host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: ['192.0.2.6'] }],
   errors: [{ source: 'sharing', message: 'sharing -l 退出码 1' }],
 };
 const AM = {
@@ -26,7 +26,7 @@ test('成员的上报：只留 client、role、automount、errors，主机名、
     planRev: '3f9c2a1b7d004e11', credRev: 'Hk2m9QxTzv0aB1cD',
     items: [{ id: 'm-7d1e09aa', state: 'ok', mountPoint: '/Volumes/alice-7k3m', mountPoints: ['/Volumes/alice-7k3m'], how: 'mounted', bridgeDirVisible: false, at: '2026-11-26T09:00:00Z' }],
   });
-  assert.doesNotMatch(JSON.stringify(r), /SECRETPW|10\.0\.0\.20|Mac-mini/);
+  assert.doesNotMatch(JSON.stringify(r), /SECRETPW|192\.0\.2\.20|Mac-mini/);
   // 老客户端发来的完整上报也照最小口径存
   const old = sanitizeReport(SAMPLE, { role: 'member' });
   assert.deepEqual(Object.keys(old.report).sort(), ['client', 'errors', 'role']);

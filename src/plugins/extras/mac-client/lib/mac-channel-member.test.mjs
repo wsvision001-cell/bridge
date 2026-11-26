@@ -84,11 +84,42 @@ function build(over = {}) {
   return { ctx, channel, server, creds, logs, deliveries, state, store, meta };
 }
 
+function httpReq(url, { method = 'GET', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const data = body === undefined ? null : Buffer.from(String(body), 'utf8');
+    const hdrs = { Connection: 'close', ...(data !== null ? { 'Content-Length': String(data.length) } : {}), ...headers };
+    const req = http.request(url, { method, headers: hdrs, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        resolve({
+          status: res.statusCode,
+          headers: { get: (k) => { const v = res.headers[String(k).toLowerCase()]; return Array.isArray(v) ? v.join(', ') : (v ?? null); } },
+          text: () => Promise.resolve(buf.toString('utf8')),
+          json: () => Promise.resolve(JSON.parse(buf.toString('utf8'))),
+        });
+      });
+    });
+    req.on('error', reject);
+    if (data !== null) req.write(data);
+    req.end();
+  });
+}
+
+async function waitUntil(pred, timeoutMs = 2000) {
+  const end = Date.now() + timeoutMs;
+  while (!pred()) {
+    if (Date.now() >= end) throw new Error('waitUntil timeout');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 async function withServer(over, fn) {
   const s = build(over);
   await new Promise((r) => s.server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${s.server.address().port}`;
-  const call = (method, p, { token = MEMBER_TOKEN, body, raw } = {}) => fetch(`${base}/d/${token}/client/mac/${p}`, {
+  const call = (method, p, { token = MEMBER_TOKEN, body, raw } = {}) => httpReq(`${base}/d/${token}/client/mac/${p}`, {
     method, headers: { 'Content-Type': 'application/json' }, body: raw !== undefined ? raw : body !== undefined ? JSON.stringify(body) : undefined,
   });
   try { await fn({ ...s, base, call }); }
@@ -118,14 +149,14 @@ test('成员设备：tasks 200、probe 403 not-host-device、credential 对主�
 
 test('成员设备：report 200，只存最小形态（别的字段丢掉），不进主机的上报表', async () => {
   await withServer({}, async ({ call, channel, store }) => {
-    const r = await call('POST', 'report', { body: { ...SAMPLE_REPORT, host: { names: ['SecretHost'], addrs: ['10.0.0.20'] }, shares: [{ name: 'x', path: '/x' }], mounts: [{ host: 'nas', share: 'a', mountPoint: '/Volumes/a' }], user: 'alice', password: PASSWORD } });
+    const r = await call('POST', 'report', { body: { ...SAMPLE_REPORT, host: { names: ['SecretHost'], addrs: ['192.0.2.20'] }, shares: [{ name: 'x', path: '/x' }], mounts: [{ host: 'nas', share: 'a', mountPoint: '/Volumes/a' }], user: 'alice', password: PASSWORD } });
     assert.equal(r.status, 200);
     assert.deepEqual(await r.json(), { v: 1, ok: true, nextReportSec: 1800 });
     const got = channel.getMemberReport(MEMBER_DEV.id);
     assert.deepEqual(Object.keys(got.report).sort(), ['automount', 'client', 'errors', 'role']);
     assert.equal(got.report.automount.items[0].state, 'ok');
     assert.equal(channel.listReports().length, 0);
-    assert.doesNotMatch(JSON.stringify([...store]), /SecretHost|10\.0\.0\.20|SECRETPW/);
+    assert.doesNotMatch(JSON.stringify([...store]), /SecretHost|192\.0\.2\.20|SECRETPW/);
   });
 });
 
@@ -209,7 +240,7 @@ test('tasks：pushMounts 把 mounts 任务交给挂着的成员设备；成员�
   await withServer({}, async ({ call, channel }) => {
     await call('GET', 'tasks?wait=1');   // 先登记角色
     const p = call('GET', 'tasks?wait=20');
-    await new Promise((r) => setTimeout(r, 100));
+    await waitUntil(() => channel.stats().waiters === 1);
     channel.requestReport([MEMBER_DEV.id]);
     channel.pushMounts([MEMBER_DEV.id], 'credential-changed');
     const j = await (await p).json();

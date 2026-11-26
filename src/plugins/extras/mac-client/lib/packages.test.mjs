@@ -9,6 +9,26 @@ import { safeName, isInside, scanPackages, latestRelease, findPackage, parseRang
 
 const tmp = () => mkdtempSync(path.join(tmpdir(), 'mac-pkg-'));
 
+function httpReq(url, { method = 'GET', headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method, headers: { Connection: 'close', ...headers }, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        resolve({
+          status: res.statusCode,
+          headers: { get: (k) => { const v = res.headers[String(k).toLowerCase()]; return Array.isArray(v) ? v.join(', ') : (v ?? null); } },
+          text: () => Promise.resolve(buf.toString('utf8')),
+          arrayBuffer: () => Promise.resolve(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)),
+        });
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 test('safeName：只收一个 zip / dmg 文件名，挡住穿越与分隔符', () => {
   assert.equal(safeName('Bridge-2026.11.25.1430-mac.zip'), 'Bridge-2026.11.25.1430-mac.zip');
   assert.equal(safeName('Bridge 中文.dmg'), 'Bridge 中文.dmg');
@@ -112,21 +132,22 @@ test('sha256Of 与 sendPackage：整份、Range、HEAD', async () => {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${server.address().port}/`;
   try {
-    let r = await fetch(base);
+    let r = await httpReq(base);
     assert.equal(r.status, 200);
     assert.equal(r.headers.get('content-type'), 'application/zip');
     assert.equal(r.headers.get('accept-ranges'), 'bytes');
     assert.ok(Buffer.from(await r.arrayBuffer()).equals(body));
-    r = await fetch(base, { headers: { Range: 'bytes=1000-1999' } });
+    r = await httpReq(base, { headers: { Range: 'bytes=1000-1999' } });
     assert.equal(r.status, 206);
     assert.equal(r.headers.get('content-range'), `bytes 1000-1999/${body.length}`);
     assert.ok(Buffer.from(await r.arrayBuffer()).equals(body.subarray(1000, 2000)));
-    r = await fetch(base, { headers: { Range: `bytes=${body.length}-` } });
+    r = await httpReq(base, { headers: { Range: `bytes=${body.length}-` } });
     assert.equal(r.status, 416);
-    r = await fetch(base, { method: 'HEAD' });
+    r = await httpReq(base, { method: 'HEAD' });
     assert.equal(r.status, 200);
     assert.equal(Number(r.headers.get('content-length')), body.length);
   } finally {
+    server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
     rmSync(dir, { recursive: true, force: true });
   }
@@ -140,9 +161,10 @@ test('sendPackage：文件不在包目录里（列表被篡改）回 404', async
   const server = http.createServer((req, res) => { sendPackage(req, res, dir, fake); });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   try {
-    const r = await fetch(`http://127.0.0.1:${server.address().port}/`);
+    const r = await httpReq(`http://127.0.0.1:${server.address().port}/`);
     assert.equal(r.status, 404);
   } finally {
+    server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
     rmSync(dir, { recursive: true, force: true });
     rmSync(other, { recursive: true, force: true });
@@ -154,7 +176,7 @@ test('sendPackage：文件不在包目录里（列表被篡改）回 404', async
 async function serveOnce(dir, pkg, fn) {
   const server = http.createServer((req, res) => { sendPackage(req, res, dir, pkg); });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  try { return await fn(`http://127.0.0.1:${server.address().port}/`); } finally { await new Promise((r) => server.close(r)); }
+  try { return await fn(`http://127.0.0.1:${server.address().port}/`); } finally { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); }
 }
 
 test('sendPackage：扫描后文件变小了，按新大小发（整份、HEAD、越界 Range 回 416）', async () => {
@@ -168,16 +190,16 @@ test('sendPackage：扫描后文件变小了，按新大小发（整份、HEAD�
     const now = Buffer.from('shrunk to this');
     writeFileSync(file, now);
     await serveOnce(dir, pkg, async (base) => {
-      let r = await fetch(base);
+      let r = await httpReq(base);
       assert.equal(r.status, 200);
       assert.equal(Number(r.headers.get('content-length')), now.length);
       assert.ok(Buffer.from(await r.arrayBuffer()).equals(now));
-      r = await fetch(base, { method: 'HEAD' });
+      r = await httpReq(base, { method: 'HEAD' });
       assert.equal(Number(r.headers.get('content-length')), now.length);
-      r = await fetch(base, { headers: { Range: 'bytes=1000-1999' } });
+      r = await httpReq(base, { headers: { Range: 'bytes=1000-1999' } });
       assert.equal(r.status, 416);
       assert.equal(r.headers.get('content-range'), `bytes */${now.length}`);
-      r = await fetch(base, { headers: { Range: 'bytes=2-' } });
+      r = await httpReq(base, { headers: { Range: 'bytes=2-' } });
       assert.equal(r.status, 206);
       assert.equal(r.headers.get('content-range'), `bytes 2-${now.length - 1}/${now.length}`);
       assert.ok(Buffer.from(await r.arrayBuffer()).equals(now.subarray(2)));
@@ -197,14 +219,14 @@ test('sendPackage：扫描后包被换成符号链接（指向目录里的隐藏
     rmSync(file);
     try { symlinkSync(path.join(dir, '.secret.zip'), file); } catch { t.skip('这台机器建不了符号链接'); return; }
     await serveOnce(dir, pkg, async (base) => {
-      const r = await fetch(base);
+      const r = await httpReq(base);
       assert.equal(r.status, 404);
       assert.doesNotMatch(await r.text(), /secret/);
     });
     rmSync(file);
     symlinkSync(path.join(dir, 'Bridge-0.9.zip'), file);
     await serveOnce(dir, pkg, async (base) => {
-      const r = await fetch(base);
+      const r = await httpReq(base);
       assert.equal(r.status, 404);
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -216,6 +238,6 @@ test('sendPackage：扫描后包被删了回 404', async () => {
     writeFileSync(path.join(dir, 'Bridge-1.0.zip'), 'x');
     const { packages } = await scanPackages(dir);
     rmSync(path.join(dir, 'Bridge-1.0.zip'));
-    await serveOnce(dir, packages[0], async (base) => assert.equal((await fetch(base)).status, 404));
+    await serveOnce(dir, packages[0], async (base) => assert.equal((await httpReq(base)).status, 404));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

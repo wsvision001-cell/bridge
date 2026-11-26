@@ -6,7 +6,7 @@ import { locKey } from './mount-plan.mjs';
 
 const ROOT = 'D:\\bridge\\users';
 const SYS = ROOT + '\\_system';
-const UL = (host, share, segs = [], extra = {}) => ({ kind: 'unc', unc: { host, share, segs }, uncText: `\\\\${host}\\${share}`, via: 'symlink', reachable: true, hostAddrs: ['10.0.0.6'], ...extra });
+const UL = (host, share, segs = [], extra = {}) => ({ kind: 'unc', unc: { host, share, segs }, uncText: `\\\\${host}\\${share}`, via: 'symlink', reachable: true, hostAddrs: ['192.0.2.6'], ...extra });
 const ACCOUNTS = [
   { id: 'alice-7k3m', name: 'alice', disabled: false, tier: 'pro', service: false },
   { id: 'bob', name: 'bob', disabled: false, tier: 'pro', service: false },
@@ -29,7 +29,7 @@ function build(over = {}) {
     getConfig: () => state.config,
     core: { usersRootInfo: async () => (over.noRoot ? null : { root: ROOT, system: SYS }), listAccounts: async () => state.accounts },
     locate: async (p) => { located.push(p); return locMap[p] || { kind: 'invalid', code: 'not-found' }; },
-    serverIdentity: () => ({ names: ['SRV'], addrs: ['10.0.0.5'] }),
+    serverIdentity: () => ({ names: ['SRV'], addrs: ['192.0.2.5'] }),
     ownDevices: async (who) => (over.devices ? over.devices(who) : who.user === 'alice-7k3m' ? [MAC_A] : []),
     channel: {
       getReport: (id) => over.adminReports?.[id] || null,

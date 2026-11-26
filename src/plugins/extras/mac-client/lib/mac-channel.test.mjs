@@ -14,10 +14,10 @@ const MEMBER_DEV = { id: 'd-memb01', name: 'x', owner: 'u:abc', kind: 'mac' };
 const REPORT = {
   v: 1,
   client: { version: '1.0.0' },
-  host: { names: ['Mac-mini', 'Mac-mini.local'], netbios: 'MACMINI', addrs: ['10.0.0.20', 'fd00::20'] },
+  host: { names: ['Mac-mini', 'Mac-mini.local'], netbios: 'MACMINI', addrs: ['192.0.2.20', '2001:db8::20'] },
   fileSharing: { on: true },
   shares: [{ name: 'bridge-ws', path: '/Volumes/SSD/bridge-ws' }],
-  mounts: [{ host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: ['10.0.0.6'] }],
+  mounts: [{ host: 'nas', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: ['192.0.2.6'] }],
   errors: [{ source: 'sharing', message: 'sharing -l 退出码 1' }],
 };
 const PROBE_ID = 'AbCdEfGhIjKlMnOpQrStUv';
@@ -63,11 +63,42 @@ function setup(opts = {}) {
   return { ctx, channel, server, store, warns, authCalls };
 }
 
+function httpReq(url, { method = 'GET', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const data = body === undefined ? null : Buffer.from(String(body), 'utf8');
+    const hdrs = { Connection: 'close', ...(data !== null ? { 'Content-Length': String(data.length) } : {}), ...headers };
+    const req = http.request(url, { method, headers: hdrs, agent: false }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        resolve({
+          status: res.statusCode,
+          headers: { get: (k) => { const v = res.headers[String(k).toLowerCase()]; return Array.isArray(v) ? v.join(', ') : (v ?? null); } },
+          text: () => Promise.resolve(buf.toString('utf8')),
+          json: () => Promise.resolve(JSON.parse(buf.toString('utf8'))),
+        });
+      });
+    });
+    req.on('error', reject);
+    if (data !== null) req.write(data);
+    req.end();
+  });
+}
+
+async function waitUntil(pred, timeoutMs = 2000) {
+  const end = Date.now() + timeoutMs;
+  while (!pred()) {
+    if (Date.now() >= end) throw new Error('waitUntil timeout');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 async function withServer(opts, fn) {
   const s = setup(opts);
   await new Promise((r) => s.server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${s.server.address().port}`;
-  const call = (method, p, { token = TOKEN, body, raw, headers } = {}) => fetch(`${base}/d/${token}/client/mac/${p}`, {
+  const call = (method, p, { token = TOKEN, body, raw, headers } = {}) => httpReq(`${base}/d/${token}/client/mac/${p}`, {
     method, headers: { 'Content-Type': 'application/json', ...headers }, body: raw !== undefined ? raw : body !== undefined ? JSON.stringify(body) : undefined,
   });
   try { await fn({ ...s, base, call }); }
@@ -91,15 +122,10 @@ test('鉴权：401 / 403 透传，成员的设备用 probe 回 403 not-host-devi
 });
 
 test('NO_AUTH 实例上非回环的 Host 回 403 forbidden，不去问 whoami', async () => {
-  await withServer({ runtime: { noAuth: true } }, async ({ call, base, authCalls }) => {
-    const r = await new Promise((resolve, reject) => {
-      const req = http.request(base + `/d/${TOKEN}/client/mac/report`, { method: 'POST', headers: { Host: 'evil.example' } }, (res) => {
-        let t = ''; res.on('data', (c) => { t += c; }); res.on('end', () => resolve({ status: res.statusCode, text: t }));
-      });
-      req.on('error', reject); req.end('{}');
-    });
+  await withServer({ runtime: { noAuth: true } }, async ({ call, authCalls }) => {
+    const r = await call('POST', 'report', { body: {}, headers: { Host: 'evil.example' } });
     assert.equal(r.status, 403);
-    assert.equal(r.text, 'forbidden');
+    assert.equal(await r.text(), 'forbidden');
     assert.equal(authCalls.length, 0);
     assert.equal((await call('POST', 'report', { body: REPORT })).status, 200);   // 回环 Host 照常
   });
@@ -180,7 +206,7 @@ test('tasks：等到超时回空列表', async () => {
 test('tasks：挂着时 requestReport 立刻返回；已排队的任务一来就给', async () => {
   await withServer({}, async ({ call, channel }) => {
     const p = call('GET', 'tasks?wait=20');
-    await new Promise((r) => setTimeout(r, 100));
+    await waitUntil(() => channel.stats().waiters === 1);
     const t0 = Date.now();
     channel.requestReport([HOST_DEV.id]);
     const r = await p;
@@ -197,7 +223,7 @@ test('tasks：挂着时 requestReport 立刻返回；已排队的任务一来就
 test('tasks：第二条连接顶掉第一条（第一条立刻回空）', async () => {
   await withServer({}, async ({ call, channel }) => {
     const first = call('GET', 'tasks?wait=20');
-    await new Promise((r) => setTimeout(r, 100));
+    await waitUntil(() => channel.stats().waiters === 1);
     const second = call('GET', 'tasks?wait=20');
     const r1 = await first;
     assert.deepEqual(await r1.json(), { v: 1, tasks: [] });
@@ -210,7 +236,7 @@ test('tasks：第二条连接顶掉第一条（第一条立刻回空）', async 
 test('tasks：dispose 时挂着的请求回 503 restarting；之后的请求也回 503', async () => {
   await withServer({}, async ({ call, channel }) => {
     const p = call('GET', 'tasks?wait=20');
-    await new Promise((r) => setTimeout(r, 100));
+    await waitUntil(() => channel.stats().waiters === 1);
     channel.dispose();
     const r = await p;
     assert.equal(r.status, 503);
@@ -220,13 +246,14 @@ test('tasks：dispose 时挂着的请求回 503 restarting；之后的请求也�
 });
 
 test('tasks：全局挂着的上限，超了回 503 busy', async () => {
-  await withServer({ limits: { maxWaiters: 1 } }, async ({ call }) => {
+  await withServer({ limits: { maxWaiters: 1 } }, async ({ call, channel }) => {
     const first = call('GET', 'tasks?wait=20');
-    await new Promise((r) => setTimeout(r, 100));
+    await waitUntil(() => channel.stats().waiters === 1);
     const r = await call('GET', 'tasks?wait=1', { token: TOKEN2 });
     assert.equal(r.status, 503);
     assert.equal((await r.json()).code, 'busy');
-    void first;
+    channel.dispose();
+    assert.equal((await first).status, 503);
   });
 });
 
