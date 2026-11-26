@@ -122,7 +122,7 @@ if (macShell.windowsSwitches() && process.env.BRIDGE_VIDEO_OVERLAY !== '1') app.
 let win = null;
 let setupWin = null;   // 本机服务端「访问信息」小窗（server-setup.html?mode=access），见 openServerSetup
 let tray = null;
-const dock = macApp.createDock({ app, BrowserWindow, log });   // 非 macOS 是一组空操作
+const dock = macApp.createDock({ app, log });   // 非 macOS 是一组空操作
 let bridgeProc = null;
 const ownedBridgePids = new Set();
 const bridgeWatchdogs = new Map();
@@ -3018,7 +3018,7 @@ async function startBridgeNow() {
     // 这次启动是被后来的一次（向导里保存了新配置）顶掉的：结果由后来那次说了算，也别弹。
     if (serverRestarting || bridgeStarts > 1) return false;
     // 服务起不来时，能管服务的界面必须自己到场：网页控制台此刻根本加载不出来。
-    if (!SMOKE_MODE && autoConsoleEnabled()) showConsoleWindow('服务未就绪');
+    if (!SMOKE_MODE && autoConsolePopup()) showConsoleWindow('服务未就绪');
     return false;
   }
   // 守护在这期间已经替这次启动收过尾（server-run 发现端口上已有实例、沿用它）：不再切第二次
@@ -4189,7 +4189,7 @@ function notifyUpdated(version, hosting) {
     if (!Notification.isSupported()) return;
     const n = updateGate.afterUpdateNotice({ version, hosting, name: shellTitle() });
     const note = new Notification({ title: n.title, body: n.body });
-    note.on('click', () => { win?.show(); win?.focus(); });
+    note.on('click', () => showMainWindow());
     note.show();
   } catch (error) { log('[update] 更新完成通知失败：' + error.message); }
 }
@@ -4198,9 +4198,11 @@ function notifyUpdated(version, hosting) {
 function notifyManualUpdate({ title, body }) {
   if (!Notification.isSupported()) return;
   const note = new Notification({ title, body });
-  note.on('click', () => { win?.show(); win?.focus(); });
+  note.on('click', () => showMainWindow());
   note.show();
 }
+// macOS 的新版检查（启动后与每隔几小时查一次，网页那边的更新入口在这个平台上不存在，见 preload.cjs）
+const checkManualUpdate = () => macApp.manualUpdate({ check: checkUpdate, set: setUpdate, current: () => updateState, notify: notifyManualUpdate });
 
 async function checkUpdate() {
   const base = capabilityBase();
@@ -4226,7 +4228,7 @@ const UPDATE_CHUNK_BYTES = Math.max(1 << 20, Number(process.env.BRIDGE_UPDATE_CH
 
 async function downloadUpdate() {
   // macOS：只查版本、说清楚请手动替换，不下任何安装包
-  if (!macShell.selfUpdates()) return macApp.manualUpdate({ check: checkUpdate, set: setUpdate, current: () => updateState, notify: notifyManualUpdate });
+  if (!macShell.selfUpdates()) return checkManualUpdate();
   // 已下好、正等服务端空闲去装（S1-5）：别再查一遍把状态冲回 ready
   if (['downloading', 'waiting-idle', 'handing-off'].includes(updateState.state) || pendingInstall || installLaunching) return updateState;
   const checked = await checkUpdate();
@@ -4987,7 +4989,6 @@ function createWindow(opts = null) {
   win.on('close', (event) => {
     if (!isQuitting) { event.preventDefault(); hideBrowserViews(false); macApp.hideWindow(win); }
   });
-  macApp.pinLocalTitle(win);
   // 主窗藏起来时，挂着的视图停回 renderHost（继续渲染，远端/agent 不断帧），
   // 但记住它是谁；主窗回来再挂回原面板位置。
   let restoreTarget = '';
@@ -5128,7 +5129,7 @@ function buildTrayModel() {
 
 function runTrayAction(id, value) {
   switch (id) {
-    case 'show': win?.show(); win?.focus(); return;
+    case 'show': showMainWindow(); return;
     case 'console': showConsoleWindow('托盘'); return;
     case 'restart-runtime': return startBridge().catch((error) => setRuntime('error', error.message));
     case 'server': return showConnectPage();
@@ -5636,6 +5637,8 @@ let explicitStopAt = 0;   // 用户刚在控制台按了「停止」：这次掉
 
 // 服务掉线时自动打开控制台（默认开）。存壳自己的 client.json，与通知开关同一处。
 const autoConsoleEnabled = () => clientConfig().console?.autoOpen !== false;
+// 掉线 / 起不来时自动弹出服务控制台：瘦客户端连的是别处的服务端，控制台里的启动 / 停止 / 重启对它没有意义，由启动页与托盘面板给重试和换服务器
+const autoConsolePopup = () => autoConsoleEnabled() && !platformLayout.thinClientOnly();
 function setAutoConsole(enabled) {
   const updated = updateConfigFile(CONFIG_PATH, {}, (cfg) => ({
     ...cfg,
@@ -5859,7 +5862,7 @@ async function pollHealth() {
     // 用户自己刚按的「停止」不算意外掉线——他人就在控制台前面，别再糊一个窗口上去。
     // 壳正在自动重启本机服务端（superviseManagedExit）时也不弹：那是预期内的几秒空档。
     const userStopped = explicitStopAt && Date.now() - explicitStopAt < 5 * 60_000;
-    if (downMs >= HEALTH_DOWN_GRACE_MS && !consoleAutoShown && !userStopped && !serverRestarting && autoConsoleEnabled()) {
+    if (downMs >= HEALTH_DOWN_GRACE_MS && !consoleAutoShown && !userStopped && !serverRestarting && autoConsolePopup()) {
       consoleAutoShown = true;
       showConsoleWindow('bridge 掉线', { inactive: true });
       try {
@@ -5976,10 +5979,8 @@ function applyAgentIndicators() {
   const key = askCount > 0 ? `ask${askCount}` : busy ? `run${Math.min(10, runCount)}` : '';
   if (key === agentIndicatorKey) return;
   agentIndicatorKey = key;
-  if (dock.indicators({ askCount })) {
-    // macOS：程序坞角标代替任务栏叠加图标；程序坞可能藏着，菜单栏图标再带一颗提问点
-    try { tray?.setImage(macApp.trayImage({ nativeImage, variant: macShell.trayVariant({ askCount }) })); } catch {}
-  } else if (win && !win.isDestroyed()) {
+  // macOS：程序坞角标代替任务栏叠加图标与进度条（indicators 回 true = 已处理）
+  if (!dock.indicators({ askCount, runCount, busy }) && win && !win.isDestroyed()) {
     try {
       if (!key) win.setOverlayIcon(null, '');
       else if (askCount > 0) win.setOverlayIcon(nativeImage.createFromBuffer(badgeIcon({ kind: 'ask' })), t('{n} 个提问等你回答', { n: askCount }));
@@ -6172,7 +6173,7 @@ function popNativeTrayMenu() {
 
 function createTray() {
   // macOS 菜单栏用单色模板图（月桥），Windows 照旧用应用图标
-  let image = macApp.trayImage({ nativeImage, variant: macShell.trayVariant(agentCounts) }) || nativeImage.createFromPath(appIconPath());
+  let image = macApp.trayImage({ nativeImage }) || nativeImage.createFromPath(appIconPath());
   if (image.isEmpty()) image = nativeImage.createEmpty();
   tray = new Tray(image);
   if (!TRAY_NATIVE) {
@@ -6185,7 +6186,8 @@ function createTray() {
     } catch (error) { trayMenu = null; log('[tray] 面板初始化失败，回落原生菜单：' + error.message); }
   }
   refreshTray();
-  if (macApp.wireStatusItem({ tray, panel: () => trayMenu, fallback: popNativeTrayMenu })) return;   // macOS：点图标 = 面板贴着菜单栏弹出
+  // macOS：左键显示主窗口、右键弹面板（同 Windows 托盘），只有面板改成贴着菜单栏图标往下展开
+  if (macApp.wireStatusItem({ tray, panel: () => trayMenu, onShow: () => { trayMenu?.hide(); surfaceWindow(); }, fallback: popNativeTrayMenu })) return;
   tray.on('click', () => { trayMenu?.hide(); win?.show(); win?.focus(); });
   tray.on('right-click', () => { if (!trayMenu || !trayMenu.open()) popNativeTrayMenu(); });
 }
@@ -6217,11 +6219,19 @@ function writeShortcuts(next) {
 // 亮出主窗（托盘/最小化/被别的窗口盖住，都走这一条）。
 function surfaceWindow() {
   if (!win || win.isDestroyed()) return false;
+  macApp.cancelHide(win);   // macOS：正在退全屏等着收起时被叫出来，别到点又收掉
   try { win.flashFrame(false); } catch {}
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
   return true;
+}
+
+// 托盘「显示」、通知点击、第二实例：macOS 走 surfaceWindow（最小化的窗口要先还原才叫得回来），Windows 保持原来的 show + focus
+function showMainWindow() {
+  if (macShell.isMac()) { surfaceWindow(); return; }
+  win?.show();
+  win?.focus();
 }
 
 // 让前端做一件事。前端没接（还没加载完 / 旧前端）时至少窗口被亮了出来，不会崩。
@@ -6245,7 +6255,7 @@ const SHORTCUT_HANDLERS = {
   'quick-ask': () => toggleQuickWindow(),
   'toggle-window': () => {
     // 已经在眼前=收回去；被别的窗口盖住=拿到前面来。后者若也收窗，按下去像没反应。
-    if (win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && win.isFocused()) { win.hide(); return; }
+    if (win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && win.isFocused()) { macApp.hideWindow(win); return; }
     surfaceWindow();
   },
   'focus-pending': () => {
@@ -6273,7 +6283,7 @@ function applyShortcuts() {
     if (!handler) continue;
     wanted += 1;
     let ok = false;
-    try { ok = globalShortcut.register(item.accelerator, handler); }
+    try { ok = globalShortcut.register(shortcutSpec.osAccelerator(item.accelerator), handler); }
     catch (error) { failures.push({ id: item.id, accelerator: item.accelerator, reason: error.message }); continue; }
     // false = 被别的程序（或另一只 bridge 壳）占着。不抛异常，所以必须显式判。
     // reason 存中文字典键，shortcutsPublicState() 下发时再按当前语言翻译。
@@ -7261,8 +7271,7 @@ if (!app.requestSingleInstanceLock()) {
   // 用户显式双击 exe 启动的才亮窗。
   app.on('second-instance', (_event, argv) => {
     if (Array.isArray(argv) && argv.includes('--hidden')) return;
-    win?.show();
-    win?.focus();
+    showMainWindow();
   });
   app.whenReady().then(async () => {
     registerIpc();
@@ -7317,7 +7326,7 @@ if (!app.requestSingleInstanceLock()) {
     installMacMenu();
     createWindow();
     createTray();
-    if (silentStart) dock.sync();   // macOS 静默启动没有窗口：程序坞图标收起，只留菜单栏
+    macApp.watchManualUpdate({ run: checkManualUpdate, log });
     // S1-1：本机服务端的公网地址常显在托盘「访问信息」上，换了发通知（每分钟问一次本机服务端；连远端时什么都不做）
     startPublicAddressWatch();
     // S1-3：插拔电源时「插电时保持在线」跟着抓放，托盘里那行小字跟着变
@@ -7335,7 +7344,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 }
 
-app.on('activate', () => { win?.show(); win?.focus(); });
+app.on('activate', () => { surfaceWindow(); });   // macOS 点程序坞图标：收起或最小化的主窗口都要叫回来
 app.on('before-quit', () => {
   isQuitting = true;
   try { webBridgeHub?.close(); } catch {}

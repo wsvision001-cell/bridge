@@ -108,23 +108,20 @@ test('placeUnderMenuBar：副屏（坐标偏移）与刘海屏（菜单栏更高
   assert.equal(notch.y + 16, 37 + 4);
 });
 
-test('wantsDock：只有能看的普通窗口才让程序坞露面', () => {
-  assert.equal(shell.wantsDock([]), false);
-  assert.equal(shell.wantsDock([{ visible: false, minimized: false }]), false);
-  assert.equal(shell.wantsDock([{ visible: true }]), true);
-  assert.equal(shell.wantsDock([{ visible: false, minimized: true }]), true, '最小化的窗口要从程序坞点回来');
-  assert.equal(shell.wantsDock([{ visible: true, focusable: false }]), false, '屏幕外渲染宿主不算');
-  assert.equal(shell.wantsDock([{ visible: true, alwaysOnTop: true }]), false, '菜单栏面板、快捷输入不算');
-  assert.equal(shell.wantsDock([{ visible: true, alwaysOnTop: true }, { visible: true }]), true);
+test('程序坞角标同 Windows 任务栏叠加图标：提问 → ?（压过一切），在跑 → 数量（9+ 封顶），都没有 → 清掉', () => {
+  assert.equal(shell.dockBadge({}), '');
+  assert.equal(shell.dockBadge({ askCount: 0, runCount: 4, busy: false }), '');
+  assert.equal(shell.dockBadge({ askCount: 3 }), '?');
+  assert.equal(shell.dockBadge({ askCount: 250, runCount: 2, busy: true }), '?');
+  assert.equal(shell.dockBadge({ busy: true, runCount: 1 }), '1');
+  assert.equal(shell.dockBadge({ busy: true, runCount: 9 }), '9');
+  assert.equal(shell.dockBadge({ busy: true, runCount: 10 }), '9+');
+  assert.equal(shell.dockBadge({ busy: true, runCount: 0 }), '1', '有任务在跑至少显示 1');
 });
 
-test('程序坞角标只数提问，封顶 99；菜单栏图标有提问时带点', () => {
-  assert.equal(shell.dockBadge({ askCount: 0 }), '');
-  assert.equal(shell.dockBadge({}), '');
-  assert.equal(shell.dockBadge({ askCount: 3 }), '3');
-  assert.equal(shell.dockBadge({ askCount: 250 }), '99');
-  assert.equal(shell.trayVariant({ askCount: 0 }), 'normal');
-  assert.equal(shell.trayVariant({ askCount: 2 }), 'attention');
+test('菜单栏图标只有一个变体：不再导出 trayVariant / wantsDock', () => {
+  assert.equal(shell.trayVariant, undefined);
+  assert.equal(shell.wantsDock, undefined);
 });
 
 test('新版提示：中文说清楚手动替换；英文无中文', () => {

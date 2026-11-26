@@ -9,7 +9,7 @@
 const path = require('node:path');
 const fs = require('node:fs');
 
-/** node-pty 可能放 spawn-helper 的位置（相对它的包目录），按 1.x 的 prebuilds 与源码编译两种来源。 */
+/** node-pty 可能放 spawn-helper 的位置（相对它的包目录），按预编译包（prebuilds）与源码编译两种来源。 */
 function helperCandidates(dir, platform, arch) {
   return [
     path.join(dir, 'prebuilds', `${platform}-${arch}`, 'spawn-helper'),

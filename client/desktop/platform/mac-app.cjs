@@ -1,6 +1,6 @@
 'use strict';
 
-// macOS 壳层的 Electron 粘合：应用菜单、菜单栏图标与面板、程序坞（角标 / 弹跳 / 露面）、关窗、新版提示。
+// macOS 壳层的 Electron 粘合：应用菜单、菜单栏图标与面板、程序坞（角标 / 弹跳）、关窗、新版提示。
 // Electron 对象一律由调用方传入（单测用假对象），约定本身在 mac-shell.cjs。
 // 每个入口在非 macOS 上什么都不做、回 false / null，main 里的调用点因此不分平台，Windows 路径一处不变。
 
@@ -22,15 +22,15 @@ function installAppMenu({ Menu, app, onQuit, onShowLogs, version = '', platform 
  * 菜单栏图标（模板图：只有形状，颜色由系统按菜单栏深浅色 / 高亮态自己上）。
  * 先读包里提交的 PNG（文件名带 Template，nativeImage 会顺带拿上 @2x）；万一包里漏了，就地画一份，不让菜单栏空着。
  */
-function trayImage({ nativeImage, variant = 'normal', dir = menubarIcon.DIR, platform = process.platform }) {
+function trayImage({ nativeImage, dir = menubarIcon.DIR, platform = process.platform }) {
   if (!shell.isMac(platform)) return null;
-  const file = path.join(dir, menubarIcon.fileName(variant, 1));
+  const file = path.join(dir, menubarIcon.fileName(1));
   let image = null;
   try { if (fs.existsSync(file)) image = nativeImage.createFromPath(file); } catch { image = null; }
   if (!image || image.isEmpty()) {
     image = nativeImage.createEmpty();
     for (const scale of [1, 2]) {
-      image.addRepresentation({ scaleFactor: scale, buffer: menubarIcon.templatePng({ scale, attention: variant === 'attention' }) });
+      image.addRepresentation({ scaleFactor: scale, buffer: menubarIcon.templatePng({ scale }) });
     }
   }
   image.setTemplateImage(true);
@@ -44,27 +44,30 @@ function panelLogo({ nativeImage, platform = process.platform }) {
 }
 
 /**
- * 菜单栏图标的点击：Mac 的惯例是左键、右键都弹出菜单（这里是自绘面板），面板贴着图标下沿出现；再点一次收起。
- * 面板起不来时回落原生菜单。返回 false = 不是 macOS，调用方照旧挂自己的 click / right-click。
+ * 菜单栏图标的点击与 Windows 托盘一致：左键 = 显示主窗口，右键 = 弹出面板（再点一次收起）。
+ * 只有面板的位置不照搬：它在屏幕最上方，贴着图标下沿、从上往下展开。面板起不来时回落原生菜单。
+ * 返回 false = 不是 macOS，调用方照旧挂自己的 click / right-click。
  */
-function wireStatusItem({ tray, panel, fallback, platform = process.platform }) {
+function wireStatusItem({ tray, panel, onShow, fallback, platform = process.platform }) {
   if (!shell.isMac(platform)) return false;
-  try { tray.setIgnoreDoubleClickEvents(true); } catch { /* 连点两下也按两次单击处理 */ }
-  const open = (_event, bounds) => {
-    const menu = typeof panel === 'function' ? panel() : panel;
+  const current = () => (typeof panel === 'function' ? panel() : panel);
+  tray.on('click', () => {
+    try { current()?.hide(); } catch { /* 面板没起来就没有可收的 */ }
+    onShow();
+  });
+  tray.on('right-click', (_event, bounds) => {
+    const menu = current();
     if (menu && menu.isOpen()) { menu.hide(); return; }
     let anchor = bounds && bounds.width > 0 ? bounds : null;
     if (!anchor) { try { anchor = tray.getBounds(); } catch { anchor = null; } }
     if (!menu || !menu.open(anchor)) fallback();
-  };
-  tray.on('click', open);
-  tray.on('right-click', open);
+  });
   return true;
 }
 
 /**
  * 菜单栏面板窗口：全屏幕的应用前面也要能弹出来（NSPanel 的非激活浮层 + 所有空间可见）。
- * skipTransformProcessType：不让 Electron 为此临时把进程改成「无程序坞」类型（那会让程序坞图标闪一下，还和下面的露面逻辑打架）。
+ * skipTransformProcessType：不让 Electron 为此临时把进程改成「无程序坞」类型（那会让程序坞图标闪一下）。
  */
 const panelWindowOptions = (platform = process.platform) => (shell.isMac(platform) ? { type: 'panel' } : {});
 function floatPanel(win, platform = process.platform) {
@@ -73,101 +76,61 @@ function floatPanel(win, platform = process.platform) {
   return true;
 }
 
+// 正在等「退出全屏后再收起」的窗口 → 取消这次等待的函数
+const pendingHides = new WeakMap();
+
+/** 把窗口叫回来之前先调：退全屏的动画还没走完时又被叫出来，到点就不该再把它收掉。 */
+function cancelHide(win) {
+  const cancel = win && pendingHides.get(win);
+  if (cancel) cancel();
+}
+
 /**
- * 关窗 = 收起（应用还在菜单栏里）。全屏幕的窗口直接 hide 会在那个空间留下一整屏黑：先退出全屏，退完再收。
+ * 关窗 = 收起（应用还在程序坞和菜单栏里）。全屏幕的窗口直接 hide 会在那个空间留下一整屏黑：先退出全屏，退完再收。
  */
 function hideWindow(win, platform = process.platform, { settleMs = 1500 } = {}) {
   if (!win || win.isDestroyed()) return;
   if (shell.isMac(platform) && win.isFullScreen()) {
+    cancelHide(win);
+    let timer = null;
+    const end = () => {
+      clearTimeout(timer);
+      pendingHides.delete(win);
+      if (!win.isDestroyed()) win.removeListener('leave-full-screen', finish);
+    };
+    const finish = () => { end(); if (!win.isDestroyed()) win.hide(); };
+    pendingHides.set(win, end);
     // 退全屏的动画万一没回 leave-full-screen（正在进 / 出全屏的半路上又点了关），过一会儿照收，别让窗口关不掉
-    let done = false;
-    const finish = () => { if (done) return; done = true; clearTimeout(timer); if (!win.isDestroyed()) win.hide(); };
-    const timer = setTimeout(finish, settleMs);
-    win.once('leave-full-screen', finish);
+    timer = setTimeout(finish, settleMs);
+    timer.unref?.();
+    win.on('leave-full-screen', finish);
     win.setFullScreen(false);
     return;
   }
   win.hide();
 }
 
-/** 本地页（启动页、连接页）的窗口标题统一显示应用名：macOS 的标准标题栏会把 <title> 原样摆在窗口正中。 */
-function pinLocalTitle(win, platform = process.platform) {
-  if (!shell.isMac(platform) || !win) return false;
-  const name = shell.appName(platform);
-  win.on('page-title-updated', (event) => {
-    let local = false;
-    try { local = /^file:/i.test(win.webContents.getURL()); } catch { local = false; }
-    if (!local) return;
-    event.preventDefault();
-    win.setTitle(name);
-  });
-  return true;
-}
-
 /**
- * 程序坞：露面（有窗口才出现，见 mac-shell 的 wantsDock）、角标（等你回答的提问数）、弹跳（新提问）。
+ * 程序坞：图标始终在，这里只管角标（同 Windows 任务栏叠加图标的口径）与弹跳（同任务栏闪烁）。
  * 非 macOS 回一个全是空操作的对象，attention() 回 false 让调用方照旧 flashFrame。
  */
-function createDock({ app, BrowserWindow, log = () => {}, platform = process.platform, hideDelayMs = 400 }) {
+function createDock({ app, log = () => {}, platform = process.platform }) {
   if (!shell.isMac(platform) || !app || !app.dock) {
-    return { indicators: () => false, attention: () => false, sync: () => {}, dispose: () => {} };
+    return { indicators: () => false, attention: () => false, dispose: () => {} };
   }
   const dock = app.dock;
-  let hideTimer = null;
   let bounceId = null;
-  let disposed = false;
-
-  const describe = () => BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed()).map((w) => ({
-    visible: w.isVisible(),
-    minimized: w.isMinimized(),
-    focusable: typeof w.isFocusable === 'function' ? w.isFocusable() : true,
-    alwaysOnTop: w.isAlwaysOnTop(),
-  }));
-
-  // 显：窗口一出来就显（晚了这扇窗会先以「无程序坞」的身份出现，菜单栏不切过来）；
-  // 藏：稍等一下再藏，换窗（旧窗关、新窗开）和关一扇开另一扇时不闪。
-  function sync(opts = {}) {
-    if (disposed) return;
-    const want = shell.wantsDock(describe());
-    if (want) {
-      clearTimeout(hideTimer);
-      hideTimer = null;
-      if (!dock.isVisible()) {
-        const focused = opts.window && !opts.window.isDestroyed() && opts.window.isFocused();
-        Promise.resolve(dock.show()).then(() => {
-          // 从「无程序坞」切回普通应用时，刚亮出来的那扇窗口可能被压到别的应用后面：原本就该在前面的，再请到前面
-          if (focused && !opts.window.isDestroyed() && opts.window.isVisible()) opts.window.focus();
-        }).catch((error) => log('[dock] 显示程序坞图标失败：' + error.message));
-      }
-      return;
-    }
-    if (hideTimer || !dock.isVisible()) return;
-    hideTimer = setTimeout(() => {
-      hideTimer = null;
-      if (disposed || shell.wantsDock(describe())) return;
-      try { dock.hide(); } catch (error) { log('[dock] 隐藏程序坞图标失败：' + error.message); }
-    }, hideDelayMs);
-    hideTimer.unref?.();
-  }
-
-  const watch = (_event, w) => {
-    for (const ev of ['hide', 'minimize', 'closed']) w.on(ev, () => sync());
-    // 露面晚一拍：调用方通常 show() 之后紧跟 focus()，等它落定再看这扇窗该不该在最前（showInactive 的不抢焦点）
-    for (const ev of ['show', 'restore']) w.on(ev, () => setImmediate(() => sync({ window: w })));
-  };
   const calm = () => {
     if (bounceId === null) return;
     try { dock.cancelBounce(bounceId); } catch {}
     bounceId = null;
   };
-  app.on('browser-window-created', watch);
   app.on('browser-window-focus', calm);
 
   return {
-    sync,
-    /** 角标跟着提问数走；返回 true = 已处理（调用方不再设任务栏叠加图标 / 进度条——程序坞进度条在 Mac 上是「下载中」的意思）。 */
-    indicators({ askCount = 0 } = {}) {
-      try { dock.setBadge(shell.dockBadge({ askCount })); } catch {}
+    /** 角标跟着任务状态走；返回 true = 已处理（调用方不再设任务栏叠加图标 / 进度条——程序坞进度条在 Mac 上是「下载中」的意思）。 */
+    indicators(counts = {}) {
+      try { dock.setBadge(shell.dockBadge(counts)); } catch (error) { log('[dock] 设置角标失败：' + error.message); }
       return true;
     },
     /** 新提问：程序坞弹一下（informational 只弹一次，Mac 的克制）；回 true = 已处理。 */
@@ -177,17 +140,16 @@ function createDock({ app, BrowserWindow, log = () => {}, platform = process.pla
       return true;
     },
     dispose() {
-      disposed = true;
-      clearTimeout(hideTimer);
-      app.removeListener('browser-window-created', watch);
       app.removeListener('browser-window-focus', calm);
     },
   };
 }
 
 /**
- * macOS 的「下载更新」：只查版本，有新版就回 manual 状态，说清楚请手动替换；同一版只发一次系统通知。
+ * macOS 的版本检查：只查版本，有新版就记成 manual 状态并发一条系统通知，请用户手动替换；同一版只通知一次（记在状态里，重启也认）。
  * 不下载任何东西。check / set / current / notify 由 main 注入（就是它的 checkUpdate / setUpdate / updateState / 通知）。
+ * manual 状态不会出现在网页里：macOS 的壳不暴露 updates 桥（见 preload.cjs），网页根本认为这个壳没有自更新能力，
+ * 不会去轮询它——网页只认「下载 / 就绪 / 失败」几种状态，认不得 manual，会把它当成「下载失败」。
  */
 async function manualUpdate({ check, set, current, notify }) {
   const checked = await check();
@@ -195,11 +157,32 @@ async function manualUpdate({ check, set, current, notify }) {
   const version = checked.latest.version;
   const prev = current() || {};
   const message = shell.manualUpdateText(version);
-  const state = set({ state: 'manual', current: checked.current.version, latest: version, version, message, error: message, notified: version });
+  const state = set({ state: 'manual', current: checked.current.version, latest: version, version, message, notified: version });
   if (prev.notified !== version && typeof notify === 'function') {
     try { notify(shell.manualUpdateNotice(version)); } catch { /* 通知发不出不影响回包 */ }
   }
   return state;
+}
+
+/**
+ * 网页那套「检查更新」只会下载并静默安装，macOS 上接不上，所以由壳自己查：启动后过一会儿查一次，之后每隔几小时再查。
+ * 还没配对 / 网络不通时 run 会抛错，只记一行日志，下一轮再试。非 macOS 什么都不做。
+ */
+function watchManualUpdate({ run, log = () => {}, firstDelayMs = 60_000, everyMs = 6 * 3600_000, platform = process.platform }) {
+  if (!shell.isMac(platform)) return { dispose() {} };
+  let timer = null;
+  let stopped = false;
+  const arm = (ms) => {
+    if (stopped) return;
+    timer = setTimeout(tick, ms);
+    timer.unref?.();
+  };
+  async function tick() {
+    try { await run(); } catch (error) { log('[update] 检查新版失败：' + (error?.message || error)); }
+    arm(everyMs);
+  }
+  arm(firstDelayMs);
+  return { dispose() { stopped = true; clearTimeout(timer); } };
 }
 
 module.exports = {
@@ -210,7 +193,8 @@ module.exports = {
   panelWindowOptions,
   floatPanel,
   hideWindow,
-  pinLocalTitle,
+  cancelHide,
   createDock,
   manualUpdate,
+  watchManualUpdate,
 };

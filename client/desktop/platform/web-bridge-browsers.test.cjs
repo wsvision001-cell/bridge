@@ -6,7 +6,7 @@ const path = require('node:path');
 const browsers = require('./web-bridge-browsers.cjs');
 
 test('macOS：在 /Applications 与 ~/Applications 里找，用 open -a 拉起，不列 Safari', () => {
-  const home = '/Users/tester';
+  const home = '/Users/alice';
   const present = new Set([
     path.join('/Applications', 'Google Chrome.app'),
     path.join(home, 'Applications', 'Microsoft Edge.app'),
@@ -23,7 +23,7 @@ test('macOS：在 /Applications 与 ~/Applications 里找，用 open -a 拉起�
 });
 
 test('macOS：同一个浏览器两处都有时 /Applications 优先', () => {
-  const home = '/Users/tester';
+  const home = '/Users/alice';
   const both = new Set([path.join('/Applications', 'Brave Browser.app'), path.join(home, 'Applications', 'Brave Browser.app')]);
   const [brave] = browsers.installedBrowsers({ platform: 'darwin', homedir: home, exists: (f) => both.has(f) });
   assert.equal(brave.args[1], path.join('/Applications', 'Brave Browser.app'));
@@ -39,11 +39,11 @@ test('Windows：沿用原来的 Edge / Chrome 查找（ProgramFiles 系列环境
   assert.deepEqual(browsers.installedBrowsers({ platform: 'win32', env: {}, exists: () => true }), []);
 });
 
-test('引导文案：macOS 用 Finder 与 ⌘V，Windows 用资源管理器与 Ctrl+V', () => {
+test('引导文案：macOS 用访达与 ⌘V，Windows 用资源管理器与 Ctrl+V', () => {
   const mac = browsers.guideSteps('darwin').join('\n');
-  assert.match(mac, /Finder/);
+  assert.match(mac, /访达/);
   assert.match(mac, /⌘V/);
-  assert.doesNotMatch(mac, /Ctrl|资源管理器/);
+  assert.doesNotMatch(mac, /Ctrl|资源管理器|Finder/);
   const win = browsers.guideSteps('win32').join('\n');
   assert.match(win, /资源管理器/);
   assert.match(win, /Ctrl\+V/);

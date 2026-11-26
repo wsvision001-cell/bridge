@@ -693,7 +693,9 @@ contextBridge.exposeInMainWorld('BridgeDesktop', Object.freeze({
     url: (url, name = '', headers = {}) => ipcRenderer.invoke('drag:url', { url, name, headers }),
   }),
   ...(IS_ATTACH ? {} : {
-    updates: Object.freeze({
+    // macOS 不暴露 updates：网页的更新入口只认「下载 / 就绪 / 失败」，认不得壳的 manual（请手动替换）状态，会显示成「下载失败」。
+    // 没有这个桥，网页就当这个壳没有自更新能力、不显示自动更新开关；新版由壳自己查并发一次系统通知（见 platform/mac-app.cjs）
+    ...(process.platform === 'darwin' ? {} : { updates: Object.freeze({
       check: () => ipcRenderer.invoke('update:check'),
       download: () => ipcRenderer.invoke('update:download'),
       // opts.mode：不给 = 要问就问（托管着本机服务端、有轮在跑时问「空闲后自动更新 / 立即更新」）；'now' = 不等了，立即装
@@ -706,7 +708,7 @@ contextBridge.exposeInMainWorld('BridgeDesktop', Object.freeze({
         return updateSnapshot;
       },
       onState: (fn) => subscribe(updateListeners, fn),
-    }),
+    }) }),
     // 开机自启（静默到托盘）。附着形态不暴露：主机台的自启由它自己的 vbs 管。
     autostart: Object.freeze({
       state: () => ipcRenderer.invoke('autostart:state'),
