@@ -66,9 +66,13 @@ function bonjourHost(host) {
 
 // //[域;][用户@]主机[:端口]/共享[/子路径] on /挂载点 (smbfs, …)：来源段里没有空格（共享名里的空格是 %20）
 const MOUNT_LINE = /^\/\/(\S+) on (\/.*) \(smbfs[,)]/;
+const MOUNTED_BY = /mounted by (\S+?)[,)]/;
 
-/** mount 的输出 → [{ host, share, sub, mountPoint }]，只收 smbfs；用户名与域丢掉；共享名 / 子路径已解码。 */
-function parseMount(text) {
+/**
+ * mount 的输出 → [{ host, share, sub, mountPoint }]，只收 smbfs；用户名与域丢掉；共享名 / 子路径已解码。
+ * 传了 me（当前登录用户名）时每行多一个 byMe：这个卷是不是本人挂的。byMe 只在本机判断用，不进上报，用户名本身也不留。
+ */
+function parseMount(text, { me = '' } = {}) {
   if (typeof text !== 'string') return [];
   const rows = [];
   for (const line of text.split(/\r?\n/)) {
@@ -90,14 +94,52 @@ function parseMount(text) {
     const segs = source.slice(slash + 1).split('/').filter(Boolean).map(decodePart);
     host = nfc(decodePart(host));
     if (!host || !segs.length) continue;
-    rows.push({ host, share: nfc(segs[0]), sub: nfc(segs.slice(1).join('/')), mountPoint: nfc(m[2]) });
+    const row = { host, share: nfc(segs[0]), sub: nfc(segs.slice(1).join('/')), mountPoint: nfc(m[2]) };
+    if (me) row.byMe = (MOUNTED_BY.exec(line) || [])[1] === me;
+    rows.push(row);
   }
   return rows;
 }
 
+// ---- 已有挂载的匹配（自动挂载用） ----
+
+/** 一个主机的各种叫法：原名、去掉 Bonjour 后缀的名字、第一个标签、解析出的地址；小写去重。 */
+function hostAliases(host, addrs = []) {
+  const out = new Set();
+  const h = bonjourHost(String(host ?? '')).trim().toLowerCase();
+  if (h) {
+    out.add(h);
+    if (!nodeNet.isIP(h)) out.add(h.split('.')[0]);
+  }
+  for (const a of addrs || []) {
+    const n = normalizeAddr(a);
+    if (n) out.add(n);
+  }
+  return [...out];
+}
+
+const lc = (s) => nfc(s).toLowerCase();
+const trimSlash = (s) => lc(s).replace(/^\/+|\/+$/g, '');
+
+/**
+ * 在 mount 解析结果里找出和挂载项（{ hosts, share, path }）是同一个源的行：主机的叫法有交集，共享名和子路径相等（不分大小写，NFC）。
+ * aliasesOf(host) → 这个主机的各种叫法（调用方负责解析 DNS）。
+ */
+function findMounts(rows, item, aliasesOf = (h) => hostAliases(h)) {
+  const wanted = new Set();
+  for (const h of item?.hosts || []) for (const a of aliasesOf(h) || []) wanted.add(String(a).toLowerCase());
+  const share = lc(item?.share || '');
+  const sub = trimSlash(item?.path || '');
+  return (rows || []).filter((r) => {
+    if (lc(r.share) !== share || trimSlash(r.sub) !== sub) return false;
+    return (aliasesOf(r.host) || []).some((a) => wanted.has(String(a).toLowerCase()));
+  });
+}
+
 /**
  * sharing -l 的输出 → [{ name, path }]，只收开了 SMB 共享的（AFP 单开、shared 为 0 的不收）；name 取 smb 段里的名字。
- * 顶格的 name: 开一条记录，afp: / smb: / ftp: 开一个小节，小节里的行有缩进。
+ * 顶格的 name: 开一条记录；afp: / smb: / ftp: 开一个小节（真机上这几行缩进一个 tab，小节里的键缩进「4 个空格加 2 个 tab」，
+ * 所以不能按缩进是否为 0 来认）：值以 { 开头，或者顶格，就是小节开始；只有 } 的行结束小节。
  */
 function parseSharingList(text) {
   if (typeof text !== 'string') return [];
@@ -105,15 +147,16 @@ function parseSharingList(text) {
   let cur = null;
   let section = '';
   for (const line of text.split(/\r?\n/)) {
+    if (/^\s*\}\s*$/.test(line)) { section = ''; continue; }
     const m = /^(\s*)([^:]+?):\s*(.*)$/.exec(line);
     if (!m) continue;
     const indent = m[1].length;
     const key = m[2].trim().toLowerCase();
     const value = m[3].trim();
+    if (/^(afp|smb|ftp)$/.test(key) && cur && (value.startsWith('{') || indent === 0)) { section = key; continue; }
     if (indent === 0) {
       if (key === 'name') { cur = { name: value, path: '', smbName: '', smbShared: false }; records.push(cur); section = ''; }
       else if (key === 'path' && cur) cur.path = value;
-      else if (/^(afp|smb|ftp)$/.test(key) && cur) section = key;
     } else if (section === 'smb' && cur) {
       if (key === 'name') cur.smbName = value;
       else if (key === 'shared') cur.smbShared = /^(1|yes|true)$/i.test(value);
@@ -306,7 +349,7 @@ async function collectReport({
     .slice(0, LIMITS.shares);
 
   const mounts = mountRows
-    .map((m) => ({ ...m, host: bonjourHost(m.host) }))
+    .map(({ byMe, ...m }) => ({ ...m, host: bonjourHost(m.host) }))
     .filter((m) => m.host.length <= LIMITS.nameLen && m.share.length <= LIMITS.shareNameLen && m.sub.length <= LIMITS.subLen && m.mountPoint.length <= LIMITS.pathLen)
     .slice(0, LIMITS.mounts);
 
@@ -338,6 +381,6 @@ async function collectReport({
 }
 
 module.exports = {
-  defaultRun, parseMount, parseSharingList, parseDsclSharePoint, parseDefaultsValue, bonjourHost, collectReport,
+  defaultRun, parseMount, parseSharingList, parseDsclSharePoint, parseDefaultsValue, bonjourHost, collectReport, hostAliases, findMounts,
   usableAddr, normalizeAddr, LIMITS,
 };

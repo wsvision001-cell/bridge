@@ -1,0 +1,662 @@
+'use strict';
+
+// macOS：按服务端下发的挂载清单自动挂 SMB 共享（设计稿 §4）。
+// 清单里每一项是「主机 + 共享 + 子路径 → 固定挂载点」，客户端随登录启动后：
+//   · 先按本地缓存的清单挂一轮（缓存里没有密码），服务端没起来也能挂；同时去服务端取最新清单；
+//   · 已经挂着的（不管当初是谁挂的）直接复用；同一个源挂成 X-1 之类的重复挂载只识别并报告，不推出用户自己挂的卷；
+//   · 网络不通 / NAS 没起来按项退避重试；睡眠唤醒、网络切换后清零退避重新检查；
+//   · 统一账号（auth:'bridge'）的凭据由服务端经加密通道下发，存进登录钥匙串后用它挂载；auth-failed 不按退避重试，
+//     免得多台 Mac 一起输错把 NAS 上这个账号锁掉。
+// 凭据（密码）只在内存里停到挂载调用结束：不进日志、不进上报、不进本地缓存、不进进程参数（挂载走 osascript 的 stdin，钥匙串走 security -i 的 stdin）。
+// 所有外部依赖都是注入的；非 darwin 上整个模块是空操作。
+
+const nodeFs = require('node:fs');
+const nodePath = require('node:path');
+const nodeOs = require('node:os');
+const nodeNet = require('node:net');
+const nodeDns = require('node:dns').promises;
+const macMounts = require('./mac-mounts.cjs');
+
+const STATE_VERSION = 1;
+const MAX_ITEMS = 16;
+const ID_RE = /^m-[0-9a-f]{8}$/;
+const REV_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const HOST_RE = /^[A-Za-z0-9._-]{1,255}$/;
+const CONTROL_RE = /[\u0000-\u001f\u007f]/;
+
+const WAKE_DELAY_MS = 8000;
+const NETWORK_DELAY_MS = 5000;
+const DNS_TIMEOUT_MS = 2000;
+const PLAN_MIN_INTERVAL_MS = 5000;
+const PLAN_RETRY_MS = 60_000;
+const PLAN_ABSENT_MS = 30 * 60_000;
+const AUTH_COOLDOWN_MS = 6 * 3600_000;
+const LADDER_SEC = [15, 30, 60, 120, 300, 600];
+const MAX_REPORT_POINTS = 4;
+
+const REPORT_STATES = new Set([
+  'ok', 'pending', 'auth-failed', 'auth-needed', 'host-unreachable', 'path-missing', 'suffixed', 'duplicate', 'elsewhere',
+  'mountpoint-taken', 'mountpoint-not-allowed', 'keychain-locked', 'keychain-error', 'no-credential', 'unsupported', 'ejected', 'mount-failed',
+]);
+
+const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
+const nfc = (s) => String(s ?? '').normalize('NFC');
+const lcNfc = (s) => nfc(s).toLowerCase();
+const isoSec = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+const noop = () => ({
+  start() {}, stop() {}, sync: async () => {}, onWake() {}, onNetwork() {}, onVolumes() {}, revoke: async () => ({}), status: () => null, role: () => '',
+});
+
+// ---- 清单的清洗（服务端不可信到「别让它挂到奇怪的地方」的程度） ----
+
+function segmentsOk(p) {
+  return !CONTROL_RE.test(p) && p.split('/').every((s) => s !== '..' && s !== '.');
+}
+
+/** 挂载点是否允许：volumes 方式必须是 /Volumes/<一段>；dir 方式必须在用户主目录下面。 */
+function mountPointOk(item, home) {
+  const mp = item.mountPoint;
+  if (typeof mp !== 'string' || mp.length > 1024 || !segmentsOk(mp)) return false;
+  if (item.method === 'volumes') return /^\/Volumes\/[^/]+$/.test(mp);
+  if (item.method === 'dir') {
+    const h = String(home || '').replace(/\/+$/, '');
+    return !!h && h !== '' && mp.startsWith(h + '/') && mp.length > h.length + 1;
+  }
+  return false;
+}
+
+function normalizeItem(raw, home) {
+  if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !ID_RE.test(raw.id)) return null;
+  if (raw.auth !== 'bridge' && raw.auth !== 'keychain') return null;
+  if (raw.method !== 'volumes' && raw.method !== 'dir') return null;
+  const hosts = Array.isArray(raw.hosts) ? raw.hosts.filter((h) => typeof h === 'string' && HOST_RE.test(h)).slice(0, 6) : [];
+  const share = typeof raw.share === 'string' ? raw.share : '';
+  const path = typeof raw.path === 'string' ? raw.path.replace(/^\/+/, '') : '';
+  if (!hosts.length || !share || share.length > 255 || /[/\\]/.test(share) || CONTROL_RE.test(share)) return null;
+  if (path.length > 1024 || !segmentsOk(path === '' ? 'x' : path)) return null;
+  const item = {
+    id: raw.id, kind: raw.kind === 'member' ? 'member' : 'admin', hosts, share: nfc(share), path: nfc(path),
+    mountPoint: typeof raw.mountPoint === 'string' ? nfc(raw.mountPoint) : '', method: raw.method, auth: raw.auth, checkBridgeDir: raw.checkBridgeDir === true,
+  };
+  if (!mountPointOk(item, home)) item.invalid = 'mountpoint-not-allowed';
+  return item;
+}
+
+/** 服务端回包 → 规整的清单；形状不对回 null。 */
+function normalizePlan(body, home) {
+  if (!body || typeof body !== 'object' || typeof body.rev !== 'string' || !/^[0-9a-f]{16}$/.test(body.rev)) return null;
+  if (!Array.isArray(body.items)) return null;
+  const items = [];
+  const seen = new Set();
+  for (const raw of body.items.slice(0, MAX_ITEMS)) {
+    const item = normalizeItem(raw, home);
+    if (item && !seen.has(item.id)) { seen.add(item.id); items.push(item); }
+  }
+  let credential = null;
+  const c = body.credential;
+  if (c && typeof c === 'object' && typeof c.rev === 'string' && REV_RE.test(c.rev) && typeof c.host === 'string' && HOST_RE.test(c.host)) credential = { rev: c.rev, host: c.host };
+  const minSec = clamp(Number(body.retry?.minSec) || LADDER_SEC[0], 5, 60);
+  const maxSec = clamp(Number(body.retry?.maxSec) || LADDER_SEC[LADDER_SEC.length - 1], 60, 3600);
+  return { rev: body.rev, role: body.role === 'member' ? 'member' : 'admin', items, credential, retry: { minSec, maxSec } };
+}
+
+// ---- 主体 ----
+
+/**
+ * fetchPlan(have) → { ok:true, body } | { ok:false, status?, retryAfterSec? }：GET mounts；
+ * fetchCred(rev) → { ok:true, cred:{ user, password, domain } } | { ok:false, status?, code?, retryAfterSec? }：POST credential（含解密）；
+ * keychain：mac-keychain 的 createKeychain 结果；netfs：mac-netfs 模块；mounts：{ list() → [{ host, share, sub, mountPoint, byMe }] }；
+ * enabled()：现在允不允许跑（档位不是关闭、已配对、没被 401 停掉）；onChange()：状态有变化时调（agent 借它触发上报）。
+ */
+function createAutomount({
+  fetchPlan = async () => ({ ok: false }), fetchCred = async () => ({ ok: false }), keychain = null, netfs = null, mounts = null,
+  fs = nodeFs.promises, dns = nodeDns, os = nodeOs, stateFile = '', timers = null, log = () => {}, platform = process.platform,
+  enabled = () => true, onChange = () => {}, net = nodeNet, reach: reachImpl = null,
+} = {}) {
+  if (platform !== 'darwin') return noop();
+
+  const clock = {
+    setTimeout: timers?.setTimeout || ((fn, ms) => setTimeout(fn, ms)),
+    clearTimeout: timers?.clearTimeout || ((h) => clearTimeout(h)),
+    now: timers?.now || (() => Date.now()),
+  };
+  const home = (() => { try { return os.homedir(); } catch { return ''; } })();
+  const me = (() => { try { return os.userInfo().username; } catch { return ''; } })();
+  const listMounts = mounts?.list || (async () => {
+    const text = await macMounts.defaultRun('/sbin/mount', []);
+    return macMounts.parseMount(text, { me });
+  });
+
+  let active = false;
+  let gen = 0;
+  let plan = null;
+  let loaded = false;
+  let running = null;
+  let again = null;           // 本轮进行中又来了新的触发：做完补一轮
+  let lastStatusJson = '';
+  let planFetchedAt = 0;
+  let planBlockedUntil = 0;
+  let planFailures = 0;
+  let wakeTimer = null;
+  let netTimer = null;
+  let nextTimer = null;
+  const rt = new Map();       // 挂载项 id → 运行时状态
+  const own = new Set();      // 本客户端自己挂上的挂载点（落盘，revoke 时只推这些）
+  const secrets = new Set();  // 见过的密码：日志里出现就抹掉（兜底，正常路径本来就不会写进去）
+
+  const scrub = (text) => {
+    let s = String(text ?? '');
+    for (const secret of secrets) if (secret && s.includes(secret)) s = s.split(secret).join('***');
+    return s;
+  };
+  const say = (message) => { try { log('[automount] ' + scrub(message)); } catch { /* 日志出错不影响主流程 */ } };
+
+  const state = (id) => {
+    let s = rt.get(id);
+    if (!s) { s = { failures: 0, block: null, wasOk: false, cur: { state: 'pending' }, at: clock.now() }; rt.set(id, s); }
+    return s;
+  };
+
+  function canRun() { try { return active && !!enabled(); } catch { return false; } }
+
+  // ---- 本地缓存（里面没有密码） ----
+
+  async function load() {
+    if (loaded) return;
+    loaded = true;
+    if (!stateFile) return;
+    try {
+      const data = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+      if (data?.v !== STATE_VERSION) return;
+      const cached = normalizePlan(data.plan, home);
+      if (cached) plan = cached;
+      for (const p of Array.isArray(data.own) ? data.own.slice(0, 32) : []) if (typeof p === 'string' && p.startsWith('/')) own.add(p);
+    } catch { /* 没有缓存或坏了：当作第一次 */ }
+  }
+
+  let lastPersisted = '';
+  async function persist() {
+    if (!stateFile) return;
+    try {
+      const tmp = stateFile + '.tmp';
+      const data = { v: STATE_VERSION, plan: plan ? { rev: plan.rev, role: plan.role, items: plan.items, credential: plan.credential, retry: plan.retry } : null, own: [...own] };
+      const json = JSON.stringify(data);
+      if (json === lastPersisted) return;
+      await fs.writeFile(tmp, json, { mode: 0o600 });
+      lastPersisted = json;
+      await fs.rename(tmp, stateFile);
+    } catch (error) { say('写本地缓存失败：' + String(error?.code || 'error')); }
+  }
+
+  // ---- 状态 ----
+
+  function setCur(item, patch) {
+    const s = state(item.id);
+    const next = { state: 'pending', mountPoint: item.mountPoint, ...patch };
+    if (!REPORT_STATES.has(next.state)) next.state = 'mount-failed';
+    const key = (c) => JSON.stringify([c.state, c.mountPoint, c.how, c.mountPoints, c.rc, c.bridgeDirVisible, c.nextRetryAt]);
+    if (key(next) !== key(s.cur) || !s.at) s.at = clock.now();
+    s.cur = next;
+    return next;
+  }
+
+  function status() {
+    if (!plan) return null;
+    const items = [];
+    for (const item of plan.items.slice(0, MAX_ITEMS)) {
+      const s = state(item.id);
+      const c = s.cur;
+      const out = { id: item.id, state: c.state, mountPoint: String(c.mountPoint || item.mountPoint).slice(0, 1024), at: isoSec(s.at || clock.now()) };
+      if (c.how) out.how = c.how;
+      if (c.mountPoints?.length) out.mountPoints = c.mountPoints.slice(0, MAX_REPORT_POINTS).map((p) => String(p).slice(0, 1024));
+      if (c.nextRetryAt) out.nextRetryAt = isoSec(c.nextRetryAt);
+      if (Number.isInteger(c.rc) && c.state === 'mount-failed') out.rc = c.rc;
+      if (item.checkBridgeDir && typeof c.bridgeDirVisible === 'boolean') out.bridgeDirVisible = c.bridgeDirVisible;
+      items.push(out);
+    }
+    const out = { planRev: plan.rev, items };
+    if (plan.credential) out.credRev = plan.credential.rev;
+    return out;
+  }
+
+  function emitIfChanged() {
+    const json = JSON.stringify(status());
+    if (json === lastStatusJson) return;
+    lastStatusJson = json;
+    try { onChange(); } catch { /* 回调出错不影响主流程 */ }
+  }
+
+  // ---- 退避与封锁 ----
+
+  function ladder() {
+    const { minSec, maxSec } = plan?.retry || { minSec: 15, maxSec: 600 };
+    return LADDER_SEC.map((sec) => clamp(sec, minSec, maxSec));
+  }
+
+  /** 暂时性失败：按梯子退避。 */
+  function backoff(item, patch) {
+    const s = state(item.id);
+    s.failures += 1;
+    const steps = ladder();
+    const sec = steps[Math.min(s.failures - 1, steps.length - 1)];
+    const until = clock.now() + sec * 1000;
+    s.block = { kind: 'backoff', until };
+    return setCur(item, { ...patch, nextRetryAt: until });
+  }
+
+  /** 不按退避重试的封锁：kind 为 auth / cred / ejected / plan（plan 变化或到点才解开；ejected 只有唤醒 / 网络变化 / 计划变化解开）。 */
+  function block(item, kind, ms, patch) {
+    const s = state(item.id);
+    s.block = { kind, until: ms === Infinity ? Infinity : clock.now() + ms, credRev: plan?.credential?.rev || '', planRev: plan?.rev || '' };
+    return setCur(item, patch);
+  }
+
+  function resetBackoffs() {
+    for (const s of rt.values()) {
+      s.failures = 0;
+      if (s.block && (s.block.kind === 'backoff' || s.block.kind === 'ejected')) s.block = null;
+      s.wasOk = false;
+    }
+  }
+
+  function clearPlanBlocks() {
+    for (const s of rt.values()) if (s.block && s.block.kind !== 'backoff') s.block = null;
+  }
+
+  /** 这一项现在被封着吗（回封锁记录）；到点的、因计划 / 凭据变化而作废的顺手解开。 */
+  function activeBlock(item) {
+    const s = state(item.id);
+    const b = s.block;
+    if (!b) return null;
+    if (clock.now() >= b.until) { s.block = null; return null; }
+    if ((b.kind === 'auth' || b.kind === 'cred') && ((plan?.credential?.rev || '') !== b.credRev || (plan?.rev || '') !== b.planRev)) { s.block = null; return null; }
+    return b;
+  }
+
+  // ---- DNS ----
+
+  function withTimer(promise, ms) {
+    let handle;
+    const timeout = new Promise((resolve) => { handle = clock.setTimeout(() => resolve(null), ms); handle?.unref?.(); });
+    return Promise.race([promise, timeout]).finally(() => clock.clearTimeout(handle));
+  }
+
+  async function lookupAddrs(host) {
+    if (nodeNet.isIP(host)) return [host];
+    try {
+      const list = await withTimer(Promise.resolve().then(() => dns.lookup(host, { all: true })), DNS_TIMEOUT_MS);
+      return Array.isArray(list) ? list.map((x) => x?.address).filter(Boolean) : null;
+    } catch { return null; }
+  }
+
+  /** 主机现在连得上吗（SMB 的 445 端口）：判断「卷没了是用户推出的，还是 NAS 掉线了」用。 */
+  const reachHost = reachImpl || ((host) => new Promise((resolve) => {
+    let socket = null;
+    let handle = null;
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; clock.clearTimeout(handle); try { socket?.destroy(); } catch { /* 已经关了 */ } resolve(v); };
+    handle = clock.setTimeout(() => finish(false), DNS_TIMEOUT_MS);
+    handle?.unref?.();
+    try {
+      socket = net.createConnection({ host, port: 445 });
+      socket.once('connect', () => finish(true));
+      socket.once('error', () => finish(false));
+    } catch { finish(false); }
+  }));
+
+  // 一轮里同一个主机只解析一次
+  function makeCtx() {
+    const cache = new Map();
+    const addrsOf = (host) => {
+      const k = String(host).toLowerCase();
+      if (!cache.has(k)) cache.set(k, lookupAddrs(host));
+      return cache.get(k);
+    };
+    const resolved = new Map();
+    return {
+      addrsOf,
+      async prime(hosts) {
+        await Promise.all([...new Set(hosts)].map(async (h) => { resolved.set(String(h).toLowerCase(), (await addrsOf(h)) || []); }));
+      },
+      aliasesOf(host) { return macMounts.hostAliases(host, resolved.get(String(host).toLowerCase()) || []); },
+      async resolves(host) { const a = await addrsOf(host); return !!(a && a.length); },
+    };
+  }
+
+  // ---- 单项 ----
+
+  const mountPointRe = (mp) => new RegExp('^' + mp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '-\\d+$');
+
+  /** 现有挂载 → 判定：{ kind:'present'|'suffixed'|'duplicate'|'elsewhere'|'taken'|'none', found, points }。 */
+  function classify(item, found) {
+    const mp = lcNfc(item.mountPoint);
+    const points = found.map((r) => r.mountPoint);
+    if (found.length >= 2) return { kind: 'duplicate', found, points };
+    if (!found.length) return { kind: 'none', found, points };
+    const row = found[0];
+    const rmp = lcNfc(row.mountPoint);
+    if (rmp === mp) return row.byMe === false ? { kind: 'taken', found, points } : { kind: 'present', found, points };
+    if (mountPointRe(mp).test(rmp)) return { kind: 'suffixed', found, points };
+    return { kind: 'elsewhere', found, points };
+  }
+
+  async function snapshot(item, ctx) {
+    let rows = [];
+    try { rows = (await listMounts()) || []; } catch { rows = []; }
+    await ctx.prime([...item.hosts, ...rows.map((r) => r.host)]);
+    return { rows, found: macMounts.findMounts(rows, item, (h) => ctx.aliasesOf(h)) };
+  }
+
+  async function bridgeVisible(item, mountPoint) {
+    if (!item.checkBridgeDir) return undefined;
+    try { await fs.access(nodePath.posix.join(mountPoint, '.bridge')); return true; } catch { return false; }
+  }
+
+  async function exists(path) {
+    try { await fs.stat(path); return true; } catch { return false; }
+  }
+
+  async function dirBusy(path) {
+    try { return (await fs.readdir(path)).length > 0; } catch { return false; }
+  }
+
+  /** 取这一项要用的凭据：钥匙串里有当前 rev 就读，没有就向服务端要、写进钥匙串。回 { cred } 或 { fail:{ state, ... } }。 */
+  async function obtainCredential(item, myGen) {
+    const info = plan?.credential;
+    if (!info) return { fail: { state: 'no-credential', hold: 'plan' } };
+    let has;
+    try { has = await keychain.hasItem({ host: info.host }); } catch (error) { return { fail: { state: error?.code === 'keychain-locked' ? 'keychain-locked' : 'keychain-error' } }; }
+    if (has && has.rev === info.rev) {
+      let password = null;
+      try { password = await keychain.read({ host: info.host, user: has.account }); } catch (error) { return { fail: { state: error?.code === 'keychain-locked' ? 'keychain-locked' : 'keychain-error' } }; }
+      if (password !== null) { secrets.add(password); return { cred: { user: has.account, password, domain: '' } }; }
+    }
+    if (has) { try { await keychain.removeAll(); } catch { /* 删不掉就让下面的 -U 去覆盖 */ } }
+    const r = await fetchCred(info.rev);
+    if (myGen !== gen) return { fail: { state: 'pending', abort: true } };
+    if (!r?.ok) {
+      const status = r?.status;
+      if (status === 409) return { fail: { state: 'pending', refreshPlan: true } };
+      if (status === 403) return { fail: { state: 'no-credential', hold: 'cred' } };
+      if (status === 404) return { fail: { state: 'no-credential', hold: 'plan' } };
+      if (status === 429) return { fail: { state: 'pending', waitSec: clamp(Number(r.retryAfterSec) || 60, 5, 3600) } };
+      if (status === 400) return { fail: { state: 'no-credential' } };
+      return { fail: { state: 'pending' } };
+    }
+    const cred = r.cred;
+    secrets.add(cred.password);
+    try { await keychain.write({ host: info.host, user: cred.user, domain: cred.domain || '', password: cred.password, rev: info.rev }); } catch (error) {
+      return { fail: { state: error?.code === 'keychain-locked' ? 'keychain-locked' : 'keychain-error' } };
+    }
+    return { cred };
+  }
+
+  /** 把一项做到底；返回后 state(item).cur 就是结果。 */
+  async function doItem(item, ctx, myGen, depth = 0) {
+    const s = state(item.id);
+    if (item.invalid) { setCur(item, { state: item.invalid }); return; }
+
+    const snap = await snapshot(item, ctx);
+    if (myGen !== gen) return;
+    const verdict = classify(item, snap.found);
+    const report = { mountPoints: verdict.points.slice(0, MAX_REPORT_POINTS) };
+
+    if (verdict.kind === 'present') {
+      s.block = null; s.failures = 0; s.wasOk = true;
+      setCur(item, { state: 'ok', how: 'present', mountPoint: item.mountPoint, bridgeDirVisible: await bridgeVisible(item, item.mountPoint) });
+      return;
+    }
+    if (verdict.kind === 'duplicate') { setCur(item, { state: 'duplicate', ...report }); return; }
+    if (verdict.kind === 'suffixed') { setCur(item, { state: 'suffixed', ...report }); return; }
+    if (verdict.kind === 'elsewhere') { setCur(item, { state: 'elsewhere', ...report }); return; }
+    if (verdict.kind === 'taken') { setCur(item, { state: 'mountpoint-taken', ...report }); return; }
+
+    // 没挂着。挂载点被别的东西占着（别的卷、本地目录）就别挂了：再挂只会得到 -1
+    if (item.method === 'volumes' ? await exists(item.mountPoint) : await dirBusy(item.mountPoint)) {
+      setCur(item, { state: 'mountpoint-taken' });
+      return;
+    }
+
+    // 挂过又没了：用户自己推出的就别重挂；网络掉线 / NAS 关机造成的才按退避重挂
+    if (s.wasOk && !activeBlock(item)) {
+      let reachable = false;
+      for (const h of item.hosts) { if (await ctx.resolves(h) && await reachHost(h)) { reachable = true; break; } }
+      if (myGen !== gen) return;
+      if (reachable) { block(item, 'ejected', Infinity, { state: 'ejected' }); say(`${item.id} 被推出，到下一次唤醒 / 网络变化 / 计划变化之前不再自动重挂`); return; }
+    }
+
+    const b = activeBlock(item);
+    if (b) return;   // 状态保持上一次的结果
+
+    // 选主机：按顺序挑第一个能解析的
+    let host = '';
+    for (const h of item.hosts) { if (await ctx.resolves(h)) { host = h; break; } }
+    if (myGen !== gen) return;
+    if (!host) { backoff(item, { state: 'host-unreachable' }); say(`${item.id} 主机都解析不了，稍后重试`); return; }
+
+    let cred = null;
+    if (item.auth === 'bridge') {
+      const got = await obtainCredential(item, myGen);
+      if (myGen !== gen) return;
+      if (got.fail) {
+        const f = got.fail;
+        if (f.abort) return;
+        if (f.refreshPlan && depth === 0) { await refreshPlan({ force: true }); if (myGen === gen) return doItem(item, ctx, myGen, depth + 1); return; }
+        if (f.hold === 'plan') block(item, 'plan', Infinity, { state: f.state });
+        else if (f.hold === 'cred') block(item, 'cred', AUTH_COOLDOWN_MS, { state: f.state });
+        else if (f.waitSec) { s.block = { kind: 'backoff', until: clock.now() + f.waitSec * 1000 }; setCur(item, { state: 'pending', nextRetryAt: s.block.until }); }
+        else backoff(item, { state: f.state });
+        say(`${item.id} 拿不到凭据：${f.state}`);
+        return;
+      }
+      cred = got.cred;
+    }
+
+    if (item.method === 'dir') {
+      try { await fs.mkdir(item.mountPoint, { recursive: true }); } catch { backoff(item, { state: 'mount-failed' }); return; }
+    }
+
+    const before = new Set(snap.rows.map((r) => lcNfc(r.mountPoint)));
+    const result = await netfs.mount({ ...item, host }, cred, {});
+    cred = null;
+    if (myGen !== gen) return;
+    let st = netfs.rcToState(result.rc, result.err);
+
+    if (st === 'unsupported' && item.auth === 'keychain' && item.method === 'dir' && !item.path) {
+      const fb = await netfs.mountSmbfsFallback({ ...item, host }, {});
+      if (fb && fb.rc === 0) st = 'ok';
+    }
+
+    if (st === 'exists') {
+      if (depth === 0) return doItem(item, ctx, myGen, depth + 1);
+      st = 'mount-failed';
+    }
+    if (st === 'auth-failed') {
+      block(item, 'auth', AUTH_COOLDOWN_MS, { state: item.auth === 'keychain' ? 'auth-needed' : 'auth-failed' });
+      say(`${item.id} 认证失败，6 小时内或凭据 / 计划变化之前不再重试`);
+      return;
+    }
+    if (st === 'unsupported') { block(item, 'plan', AUTH_COOLDOWN_MS, { state: 'unsupported' }); say(`${item.id} 本机不支持这种挂载方式`); return; }
+    if (st !== 'ok') {
+      backoff(item, { state: st, rc: result.rc });
+      say(`${item.id} 挂载失败：${st}${Number.isInteger(result.rc) ? ' rc=' + result.rc : ''}`);
+      return;
+    }
+
+    // 挂后复查：落在 -1 上的（并发造成的）把刚由我们挂上的那个推出
+    const after = await snapshot(item, ctx);
+    if (myGen !== gen) return;
+    const post = classify(item, after.found);
+    const fresh = after.found.filter((r) => !before.has(lcNfc(r.mountPoint)));
+    if (post.kind === 'present' || (post.kind === 'duplicate' && fresh.some((r) => lcNfc(r.mountPoint) === lcNfc(item.mountPoint)))) {
+      s.failures = 0; s.block = null; s.wasOk = true;
+      own.add(item.mountPoint);
+      setCur(item, { state: 'ok', how: 'mounted', mountPoint: item.mountPoint, bridgeDirVisible: await bridgeVisible(item, item.mountPoint) });
+      say(`${item.id} 已挂上`);
+      return;
+    }
+    const ours = fresh.filter((r) => mountPointRe(lcNfc(item.mountPoint)).test(lcNfc(r.mountPoint)));
+    if (ours.length) {
+      for (const r of ours) await netfs.unmount(r.mountPoint, {});
+      setCur(item, { state: 'suffixed', mountPoints: after.found.map((r) => r.mountPoint).slice(0, MAX_REPORT_POINTS) });
+      say(`${item.id} 落到了带数字后缀的挂载点，已推出刚挂上的那个`);
+      return;
+    }
+    backoff(item, { state: 'mount-failed', rc: result.rc });
+  }
+
+  // ---- 清单 ----
+
+  /** 取最新清单；回是否换了清单。 */
+  async function refreshPlan({ force = false } = {}) {
+    const now = clock.now();
+    if (!force && plan && now - planFetchedAt < PLAN_MIN_INTERVAL_MS) return false;
+    if (!force && now < planBlockedUntil) return false;
+    planFetchedAt = now;
+    const myGen = gen;
+    let r;
+    try { r = await fetchPlan(plan?.rev || ''); } catch { r = { ok: false }; }
+    if (myGen !== gen) return false;
+    if (!r?.ok) {
+      if ([403, 404, 410, 501].includes(r?.status)) planBlockedUntil = now + PLAN_ABSENT_MS;
+      else if (r?.status === 429) planBlockedUntil = now + clamp(Number(r.retryAfterSec) || 30, 5, 600) * 1000;
+      else { planFailures += 1; planBlockedUntil = 0; }
+      return false;
+    }
+    planFailures = 0;
+    if (r.body?.changed === false) return false;
+    const next = normalizePlan(r.body, home);
+    if (!next) { say('服务端给的挂载清单形状不对，忽略'); return false; }
+    if (plan && plan.rev === next.rev) return false;
+    const prev = plan;
+    plan = next;
+    clearPlanBlocks();
+    const known = new Set(next.items.map((i) => i.id));
+    for (const id of [...rt.keys()]) if (!known.has(id)) rt.delete(id);
+    if (prev?.credential && !next.credential && keychain) { try { await keychain.removeAll(); } catch { /* 钥匙串锁着：下次再删 */ } }
+    await persist();
+    say(`挂载清单更新：${next.items.length} 项`);
+    return true;
+  }
+
+  // ---- 轮次 ----
+
+  async function runRound() {
+    if (!canRun() || !plan) return;
+    const myGen = gen;
+    const ctx = makeCtx();
+    for (const item of plan.items) {
+      if (!canRun() || myGen !== gen) break;
+      try { await doItem(item, ctx, myGen); } catch (error) {
+        setCur(item, { state: 'mount-failed' });
+        say(`${item.id} 出错：${String(error?.code || error?.name || 'error')}`);
+      }
+    }
+    secrets.clear();   // 密码只在这一轮里停留（日志兜底用），不跨轮保留
+    if (myGen !== gen) return;
+    await persist();
+    emitIfChanged();
+    schedule();
+  }
+
+  function schedule() {
+    if (nextTimer) { clock.clearTimeout(nextTimer); nextTimer = null; }
+    if (!canRun() || !plan) return;
+    let at = Infinity;
+    for (const item of plan.items) {
+      const b = state(item.id).block;
+      if (b && b.until !== Infinity) at = Math.min(at, b.until);
+    }
+    if (planFailures > 0 && plan) at = Math.min(at, clock.now() + PLAN_RETRY_MS);
+    if (at === Infinity) return;
+    const myGen = gen;
+    nextTimer = clock.setTimeout(() => { nextTimer = null; if (myGen === gen) sync('timer').catch(() => {}); }, Math.max(1000, at - clock.now()));
+    nextTimer?.unref?.();
+  }
+
+  async function cycle(reason) {
+    if (!canRun()) return;
+    await load();
+    if (reason === 'start' && plan) {
+      await runRound();
+      if (await refreshPlan()) await runRound();
+      return;
+    }
+    const wantFresh = reason === 'start' || reason === 'task' || reason === 'wake' || reason === 'network' || !plan;
+    if (wantFresh) await refreshPlan({ force: reason === 'task' });
+    await runRound();
+  }
+
+  function sync(reason = 'manual') {
+    if (!active) return Promise.resolve();
+    // 本轮进行中又来了触发：做完补一轮；已经记着要刷新清单的触发（task / wake / network）不被后来的 volumes / timer 盖掉
+    if (running) { if (!['task', 'wake', 'network'].includes(again)) again = reason; return running; }
+    running = (async () => {
+      let r = reason;
+      do {
+        again = null;
+        try { await cycle(r); } catch (error) { say('这一轮出错：' + String(error?.code || error?.name || 'error')); }
+        r = again;
+      } while (r && active);
+    })().finally(() => { running = null; });
+    return running;
+  }
+
+  // ---- 对外 ----
+
+  function start() {
+    if (active) return;
+    active = true;
+    gen++;
+    sync('start').catch(() => {});
+  }
+
+  function stop() {
+    if (!active) return;
+    active = false;
+    gen++;
+    for (const t of [wakeTimer, netTimer, nextTimer]) if (t) clock.clearTimeout(t);
+    wakeTimer = netTimer = nextTimer = null;
+  }
+
+  function delayedReset(kind, ms) {
+    const myGen = gen;
+    const fire = () => { if (myGen !== gen || !active) return; resetBackoffs(); sync(kind).catch(() => {}); };
+    if (kind === 'wake') { if (wakeTimer) clock.clearTimeout(wakeTimer); wakeTimer = clock.setTimeout(() => { wakeTimer = null; fire(); }, ms); wakeTimer?.unref?.(); }
+    else { if (netTimer) clock.clearTimeout(netTimer); netTimer = clock.setTimeout(() => { netTimer = null; fire(); }, ms); netTimer?.unref?.(); }
+  }
+
+  const onWake = () => { if (active) delayedReset('wake', WAKE_DELAY_MS); };
+  const onNetwork = () => { if (active) delayedReset('network', NETWORK_DELAY_MS); };
+  const onVolumes = () => { if (active) sync('volumes').catch(() => {}); };
+
+  /**
+   * 账号被停用 / 删除、设备被吊销：推出本客户端自己挂上的卷（不加 -f，失败就算了）、删钥匙串条目、删本地缓存，然后什么都不再做。
+   * 账号不在了，别的卷（用户自己挂的）一概不碰。
+   */
+  async function revoke() {
+    const myGen = ++gen;
+    for (const t of [wakeTimer, netTimer, nextTimer]) if (t) clock.clearTimeout(t);
+    wakeTimer = netTimer = nextTimer = null;
+    let unmounted = 0;
+    try {
+      const rows = (await listMounts()) || [];
+      const mine = new Set([...own].map(lcNfc));
+      for (const r of rows) {
+        if (r.byMe === false || !mine.has(lcNfc(r.mountPoint))) continue;
+        if (await netfs.unmount(r.mountPoint, {})) unmounted++;
+      }
+    } catch { /* 取不到挂载列表：不推 */ }
+    try { await keychain?.removeAll(); } catch { /* 钥匙串锁着也只能算了 */ }
+    if (stateFile) { try { await fs.unlink(stateFile); } catch { /* 本来就没有 */ } }
+    plan = null; loaded = true; own.clear(); rt.clear(); secrets.clear(); lastStatusJson = ''; lastPersisted = '';
+    planFetchedAt = 0; planBlockedUntil = 0; planFailures = 0;
+    say('账号已停用或设备被吊销，已清理本机的挂载与凭据');
+    return { unmounted, gen: myGen };
+  }
+
+  return { start, stop, sync, onWake, onNetwork, onVolumes, revoke, status, role: () => plan?.role || '' };
+}
+
+module.exports = { createAutomount, normalizePlan, normalizeItem, mountPointOk, LADDER_SEC, AUTH_COOLDOWN_MS };

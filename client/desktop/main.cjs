@@ -4224,8 +4224,8 @@ const macUpdate = macUpdateFlow.createFlow({
   log,
 });
 const checkManualUpdate = () => macUpdate.poll().then((state) => { refreshTray(); return state; });
-// macOS：向服务端上报本机的 SMB 挂载与共享、执行路径对照的实测（platform/mac-mapping-agent.cjs）。档位「关闭」时不发请求；非 macOS 是空操作
-const macMapping = macMappingAgent.createAgent({ base: capabilityBase, mode: configuredLocalPcMode, version: () => currentVersion().version, log });
+// macOS：向服务端上报本机的 SMB 挂载与共享、执行路径对照的实测，并按服务端下发的清单开机自动挂载 SMB 共享（platform/mac-mapping-agent.cjs）。档位「关闭」时不发请求；非 macOS 是空操作
+const macMapping = macMappingAgent.createAgent({ base: capabilityBase, mode: configuredLocalPcMode, version: () => currentVersion().version, log, powerMonitor, stateDir: app.getPath('userData') });
 
 async function checkUpdate() {
   const base = capabilityBase();
