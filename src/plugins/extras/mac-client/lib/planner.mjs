@@ -419,7 +419,7 @@ export function createPlanner(deps) {
     };
   }
 
-  /** 管理员页面「已保存的对照」里每台 Mac 的挂载状态：[{ device, state }]。 */
+  /** 管理员页面「已保存的对照」里每台 Mac 的挂载状态：[{ device, state, blockedUntil?, retryAfter? }]。 */
   function adminTags(n) {
     const out = [];
     const rule = (deps.getRules() || []).find((x) => x.n === n);
@@ -434,9 +434,37 @@ export function createPlanner(deps) {
         device: st.name || deviceId,
         state: it ? it.state : 'pending',
         ...(it?.blockedUntil ? { blockedUntil: it.blockedUntil } : {}),
+        ...(it?.retryAfter ? { retryAfter: it.retryAfter } : {}),
       });
     }
     return out;
+  }
+
+  /** 第 n 条管理员对照行中当前处于 auth 封锁的管理员 Mac 列表，供配对页渲染「重试挂载」按钮与桶满提示。 */
+  function adminAuthTargets(n) {
+    const out = [];
+    for (const [deviceId, st] of adminState) {
+      const id = st.byRule?.[n];
+      if (!id) continue;
+      const it = deps.channel.getReport(deviceId)?.report?.automount?.items?.find((x) => x.id === id);
+      if (!it || (it.state !== 'auth-needed' && it.state !== 'auth-failed')) continue;
+      out.push({
+        deviceId,
+        device: st.name || deviceId,
+        state: it.state,
+        ...(it.blockedUntil ? { blockedUntil: it.blockedUntil } : {}),
+        ...(it.retryAfter ? { retryAfter: it.retryAfter } : {}),
+        ...(it.account === 'member-credential' ? { account: 'member-credential' } : {}),
+      });
+    }
+    return out;
+  }
+
+  /** 管理员手动点「重试挂载」：向指定 Mac 推送 mounts 任务（带 retryAuth:true，客户端仍受 5 分钟令牌桶约束）。 */
+  function retryMount(deviceIds) {
+    const ids = [...new Set((Array.isArray(deviceIds) ? deviceIds : [deviceIds]).filter((x) => typeof x === 'string' && x))];
+    if (!ids.length) return 0;
+    return deps.channel.pushMounts(ids, 'admin', { retryAuth: true });
   }
 
   // ── NAS 连通性：哪些位置要看 ───────────────────────────────
@@ -584,7 +612,7 @@ export function createPlanner(deps) {
 
   return {
     ready, refresh, schedule, planOf, computePlan, credentialCheck, refreshMembers,
-    fenceOf, memberRulesOf, memberLine, spellingsOf, macMountedOf, memberOn, snapshot, adminTags,
+    fenceOf, memberRulesOf, memberLine, spellingsOf, macMountedOf, memberOn, snapshot, adminTags, adminAuthTargets, retryMount,
     syncAccounts, healthScopes, mountIssue, mountGate, attachHealth: (h) => { health = h; },
     usersRoot: () => info, accounts: () => accountList(),
     invalidate: () => { locs.clear(); },

@@ -80,9 +80,23 @@ const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 const nfc = (s) => String(s ?? '').normalize('NFC');
 const lcNfc = (s) => nfc(s).toLowerCase();
 const isoSec = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
-const fmtHHMM = (ms) => {
+const fmtUntil = (ms, nowMs = Date.now()) => {
   const d = new Date(ms);
-  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  const n = new Date(nowMs);
+  const hhmm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  const dayD = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const dayN = new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
+  const diff = Math.round((dayD - dayN) / 86_400_000);
+  if (diff === 0) return hhmm;
+  if (diff === 1) return `明天 ${hhmm}`;
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+};
+const hostStaticKeys = (host) => {
+  const out = new Set();
+  const raw = String(host || '').trim().replace(/\.$/, '').toLowerCase();
+  if (raw) out.add(raw);
+  for (const a of macMounts.hostAliases(host, [])) if (a) out.add(String(a).toLowerCase());
+  return out;
 };
 const itemSig = (item) => (item ? JSON.stringify([item.id, item.hosts, item.share, item.path, item.auth]) : '');
 const keychainFingerprint = (entries) => {
@@ -267,7 +281,11 @@ function createAutomount({
   const own = new Set();      // 本客户端自己挂上的挂载点（落盘，revoke 时只推这些）
   const notified = new Map(); // 挂载项 id → 恢复前已经弹过通知的状态（落盘，重启不重弹；变成 ok 清掉）
   const seenBonjour = new Set(); // 从挂载表见过的 Bonjour SMB 服务名（<NAME>._smb._tcp.local）
-  const authBuckets = [];     // 落盘的按 NAS 簇 5 分钟认证失败时间戳桶：[{ keys: Set<string>, times: number[] }]
+  const authBuckets = [];     // 落盘的按 NAS 簇 5 分钟认证失败时间戳桶：[{ keys: Set<string>, entries: [{ at, pending? }] }]
+  let globalAuthLockUntil = 0; // 状态文件损坏 / 版本不符 / 单桶坏时的 5 分钟全局保守封锁截止时间
+  let persistFailed = false;  // 最近一次落盘失败：本进程内暂停发起新认证，直到一次写盘成功
+  let pendingSeq = 0;         // 挂载前预留令牌的唯一编号
+  let diskQueue = Promise.resolve(); // 串行化对 stateFile 的写入 / 删除，避免 .tmp 竞态
   const deferred = new Set(); // 因轮次预算耗尽被推迟的挂载项 id：不累加 failures，下轮优先
   const unblockedItems = new Set(); // 因项定义变化 / 指纹变化 / retryAuth 刚解封的项：撞上 5 分钟桶时只暂停到桶空
   let retryAuthPending = false; // 服务端 mounts 任务带 retryAuth:true：下一轮解除 auth 封锁（仍受 5 分钟桶约束）
@@ -291,64 +309,163 @@ function createAutomount({
 
   const state = (id) => {
     let s = rt.get(id);
-    if (!s) { s = { failures: 0, block: null, wasOk: false, cur: { state: 'pending' }, at: clock.now() }; rt.set(id, s); }
+    if (!s) { s = { failures: 0, block: null, wasOk: false, cur: { state: 'pending' }, at: clock.now(), lastNasKeys: null }; rt.set(id, s); }
     return s;
   };
 
   function canRun() { try { return active && !!enabled(); } catch { return false; } }
 
-  // ---- 按 NAS 簇的 5 分钟认证失败令牌桶（跨轮、跨重启、跨计划刷新硬约束） ----
+  function enqueueDisk(fn) {
+    const next = diskQueue.then(fn, fn);
+    diskQueue = next.then(() => {}, () => {});
+    return next;
+  }
+
+  // ---- 按 NAS 簇的 5 分钟认证失败令牌桶（fail-closed；跨轮、跨重启、跨计划刷新、跨 revoke 硬约束） ----
 
   function pruneAuthBuckets(now = clock.now()) {
+    if (globalAuthLockUntil > 0) {
+      if (globalAuthLockUntil > now + AUTH_WINDOW_MS + 60_000) globalAuthLockUntil = now + AUTH_WINDOW_MS;
+      else if (now > globalAuthLockUntil) globalAuthLockUntil = 0;
+    }
     for (let i = authBuckets.length - 1; i >= 0; i--) {
       const c = authBuckets[i];
-      c.times = c.times.filter((t) => Number.isFinite(t) && now - t < AUTH_WINDOW_MS && t <= now + 60_000).sort((a, b) => a - b);
-      if (!c.times.length || !c.keys.size) authBuckets.splice(i, 1);
+      const kept = [];
+      for (const e of c.entries) {
+        if (!e || !Number.isFinite(e.at)) continue;
+        // 时钟回拨导致记录晚于 now 超 60s 时钳到 now，绝不丢弃
+        const at = e.at > now + 60_000 ? now : e.at;
+        // 闭区间 [t, t + 5min]：只有严格超过 AUTH_WINDOW_MS 才滑出窗口
+        if (now - at <= AUTH_WINDOW_MS) kept.push(e.pending ? { at, pending: e.pending } : { at });
+      }
+      kept.sort((a, b) => a.at - b.at);
+      c.entries = kept.slice(-16);
+      if (!c.entries.length || !c.keys.size) authBuckets.splice(i, 1);
     }
     while (authBuckets.length > 32) authBuckets.shift();
   }
 
   function mergeBucketCluster(keys, create = false) {
-    const cleanKeys = [...keys].map((k) => String(k || '').toLowerCase()).filter(Boolean).slice(0, 16);
-    if (!cleanKeys.length) return null;
+    const cleanKeys = [...new Set([...keys].map((k) => String(k || '').toLowerCase()).filter(Boolean))].slice(0, 32);
+    if (!cleanKeys.length) return { cluster: null, changed: false };
     const hits = authBuckets.filter((c) => cleanKeys.some((k) => c.keys.has(k)));
     if (!hits.length) {
-      if (!create) return null;
-      const c = { keys: new Set(cleanKeys), times: [] };
+      if (!create) return { cluster: null, changed: false };
+      const c = { keys: new Set(cleanKeys), entries: [] };
       authBuckets.push(c);
-      return c;
+      return { cluster: c, changed: true };
     }
     const primary = hits[0];
-    for (const k of cleanKeys) if (primary.keys.size < 16) primary.keys.add(k);
+    let changed = hits.length > 1;
+    for (const k of cleanKeys) {
+      if (!primary.keys.has(k) && primary.keys.size < 32) { primary.keys.add(k); changed = true; }
+    }
     for (let i = 1; i < hits.length; i++) {
-      for (const k of hits[i].keys) if (primary.keys.size < 16) primary.keys.add(k);
-      primary.times.push(...hits[i].times);
+      for (const k of hits[i].keys) if (primary.keys.size < 32) primary.keys.add(k);
+      primary.entries.push(...hits[i].entries);
       authBuckets.splice(authBuckets.indexOf(hits[i]), 1);
     }
-    primary.times.sort((a, b) => a - b);
-    return primary;
+    primary.entries.sort((a, b) => a.at - b.at);
+    if (primary.entries.length > 16) primary.entries = primary.entries.slice(-16);
+    return { cluster: primary, changed };
   }
 
   function bucketStatus(keys, now = clock.now()) {
     pruneAuthBuckets(now);
-    const c = mergeBucketCluster(keys, false);
-    if (!c || c.times.length < MAX_NAS_AUTH_FAILS) return { full: false, count: c ? c.times.length : 0, unlockAt: 0 };
-    const oldest = c.times[c.times.length - MAX_NAS_AUTH_FAILS];
-    return { full: true, count: c.times.length, unlockAt: oldest + AUTH_WINDOW_MS };
+    const { cluster, changed } = mergeBucketCluster(keys, false);
+    if (persistFailed) {
+      return { full: true, count: MAX_NAS_AUTH_FAILS, unlockAt: now + DEFER_DELAY_MS, reason: 'persist-failed', merged: changed };
+    }
+    if (globalAuthLockUntil > 0 && now <= globalAuthLockUntil) {
+      return { full: true, count: MAX_NAS_AUTH_FAILS, unlockAt: globalAuthLockUntil + 1, reason: 'state-corrupt', merged: changed };
+    }
+    if (!cluster || cluster.entries.length < MAX_NAS_AUTH_FAILS) {
+      return { full: false, count: cluster ? cluster.entries.length : 0, unlockAt: 0, reason: '', merged: changed };
+    }
+    const oldest = cluster.entries[cluster.entries.length - MAX_NAS_AUTH_FAILS].at;
+    return { full: true, count: cluster.entries.length, unlockAt: oldest + AUTH_WINDOW_MS + 1, reason: 'bucket-full', merged: changed };
   }
 
-  async function recordAuthFailure(keys, myGen) {
+  function removePendingEntry(tokenId) {
+    let removed = false;
+    for (let i = authBuckets.length - 1; i >= 0; i--) {
+      const c = authBuckets[i];
+      const idx = c.entries.findIndex((e) => e.pending === tokenId);
+      if (idx >= 0) {
+        c.entries.splice(idx, 1);
+        removed = true;
+        if (!c.entries.length) authBuckets.splice(i, 1);
+      }
+    }
+    return removed;
+  }
+
+  function confirmPendingEntry(token, now) {
+    let found = false;
+    for (const c of authBuckets) {
+      for (const e of c.entries) {
+        if (e.pending === token.tokenId) {
+          delete e.pending;
+          e.at = Math.max(e.at, now);
+          found = true;
+        }
+      }
+      c.entries.sort((a, b) => a.at - b.at);
+    }
+    if (!found) {
+      const { cluster } = mergeBucketCluster(token.keys, true);
+      if (cluster) {
+        cluster.entries.push({ at: Math.max(token.at, now) });
+        cluster.entries.sort((a, b) => a.at - b.at);
+        if (cluster.entries.length > 16) cluster.entries = cluster.entries.slice(-16);
+      }
+    }
+  }
+
+  /** 发起可能认证的挂载前先预留一个 pending 令牌并立即落盘；桶满或落盘失败绝不发起认证。 */
+  async function reserveAuthToken(keys, myGen) {
+    const now = clock.now();
+    const st = bucketStatus(keys, now);
+    if (st.full) {
+      if (st.merged && !persistFailed) await persist(myGen);
+      return { ok: false, status: st, persistFailed: st.reason === 'persist-failed' };
+    }
+    const tokenId = `p${++pendingSeq}`;
+    const { cluster } = mergeBucketCluster(keys, true);
+    if (cluster) {
+      cluster.entries.push({ at: now, pending: tokenId });
+      cluster.entries.sort((a, b) => a.at - b.at);
+      if (cluster.entries.length > 16) cluster.entries = cluster.entries.slice(-16);
+    }
+    const saved = await persist(myGen);
+    if (!saved) {
+      removePendingEntry(tokenId);
+      if (myGen !== gen || revoking) return { ok: false, aborted: true, status: bucketStatus(keys, clock.now()) };
+      return { ok: false, persistFailed: true, status: bucketStatus(keys, clock.now()) };
+    }
+    if (myGen !== gen || revoking) {
+      // 落盘期间被 stop / revoke，尚未发起挂载：释放这条未发出的预留并同步落盘
+      removePendingEntry(tokenId);
+      await persistBucketOnly({ replaceAll: false });
+      return { ok: false, aborted: true, status: bucketStatus(keys, clock.now()) };
+    }
+    return { ok: true, tokenId, at: now, keys: new Set(keys) };
+  }
+
+  /** 挂载返回后先结算令牌桶（转正失败或释放预留）并落盘，再由调用方检查 myGen !== gen。 */
+  async function finalizeAuthToken(token, outcome, myGen) {
+    if (!token?.tokenId) return;
     const now = clock.now();
     pruneAuthBuckets(now);
-    const c = mergeBucketCluster(keys, true);
-    if (c) {
-      c.times.push(now);
-      c.times.sort((a, b) => a - b);
-      if (c.times.length > 16) c.times = c.times.slice(-16);
-    }
-    // 认证失败立即落盘，不等轮末（进程被杀重启后封锁与 5 分钟令牌桶仍在）
-    await persist(myGen);
-    return bucketStatus(keys, now);
+    if (outcome === 'fail') confirmPendingEntry(token, now);
+    else removePendingEntry(token.tokenId);
+    if (myGen === gen && !revoking) await persist(myGen);
+    else await persistBucketOnly({ replaceAll: false });
+  }
+
+  function serializeBuckets(now = clock.now()) {
+    pruneAuthBuckets(now);
+    return authBuckets.map((c) => ({ keys: [...c.keys], times: c.entries.map((e) => e.at) }));
   }
 
   // ---- 本地缓存（里面没有密码） ----
@@ -358,66 +475,114 @@ function createAutomount({
     if (loading) return loading;
     loading = (async () => {
       if (stateFile) {
+        const now = clock.now();
+        let rawText = null;
+        let corrupt = false;
         try {
-          const data = JSON.parse(await fs.readFile(stateFile, 'utf8'));
-          if (data?.v === STATE_VERSION) {
-            const now = clock.now();
-            // 令牌桶不依赖缓存计划是否存在：只要未过 5 分钟窗口就恢复
-            if (Array.isArray(data.authBuckets)) {
-              for (const raw of data.authBuckets.slice(0, 32)) {
-                if (!raw || !Array.isArray(raw.keys) || !Array.isArray(raw.times)) continue;
-                const keys = new Set(raw.keys.filter((k) => typeof k === 'string' && k && k.length <= 255).map((k) => k.toLowerCase()).slice(0, 16));
-                const times = raw.times.map(Number).filter((t) => Number.isFinite(t) && now - t < AUTH_WINDOW_MS && t <= now + 60_000).sort((a, b) => a - b).slice(-16);
-                if (keys.size && times.length) {
-                  const c = mergeBucketCluster(keys, true);
-                  if (c) { c.times.push(...times); c.times.sort((a, b) => a - b); if (c.times.length > 16) c.times = c.times.slice(-16); }
-                }
-              }
-              pruneAuthBuckets(now);
-            }
-            const cached = normalizePlan(data.plan, home);
-            if (cached) plan = cached;
-            for (const p of Array.isArray(data.own) ? data.own.slice(0, 32) : []) if (typeof p === 'string' && p.startsWith('/')) own.add(p);
-            drainPending = data.drain === true && isDrainPlan(plan);
-            credClearPending = data.clearCred === true && isClearCredPlan(plan);
-            if (cached && data.notified && typeof data.notified === 'object') {
-              const knownIds = new Set(cached.items.map((i) => i.id));
-              for (const [id, list] of Object.entries(data.notified)) {
-                if (!knownIds.has(id) || !Array.isArray(list)) continue;
-                const set = new Set(list.filter((x) => typeof x === 'string' && x && x.length <= 64).slice(0, 8));
-                if (set.size) notified.set(id, set);
+          rawText = await fs.readFile(stateFile, 'utf8');
+        } catch (err) {
+          if (err?.code !== 'ENOENT') corrupt = true;
+        }
+        if (rawText !== null) {
+          let data = null;
+          try { data = JSON.parse(rawText); } catch { corrupt = true; }
+          if (!data || typeof data !== 'object' || Array.isArray(data) || data.v !== STATE_VERSION) {
+            corrupt = true;
+          } else {
+            if (data.authLockUntil !== undefined) {
+              if (typeof data.authLockUntil !== 'number' || !Number.isFinite(data.authLockUntil)) {
+                corrupt = true;
+              } else {
+                const lockUntil = data.authLockUntil > now + AUTH_WINDOW_MS + 60_000 ? now + AUTH_WINDOW_MS : data.authLockUntil;
+                if (lockUntil > now) globalAuthLockUntil = Math.max(globalAuthLockUntil, lockUntil);
               }
             }
-            // 恢复落盘的认证失败封锁与仅成员条目等待：客户端重启后仍生效
-            if (cached && data.blocks && typeof data.blocks === 'object') {
-              const byId = new Map(cached.items.map((i) => [i.id, i]));
-              for (const [id, b] of Object.entries(data.blocks)) {
-                const item = byId.get(id);
-                if (!item || !b || typeof b !== 'object' || (b.kind !== 'auth' && b.kind !== 'member-only')) continue;
-                const sig = itemSig(item);
-                const sigMatch = typeof b.itemSig === 'string' && b.itemSig ? b.itemSig === sig : (typeof b.planRev === 'string' && b.planRev === (cached.rev || ''));
-                if (!sigMatch) continue;
-                const credRev = typeof b.credRev === 'string' ? b.credRev : '';
-                if (item.auth === 'bridge' && credRev !== (cached.credential?.rev || '')) continue;
-                const kcFp = typeof b.kcFp === 'string' && /^[0-9a-f]{16,64}$/.test(b.kcFp) ? b.kcFp : '';
-                const s = state(id);
-                if (b.kind === 'member-only') {
-                  s.block = { kind: 'member-only', until: Infinity, planRev: cached.rev || '', credRev, itemSig: sig, ...(kcFp ? { kcFp } : {}) };
-                  s.cur = { state: 'auth-needed', mountPoint: item.mountPoint, account: 'member-credential' };
-                  continue;
+            // 令牌桶不依赖缓存计划是否存在：单桶结构坏视为状态损坏（fail-closed）；未来时间超 60s 钳到 now 不丢弃
+            if (data.authBuckets !== undefined) {
+              if (!Array.isArray(data.authBuckets)) {
+                corrupt = true;
+              } else {
+                for (const raw of data.authBuckets.slice(0, 32)) {
+                  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.keys) || !Array.isArray(raw.times)) {
+                    corrupt = true;
+                    continue;
+                  }
+                  const validKeys = raw.keys.every((k) => typeof k === 'string' && k.length > 0 && k.length <= 255);
+                  const validTimes = raw.times.every((t) => typeof t === 'number' && Number.isFinite(t));
+                  if (!raw.keys.length || !validKeys || !validTimes) {
+                    corrupt = true;
+                    continue;
+                  }
+                  const keys = new Set(raw.keys.map((k) => k.toLowerCase()).slice(0, 32));
+                  const entries = raw.times
+                    .map((t) => (t > now + 60_000 ? now : t))
+                    .filter((t) => now - t <= AUTH_WINDOW_MS)
+                    .sort((a, b) => a - b)
+                    .slice(-16)
+                    .map((at) => ({ at }));
+                  if (keys.size && entries.length) {
+                    const { cluster } = mergeBucketCluster(keys, true);
+                    if (cluster) {
+                      cluster.entries.push(...entries);
+                      cluster.entries.sort((a, b) => a.at - b.at);
+                      if (cluster.entries.length > 16) cluster.entries = cluster.entries.slice(-16);
+                    }
+                  }
                 }
-                const until = Number(b.until);
-                if (!Number.isFinite(until) || until <= now) continue;
-                const st = b.state === 'auth-failed' ? 'auth-failed' : 'auth-needed';
-                s.block = { kind: 'auth', until, planRev: cached.rev || '', credRev, itemSig: sig, ...(kcFp ? { kcFp } : {}) };
-                s.cur = {
-                  state: st, mountPoint: item.mountPoint, blockedUntil: until,
-                  ...(b.account === 'member-credential' ? { account: 'member-credential' } : {}),
-                };
+                pruneAuthBuckets(now);
+              }
+            }
+            if (!corrupt) {
+              const cached = normalizePlan(data.plan, home);
+              if (cached) plan = cached;
+              for (const p of Array.isArray(data.own) ? data.own.slice(0, 32) : []) if (typeof p === 'string' && p.startsWith('/')) own.add(p);
+              drainPending = data.drain === true && isDrainPlan(plan);
+              credClearPending = data.clearCred === true && isClearCredPlan(plan);
+              if (cached && data.notified && typeof data.notified === 'object') {
+                const knownIds = new Set(cached.items.map((i) => i.id));
+                for (const [id, list] of Object.entries(data.notified)) {
+                  if (!knownIds.has(id) || !Array.isArray(list)) continue;
+                  const set = new Set(list.filter((x) => typeof x === 'string' && x && x.length <= 64).slice(0, 8));
+                  if (set.size) notified.set(id, set);
+                }
+              }
+              // 恢复落盘的认证失败封锁与仅成员条目等待：客户端重启后仍生效
+              if (cached && data.blocks && typeof data.blocks === 'object') {
+                const byId = new Map(cached.items.map((i) => [i.id, i]));
+                for (const [id, b] of Object.entries(data.blocks)) {
+                  const item = byId.get(id);
+                  if (!item || !b || typeof b !== 'object' || (b.kind !== 'auth' && b.kind !== 'member-only')) continue;
+                  const sig = itemSig(item);
+                  const sigMatch = typeof b.itemSig === 'string' && b.itemSig ? b.itemSig === sig : (typeof b.planRev === 'string' && b.planRev === (cached.rev || ''));
+                  if (!sigMatch) continue;
+                  const credRev = typeof b.credRev === 'string' ? b.credRev : '';
+                  if (item.auth === 'bridge' && credRev !== (cached.credential?.rev || '')) continue;
+                  const kcFp = typeof b.kcFp === 'string' && /^[0-9a-f]{16,64}$/.test(b.kcFp) ? b.kcFp : '';
+                  const s = state(id);
+                  if (b.kind === 'member-only') {
+                    s.block = { kind: 'member-only', until: Infinity, planRev: cached.rev || '', credRev, itemSig: sig, ...(kcFp ? { kcFp } : {}) };
+                    s.cur = { state: 'auth-needed', mountPoint: item.mountPoint, account: 'member-credential' };
+                    continue;
+                  }
+                  const until = Number(b.until);
+                  if (!Number.isFinite(until) || until <= now) continue;
+                  const st = b.state === 'auth-failed' ? 'auth-failed' : 'auth-needed';
+                  s.block = { kind: 'auth', until, planRev: cached.rev || '', credRev, itemSig: sig, ...(kcFp ? { kcFp } : {}) };
+                  s.cur = {
+                    state: st, mountPoint: item.mountPoint, blockedUntil: until,
+                    ...(b.account === 'member-credential' ? { account: 'member-credential' } : {}),
+                  };
+                }
               }
             }
           }
-        } catch { /* 没有缓存或坏了：当作第一次 */ }
+        }
+        if (corrupt) {
+          // 状态文件损坏 / 版本不符 / 单桶坏：视为桶已满 5 分钟内不发起认证，并重写一个干净的保守状态
+          globalAuthLockUntil = Math.max(globalAuthLockUntil, now + AUTH_WINDOW_MS);
+          await persistBucketOnly({ replaceAll: true });
+          say('本地状态文件损坏或版本不符，保守暂停 5 分钟认证并已重写干净状态');
+        }
       }
       loaded = true;
     })().finally(() => { loading = null; });
@@ -425,57 +590,120 @@ function createAutomount({
   }
 
   let lastPersisted = '';
-  async function persist(expectedGen = gen) {
-    if (!stateFile || revoking || expectedGen !== gen) return;
-    try {
-      const tmp = stateFile + '.tmp';
-      const now = clock.now();
-      pruneAuthBuckets(now);
-      const blocks = {};
-      for (const item of plan?.items || []) {
-        const s = rt.get(item.id);
-        const b = s?.block;
-        if (!b) continue;
-        if (b.kind === 'auth') {
-          if (!Number.isFinite(b.until) || b.until <= now) continue;
-          blocks[item.id] = {
-            kind: 'auth', until: b.until, planRev: b.planRev || '', credRev: b.credRev || '',
-            itemSig: b.itemSig || itemSig(item),
-            state: s.cur?.state === 'auth-failed' ? 'auth-failed' : 'auth-needed',
-            ...(b.kcFp ? { kcFp: b.kcFp } : {}),
-            ...(s.cur?.account === 'member-credential' ? { account: 'member-credential' } : {}),
-          };
-        } else if (b.kind === 'member-only') {
-          blocks[item.id] = {
-            kind: 'member-only', planRev: b.planRev || '', credRev: b.credRev || '',
-            itemSig: b.itemSig || itemSig(item),
-            state: 'auth-needed', account: 'member-credential',
-            ...(b.kcFp ? { kcFp: b.kcFp } : {}),
-          };
+  async function writeStateAtomically(json, checkCancel) {
+    const tmp = stateFile + '.tmp';
+    await fs.writeFile(tmp, json, { mode: 0o600 });
+    if (checkCancel && checkCancel()) {
+      try { await fs.unlink(tmp); } catch {}
+      return { ok: false, cancelled: true };
+    }
+    await fs.rename(tmp, stateFile);
+    lastPersisted = json;
+    persistFailed = false;
+    return { ok: true };
+  }
+
+  function persist(expectedGen = gen) {
+    if (!stateFile) return Promise.resolve(true);
+    if (revoking || expectedGen !== gen) return Promise.resolve(false);
+    return enqueueDisk(async () => {
+      if (revoking || expectedGen !== gen) return false;
+      try {
+        const now = clock.now();
+        const savedBuckets = serializeBuckets(now);
+        const blocks = {};
+        for (const item of plan?.items || []) {
+          const s = rt.get(item.id);
+          const b = s?.block;
+          if (!b) continue;
+          if (b.kind === 'auth') {
+            if (!Number.isFinite(b.until) || b.until <= now) continue;
+            blocks[item.id] = {
+              kind: 'auth', until: b.until, planRev: b.planRev || '', credRev: b.credRev || '',
+              itemSig: b.itemSig || itemSig(item),
+              state: s.cur?.state === 'auth-failed' ? 'auth-failed' : 'auth-needed',
+              ...(b.kcFp ? { kcFp: b.kcFp } : {}),
+              ...(s.cur?.account === 'member-credential' ? { account: 'member-credential' } : {}),
+            };
+          } else if (b.kind === 'member-only') {
+            blocks[item.id] = {
+              kind: 'member-only', planRev: b.planRev || '', credRev: b.credRev || '',
+              itemSig: b.itemSig || itemSig(item),
+              state: 'auth-needed', account: 'member-credential',
+              ...(b.kcFp ? { kcFp: b.kcFp } : {}),
+            };
+          }
         }
+        const savedNotified = {};
+        for (const [id, set] of notified) if (set.size) savedNotified[id] = [...set].slice(0, 8);
+        const data = {
+          v: STATE_VERSION,
+          plan: plan ? {
+            rev: plan.rev, role: plan.role, items: plan.items,
+            credential: plan.credential ? { rev: plan.credential.rev, host: plan.credential.host } : null,
+            retry: plan.retry, drain: plan.drain, clearCredential: plan.clearCredential, reason: plan.reason,
+          } : null,
+          own: [...own], drain: drainPending, clearCred: credClearPending,
+          ...(Object.keys(blocks).length ? { blocks } : {}),
+          ...(savedBuckets.length ? { authBuckets: savedBuckets } : {}),
+          ...(globalAuthLockUntil > now ? { authLockUntil: globalAuthLockUntil } : {}),
+          ...(Object.keys(savedNotified).length ? { notified: savedNotified } : {}),
+        };
+        const json = JSON.stringify(data);
+        if (!persistFailed && json === lastPersisted) return true;
+        const r = await writeStateAtomically(json, () => revoking || expectedGen !== gen);
+        return r.ok;
+      } catch (error) {
+        persistFailed = true;
+        say('写本地缓存失败：' + String(error?.code || 'error'));
+        return false;
       }
-      const savedBuckets = authBuckets.map((c) => ({ keys: [...c.keys], times: [...c.times] }));
-      const savedNotified = {};
-      for (const [id, set] of notified) if (set.size) savedNotified[id] = [...set].slice(0, 8);
-      const data = {
-        v: STATE_VERSION,
-        plan: plan ? {
-          rev: plan.rev, role: plan.role, items: plan.items,
-          credential: plan.credential ? { rev: plan.credential.rev, host: plan.credential.host } : null,
-          retry: plan.retry, drain: plan.drain, clearCredential: plan.clearCredential, reason: plan.reason,
-        } : null,
-        own: [...own], drain: drainPending, clearCred: credClearPending,
-        ...(Object.keys(blocks).length ? { blocks } : {}),
-        ...(savedBuckets.length ? { authBuckets: savedBuckets } : {}),
-        ...(Object.keys(savedNotified).length ? { notified: savedNotified } : {}),
-      };
-      const json = JSON.stringify(data);
-      if (json === lastPersisted) return;
-      await fs.writeFile(tmp, json, { mode: 0o600 });
-      if (revoking || expectedGen !== gen) { try { await fs.unlink(tmp); } catch {} return; }
-      await fs.rename(tmp, stateFile);
-      lastPersisted = json;
-    } catch (error) { say('写本地缓存失败：' + String(error?.code || 'error')); }
+    });
+  }
+
+  /** 只安全更新/保留令牌桶与保守锁到磁盘（用于损坏重建、revoke 保桶、或挂载返回时已切代）。 */
+  function persistBucketOnly({ replaceAll = false, unlinkIfEmpty = false } = {}) {
+    if (!stateFile) return Promise.resolve(true);
+    return enqueueDisk(async () => {
+      try {
+        const now = clock.now();
+        const savedBuckets = serializeBuckets(now);
+        const hasLock = globalAuthLockUntil > now;
+        if (unlinkIfEmpty && !savedBuckets.length && !hasLock) {
+          try { await fs.unlink(stateFile); } catch { /* 本来就没有 */ }
+          lastPersisted = '';
+          persistFailed = false;
+          return true;
+        }
+        let base = { v: STATE_VERSION, plan: null, own: [] };
+        if (!replaceAll) {
+          try {
+            const cur = JSON.parse(await fs.readFile(stateFile, 'utf8'));
+            if (cur && typeof cur === 'object' && !Array.isArray(cur) && cur.v === STATE_VERSION) {
+              base = { ...cur };
+              delete base.authBuckets;
+              delete base.authLockUntil;
+            }
+          } catch (err) {
+            if (err?.code === 'ENOENT' && !savedBuckets.length && !hasLock) return true;
+          }
+        }
+        const data = {
+          ...base,
+          v: STATE_VERSION,
+          ...(savedBuckets.length ? { authBuckets: savedBuckets } : {}),
+          ...(hasLock ? { authLockUntil: globalAuthLockUntil } : {}),
+        };
+        const json = JSON.stringify(data);
+        if (!persistFailed && json === lastPersisted) return true;
+        const r = await writeStateAtomically(json, null);
+        return r.ok;
+      } catch (error) {
+        persistFailed = true;
+        say('写本地缓存失败：' + String(error?.code || 'error'));
+        return false;
+      }
+    });
   }
 
   // ---- 状态 ----
@@ -503,6 +731,13 @@ function createAutomount({
       if (c.mountPoints?.length) out.mountPoints = c.mountPoints.slice(0, MAX_REPORT_POINTS).map((p) => String(p).slice(0, 1024));
       if (c.nextRetryAt) out.nextRetryAt = isoSec(c.nextRetryAt);
       if ((c.state === 'auth-needed' || c.state === 'auth-failed') && Number.isFinite(c.blockedUntil) && c.blockedUntil > 0) out.blockedUntil = isoSec(c.blockedUntil);
+      if ((c.state === 'auth-needed' || c.state === 'auth-failed') && c.account !== 'member-credential') {
+        const keys = s.lastNasKeys || itemStaticKeys(item);
+        const bk = bucketStatus(keys);
+        if (bk.full && (bk.reason === 'bucket-full' || bk.reason === 'state-corrupt') && bk.unlockAt > clock.now()) {
+          out.retryAfter = isoSec(bk.unlockAt);
+        }
+      }
       if (Number.isInteger(c.rc) && c.state === 'mount-failed') out.rc = c.rc;
       if (item.checkBridgeDir && typeof c.bridgeDirVisible === 'boolean') out.bridgeDirVisible = c.bridgeDirVisible;
       items.push(out);
@@ -789,10 +1024,41 @@ function createAutomount({
     };
   }
 
-  function nasKeysOf(hosts, ctx) {
+  function itemStaticKeys(item, extraHosts = []) {
     const keys = new Set();
-    for (const h of hosts || []) {
-      for (const a of ctx.aliasesOf(h)) if (a) keys.add(a);
+    const list = [...(item?.hosts || []), ...expandKeychainHosts(item?.hosts || [], [...seenBonjour]), ...(extraHosts || [])];
+    for (const h of list) {
+      for (const k of hostStaticKeys(h)) keys.add(k);
+    }
+    return keys;
+  }
+
+  /**
+   * 同一计划项内的全部 hosts（含主机名、.local、钥匙串命中的 Bonjour 名、IP）始终同簇，不依赖 DNS；
+   * 若 DNS 解析出 IP 一并合入，并对当前计划内其它项做传递闭包（同一 NAS 写在不同规则里也不分裂）。
+   */
+  function nasKeysOf(item, ctx, extraHosts = []) {
+    const keys = itemStaticKeys(item, extraHosts);
+    for (const h of [...(item?.hosts || []), ...(extraHosts || [])]) {
+      for (const a of ctx.aliasesOf(h)) if (a) keys.add(String(a).toLowerCase());
+    }
+    const items = plan?.items || [];
+    if (items.length > 1) {
+      const otherSets = items.map((other) => {
+        const os = itemStaticKeys(other);
+        for (const h of other.hosts || []) for (const a of ctx.aliasesOf(h)) if (a) os.add(String(a).toLowerCase());
+        return os;
+      });
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const os of otherSets) {
+          let hit = false;
+          for (const k of os) if (keys.has(k)) { hit = true; break; }
+          if (!hit) continue;
+          for (const k of os) if (!keys.has(k)) { keys.add(k); grew = true; }
+        }
+      }
     }
     return keys;
   }
@@ -881,14 +1147,24 @@ function createAutomount({
     let kcProbe = null;
     const b = activeBlock(item);
     if (b) {
-      // 认证封锁 / 仅成员条目等待期间：每轮只读钥匙串属性，若指纹变了（用户在钥匙串更新了密码或新增了管理员条目）就自动解封
-      if ((b.kind === 'auth' || b.kind === 'member-only') && item.auth === 'keychain' && typeof keychain?.findSmbHost === 'function' && b.kcFp) {
+      // 认证封锁 / 仅成员条目等待期间：每轮只读钥匙串属性，若指纹变了（用户在钥匙串更新了密码或新增了管理员条目）就自动解封；
+      // 以前没采到指纹（kcFp 为空）的项下轮补采并落盘，不盲目解封。
+      if ((b.kind === 'auth' || b.kind === 'member-only') && item.auth === 'keychain' && typeof keychain?.findSmbHost === 'function') {
         kcProbe = await probeKeychainForItem(item, round, myGen, false);
         if (myGen !== gen) return;
-        if (!kcProbe.incomplete && kcProbe.fingerprint !== b.kcFp) {
-          s.block = null;
-          unblockedItems.add(item.id);
-          say(`${item.id} 检测到钥匙串条目变化，解除封锁准备重试`);
+        if (!kcProbe.incomplete) {
+          if (!b.kcFp) {
+            b.kcFp = kcProbe.fingerprint;
+            await persist(myGen);
+            return;
+          }
+          if (kcProbe.fingerprint !== b.kcFp) {
+            s.block = null;
+            unblockedItems.add(item.id);
+            say(`${item.id} 检测到钥匙串条目变化，解除封锁准备重试`);
+          } else {
+            return;
+          }
         } else {
           return;
         }
@@ -897,32 +1173,55 @@ function createAutomount({
       }
     }
 
-    const wasExplicitUnblock = unblockedItems.delete(item.id);
-    const nasKeys = nasKeysOf(item.hosts, ctx);
-    // 跨轮 / 跨重启 / 跨计划刷新的 5 分钟按 NAS 认证失败令牌桶：满了绝不发挂载
-    const bk = bucketStatus(nasKeys);
-    if (bk.full) {
+    // 预算已用完时直接推迟到下轮优先执行，并保留显式解封标记（不提前 delete unblockedItems）
+    if (round.attempted > 0 && round.remain() <= 0) {
+      deferItem(item);
+      say(`${item.id} 本轮挂载总时限已用完，推迟到下轮优先执行`);
+      return;
+    }
+
+    const wasExplicitUnblock = unblockedItems.has(item.id);
+    let nasKeys = nasKeysOf(item, ctx, kcProbe?.entries ? kcProbe.entries.map((e) => e.host) : []);
+    s.lastNasKeys = new Set(nasKeys);
+
+    async function handleBucketFull(bk) {
+      if (bk.merged && !persistFailed) await persist(myGen);
+      if (bk.reason === 'persist-failed') {
+        // 落盘失败：暂停发起新认证并保留显式解封标记，等待一次写盘成功后自动恢复
+        deferItem(item);
+        say(`${item.id} 状态落盘失败，暂不发起新认证，等待落盘恢复`);
+        return;
+      }
       if (!kcProbe && item.auth === 'keychain' && typeof keychain?.findSmbHost === 'function') {
         // 同 NAS 连带封锁的项也只读记下当前钥匙串指纹，避免改完密码后只解封首项、其余项傻等 6 小时
         kcProbe = await probeKeychainForItem(item, round, myGen, false);
         if (myGen !== gen) return;
       }
       const authState = item.auth === 'keychain' ? 'auth-needed' : 'auth-failed';
+      const kcFp = kcProbe && !kcProbe.incomplete ? kcProbe.fingerprint : '';
+      if (bk.reason === 'state-corrupt') {
+        const waitMs = Math.max(1000, bk.unlockAt - clock.now());
+        block(item, 'auth', waitMs, { state: authState }, { kcFp });
+        await persist(myGen);
+        say(`${item.id} 状态文件保守锁生效中，暂停自动重试到 ${isoSec(clock.now() + waitMs)}`);
+        return;
+      }
+      unblockedItems.delete(item.id);
       const waitMs = wasExplicitUnblock ? Math.max(1000, bk.unlockAt - clock.now()) : AUTH_COOLDOWN_MS;
-      block(item, 'auth', waitMs, { state: authState }, { kcFp: kcProbe && !kcProbe.incomplete ? kcProbe.fingerprint : '' });
+      block(item, 'auth', waitMs, { state: authState }, { kcFp });
       considerNotify(item);
       await persist(myGen);
       say(`${item.id} 同一 NAS 5 分钟内认证失败已达上限，暂停自动重试到 ${isoSec(clock.now() + waitMs)}`);
-      return;
     }
+
+    // 跨轮 / 跨重启 / 跨计划刷新 / 跨 revoke 的 5 分钟按 NAS 认证失败令牌桶：满了绝不发挂载
+    const bk = bucketStatus(nasKeys);
+    if (bk.merged && !persistFailed) await persist(myGen);
+    if (bk.full) return handleBucketFull(bk);
     if (round.isHostDown(nasKeys)) {
+      unblockedItems.delete(item.id);
       backoff(item, { state: 'host-unreachable' });
       say(`${item.id} 同一 NAS 本轮已不可达，跳过并稍后重试`);
-      return;
-    }
-    if (round.attempted > 0 && round.remain() <= 0) {
-      deferItem(item);
-      say(`${item.id} 本轮挂载总时限已用完，推迟到下轮优先执行`);
       return;
     }
     deferred.delete(item.id);
@@ -937,11 +1236,19 @@ function createAutomount({
           kcProbe = await probeKeychainForItem(item, round, myGen, true);
           if (myGen !== gen) return;
         }
-        // 查钥匙串途中预算耗尽：直接推迟到下轮优先执行，不退化为「没命中→试第一个 host」
+        // 查钥匙串途中预算耗尽：直接推迟到下轮优先执行（保留显式解封标记），不退化为「没命中→试第一个 host」
         if (kcProbe.incomplete) {
           deferItem(item);
           say(`${item.id} 查询钥匙串时达到本轮时限，推迟到下轮优先执行`);
           return;
+        }
+        // 把钥匙串命中的写法（含 Bonjour 名、IP）合进同一簇；若触发了簇合并立即落盘并复查令牌桶
+        if (kcProbe.entries.length) {
+          nasKeys = nasKeysOf(item, ctx, kcProbe.entries.map((e) => e.host));
+          s.lastNasKeys = new Set(nasKeys);
+          const bkAfterKc = bucketStatus(nasKeys);
+          if (bkAfterKc.merged && !persistFailed) await persist(myGen);
+          if (bkAfterKc.full) return handleBucketFull(bkAfterKc);
         }
         if (kcProbe.preferredRaw.length) {
           // 钥匙串有命中：只试命中的非成员写法，不再试没有条目的主机名；Bonjour 无 A 记录，直接交给 NetFS
@@ -951,6 +1258,7 @@ function createAutomount({
             if (myGen !== gen) return;
           }
           if (!tryList.length) {
+            unblockedItems.delete(item.id);
             round.markHostDown(nasKeys);
             backoff(item, { state: 'host-unreachable' });
             say(`${item.id} 主机都解析不了，稍后重试`);
@@ -958,6 +1266,7 @@ function createAutomount({
           }
         } else if (kcProbe.sawMemberCred) {
           // 仅剩成员条目拒挂：未发起认证，不封 6 小时，等钥匙串指纹变化后自动重试
+          unblockedItems.delete(item.id);
           block(item, 'member-only', Infinity, { state: 'auth-needed', account: 'member-credential' }, { kcFp: kcProbe.fingerprint });
           considerNotify(item);
           await persist(myGen);
@@ -972,6 +1281,7 @@ function createAutomount({
             if (myGen !== gen) return;
           }
           if (!firstHost) {
+            unblockedItems.delete(item.id);
             round.markHostDown(nasKeys);
             backoff(item, { state: 'host-unreachable' });
             say(`${item.id} 主机都解析不了，稍后重试`);
@@ -988,6 +1298,7 @@ function createAutomount({
           if (myGen !== gen) return;
         }
         if (!tryList.length) {
+          unblockedItems.delete(item.id);
           round.markHostDown(nasKeys);
           backoff(item, { state: 'host-unreachable' });
           say(`${item.id} 主机都解析不了，稍后重试`);
@@ -996,73 +1307,95 @@ function createAutomount({
       }
 
       if (item.method === 'dir') {
-        try { await fs.mkdir(item.mountPoint, { recursive: true }); } catch { backoff(item, { state: 'mount-failed' }); return; }
+        try { await fs.mkdir(item.mountPoint, { recursive: true }); } catch { unblockedItems.delete(item.id); backoff(item, { state: 'mount-failed' }); return; }
       }
 
       let authFails = 0;
       let lastOther = null;
       let budgetHit = false;
+      let persistBlocked = false;
       for (let i = 0; i < tryList.length; i++) {
         if ((i > 0 || round.attempted > 0) && round.remain() <= 0) { budgetHit = true; break; }
         const host = tryList[i];
-        const hostKeys = new Set([...nasKeys, ...ctx.aliasesOf(host)]);
-        if (bucketStatus(hostKeys).full) break;
+        const hostKeys = new Set([...nasKeys, ...hostStaticKeys(host), ...ctx.aliasesOf(host)]);
+        s.lastNasKeys = new Set(hostKeys);
+        // 发起挂载前先预留一个 pending 令牌并立即落盘；落盘失败或桶满绝不发起认证
+        const tok = await reserveAuthToken(hostKeys, myGen);
+        if (!tok.ok) {
+          if (tok.aborted) return;
+          if (tok.persistFailed) { persistBlocked = true; break; }
+          break;
+        }
+        unblockedItems.delete(item.id);
         round.attempted += 1;
         // 单次挂载给足 mac-netfs 默认 45s，不按轮次预算截短，避免唤醒慢的 NAS 被误判不可达
-        const result = await netfs.mount({ ...item, host }, null, {});
-        if (myGen !== gen) return;
-        let st = netfs.rcToState(result.rc, result.err);
+        let result = null;
+        let mountErr = null;
+        try { result = await netfs.mount({ ...item, host }, null, {}); } catch (err) { mountErr = err || new Error('mount'); }
+        let st = mountErr || !result ? 'auth-failed' : netfs.rcToState(result.rc, result.err);
 
-        if (st === 'unsupported' && item.method === 'dir' && !item.path) {
-          const fb = await netfs.mountSmbfsFallback({ ...item, host }, {});
-          if (myGen !== gen) return;
-          if (fb && fb.rc === 0) st = 'ok';
+        if (!mountErr && st === 'unsupported' && item.method === 'dir' && !item.path && myGen === gen) {
+          let fb = null;
+          try { fb = await netfs.mountSmbfsFallback({ ...item, host }, {}); } catch (err) { mountErr = err || new Error('mount-fallback'); }
+          if (mountErr) st = 'auth-failed';
+          else if (fb && fb.rc === 0) st = 'ok';
           else if (fb && Number.isInteger(fb.rc)) {
             const fbSt = (fb.rc === 77 || fb.rc === 1) ? 'auth-failed' : netfs.rcToState(fb.rc, fb.err);
             if (fbSt === 'auth-failed') st = 'auth-failed';
           }
         }
 
+        // 先按结果记桶 / 释放预留并落盘，再判 myGen !== gen；抛错时保守按失败记桶后再上抛走脱敏日志
+        await finalizeAuthToken(tok, st === 'auth-failed' ? 'fail' : 'release', myGen);
+        if (mountErr) throw mountErr;
+        if (myGen !== gen) return;
+
         if (st === 'ok') {
           return finishMount(item, ctx, before, host, result, {}, myGen);
         }
         if (st === 'exists') {
           if (depth === 0) return doItem(item, ctx, myGen, depth + 1, round);
-          lastOther = { st: 'mount-failed', rc: result.rc };
+          lastOther = { st: 'mount-failed', rc: result?.rc };
           break;
         }
         if (st === 'unsupported') { block(item, 'plan', AUTH_COOLDOWN_MS, { state: 'unsupported' }); say(`${item.id} 本机不支持这种挂载方式`); return; }
         if (st === 'path-missing') {
           // 若本项本轮已出现过认证失败，不再落到 backoff 梯子反复重撞认证，直接转 auth 封锁
-          if (authFails > 0) { lastOther = { st, rc: result.rc }; break; }
-          backoff(item, { state: 'path-missing', rc: result.rc });
-          say(`${item.id} 挂载失败：path-missing${Number.isInteger(result.rc) ? ' rc=' + result.rc : ''}`);
+          if (authFails > 0) { lastOther = { st, rc: result?.rc }; break; }
+          backoff(item, { state: 'path-missing', rc: result?.rc });
+          say(`${item.id} 挂载失败：path-missing${Number.isInteger(result?.rc) ? ' rc=' + result.rc : ''}`);
           return;
         }
         if (st === 'auth-failed') {
           authFails++;
-          const stBk = await recordAuthFailure(hostKeys, myGen);
-          if (myGen !== gen) return;
-          if (stBk.full) break;
+          if (bucketStatus(hostKeys).full) break;
           continue;
         }
         if (st === 'host-unreachable') {
           round.markHostDown(hostKeys);
-          lastOther = { st, rc: result.rc };
+          lastOther = { st, rc: result?.rc };
           break;
         }
         // 非认证类失败：若本项尚未遇到认证失败，立即按项退避，不在同一轮里重复撞其余主机
         if (authFails === 0) {
-          backoff(item, { state: st, rc: result.rc });
-          say(`${item.id} 挂载失败：${st}${Number.isInteger(result.rc) ? ' rc=' + result.rc : ''}`);
+          backoff(item, { state: st, rc: result?.rc });
+          say(`${item.id} 挂载失败：${st}${Number.isInteger(result?.rc) ? ' rc=' + result.rc : ''}`);
           return;
         }
-        lastOther = { st, rc: result.rc };
+        lastOther = { st, rc: result?.rc };
       }
 
+      if (persistBlocked && authFails === 0) {
+        deferItem(item);
+        say(`${item.id} 状态落盘失败，暂不发起新认证，等待落盘恢复`);
+        return;
+      }
       // 只要本项已出现认证失败（或同 NAS 令牌桶已满），一律封 auth 6 小时并立即落盘，绝不落到 backoff 按梯子反复撞认证
-      if (authFails > 0 || bucketStatus(nasKeys).full) {
-        block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-needed' }, { kcFp: kcProbe?.fingerprint || '' });
+      const bkEnd = bucketStatus(nasKeys);
+      if (authFails > 0 || bkEnd.full) {
+        if (authFails === 0 && bkEnd.full) return handleBucketFull(bkEnd);
+        unblockedItems.delete(item.id);
+        block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-needed' }, { kcFp: kcProbe && !kcProbe.incomplete ? kcProbe.fingerprint : '' });
         considerNotify(item);
         await persist(myGen);
         say(`${item.id} 认证失败，6 小时内或钥匙串 / 规则变化之前不再重试`);
@@ -1074,11 +1407,13 @@ function createAutomount({
         return;
       }
       if (lastOther) {
+        unblockedItems.delete(item.id);
         backoff(item, { state: lastOther.st, rc: lastOther.rc });
         say(`${item.id} 挂载失败：${lastOther.st}${Number.isInteger(lastOther.rc) ? ' rc=' + lastOther.rc : ''}`);
         return;
       }
-      block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-needed' }, { kcFp: kcProbe?.fingerprint || '' });
+      unblockedItems.delete(item.id);
+      block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-needed' }, { kcFp: kcProbe && !kcProbe.incomplete ? kcProbe.fingerprint : '' });
       considerNotify(item);
       await persist(myGen);
       say(`${item.id} 全部主机候选均认证失败，6 小时内或钥匙串 / 规则变化之前不再重试`);
@@ -1089,7 +1424,7 @@ function createAutomount({
     let host = '';
     for (const h of item.hosts) { if (await ctx.resolves(h)) { host = h; break; } }
     if (myGen !== gen) return;
-    if (!host) { round.markHostDown(nasKeys); backoff(item, { state: 'host-unreachable' }); say(`${item.id} 主机都解析不了，稍后重试`); return; }
+    if (!host) { unblockedItems.delete(item.id); round.markHostDown(nasKeys); backoff(item, { state: 'host-unreachable' }); say(`${item.id} 主机都解析不了，稍后重试`); return; }
 
     let cred = null;
     if (item.auth === 'bridge') {
@@ -1116,6 +1451,7 @@ function createAutomount({
             return;
           }
         }
+        unblockedItems.delete(item.id);
         if (f.hold === 'plan') block(item, 'plan', Infinity, { state: f.state });
         else if (f.hold === 'cred') block(item, 'cred', AUTH_COOLDOWN_MS, { state: f.state });
         else if (f.waitSec) { s.block = { kind: 'backoff', until: clock.now() + f.waitSec * 1000 }; setCur(item, { state: 'pending', nextRetryAt: s.block.until }); }
@@ -1127,30 +1463,35 @@ function createAutomount({
     }
 
     if (item.method === 'dir') {
-      try { await fs.mkdir(item.mountPoint, { recursive: true }); } catch { backoff(item, { state: 'mount-failed' }); return; }
+      try { await fs.mkdir(item.mountPoint, { recursive: true }); } catch { unblockedItems.delete(item.id); backoff(item, { state: 'mount-failed' }); return; }
     }
 
-    const bridgeHostKeys = new Set([...nasKeys, ...ctx.aliasesOf(host)]);
-    if (bucketStatus(bridgeHostKeys).full) {
-      block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-failed' });
-      considerNotify(item);
-      await persist(myGen);
-      say(`${item.id} 同一 NAS 5 分钟内认证失败已达上限，暂停重试`);
-      return;
+    const bridgeHostKeys = new Set([...nasKeys, ...hostStaticKeys(host), ...ctx.aliasesOf(host)]);
+    s.lastNasKeys = new Set(bridgeHostKeys);
+    const bridgeTok = await reserveAuthToken(bridgeHostKeys, myGen);
+    if (!bridgeTok.ok) {
+      cred = null;
+      if (bridgeTok.aborted) return;
+      return handleBucketFull(bridgeTok.status);
     }
+    unblockedItems.delete(item.id);
     round.attempted += 1;
-    const result = await netfs.mount({ ...item, host }, cred, {});
+    let result = null;
+    let mountErr = null;
+    try { result = await netfs.mount({ ...item, host }, cred, {}); } catch (err) { mountErr = err || new Error('mount'); }
     cred = null;
+    let st = mountErr || !result ? 'auth-failed' : netfs.rcToState(result.rc, result.err);
+
+    // 先按结果记桶 / 释放预留并落盘，再判 myGen !== gen；抛错时保守按失败记桶后再上抛走脱敏日志
+    await finalizeAuthToken(bridgeTok, st === 'auth-failed' ? 'fail' : 'release', myGen);
+    if (mountErr) throw mountErr;
     if (myGen !== gen) return;
-    let st = netfs.rcToState(result.rc, result.err);
 
     if (st === 'exists') {
       if (depth === 0) return doItem(item, ctx, myGen, depth + 1, round);
       st = 'mount-failed';
     }
     if (st === 'auth-failed') {
-      await recordAuthFailure(bridgeHostKeys, myGen);
-      if (myGen !== gen) return;
       block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-failed' });
       considerNotify(item);
       await persist(myGen);
@@ -1160,8 +1501,8 @@ function createAutomount({
     if (st === 'unsupported') { block(item, 'plan', AUTH_COOLDOWN_MS, { state: 'unsupported' }); say(`${item.id} 本机不支持这种挂载方式`); return; }
     if (st !== 'ok') {
       if (st === 'host-unreachable') round.markHostDown(bridgeHostKeys);
-      backoff(item, { state: st, rc: result.rc });
-      say(`${item.id} 挂载失败：${st}${Number.isInteger(result.rc) ? ' rc=' + result.rc : ''}`);
+      backoff(item, { state: st, rc: result?.rc });
+      say(`${item.id} 挂载失败：${st}${Number.isInteger(result?.rc) ? ' rc=' + result.rc : ''}`);
       return;
     }
     return finishMount(item, ctx, before, host, result, {}, myGen);
@@ -1243,9 +1584,9 @@ function createAutomount({
     let reason = (c.state === 'auth-needed' && c.account === 'member-credential') ? MEMBER_CRED_AUTH_REASON : NOTIFY_REASONS[c.state];
     if (!reason) return;
     if ((c.state === 'auth-needed' || c.state === 'auth-failed') && c.account !== 'member-credential' && Number.isFinite(c.blockedUntil) && c.blockedUntil > 0) {
-      const hhmm = fmtHHMM(c.blockedUntil);
+      const untilText = fmtUntil(c.blockedUntil, clock.now());
       const hint = c.state === 'auth-needed' ? '在「钥匙串访问」里更新密码后会自动重试' : '管理员更新凭据后会自动重试';
-      reason = `${reason}。为避免 NAS 封锁这台 Mac，暂停自动重试到 ${hhmm}；${hint}`;
+      reason = `${reason}。为避免 NAS 封锁这台 Mac，暂停自动重试到 ${untilText}；${hint}`;
     }
     // 会按退避自动重试的，连着失败几次才算；认证被拒 / 仅成员条目这类不会按梯子重试的，等不起，马上说
     const final = s.block && ['auth', 'cred', 'plan', 'member-only'].includes(s.block.kind);
@@ -1290,6 +1631,11 @@ function createAutomount({
     if (!plan) { schedule(); return; }
     const myGen = gen;
     const roundPlan = plan;
+    // 若先前写盘失败，本轮开头先试写一次：写通了立即清 persistFailed 恢复发起认证，写不通继续保守暂停
+    if (persistFailed) {
+      await persist(myGen);
+      if (!canRun() || myGen !== gen || plan !== roundPlan) return;
+    }
     const ctx = makeCtx();
     const round = makeRound();
     // 成员的缓存清单没联网确认过就不挂：离线期间可能已被降档，挂了再推出有一段暴露窗口
@@ -1333,11 +1679,13 @@ function createAutomount({
     for (const item of plan?.items || []) {
       const b = state(item.id).block;
       if (b && b.until !== Infinity) at = Math.min(at, b.until);
-      // 认证封锁 / 仅成员条目等待期间定期只读钥匙串属性，以便更新密码后自动解封重试
-      if (b && (b.kind === 'auth' || b.kind === 'member-only') && b.kcFp && item.auth === 'keychain' && typeof keychain?.findSmbHost === 'function') {
+      // 认证封锁 / 仅成员条目等待期间定期只读钥匙串属性，以便更新密码后自动解封重试，或为 kcFp 为空的项补采指纹
+      if (b && (b.kind === 'auth' || b.kind === 'member-only') && item.auth === 'keychain' && typeof keychain?.findSmbHost === 'function') {
         at = Math.min(at, now + KEYCHAIN_WATCH_MS);
       }
     }
+    if (persistFailed) at = Math.min(at, now + DEFER_DELAY_MS);
+    if (globalAuthLockUntil > now) at = Math.min(at, globalAuthLockUntil + 1);
     if (planFailures > 0) at = Math.min(at, now + PLAN_RETRY_MS);
     if (planRetryAt > 0) at = Math.min(at, planRetryAt);
     if (plan?.role === 'member' && !planConfirmed) at = Math.min(at, Math.max(planBlockedUntil, now + PLAN_RETRY_MS));
@@ -1455,7 +1803,8 @@ function createAutomount({
       if (!loaded) await load();
       const mine = new Set([...own].map(lcNfc));
       plan = null; loaded = true; own.clear(); rt.clear(); secrets.clear(); notified.clear(); seenBonjour.clear();
-      authBuckets.length = 0; deferred.clear(); unblockedItems.clear(); retryAuthPending = false;
+      // 令牌桶与保守锁只含主机别名与时间戳：换账号 / 换服务器 / revoke 也保留，不因重新登记而突破 5 分钟上限
+      deferred.clear(); unblockedItems.clear(); retryAuthPending = false;
       drainPending = false; credClearPending = false; lastStatusJson = '';
       planFetchedAt = 0; planBlockedUntil = 0; planFailures = 0; planRetryAt = 0; planConfirmed = false; lastPlanFail = null;
       let unmounted = 0;
@@ -1467,8 +1816,7 @@ function createAutomount({
         }
       } catch { /* 取不到挂载列表：不推 */ }
       try { await keychain?.removeAll(); } catch { /* 钥匙串锁着也只能算了 */ }
-      if (stateFile) { try { await fs.unlink(stateFile); } catch { /* 本来就没有 */ } }
-      lastPersisted = '';
+      if (stateFile) await persistBucketOnly({ replaceAll: true, unlinkIfEmpty: true });
       say('账号已停用或设备被吊销，已清理本机的挂载与凭据');
       return { unmounted, gen: myGen };
     })();

@@ -153,11 +153,24 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
         type: 'section', title: '已保存的对照', desc: rows.length ? `共 ${rows.length} 条；自动配对的行在设置页里也能手改。` : '',
         children: [{
           type: 'list', empty: '还没有对照行',
-          items: rows.slice(0, 50).map((r, i) => ({
-            id: 'row' + i, title: `${clip(String(r.server || ''), 80)} ↔ ${clip(String(r.mac || ''), 80)}`,
-            desc: `${r.device ? '设备 ' + clip(String(r.device), 40) : '所有 Mac'}${r.note ? ' · ' + clip(String(r.note), 60) : ''}${mountTags(i + 1)}`,
-            ...(isAutoNote(r.note) ? { badge: '自动配对' } : {}),
-          })),
+          items: rows.slice(0, 50).map((r, i) => {
+            const n = i + 1;
+            const authTargets = authTargetsFor(n);
+            const bucketWait = bucketWaitOf(authTargets, now);
+            const waitNote = bucketWait ? ` · 为避免 NAS 封锁，${fmtTimeLabel(bucketWait, now)} 后才能再试` : '';
+            const ids = authTargets.map((t) => t.deviceId).filter(Boolean);
+            return {
+              id: 'row' + i, title: `${clip(String(r.server || ''), 80)} ↔ ${clip(String(r.mac || ''), 80)}`,
+              desc: `${r.device ? '设备 ' + clip(String(r.device), 40) : '所有 Mac'}${r.note ? ' · ' + clip(String(r.note), 60) : ''}${mountTags(n, now)}${waitNote}`,
+              ...(isAutoNote(r.note) ? { badge: '自动配对' } : {}),
+              ...(authTargets.length ? {
+                trailing: {
+                  type: 'button', label: '重试挂载', style: 'secondary',
+                  action: { name: 'retryMount', args: { row: n, ...(ids.length === 1 ? { deviceId: ids[0] } : {}) } },
+                },
+              } : {}),
+            };
+          }),
         }],
       },
       {
@@ -205,16 +218,46 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
     items: [{ id: 'admin', label: '管理员工作空间' }, { id: 'members', label: '成员工作空间' }],
   });
 
+  function fmtTimeLabel(ms, nowMs = D.now()) {
+    const d = new Date(ms);
+    const n = new Date(nowMs);
+    const hhmm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const dayD = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const dayN = new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
+    const diff = Math.round((dayD - dayN) / 86_400_000);
+    if (diff === 0) return hhmm;
+    if (diff === 1) return `明天 ${hhmm}`;
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+  }
+
+  function authTargetsFor(n) {
+    try {
+      if (typeof members?.planner?.adminAuthTargets === 'function') return members.planner.adminAuthTargets(n) || [];
+      const tags = members?.planner?.adminTags?.(n) || [];
+      return tags.filter((t) => t.state === 'auth-needed' || t.state === 'auth-failed');
+    } catch { return []; }
+  }
+
+  function bucketWaitOf(targets, nowMs) {
+    let latest = 0;
+    for (const t of targets || []) {
+      const ra = t.retryAfter ? Date.parse(t.retryAfter) : NaN;
+      if (!Number.isNaN(ra) && ra > nowMs) { latest = Math.max(latest, ra); continue; }
+      const bu = t.blockedUntil ? Date.parse(t.blockedUntil) : NaN;
+      if (!Number.isNaN(bu) && bu > nowMs && bu - nowMs <= 6 * 60_000) latest = Math.max(latest, bu);
+    }
+    return latest;
+  }
+
   // 已保存的行在每台管理员 Mac 上的自动挂载情况：「 · 自动挂载：MacBook 已挂上」
-  function mountTags(n) {
+  function mountTags(n, nowMs = D.now()) {
     let tags = [];
     try { tags = members?.planner?.adminTags?.(n) || []; } catch { tags = []; }
     if (!tags.length) return '';
     const fmtPause = (iso) => {
       const ms = Date.parse(iso);
       if (Number.isNaN(ms)) return '';
-      const d = new Date(ms);
-      return `（暂停到 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}）`;
+      return `（暂停到 ${fmtTimeLabel(ms, nowMs)}）`;
     };
     const text = (t) => {
       const base = t.state === 'ok' ? '已挂上' : t.state === 'own-share' ? '不用挂（Mac 自己的共享）' : t.state === 'nas-down' ? 'NAS 连不上' : (MEMBER_MESSAGES[t.state]?.({}).message || t.state).split('（')[0];
@@ -533,6 +576,37 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
       s.stale = new Set(list.filter((d, i) => !got[i]).map((d) => d.id));
       const bad = list.filter((d, i) => !got[i]);
       return { state: st, toast: !list.length ? '没有在线的 Mac' : bad.length ? `${bad.length} 台 Mac 没有新的上报：${explain('report-stale').hint}` : `已收到 ${list.length} 台 Mac 的最新上报` };
+    },
+
+    // 管理员对照行「重试挂载」：只对主机可见可用，经 planner/channel 推 mounts 任务（retryAuth:true，仍受客户端 5 分钟令牌桶约束）
+    async retryMount(who, { args, state }) {
+      await needHost(who);
+      const st = cleanState(state);
+      const row = Number.isInteger(Number(args?.row)) ? Number(args.row) : 0;
+      const reqDev = clip(typeof args?.deviceId === 'string' ? args.deviceId : '', 80);
+      const ownMacs = await macs(who);
+      const ownById = new Map(ownMacs.map((d) => [d.id, d]));
+      const authTargets = row > 0 ? authTargetsFor(row) : [];
+      let chosen = [];
+      if (reqDev) {
+        const dev = ownById.get(reqDev);
+        if (!dev) return { state: st, toast: explain('not-host-device').message + '，或者它已经不在你的设备里' };
+        chosen = [dev];
+      } else {
+        const ids = [...new Set(authTargets.map((t) => t.deviceId).filter((id) => ownById.has(id)))];
+        chosen = ids.map((id) => ownById.get(id));
+      }
+      if (!chosen.length) return { state: st, toast: '找不到需要重试挂载的管理员 Mac 设备' };
+      const online = chosen.filter((d) => d.online);
+      if (!online.length) return { state: st, toast: '这台 Mac 现在不在线，上线后会自动检查' };
+      const onlineIds = online.map((d) => d.id);
+      if (typeof members?.planner?.retryMount === 'function') members.planner.retryMount(onlineIds);
+      else channel.pushMounts?.(onlineIds, 'admin', { retryAuth: true });
+      const now = D.now();
+      const matchedTargets = authTargets.filter((t) => !t.deviceId || onlineIds.includes(t.deviceId));
+      const waitMs = bucketWaitOf(matchedTargets, now);
+      if (waitMs > now) return { state: st, toast: `已安排重试（为避免 NAS 封锁，${fmtTimeLabel(waitMs, now)} 后才能再试）` };
+      return { state: st, toast: `已通知 ${online.length} 台 Mac 重试挂载` };
     },
 
     // 实测并保存

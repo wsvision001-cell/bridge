@@ -22,8 +22,8 @@ const ADMIN_PLAN = { v: 1, changed: true, role: 'admin', rev: 'aaaaaaaaaaaaaaaa'
 
 const flush = async () => { for (let i = 0; i < 40; i++) await new Promise((r) => setImmediate(r)); };
 
-function makeClock() {
-  let now = 1_000_000;
+function makeClock(startMs = 1_000_000) {
+  let now = startMs;
   let seq = 0;
   const timers = [];
   return {
@@ -49,7 +49,7 @@ function makeClock() {
 const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
 
 function makeEnv(opts = {}) {
-  const clock = makeClock();
+  const clock = opts.clock || makeClock(opts.startMs);
   const env = {
     clock, logs: [], volumes: [...(opts.volumes || [])], files: { ...(opts.files || {}) }, existing: new Set(opts.existing || []),
     mountCalls: [], umountCalls: [], planCalls: [], credCalls: [], kcCalls: [], mkdirCalls: [], accessCalls: [], notices: [], changes: 0,
@@ -60,6 +60,11 @@ function makeEnv(opts = {}) {
     planResponse: opts.planResponse || null,
     credResponse: opts.credResponse || null,
     mountImpl: opts.mountImpl || null,
+    fallbackImpl: opts.fallbackImpl || null,
+    renameImpl: opts.renameImpl || null,
+    writeFileImpl: opts.writeFileImpl || null,
+    readFileImpl: opts.readFileImpl || null,
+    dnsLookup: opts.dnsLookup || null,
     dnsDown: new Set(opts.dnsDown || []),
     reachable: opts.reachable !== false,
     bridgeVisible: opts.bridgeVisible === true,
@@ -111,8 +116,15 @@ function makeEnv(opts = {}) {
   };
 
   const fs = {
-    async readFile(p) { if (p in env.files) return env.files[p]; throw enoent(); },
-    async writeFile(p, data) { env.files[p] = String(data); },
+    async readFile(p) {
+      if (env.readFileImpl) return env.readFileImpl(p, env);
+      if (p in env.files) return env.files[p];
+      throw enoent();
+    },
+    async writeFile(p, data) {
+      if (env.writeFileImpl) return env.writeFileImpl(p, data, env);
+      env.files[p] = String(data);
+    },
     async rename(a, b) {
       if (env.renameImpl) return env.renameImpl(a, b, env);
       env.files[b] = env.files[a]; delete env.files[a];
@@ -128,7 +140,7 @@ function makeEnv(opts = {}) {
   const dns = {
     async lookup(host) {
       if (env.dnsDown.has('*') || env.dnsDown.has(host)) throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' });
-      if (typeof opts.dnsLookup === 'function') return opts.dnsLookup(host);
+      if (typeof env.dnsLookup === 'function') return env.dnsLookup(host);
       return [{ address: '192.0.2.6', family: 4 }];
     },
   };
@@ -227,10 +239,19 @@ test('启动：没有缓存时先取清单，再按清单挂；挂上以后写�
   assert.equal(env.am.role(), 'member');
 });
 
-test('本地缓存文件坏了就当没有，不抛错', async () => {
+test('本地缓存文件坏了不抛错，按保守策略视作桶满 5 分钟内不发认证并写回干净状态，到点自动恢复', async () => {
   const env = makeEnv({ files: { [STATE_FILE]: '{not json' } });
   await env.start();
+  assert.equal(env.mountCalls.length, 0, '损坏状态文件 5 分钟内绝不发起认证');
+  const clean = JSON.parse(env.files[STATE_FILE]);
+  assert.equal(clean.v, 1, '已写回干净合法状态覆盖坏文件');
+  assert.ok(Number.isFinite(clean.authLockUntil) && clean.authLockUntil >= env.clock.now() + 4 * 60_000, '保守锁写回磁盘');
+  await env.clock.advance(4 * 60_000);
+  assert.equal(env.mountCalls.length, 0, '5 分钟内持续不发起认证');
+  await env.clock.advance(65_000);
+  assert.equal(env.mountCalls.length, 1);
   assert.equal(itemOf(env).state, 'ok');
+  env.am.stop();
 });
 
 test('enabled() 为 false（档位关闭 / 没配对）时什么都不做；变成 true 以后 sync 才开始', async () => {
@@ -1591,46 +1612,67 @@ test('第九轮(a)：重启＋计划 rev 变化（含某项定义变化）：任
   env2.am.stop();
 });
 
-test('第九轮(b)：两个命中写法一个 EAUTH 一个 path-missing，虚拟时钟跑 10 分钟任意 5 分钟窗口 ≤ 2；mountSmbfsFallback 认证失败也计入', async () => {
+test('第九轮(b)：两个命中写法一个 EAUTH 一个 path-missing 不走 backoff 梯子，穿插反复解封跑 10 分钟任意 5 分钟闭区间 ≤ 2；mountSmbfsFallback 扣同 NAS 桶', async () => {
   const plan = { ...ADMIN_PLAN, items: [{ ...ADMIN_ITEM, hosts: ['NAS1', '192.0.2.6'] }] };
+  const kcStore = {
+    nas1: { account: 'admin', isMember: false, mdat: '20261126120000Z' },
+    '192.0.2.6': { account: 'admin', isMember: false, mdat: '20261126120000Z' },
+  };
   const authTimes = [];
-  const env = makeEnv({
-    plan,
-    smbKeychain: {
-      nas1: { account: 'admin', isMember: false },
-      '192.0.2.6': { account: 'admin', isMember: false },
-    },
-  });
+  const env = makeEnv({ plan, smbKeychain: (h) => kcStore[h] || null });
   env.mountImpl = async (item) => {
     if (item.host === 'nas1') { authTimes.push(env.clock.now()); return { rc: 80, points: [] }; }
     return { rc: 2, points: [] };   // path-missing
   };
   await env.start();
-  // 模拟 10 分钟内各种定时、唤醒、网络切换
-  for (let m = 0; m < 10; m++) {
-    if (m === 3) env.am.onWake();
-    if (m === 6) env.am.onNetwork();
+  assert.equal(env.am.status().items[0].state, 'auth-needed', '出现过 EAUTH 后遇 path-missing 仍按 auth 封锁');
+  assert.equal(env.am.status().items[0].nextRetryAt, undefined, '绝不落到 backoff 梯子');
+  assert.ok(env.am.status().items[0].blockedUntil, '带 blockedUntil');
+  assert.equal(authTimes.length, 1);
+  // 1) 即使唤醒、网络变化、走完 4 分钟退避梯子周期，没有改密/解封时不重撞认证
+  for (let m = 0; m < 4; m++) {
+    if (m === 1) env.am.onWake();
+    if (m === 2) env.am.onNetwork();
     await env.clock.advance(60_000);
   }
-  assert.equal(env.am.status().items[0].state, 'auth-needed', '出现过 EAUTH 后遇 path-missing 仍按 auth 封锁');
-  assert.ok(authTimes.length >= 1);
+  assert.equal(authTimes.length, 1, '没走 backoff 梯子：4 分钟内保持仅 1 次 EAUTH');
+  // 2) 接下来 10 分钟里每分钟主动解封（模拟频繁改钥匙串/点重试）：真正跨窗口重试 ≥ 3 次，且任意 5 分钟闭区间严格 ≤ 2
+  for (let m = 1; m <= 10; m++) {
+    kcStore.nas1 = { account: 'admin', isMember: false, mdat: `2026112612${String(m).padStart(2, '0')}00Z` };
+    await env.am.sync('task', { retryAuth: true });
+    await env.clock.advance(60_000);
+  }
+  assert.ok(authTimes.length >= 3, `应真正发生跨窗口多次重试，实际 ${authTimes.length}`);
   for (const t of authTimes) {
-    const inWin = authTimes.filter((x) => x >= t && x < t + 5 * 60_000).length;
-    assert.ok(inWin <= 2, `5 分钟窗口内认证失败必须 ≤ 2，实际 ${inWin}`);
+    const inWin = authTimes.filter((x) => x >= t && x <= t + 5 * 60_000).length;
+    assert.ok(inWin <= 2, `闭区间 [${t}, ${t + 300000}] 内认证失败必须 ≤ 2，实际 ${inWin}`);
   }
   env.am.stop();
 
-  // mountSmbfsFallback 返回认证失败（rc=80 / 77）同样计入认证失败并封锁 auth
+  // mountSmbfsFallback 返回认证失败（rc=77）真正消耗同 NAS 令牌桶配额（与同 NAS 另一项合计 ≤ 2）
   const dirItem = { ...ADMIN_ITEM, id: 'm-dddddddd', method: 'dir', path: '', mountPoint: '/Users/me/mnt/Projects', hosts: ['NAS1'] };
+  const volItem = { ...ADMIN_ITEM, id: 'm-eeeeeeee', method: 'volumes', path: '', mountPoint: '/Volumes/Share2', share: 'Share2', hosts: ['192.0.2.6'] };
+  const thirdItem = { ...ADMIN_ITEM, id: 'm-ffffffff', method: 'volumes', path: '', mountPoint: '/Volumes/Share3', share: 'Share3', hosts: ['NAS1'] };
+  const fbAttempts = [];
   const envFb = makeEnv({
-    plan: { ...ADMIN_PLAN, items: [dirItem] },
-    smbKeychain: { nas1: { account: 'admin', isMember: false } },
+    plan: { ...ADMIN_PLAN, items: [dirItem, volItem, thirdItem] },
+    smbKeychain: { nas1: { account: 'admin', isMember: false }, '192.0.2.6': { account: 'admin', isMember: false } },
   });
-  envFb.mountImpl = async () => ({ rc: null, err: 'osascript', points: [] });
-  envFb.fallbackImpl = async () => ({ rc: 77 });
+  envFb.mountImpl = async (item) => {
+    if (item.id === 'm-dddddddd') return { rc: null, err: 'osascript', points: [] };
+    fbAttempts.push({ id: item.id, host: item.host, via: 'netfs' });
+    return { rc: 80, points: [] };
+  };
+  envFb.fallbackImpl = async (item) => {
+    fbAttempts.push({ id: item.id, host: item.host, via: 'fallback' });
+    return { rc: 77 };
+  };
   await envFb.start();
   assert.equal(itemOf(envFb, 'm-dddddddd').state, 'auth-needed');
   assert.ok(itemOf(envFb, 'm-dddddddd').blockedUntil);
+  assert.equal(fbAttempts.length, 2, 'fallback 认证失败占 1 格 + 第 2 项占 1 格，第 3 项被同 NAS 桶拦下');
+  assert.equal(fbAttempts[0].via, 'fallback');
+  assert.equal(itemOf(envFb, 'm-ffffffff').state, 'auth-needed');
   envFb.am.stop();
 });
 
@@ -1652,7 +1694,7 @@ test('第九轮(c)：钥匙串指纹（mdat）变化解封但仍受 5 分钟桶�
   assert.equal(env.am.status().items[0].state, 'auth-needed');
   assert.ok(env.am.status().items[0].blockedUntil, 'auth 封锁带 blockedUntil');
   assert.equal(env.notices.length, 1);
-  assert.match(env.notices[0].body, /为避免 NAS 封锁这台 Mac，暂停自动重试到 \d\d:\d\d；在「钥匙串访问」里更新密码后会自动重试/);
+  assert.match(env.notices[0].body, /为避免 NAS 封锁这台 Mac，暂停自动重试到 (?:明天 |\d+月\d+日 )?\d\d:\d\d；在「钥匙串访问」里更新密码后会自动重试/);
 
   // 1 分钟后用户在钥匙串更新密码（mdat 改变）：触发解封，但 5 分钟桶仍满 → 先不发挂载
   await env.clock.advance(60_000);
@@ -1815,4 +1857,374 @@ test('第九轮(5+6)：查钥匙串途中预算耗尽不退化为试第一个 ho
   assert.equal(itemOf(env2, 'm-bbbbbbbb').state, 'ok');
   assert.equal(env2.notices.length, 0);
   env2.am.stop();
+});
+
+// ---- 第十轮：fail-closed 预留令牌、gen 结算顺序、写盘/损坏/未来时间保守策略、revoke 保桶、簇合并、10 分钟综合场景、小项 ----
+
+test('第十轮(#1+#2)：挂载前预留 pending 令牌并立即落盘；被杀重启按已失败计；成功/非认证失败释放；myGen 变化先记桶再 return', async () => {
+  const item1 = { ...ADMIN_ITEM, id: 'm-11111111', hosts: ['NAS1'], share: 'S1', mountPoint: '/Volumes/S1' };
+  const item2 = { ...ADMIN_ITEM, id: 'm-22222222', hosts: ['NAS1'], share: 'S2', mountPoint: '/Volumes/S2' };
+  const plan = { ...ADMIN_PLAN, items: [item1, item2] };
+  const smbKc = { nas1: { account: 'admin', isMember: false } };
+
+  // 1) 发起挂载时磁盘上已先写入 pending 令牌；挂载中途进程被杀（永不返回）→ 重启后该预留按已失败计
+  let snapDuringMount = null;
+  const clk = makeClock();
+  const envKill = makeEnv({ clock: clk, plan, smbKeychain: smbKc });
+  envKill.mountImpl = async () => {
+    snapDuringMount = { ...envKill.files };
+    envKill.am.stop();
+    return new Promise(() => {});
+  };
+  await envKill.start();
+  assert.ok(snapDuringMount && STATE_FILE in snapDuringMount, '发起 netfs.mount 之前必须先把 pending 令牌落盘');
+  const savedMid = JSON.parse(snapDuringMount[STATE_FILE]);
+  assert.equal(savedMid.authBuckets?.[0]?.times?.length, 1, '挂载尚未返回时盘上已有 1 格预留令牌');
+
+  // 重启读盘：item1 再次失败占第 2 格后立刻满桶，item2 不得发起认证
+  const envAfterKill = makeEnv({ clock: clk, files: snapDuringMount, plan, smbKeychain: smbKc });
+  envAfterKill.mountImpl = async () => ({ rc: 80, points: [] });
+  await envAfterKill.start();
+  assert.equal(envAfterKill.mountCalls.length, 1, '重启后上轮未返回的 pending 已占 1 格，本轮最多再试 1 次即满桶');
+  assert.equal(itemOf(envAfterKill, 'm-22222222').state, 'auth-needed');
+  assert.ok(itemOf(envAfterKill, 'm-22222222').retryAfter, '桶满时上报 retryAfter 供服务端按钮旁提示');
+  envAfterKill.am.stop();
+
+  // 2) 成功或确认非认证失败（host-unreachable / path-missing）后释放预留令牌，不误扣名额
+  const envRel = makeEnv({ plan: { ...ADMIN_PLAN, items: [item1] }, smbKeychain: smbKc });
+  let releaseSnap = null;
+  envRel.mountImpl = async (item, cred, e) => {
+    releaseSnap = JSON.parse(e.files[STATE_FILE]);
+    return { rc: 2, points: [] };   // path-missing（非认证失败）
+  };
+  await envRel.start();
+  assert.equal(releaseSnap.authBuckets?.[0]?.times?.length, 1, '发起前预留了 1 格');
+  const afterRel = JSON.parse(envRel.files[STATE_FILE]);
+  assert.equal(afterRel.authBuckets, undefined, '确认非认证失败后释放预留，盘上桶清空');
+  envRel.am.stop();
+
+  // 3) 挂载返回前外部 stop() 使 myGen !== gen：仍先结算桶（EAUTH 转正保留，非认证失败释放），再 return
+  const clkGen = makeClock();
+  let resolveMount;
+  const envGen = makeEnv({ clock: clkGen, plan: { ...ADMIN_PLAN, items: [item1] }, smbKeychain: smbKc });
+  envGen.mountImpl = () => new Promise((r) => { resolveMount = r; });
+  await envGen.start();
+  assert.equal(envGen.mountCalls.length, 1);
+  // 挂载进行中停止并推进 20 秒，再让挂载返回 EAUTH
+  envGen.am.stop();
+  await clkGen.advance(20_000);
+  resolveMount({ rc: 80, points: [] });
+  await flush();
+  const afterGen = JSON.parse(envGen.files[STATE_FILE]);
+  assert.equal(afterGen.authBuckets?.[0]?.times?.length, 1, 'myGen !== gen 时 EAUTH 仍先记桶并落盘');
+  assert.equal(afterGen.authBuckets[0].times[0], clkGen.now(), '记桶时间戳已更新到返回时刻');
+});
+
+test('第十轮(#3)：落盘失败暂停新认证直到写盘成功；版本不符与单桶坏 5 分钟保守锁并重写干净状态；未来时间戳钳到 now 不丢弃', async () => {
+  const item1 = { ...ADMIN_ITEM, id: 'm-11111111', hosts: ['NAS1'], share: 'S1', mountPoint: '/Volumes/S1' };
+  const plan = { ...ADMIN_PLAN, items: [item1] };
+
+  // 1) 落盘失败：绝不发起认证，恢复写盘成功后自动挂载
+  let failWrite = true;
+  const envFail = makeEnv({
+    plan,
+    smbKeychain: { nas1: { account: 'admin', isMember: false } },
+    writeFileImpl: async (p, d, e) => {
+      if (failWrite) throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+      e.files[p] = String(d);
+    },
+  });
+  await envFail.start();
+  assert.equal(envFail.mountCalls.length, 0, '写盘失败时必须暂停发起新认证');
+  failWrite = false;
+  await envFail.clock.advance(6000);
+  assert.equal(envFail.mountCalls.length, 1, '一次写盘成功后恢复发起挂载');
+  assert.equal(itemOf(envFail, 'm-11111111').state, 'ok');
+  envFail.am.stop();
+
+  // 2) 版本不符 & 单桶坏：视为桶已满 5 分钟内不发起认证，并写回干净状态
+  for (const badState of [
+    JSON.stringify({ v: 999, plan: null }),
+    JSON.stringify({ v: 1, plan: null, authBuckets: [{ keys: ['nas1'], times: ['bad-ts'] }] }),
+    JSON.stringify({ v: 1, plan: null, authBuckets: 'not-an-array' }),
+  ]) {
+    const envBad = makeEnv({ files: { [STATE_FILE]: badState }, plan });
+    await envBad.start();
+    assert.equal(envBad.mountCalls.length, 0, '坏状态/版本不符 5 分钟内不得发起认证');
+    const clean = JSON.parse(envBad.files[STATE_FILE]);
+    assert.equal(clean.v, 1);
+    assert.ok(Number.isFinite(clean.authLockUntil) && clean.authLockUntil >= envBad.clock.now() + 4 * 60_000);
+    await envBad.clock.advance(5 * 60_000 + 2000);
+    assert.equal(envBad.mountCalls.length, 1, '5 分钟保守锁到期后自动恢复挂载');
+    envBad.am.stop();
+  }
+
+  // 3) 时钟回拨导致盘上时间戳晚于 now 超 60s：钳到 now 绝不丢弃（仍满桶 5 分钟内不发认证）
+  const futureClk = makeClock(1_000_000);
+  const futureDisk = JSON.stringify({
+    v: 1, plan: null, own: [],
+    authBuckets: [{ keys: ['nas1', '192.0.2.6'], times: [1_000_000 + 300_000, 1_000_000 + 360_000] }],
+  });
+  const envClamp = makeEnv({ clock: futureClk, files: { [STATE_FILE]: futureDisk }, plan, smbKeychain: { nas1: { account: 'admin', isMember: false } } });
+  await envClamp.start();
+  assert.equal(envClamp.mountCalls.length, 0, '晚于 now 超 60s 的时间戳必须钳到 now 保留，不能丢弃');
+  const clamped = JSON.parse(envClamp.files[STATE_FILE]);
+  assert.deepEqual(clamped.authBuckets[0].times, [1_000_000, 1_000_000], '已钳制到 now');
+  envClamp.am.stop();
+});
+
+test('第十轮(#4)：revoke 清计划与挂载点但不清令牌桶，换账号 / 重启后 5 分钟内仍限流', async () => {
+  const clk = makeClock();
+  const plan = { ...ADMIN_PLAN, items: [{ ...ADMIN_ITEM, id: 'm-11111111', hosts: ['NAS1', '192.0.2.6'] }] };
+  const smbKc = { nas1: { account: 'admin', isMember: false }, '192.0.2.6': { account: 'admin', isMember: false } };
+  const env1 = makeEnv({ clock: clk, plan, smbKeychain: smbKc });
+  env1.mountImpl = async () => ({ rc: 80, points: [] });
+  await env1.start();
+  assert.equal(env1.mountCalls.length, 2, '两次失败填满桶');
+  await env1.am.revoke();
+  assert.ok(STATE_FILE in env1.files, '有活跃令牌桶时 revoke 保留令牌桶落盘');
+  const afterRevoke = JSON.parse(env1.files[STATE_FILE]);
+  assert.equal(afterRevoke.plan, null, 'revoke 清空旧计划');
+  assert.deepEqual(afterRevoke.own, [], 'revoke 清空旧挂载点');
+  assert.equal(afterRevoke.blocks, undefined, 'revoke 清空旧封锁');
+  assert.equal(afterRevoke.authBuckets?.[0]?.times?.length, 2, 'revoke 保留 5 分钟令牌桶');
+  const disk = { ...env1.files };
+  env1.am.stop();
+
+  // 换新账号/新实例（甚至变成成员计划连同一 NAS）：5 分钟内仍受令牌桶约束，发起认证为 0
+  await clk.advance(30_000);
+  const env2 = makeEnv({ clock: clk, files: disk, plan: MEMBER_PLAN });
+  env2.mountImpl = async () => ({ rc: 80, points: [] });
+  await env2.start();
+  assert.equal(env2.mountCalls.length, 0, 'revoke 后重新登记在 5 分钟内仍不得突破令牌桶');
+  env2.am.stop();
+});
+
+test('第十轮(#5)：DNS 超时 / 返回空时，同计划项全部 hosts（含 Bonjour、IP）始终同簇，且簇合并落盘', async () => {
+  const clk = makeClock();
+  const bonjourVol = { host: 'NAS1._smb._tcp.local', share: 'Other', sub: '', mountPoint: '/Volumes/Other', byMe: true };
+  // 模拟磁盘上原本有两个分裂的桶：['nas1'] 有 1 次失败，['192.0.2.6'] 有 1 次失败
+  const splitDisk = JSON.stringify({
+    v: 1, plan: null, own: [],
+    authBuckets: [
+      { keys: ['nas1._smb._tcp.local'], times: [clk.now() - 10_000] },
+      { keys: ['192.0.2.6'], times: [clk.now() - 5_000] },
+    ],
+  });
+  const item = { ...ADMIN_ITEM, id: 'm-11111111', hosts: ['NAS1', '192.0.2.6'], share: 'Projects', mountPoint: '/Volumes/Projects' };
+  const env = makeEnv({
+    clock: clk,
+    files: { [STATE_FILE]: splitDisk },
+    volumes: [bonjourVol],
+    plan: { ...ADMIN_PLAN, items: [item] },
+    // DNS 对 NAS1 超时挂起（超过 2s 返回空），不依赖 DNS 解析也能把 Bonjour + NAS1 + 192.0.2.6 合并为同一簇！
+    dnsLookup: async (h) => (h === '192.0.2.6' ? [{ address: '192.0.2.6', family: 4 }] : new Promise(() => {})),
+    smbKeychain: { 'NAS1._smb._tcp.local': { account: 'admin', isMember: false }, '192.0.2.6': { account: 'admin', isMember: false } },
+  });
+  env.mountImpl = async () => ({ rc: 80, points: [] });
+  env.am.start();
+  await clk.advance(3000);
+  assert.equal(env.mountCalls.length, 0, 'DNS 超时时同项的 Bonjour 与 IP 必须合为同一簇（1+1=2 已满桶，不发认证）');
+  const merged = JSON.parse(env.files[STATE_FILE]);
+  assert.equal(merged.authBuckets.length, 1, '合并后的单一簇已落盘');
+  assert.ok(merged.authBuckets[0].keys.includes('192.0.2.6') && merged.authBuckets[0].keys.includes('nas1'));
+  env.am.stop();
+});
+
+test('第十轮(#6)：10 分钟综合场景（3 规则混用主机名/IP/Bonjour，穿插重启/rev变化/EAUTH+path-missing/指纹变化/挂载中被杀/DNS超时/revoke 重登），任意 5 分钟闭区间发起认证 ≤ 2', async () => {
+  const clk = makeClock(Date.UTC(2026, 10, 27, 10, 0, 0));
+  const bonjourVol = { host: 'NAS1._smb._tcp.local', share: 'Other', sub: '', mountPoint: '/Volumes/Other', byMe: true };
+  const makeItems = (suffix = '') => [
+    { ...ADMIN_ITEM, id: 'm-11111111', hosts: ['NAS1', '192.0.2.6'], share: 'S1' + suffix, mountPoint: '/Volumes/S1' },
+    { ...ADMIN_ITEM, id: 'm-22222222', hosts: ['192.0.2.6'], share: 'S2' + suffix, mountPoint: '/Volumes/S2' },
+    { ...ADMIN_ITEM, id: 'm-33333333', hosts: ['NAS1.local'], share: 'S3' + suffix, mountPoint: '/Volumes/S3' },
+  ];
+  const kcStore = {
+    nas1: { account: 'admin', isMember: false, mdat: '20261127100000Z' },
+    'NAS1._smb._tcp.local': { account: 'admin', isMember: false, mdat: '20261127100000Z' },
+    '192.0.2.6': { account: 'admin', isMember: false, mdat: '20261127100000Z' },
+  };
+  let disk = {};
+  let dnsTimeoutMode = false;
+  let pathMissingIpMode = false;
+  let killNextMount = false;
+  const attempts = [];   // 记录每一次真正发起认证挂载的时刻
+
+  const spawnClient = (rev, suffix = '') => {
+    const env = makeEnv({
+      clock: clk,
+      files: disk,
+      volumes: [bonjourVol],
+      plan: { ...ADMIN_PLAN, rev, items: makeItems(suffix) },
+      smbKeychain: (h) => kcStore[h] || null,
+      dnsLookup: async (h) => {
+        if (dnsTimeoutMode && !/^192\./.test(h)) return new Promise(() => {});
+        if (/^nas1/i.test(h) || h === '192.0.2.6') return [{ address: '192.0.2.6', family: 4 }];
+        throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' });
+      },
+    });
+    env.mountImpl = async (item) => {
+      attempts.push({ t: clk.now(), id: item.id, host: item.host });
+      if (killNextMount) {
+        killNextMount = false;
+        disk = { ...env.files };
+        env.am.stop();
+        return new Promise(() => {});
+      }
+      if (pathMissingIpMode && (item.host !== 'nas1' || item.id !== 'm-11111111')) { attempts[attempts.length - 1].pathMissing = true; return { rc: 2, points: [] }; }
+      return { rc: 80, points: [] };
+    };
+    return env;
+  };
+
+  // t=0:00 启动，主机名 + Bonjour + IP 全错 → 发起认证 2 次填满桶
+  let cur = spawnClient('1111111111111111');
+  await cur.start();
+  disk = { ...cur.files };
+
+  // t=1:00 重启 + plan.rev 变化（含某项 share 变化）
+  await clk.advance(60_000);
+  disk = { ...cur.files };
+  cur.am.stop();
+  cur = spawnClient('2222222222222222', 'A');
+  await cur.start();
+
+  // t=2:00 钥匙串指纹变化 + 强制 retryAuth + DNS 超时（推进虚拟时钟驱动 2s DNS 超时完成）
+  await clk.advance(60_000);
+  dnsTimeoutMode = true;
+  kcStore.nas1 = { ...kcStore.nas1, mdat: '20261127100200Z' };
+  cur.am.sync('task', { retryAuth: true });
+  await clk.advance(5_000);
+
+  // t=3:00 revoke 后重新登记（换新实例加载磁盘继续跑）
+  await clk.advance(55_000);
+  await cur.am.revoke();
+  disk = { ...cur.files };
+  cur.am.stop();
+  cur = spawnClient('3333333333333333', 'B');
+  cur.am.start();
+  await clk.advance(5_000);
+
+  // t=5:10 跨过首个 5 分钟窗口：nas1 返回 EAUTH（占第 1 格）、其余写法返回 path-missing（仍转 auth 封锁）；
+  // 接着 t=5:20 解封发起第 2 次挂载时挂起被杀（pending 落盘占满第 2 格），再重启验证桶满拦截
+  await clk.advance(125_000);
+  dnsTimeoutMode = false;
+  pathMissingIpMode = true;
+  kcStore['192.0.2.6'] = { ...kcStore['192.0.2.6'], mdat: '20261127100510Z' };
+  cur.am.sync('task', { retryAuth: true });
+  await clk.advance(10_000);
+  assert.equal(itemOf(cur, 'm-11111111').state, 'auth-needed', 'EAUTH 后遇 path-missing 必须封 auth');
+  pathMissingIpMode = false;
+  killNextMount = true;
+  kcStore.nas1 = { ...kcStore.nas1, mdat: '20261127100520Z' };
+  cur.am.sync('task', { retryAuth: true });   // 模拟挂载中途被杀（mount 永不返回），不能 await sync
+  await clk.advance(10_000);
+  assert.equal(killNextMount, false, '必须真正触发了一次挂载中途被杀');
+  // 进程被杀后重启（使用被杀瞬间的 disk），继续穿插 rev 变化 + 指纹变化 + 唤醒/网络变化直到 10 分钟结束
+  cur = spawnClient('4444444444444444', 'C');
+  await cur.start();
+  for (let i = 0; i < 5; i++) {
+    await clk.advance(55_000);
+    if (i === 1) dnsTimeoutMode = true;
+    if (i === 2) { dnsTimeoutMode = false; cur.am.onWake(); }
+    if (i === 3) cur.am.onNetwork();
+    kcStore.nas1 = { ...kcStore.nas1, mdat: `20261127100${6 + i}00Z` };
+    cur.am.sync('task', { retryAuth: true });
+    await clk.advance(5_000);
+  }
+  cur.am.stop();
+
+  assert.ok(attempts.length >= 4, `10 分钟内应真正发生跨窗口多次认证尝试，实际 ${attempts.length}`);
+  // 注意：t=5:10 的 path-missing 也会调用 mountImpl（但不是认证失败，预留已释放）；对所有认证失败/未返回时刻断言每个 5 分钟闭区间 ≤ 2，
+  // 同时对「所有非 path-missing 发起认证的时刻」逐一检查闭区间 ≤ 2
+  const authAttempts = attempts.filter((a) => !a.pathMissing);
+  for (const a of authAttempts) {
+    const win = authAttempts.filter((x) => x.t >= a.t && x.t <= a.t + 5 * 60_000);
+    assert.ok(win.length <= 2, `闭区间 [${a.t}, ${a.t + 300_000}] 内发起认证次数必须 ≤ 2，实际 ${win.length}：${JSON.stringify(win)}`);
+  }
+});
+
+test('第十轮(#8)：通知跨天带「明天 HH:MM」；deferred 保留显式解封标记；kcFp 为空项下轮补采指纹后可自动解封', async () => {
+  // 1) 跨天通知：本地时间 22:00 触发 6 小时封锁 → 明天 04:00
+  const nightMs = new Date(2026, 10, 27, 22, 0, 0).getTime();
+  const envNight = makeEnv({ startMs: nightMs, plan: ADMIN_PLAN, smbKeychain: { nas: { account: 'admin', isMember: false } } });
+  envNight.mountImpl = async () => ({ rc: 80, points: [] });
+  await envNight.start();
+  assert.equal(envNight.notices.length, 1);
+  assert.match(envNight.notices[0].body, /暂停自动重试到 明天 04:00/, '跨天暂停时间带「明天 HH:MM」');
+  envNight.am.stop();
+
+  // 同天通知：本地时间 10:00 触发 6 小时封锁 → 16:00（不带明天）
+  const dayMs = new Date(2026, 10, 27, 10, 0, 0).getTime();
+  const envDay = makeEnv({ startMs: dayMs, plan: ADMIN_PLAN, smbKeychain: { nas: { account: 'admin', isMember: false } } });
+  envDay.mountImpl = async () => ({ rc: 80, points: [] });
+  await envDay.start();
+  assert.match(envDay.notices[0].body, /暂停自动重试到 16:00；/, '同天不带日期前缀');
+  envDay.am.stop();
+
+  // 2) deferred 项保留显式解封标记：先被预算推迟，下轮撞上同 NAS 5 分钟桶时应只暂停到桶空（~5 分钟），而不是封 6 小时
+  const slowItem = { ...ADMIN_ITEM, id: 'm-aaaaaaaa', hosts: ['nas-other'], share: 'SO', mountPoint: '/Volumes/SO' };
+  const targetItem = { ...ADMIN_ITEM, id: 'm-bbbbbbbb', hosts: ['NAS1'], share: 'S1', mountPoint: '/Volumes/S1' };
+  const clkDef = makeClock(dayMs);
+  const preFullDisk = JSON.stringify({
+    v: 1,
+    plan: { ...ADMIN_PLAN, items: [slowItem, targetItem] },
+    own: [],
+    blocks: {
+      'm-bbbbbbbb': { kind: 'auth', until: dayMs + 6 * 3600_000, planRev: ADMIN_PLAN.rev, credRev: '', itemSig: '', state: 'auth-needed', kcFp: '0123456789abcdef01234567' },
+    },
+    authBuckets: [{ keys: ['nas1', '192.0.2.6'], times: [dayMs - 60_000, dayMs - 30_000] }],
+  });
+  // 注意：第一轮 slowItem 耗时 120ms 超 100ms 预算，且在进 targetItem 时先让 targetItem 因 retryAuth 解封后因预算耗尽走 deferred，
+  // 到下轮（5 秒后）targetItem 排在队首且撞上 5 分钟满桶，因显式解封标记保留，只等到桶空（≤ 5 分钟）而非 6 小时！
+  const envDef = makeEnv({
+    clock: clkDef,
+    files: { [STATE_FILE]: preFullDisk },
+    plan: { ...ADMIN_PLAN, items: [slowItem, targetItem] },
+    keychainTryBudgetMs: 100,
+    dnsLookup: async (h) => (h.startsWith('nas-other') ? [{ address: '192.0.2.99', family: 4 }] : [{ address: '192.0.2.6', family: 4 }]),
+    smbKeychain: { 'nas-other': { account: 'admin', isMember: false }, nas1: { account: 'admin', isMember: false } },
+  });
+  let slowFail = true;
+  envDef.mountImpl = async (item, cred, e) => {
+    if (item.id === 'm-aaaaaaaa' && slowFail) {
+      slowFail = false;
+      await new Promise((r) => clkDef.setTimeout(r, 120));
+      return { rc: 5, points: [] };
+    }
+    e.volumes.push({ host: item.host, share: item.share, sub: '', mountPoint: item.mountPoint, byMe: true });
+    return { rc: 0, points: [item.mountPoint] };
+  };
+  envDef.am.start();
+  envDef.am.sync('task', { retryAuth: true });   // 不在 advance 前 await，让虚拟时钟推进 120ms 慢挂载
+  await clkDef.advance(200);
+  // 下轮（5 秒后）targetItem 优先执行，撞上 5 分钟桶，因保留显式解封标记，blockedUntil 应在 5 分钟内而非 6 小时后
+  await clkDef.advance(6000);
+  const blockedIso = itemOf(envDef, 'm-bbbbbbbb').blockedUntil;
+  assert.ok(blockedIso, '撞上 5 分钟桶带 blockedUntil');
+  assert.ok(Date.parse(blockedIso) - clkDef.now() <= 5 * 60_000 + 5000, `deferred 必须保留显式解封标记，只暂停到桶空而非 6 小时，实际剩余 ${Date.parse(blockedIso) - clkDef.now()}ms`);
+  envDef.am.stop();
+
+  // 3) kcFp 为空的 auth 封锁项：下轮自动补采指纹，之后修改钥匙串 mdat 能自动解封挂上
+  const clkFp = makeClock(dayMs);
+  const kcFpStore = { nas: { account: 'admin', isMember: false, mdat: '20261127100000Z' } };
+  const noFpDisk = JSON.stringify({
+    v: 1,
+    plan: ADMIN_PLAN,
+    own: [],
+    blocks: {
+      [ADMIN_ITEM.id]: { kind: 'auth', until: dayMs + 6 * 3600_000, planRev: ADMIN_PLAN.rev, credRev: '', state: 'auth-needed' },
+    },
+  });
+  const envFp = makeEnv({ clock: clkFp, files: { [STATE_FILE]: noFpDisk }, plan: ADMIN_PLAN, smbKeychain: (h) => kcFpStore[h] || null });
+  await envFp.start();
+  assert.equal(envFp.mountCalls.length, 0, '补采指纹那轮不盲目解封');
+  const savedAfterProbe = JSON.parse(envFp.files[STATE_FILE]);
+  assert.ok(savedAfterProbe.blocks?.[ADMIN_ITEM.id]?.kcFp, 'kcFp 为空的封锁项已补采并落盘指纹');
+  // 随后用户更新钥匙串密码（mdat 改变）：60 秒巡检检测到变化并自动挂上
+  kcFpStore.nas = { account: 'admin', isMember: false, mdat: '20261127100100Z' };
+  await clkFp.advance(65_000);
+  assert.equal(envFp.mountCalls.length, 1, '补采指纹后改密能自动解封重试');
+  assert.equal(itemOf(envFp, ADMIN_ITEM.id).state, 'ok');
+  envFp.am.stop();
 });

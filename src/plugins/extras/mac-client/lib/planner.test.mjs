@@ -35,7 +35,7 @@ function build(over = {}) {
       getReport: (id) => over.adminReports?.[id] || null,
       getMemberReport: (id) => reports.get(id) || null,
       lastSeen: () => 0,
-      pushMounts: (ids, reason) => pushes.push([ids, reason]),
+      pushMounts: (ids, reason, opts) => pushes.push(opts ? [ids, reason, opts] : [ids, reason]),
       waitReport: async () => null,
     },
     creds: { info: () => (state.credRev ? { set: true, rev: state.credRev } : { set: false }) },
@@ -223,6 +223,9 @@ test('管理员 Mac 的计划：按规则和定位结果；没定位到的规则
   await b2.planner.ready;
   await b2.planner.planOf({ id: 'd-admin', owner: 'admin', name: 'MacBook' });
   assert.deepEqual(b2.planner.adminTags(1), [{ device: 'MacBook', state: 'auth-needed', blockedUntil: '2026-11-27T12:30:00Z' }]);
+  assert.deepEqual(b2.planner.adminAuthTargets(1), [{ deviceId: 'd-admin', device: 'MacBook', state: 'auth-needed', blockedUntil: '2026-11-27T12:30:00Z' }]);
+  b2.planner.retryMount(['d-admin']);
+  assert.deepEqual(b2.pushes.at(-1), [['d-admin'], 'admin', { retryAuth: true }]);
   b2.planner.dispose();
 });
 

@@ -88,6 +88,7 @@ export function sanitizeAutomount(raw, { planIds = null } = {}) {
     if (typeof it.bridgeDirVisible === 'boolean') out.bridgeDirVisible = it.bridgeDirVisible;
     if (RETRY_STATES.includes(it.state) && isoOk(it.nextRetryAt)) out.nextRetryAt = it.nextRetryAt;
     if (AUTH_STATES.includes(it.state) && isoOk(it.blockedUntil)) out.blockedUntil = it.blockedUntil;
+    if (AUTH_STATES.includes(it.state) && isoOk(it.retryAfter)) out.retryAfter = it.retryAfter;
     if (it.state === 'mount-failed' && Number.isInteger(it.rc) && Math.abs(it.rc) < 2 ** 31) out.rc = it.rc;
     if (isoOk(it.at)) out.at = it.at;
     items.push(out);
