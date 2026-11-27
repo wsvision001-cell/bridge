@@ -281,3 +281,22 @@ test('buildPlan：clearCredential 只在成员无凭据且非 drain 时生效并
   assert.equal('clearCredential' in buildPlan({ role: 'member', items: [], credRev: '', drain: true, clearCredential: true }), false);
   assert.equal('clearCredential' in buildPlan({ role: 'member', items: [], credRev: '', clearCredential: 'yes' }), false);
 });
+
+test('buildPlan：管理员计划带 avoidAccounts（含域展开两种写法，无凭据为空数组，计入 planRev）；成员计划不带；绝不含密码', () => {
+  const adm = { id: 'm-00000003', kind: 'admin', hosts: ['nas1'], share: 'Projects', path: '', mountPoint: '/Volumes/Projects', method: 'volumes', auth: 'keychain', checkBridgeDir: false };
+  const mem = { ...adm, id: 'm-00000001', kind: 'member', auth: 'bridge', checkBridgeDir: true };
+  const emptyAdm = buildPlan({ role: 'admin', items: [adm] });
+  assert.deepEqual(emptyAdm.avoidAccounts, [], '没配成员凭据时为空数组');
+  assert.equal(emptyAdm.rev, planRev([adm], ''), '空 avoidAccounts 不改变旧 planRev');
+
+  const withUser = buildPlan({ role: 'admin', items: [adm], avoidAccounts: ['member-user'] });
+  assert.deepEqual(withUser.avoidAccounts, ['member-user']);
+  assert.notEqual(withUser.rev, emptyAdm.rev, '非空 avoidAccounts 必须计入 planRev');
+
+  const withDomain = buildPlan({ role: 'admin', items: [adm], avoidAccounts: ['member-user', 'CORP\\member-user', 'member-user@CORP', 'MEMBER-USER'] });
+  assert.deepEqual(withDomain.avoidAccounts, ['member-user', 'CORP\\member-user', 'member-user@CORP']);
+  assert.notEqual(withDomain.rev, withUser.rev);
+
+  const memPlan = buildPlan({ role: 'member', items: [mem], credRev: 'REV1', avoidAccounts: ['member-user'] });
+  assert.equal('avoidAccounts' in memPlan, false, '成员计划不带 avoidAccounts');
+});

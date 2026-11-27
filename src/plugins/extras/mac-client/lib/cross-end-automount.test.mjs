@@ -147,3 +147,81 @@ test('跨端契约：服务端 buildPlan 的 clearCredential: true 传给真实�
   assert.equal(volumes.length, 0);
   am.stop();
 });
+
+test('跨端契约：服务端下发 avoidAccounts 给管理员客户端，客户端避开成员账号、用户手挂成员卷上报 warn 且整份上报不含任何账号名', { skip }, async () => {
+  const { buildPlan } = await import('./mount-plan.mjs');
+  const { createAutomount } = require(CLIENT);
+  const realNetfs = require(path.join(path.dirname(CLIENT), 'mac-netfs.cjs'));
+  const admItem = {
+    id: 'm-0a1b2c3d', kind: 'admin', hosts: ['NAS1', 'NAS1.local', '192.0.2.6'], share: 'Projects', path: '',
+    mountPoint: '/Volumes/Projects', method: 'volumes', auth: 'keychain', checkBridgeDir: false,
+  };
+  const admPlan = { changed: true, ...buildPlan({ role: 'admin', items: [admItem], avoidAccounts: ['member-user', 'CORP\\member-user', 'member-user@CORP'] }) };
+
+  // 1) 现场：nas1 DNS 查不到但钥匙串命中 admin-user，192.0.2.6 命中手存 member-user → 客户端用 nas1 挂上
+  let volumes = [];
+  const mountHosts = [];
+  const am1 = createAutomount({
+    fetchPlan: async () => ({ ok: true, body: admPlan }),
+    keychain: {
+      findSmbHost: async (h) => (h === 'nas1' ? { host: h, account: 'admin-user', isMember: false } : h === '192.0.2.6' ? { host: h, account: 'member-user', isMember: false } : null),
+      findMemberItem: async () => null,
+    },
+    netfs: {
+      ...realNetfs,
+      mount: async (it) => { mountHosts.push(it.host); volumes.push({ host: it.host, share: it.share, sub: '', mountPoint: it.mountPoint, byMe: true, user: 'admin-user' }); return { rc: 0, points: [it.mountPoint] }; },
+      unmount: async () => true,
+      mountSmbfsFallback: async () => ({ rc: null, err: 'unsupported' }),
+    },
+    mounts: { list: async () => volumes.map((v) => ({ ...v })) },
+    fs: {
+      readFile: async () => { throw noEntry(); }, writeFile: async () => {}, rename: async () => {}, unlink: async () => {}, mkdir: async () => {},
+      lstat: async () => { throw noEntry(); }, readdir: async () => { throw noEntry(); }, access: async () => { throw noEntry(); },
+    },
+    dns: { lookup: async (h) => (h === '192.0.2.6' ? [{ address: '192.0.2.6', family: 4 }] : (() => { throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' }); })()) },
+    os: { homedir: () => '/Users/me', userInfo: () => ({ username: 'me' }) },
+    reach: async () => true, stateFile: '', log: () => {}, platform: 'darwin',
+    timers: { setTimeout: () => ({ unref() {} }), clearTimeout: () => {}, now: () => Date.now() },
+  });
+  am1.start();
+  for (let i = 0; i < 200 && am1.status()?.items?.[0]?.state !== 'ok'; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(mountHosts, ['nas1']);
+  const clean1 = sanitizeReport({
+    v: 1, client: { version: '1.0' }, host: { names: ['Mac'], addrs: [] }, fileSharing: { on: false }, shares: [], mounts: [], errors: [],
+    automount: am1.status(),
+  }, { planIds: new Set([admItem.id]) });
+  assert.equal(clean1.report.automount.items[0].state, 'ok');
+  assert.equal(clean1.report.automount.items[0].account, undefined);
+  assert.doesNotMatch(JSON.stringify(clean1.report), /admin-user|member-user/i);
+  am1.stop();
+
+  // 2) 用户手挂成员账号卷 → 不卸，上报 ok + present + member-credential，服务端清洗后保留且绝不含真实用户名
+  volumes = [{ host: '192.0.2.6', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', byMe: true, user: 'CORP;member-user' }];
+  const umountCalls = [];
+  const am2 = createAutomount({
+    fetchPlan: async () => ({ ok: true, body: admPlan }),
+    keychain: { findSmbHost: async () => null, findMemberItem: async () => null },
+    netfs: { ...realNetfs, mount: async () => ({ rc: 1, points: [] }), unmount: async (mp) => { umountCalls.push(mp); return true; }, mountSmbfsFallback: async () => ({ rc: null, err: 'unsupported' }) },
+    mounts: { list: async () => volumes.map((v) => ({ ...v })) },
+    fs: {
+      readFile: async () => { throw noEntry(); }, writeFile: async () => {}, rename: async () => {}, unlink: async () => {}, mkdir: async () => {},
+      lstat: async () => { throw noEntry(); }, readdir: async () => { throw noEntry(); }, access: async () => { throw noEntry(); },
+    },
+    dns: { lookup: async () => [{ address: '192.0.2.6', family: 4 }] },
+    os: { homedir: () => '/Users/me', userInfo: () => ({ username: 'me' }) },
+    reach: async () => true, stateFile: '', log: () => {}, platform: 'darwin',
+    timers: { setTimeout: () => ({ unref() {} }), clearTimeout: () => {}, now: () => Date.now() },
+  });
+  am2.start();
+  for (let i = 0; i < 200 && am2.status()?.items?.[0]?.state !== 'ok'; i++) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(umountCalls, []);
+  const clean2 = sanitizeReport({
+    v: 1, client: { version: '1.0' }, host: { names: ['Mac'], addrs: [] }, fileSharing: { on: false }, shares: [], mounts: [], errors: [],
+    automount: am2.status(),
+  }, { planIds: new Set([admItem.id]) });
+  assert.equal(clean2.report.automount.items[0].state, 'ok');
+  assert.equal(clean2.report.automount.items[0].how, 'present');
+  assert.equal(clean2.report.automount.items[0].account, 'member-credential');
+  assert.doesNotMatch(JSON.stringify(clean2.report), /member-user/i, '服务端上报绝不含任何账号名');
+  am2.stop();
+});

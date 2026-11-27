@@ -181,14 +181,50 @@ export function memberPlan({ id, tpl, wide = false, located, areas = {}, home = 
 }
 
 const canon = (it) => JSON.stringify(Object.fromEntries(Object.keys(it).sort().map((k) => [k, it[k]])));
+const CTL_RE = /[\0-\x1f\x7f]/;
 
-/** 计划的修订号：items 和凭据的 rev 规范化以后取 sha256 前 16 位；条目顺序无关。 */
-export function planRev(items, credRev = '', drain = false, clearCredential = false) {
+/** 清洗管理员计划里的 avoidAccounts：只收合法非空用户名，大小写不敏感去重，最多 16 条，绝不放密码。 */
+export function normalizeAvoidAccounts(list) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(list) ? list : []) {
+    if (typeof raw !== 'string') continue;
+    const s = nfc(raw).trim();
+    if (!s || [...s].length > 128 || CTL_RE.test(s)) continue;
+    const k = s.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(s);
+    if (out.length >= 16) break;
+  }
+  return out;
+}
+
+/** 从成员统一凭据元信息（只取 user / domain，绝不碰密码）生成要避开的账号写法列表（含 DOMAIN\user 与 user@domain）。 */
+export function avoidAccountsFromCred(credInfo) {
+  if (!credInfo || credInfo.set !== true || typeof credInfo.user !== 'string') return [];
+  const u = nfc(credInfo.user).trim();
+  const d = typeof credInfo.domain === 'string' ? nfc(credInfo.domain).trim() : '';
+  if (!u || CTL_RE.test(u)) return [];
+  const raw = [u];
+  if (d && !CTL_RE.test(d)) raw.push(`${d}\\${u}`, `${u}@${d}`);
+  return normalizeAvoidAccounts(raw);
+}
+
+/** 计划的修订号：items、凭据 rev 与管理员的 avoidAccounts 规范化以后取 sha256 前 16 位；条目顺序无关。 */
+export function planRev(items, credRev = '', drain = false, clearCredential = false, avoidAccounts = []) {
   const lines = [...(items || [])].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).map(canon);
-  // drain / clearCredential 只在为真时才进哈希：没带这两个标记的计划 rev 与之前完全一样；
-  // 进哈希是因为「空清单 -> 空清单 + 清盘 / 清凭据」items 没变，客户端不换 rev 就永远拿不到要求
+  const avoid = normalizeAvoidAccounts(avoidAccounts).map((x) => x.toLowerCase()).sort();
+  // drain / clearCredential / 非空 avoidAccounts 才进哈希：没带这些字段的计划 rev 与之前完全一样；
+  // 进哈希是因为「空清单 -> 空清单 + 清盘 / 清凭据」或「成员凭据用户名变更」时客户端要靠 rev 拿到最新要求
   return createHash('sha256')
-    .update(lines.join('\n') + '\n#' + String(credRev || '') + (drain ? '\n#drain' : '') + (clearCredential ? '\n#clear-cred' : ''))
+    .update(
+      lines.join('\n')
+      + '\n#' + String(credRev || '')
+      + (drain ? '\n#drain' : '')
+      + (clearCredential ? '\n#clear-cred' : '')
+      + (avoid.length ? '\n#avoid:' + avoid.join('\0') : ''),
+    )
     .digest('hex').slice(0, 16);
 }
 
@@ -201,18 +237,21 @@ export const PLAN_REASONS = Object.freeze(['tier-not-allowed', 'account-disabled
 /**
  * 下发给客户端的计划（不含 changed）。credRev 是当前统一凭据的 rev（没配就空）。
  * credential 只在「成员计划里有 bridge 项、而且凭据已设置」时给，永远没有密码。
+ * avoidAccounts 只给管理员计划（含成员统一凭据用户名及域写法，没配为空数组），绝不含密码。
  * drain（只认 === true）：叫这台 Mac 推出自己挂的盘并删钥匙串条目；
  * clearCredential（只认 === true，且仅成员无凭据非 drain 时有效）：叫成员 Mac 只删钥匙串里的统一凭据条目，不推卷；
  * reason 见 PLAN_REASONS，不认识的丢掉。
  */
-export function buildPlan({ role, items, credRev = '', drain = false, clearCredential = false, reason = '' }) {
+export function buildPlan({ role, items, credRev = '', drain = false, clearCredential = false, reason = '', avoidAccounts = [] }) {
   const list = (items || []).slice(0, MAX_ITEMS);
   const bridge = list.find((x) => x.auth === 'bridge');
   const credential = role === 'member' && bridge && credRev ? { rev: credRev, host: bridge.hosts[0] || '' } : null;
   const clear = drain === true;
   const clearCred = !clear && role === 'member' && clearCredential === true && !credential;
+  const avoid = role === 'admin' ? normalizeAvoidAccounts(avoidAccounts) : null;
   return {
-    v: 1, role, rev: planRev(list, credential ? credRev : '', clear, clearCred), items: list, credential, retry: { ...RETRY },
+    v: 1, role, rev: planRev(list, credential ? credRev : '', clear, clearCred, avoid || []), items: list, credential, retry: { ...RETRY },
+    ...(avoid !== null ? { avoidAccounts: avoid } : {}),
     ...(clear ? { drain: true } : {}), ...(clearCred ? { clearCredential: true } : {}), ...(PLAN_REASONS.includes(reason) ? { reason } : {}),
   };
 }

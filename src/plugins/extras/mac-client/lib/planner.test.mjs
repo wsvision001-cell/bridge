@@ -38,7 +38,7 @@ function build(over = {}) {
       pushMounts: (ids, reason, opts) => pushes.push(opts ? [ids, reason, opts] : [ids, reason]),
       waitReport: async () => null,
     },
-    creds: { info: () => (state.credRev ? { set: true, rev: state.credRev } : { set: false }) },
+    creds: { info: () => (state.credRev ? { set: true, rev: state.credRev, ...(over.credInfo || {}) } : { set: false }) },
     deliveries: { lastFor: () => null },
     intervalMs: 0,
   });
@@ -227,6 +227,32 @@ test('管理员 Mac 的计划：按规则和定位结果；没定位到的规则
   b2.planner.retryMount(['d-admin']);
   assert.deepEqual(b2.pushes.at(-1), [['d-admin'], 'admin', { retryAuth: true }]);
   b2.planner.dispose();
+
+  // 管理员计划带出成员统一凭据用户名 avoidAccounts（含域展开 DOMAIN\user 与 user@domain，绝不带密码）；adminTags 带出 account:'member-credential'
+  const b3 = build({
+    credInfo: { user: 'member-user', domain: 'CORP', password: 'SECRET-SHOULD-NOT-LEAK' },
+    mappings: [{ server: '\\\\nas\\Projects\\p1', mac: '/Volumes/Projects/p1', device: 'd-admin' }],
+    locs: {
+      [ROOT]: UL('nas', 's', ['users']), [SYS]: UL('nas', 's', ['users', '_system']),
+      '\\\\nas\\Projects\\p1': UL('nas', 'Projects', ['p1']),
+    },
+    adminReports: {
+      'd-admin': {
+        report: {
+          host: { names: ['Mac'], addrs: [] }, mounts: [], shares: [],
+          automount: { planRev: 'x'.repeat(16), items: [{ id: plan.items[0].id, state: 'ok', how: 'present', account: 'member-credential' }] },
+        },
+      },
+    },
+  });
+  await b3.planner.ready;
+  const admPlan = await b3.planner.planOf({ id: 'd-admin', owner: 'admin', name: 'MacBook' });
+  assert.deepEqual(admPlan.avoidAccounts, ['member-user', 'CORP\\member-user', 'member-user@CORP']);
+  assert.ok(!JSON.stringify(admPlan).includes('SECRET-SHOULD-NOT-LEAK'), '计划绝不含密码');
+  const memPlan = await b3.planner.planOf({ id: 'd-alice', owner: 'u:alice-7k3m', name: 'Alice-Mac' });
+  assert.equal('avoidAccounts' in memPlan, false, '成员计划不带 avoidAccounts');
+  assert.deepEqual(b3.planner.adminTags(1), [{ device: 'MacBook', state: 'ok', account: 'member-credential' }]);
+  b3.planner.dispose();
 });
 
 test('管理员 Mac：automount 关着回空清单', async () => {
