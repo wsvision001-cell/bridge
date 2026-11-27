@@ -104,6 +104,23 @@ test('已挂上：ok；.bridge 看得到时叠加一条提示（完全信任档�
   const wide = rows({ plan: { ...PLAN_OK, warn: 'wide' }, reports: { 'd-1': rep([{ id: ITEM.id, state: 'ok' }]) } });
   assert.equal(wide.code, 'wide-on');
   assert.equal(wide.level, 'warn');
+  // 成员侧区分 target-missing 与 target-denied，不显示成「连不上」
+  const missWarn = rows({ plan: { ...PLAN_OK, warn: 'target-missing' }, reports: { 'd-1': rep([{ id: ITEM.id, state: 'ok' }]) } });
+  assert.equal(missWarn.level, 'warn');
+  assert.match(missWarn.message, /没有|找不到/);
+  assert.doesNotMatch(missWarn.message, /连不上/);
+  const denWarn = rows({ plan: { ...PLAN_OK, warn: 'target-denied' }, reports: { 'd-1': rep([{ id: ITEM.id, state: 'ok' }]) } });
+  assert.equal(denWarn.level, 'warn');
+  assert.match(denWarn.message, /没有权限/);
+  assert.doesNotMatch(denWarn.message, /连不上/);
+  const missPlan = rows({ plan: { ok: false, code: 'target-missing' } });
+  assert.equal(missPlan.code, 'target-missing');
+  assert.match(missPlan.message, /NAS 能连上/);
+  assert.doesNotMatch(missPlan.message, /连不上/);
+  const denPlan = rows({ plan: { ok: false, code: 'target-denied' } });
+  assert.equal(denPlan.code, 'target-denied');
+  assert.match(denPlan.message, /没有权限/);
+  assert.doesNotMatch(denPlan.message, /连不上/);
 });
 
 test('一个成员有多台 Mac：选最好的那台', () => {

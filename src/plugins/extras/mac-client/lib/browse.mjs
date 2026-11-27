@@ -5,6 +5,7 @@
 // 谁能调由 pair-app 把关（只有服务器主机），这里不看身份。
 
 import fsp from 'node:fs/promises';
+import path from 'node:path';
 import { parsePath, formatPath } from './paths.mjs';
 import { limitUnc, locate as realLocate } from './locate.mjs';
 import { runNetUse, runRegShares } from './win-net.mjs';
@@ -17,9 +18,10 @@ const LETTERS = 'CDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 const IO_MS = 5000;
 const CAND_BUDGET_MS = 6000;
 const CAND_PROBE_MS = 2000;
+const NET_CONCURRENCY = 2;
 const BONJOUR = /\._[a-z0-9-]+\._(?:tcp|udp)(?=\.|$)/i;
-const isMissingErr = (e) => !!e && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
-const isThrottleErr = (e) => !!e && (e.code === 'ETIMEOUT' || e.code === 'EBUSY');
+const isMissingErr = (e) => !!e && (e.code === 'ENOENT' || e.code === 'ENOTDIR' || e.code === 'ERROR_FILE_NOT_FOUND' || e.code === 'ERROR_PATH_NOT_FOUND');
+const isDeniedErr = (e) => !!e && (e.code === 'EACCES' || e.code === 'EPERM');
 
 function uncRootOf(raw) {
   const p = parsePath(String(raw || ''));
@@ -36,6 +38,7 @@ function cleanMountHost(raw) {
 const FS = {
   stat: (p) => fsp.stat(p),
   readdir: (p) => fsp.readdir(p, { withFileTypes: true }),
+  readlink: (p) => fsp.readlink(p),
 };
 
 // 按码点排，不用 localeCompare：结果不随系统区域变
@@ -144,8 +147,9 @@ async function mapPool(list, concurrency, fn) {
  *   2. 各盘根目录下的符号链接；
  *   3. 映射盘符；
  *   4. 服务端本机共享。
- * 目标文件夹已不存在的条目带 missing: true 并排到后面；探测走限流器且受总耗时上限（budgetMs）约束，不因单个挂死共享卡住整页。
- * deps：{ ops, who, locate, netUse, regShares, listDrives, fs, limit, budgetMs, probeMs, now }。→ [{ path, label, uncText, via, source, missing? }]
+ * 只有确定不存在才标 missing 并排到后面；拿不准（超时、限流、预算耗尽、映射盘共享根不可达）按未知保留不误标。
+ * 网络探测合并在并发上限 2 的池内走限流器；本机共享（本机盘符）直接带时限 stat，不挤占 limitUnc。
+ * deps：{ ops, who, locate, netUse, regShares, listDrives, fs, limit, budgetMs, probeMs, now }。→ [{ path, label, uncText, via, source, missing?, denied?, unknown? }]
  */
 export async function candidates(deps = {}) {
   const locate = deps.locate || realLocate;
@@ -156,34 +160,24 @@ export async function candidates(deps = {}) {
   const probeMs = deps.probeMs ?? CAND_PROBE_MS;
   const deadline = now() + budgetMs;
   const remain = () => Math.max(0, deadline - now());
+  // 只在底层文件系统调用确实已启动并超时时记入，排队超时 / EBUSY 不算共享挂死
   const timedOutShares = new Set();
 
-  async function statState(p) {
+  async function statState(p, { limited = true } = {}) {
     if (typeof fs.stat !== 'function') return 'skip';
     const ms = Math.min(probeMs, remain());
-    if (!(ms > 0)) return 'timeout';
-    const r = await raceMs(() => limit(() => fs.stat(p), ms), ms);
-    if (r === TIMEOUT_SYM) return 'timeout';
+    if (!(ms > 0)) return 'budget';
+    let started = false;
+    const run = () => { started = true; return fs.stat(p); };
+    const r = await raceMs(() => (limited ? limit(run, ms) : run()), ms);
+    if (r === TIMEOUT_SYM) return started ? 'hang' : 'queued-timeout';
     if (r && r.__err) {
-      if (isThrottleErr(r.__err)) return 'timeout';
+      if (r.__err.code === 'EBUSY') return 'busy';
+      if (r.__err.code === 'ETIMEOUT') return started ? 'hang' : 'queued-timeout';
+      if (isDeniedErr(r.__err)) return 'denied';
       return isMissingErr(r.__err) ? 'missing' : 'error';
     }
     return 'ok';
-  }
-
-  async function viaNetwork(p, label, source) {
-    const root = uncRootOf(p);
-    if (root && timedOutShares.has(root.toLowerCase())) return null;
-    const ms = Math.min(probeMs, remain());
-    if (!(ms > 0)) return null;
-    const r = await raceMs(() => locate(p, { limit, timeoutMs: ms }), ms);
-    if (r === TIMEOUT_SYM) {
-      if (root) timedOutShares.add(root.toLowerCase());
-      return null;
-    }
-    if (!r || r.__err) return null;
-    if (r.kind !== 'unc' && r.kind !== 'server-share') return null;
-    return { path: p, label, uncText: r.uncText, via: r.via, source, ...(r.code === 'target-missing' ? { missing: true } : {}) };
   }
 
   // 四类来源的元数据先并行拿齐，防止慢来源拖住后面的来源
@@ -197,62 +191,148 @@ export async function candidates(deps = {}) {
   const projects = (projRes && projRes !== TIMEOUT_SYM && !projRes.__err && Array.isArray(projRes.projects) ? projRes.projects : [])
     .filter((x) => x && x.path && !x.temporary).slice(0, 12);
   const drives = drivesRes && drivesRes !== TIMEOUT_SYM && !drivesRes.__err && Array.isArray(drivesRes) ? drivesRes : [];
-  const maps = mapsRes && mapsRes !== TIMEOUT_SYM && !mapsRes.__err && Array.isArray(mapsRes) ? mapsRes : [];
+  const netUseOk = mapsRes !== TIMEOUT_SYM && !mapsRes?.__err && Array.isArray(mapsRes);
+  const maps = netUseOk ? mapsRes : [];
   const shares = (sharesRes && sharesRes !== TIMEOUT_SYM && !sharesRes.__err && Array.isArray(sharesRes) ? sharesRes : [])
     .filter((s) => s && !/\$$/.test(s.name) && parsePath(s.path));
 
-  // 收集各盘根目录下的符号链接（最多 20 个），与项目/映射盘/本机共享并发探测
-  const linksTask = async () => {
-    const specs = [];
-    for (const d of drives) {
-      if (specs.length >= 20 || remain() <= 0) break;
-      const ms = Math.min(probeMs, remain());
-      const entries = await raceMs(() => limit(() => fs.readdir(d.path), ms), ms);
-      if (!Array.isArray(entries)) continue;
-      for (const e of entries) {
-        if (specs.length >= 20) break;
-        if (!e?.isSymbolicLink?.() || isHiddenName(e.name)) continue;
-        specs.push({ path: d.path + e.name, label: '链接：' + d.path + e.name });
-      }
-    }
-    return mapPool(specs, 4, (sp) => viaNetwork(sp.path, sp.label, 'link'));
-  };
+  const mappedByDrive = new Map();
+  for (const m of maps) {
+    const mp = parsePath(m?.unc);
+    if (m?.drive && mp?.kind === 'unc') mappedByDrive.set(String(m.drive).toUpperCase(), mp);
+  }
+  const shareParsed = shares.map((s) => ({ s, sp: parsePath(s.path) })).filter((x) => x.sp?.kind === 'drive');
 
-  const projectsTask = () => mapPool(projects, 4, (pr) => viaNetwork(String(pr.path), '项目：' + String(pr.name || pr.path).slice(0, 40), 'project'));
-
-  const mappedTask = () => mapPool(maps, 4, async (m) => {
-    const p = m.drive + '\\';
-    const mp = parsePath(m.unc);
-    const root = mp?.kind === 'unc' ? formatPath({ kind: 'unc', host: mp.host, share: mp.share, segs: [] }) : '';
-    let missing = false;
-    if (!(root && timedOutShares.has(root.toLowerCase()))) {
-      const st = await statState(p);
-      if (st === 'timeout') {
-        if (root) timedOutShares.add(root.toLowerCase());
-      } else if (st === 'missing') {
-        if (mp?.kind === 'unc' && mp.segs.length > 0) {
-          const stRoot = await statState(root);
-          if (stRoot === 'ok') missing = true;
-          else if (stRoot === 'timeout') timedOutShares.add(root.toLowerCase());
-        } else {
-          missing = true;
+  // 不碰 SMB 就能判断是否指向网络位置：直接 UNC、映射盘路径、本地盘符号链接指向 UNC/映射盘、或落在本机共享下
+  async function knownNetworkOf(p) {
+    const pp = parsePath(p);
+    if (!pp || pp.kind === 'posix') return null;
+    if (pp.kind === 'unc') return { uncText: formatPath(pp), via: 'unc' };
+    const mp = mappedByDrive.get(pp.root);
+    if (mp) return { uncText: formatPath({ kind: 'unc', host: mp.host, share: mp.share, segs: [...mp.segs, ...pp.segs] }), via: 'mapped' };
+    if (netUseOk && typeof fs.readlink === 'function') {
+      const target = await raceMs(() => fs.readlink(p), Math.min(300, Math.max(50, remain())));
+      if (typeof target === 'string' && target) {
+        let tp = parsePath(target);
+        if (!tp) tp = parsePath(path.win32.resolve(path.win32.dirname(formatPath(pp)), target));
+        if (tp?.kind === 'unc') return { uncText: formatPath(tp), via: 'symlink' };
+        if (tp?.kind === 'drive' && mappedByDrive.has(tp.root)) {
+          const mp2 = mappedByDrive.get(tp.root);
+          return { uncText: formatPath({ kind: 'unc', host: mp2.host, share: mp2.share, segs: [...mp2.segs, ...tp.segs] }), via: 'symlink' };
         }
       }
     }
-    return { path: p, label: '映射盘 ' + m.drive, uncText: m.unc, via: 'mapped', source: 'mapped', ...(missing ? { missing: true } : {}) };
-  });
+    for (const { sp } of shareParsed) {
+      if (sp.root === pp.root && sp.segs.length <= pp.segs.length && sp.segs.every((x, i) => x.toLowerCase() === pp.segs[i].toLowerCase())) {
+        return { uncText: '', via: 'server-share' };
+      }
+    }
+    return null;
+  }
 
+  async function viaNetwork(p, label, source) {
+    const known = await knownNetworkOf(p);
+    const root = uncRootOf(known?.uncText || p);
+    const fallback = () => (known ? { path: p, label, uncText: known.uncText, via: known.via, source, unknown: true } : null);
+    if (root && timedOutShares.has(root.toLowerCase())) return fallback();
+    const ms = Math.min(probeMs, remain());
+    if (!(ms > 0)) return fallback();
+    let activeStarted = false;
+    let hung = false;
+    const trackedLimit = (fn, t) => {
+      let ownStarted = false;
+      return limit(() => { ownStarted = true; activeStarted = true; return fn(); }, t).then(
+        (v) => { activeStarted = false; return v; },
+        (e) => { if (ownStarted && e?.code === 'ETIMEOUT') hung = true; activeStarted = false; throw e; },
+      );
+    };
+    const r = await raceMs(() => locate(p, { limit: trackedLimit, timeoutMs: ms }), ms);
+    if (r === TIMEOUT_SYM) {
+      if ((activeStarted || hung) && root) timedOutShares.add(root.toLowerCase());
+      return fallback();
+    }
+    if (!r || r.__err) return fallback();
+    if (r.busy === true) return fallback();
+    if (r.kind !== 'unc' && r.kind !== 'server-share') return null;
+    if (hung && root) timedOutShares.add(root.toLowerCase());
+    return {
+      path: p, label, uncText: r.uncText, via: r.via, source,
+      ...(r.code === 'target-missing' ? { missing: true } : r.code === 'target-denied' ? { denied: true } : {}),
+    };
+  }
+
+  // 收集各盘根目录下的符号链接（最多 20 个）；本机盘符直接带时限 readdir，不占 limitUnc
+  const linkSpecs = [];
+  for (const d of drives) {
+    if (linkSpecs.length >= 20 || remain() <= 0) break;
+    const ms = Math.min(probeMs, remain());
+    const driveRoot = String(d.path || '').slice(0, 2).toUpperCase();
+    const isLocalDrive = netUseOk && !mappedByDrive.has(driveRoot);
+    const entries = await raceMs(() => (isLocalDrive ? fs.readdir(d.path) : limit(() => fs.readdir(d.path), ms)), ms);
+    if (!Array.isArray(entries)) continue;
+    for (const e of entries) {
+      if (linkSpecs.length >= 20) break;
+      if (!e?.isSymbolicLink?.() || isHiddenName(e.name)) continue;
+      linkSpecs.push({ path: d.path + e.name, label: '链接：' + d.path + e.name });
+    }
+  }
+
+  // 所有走 SMB 限流器的候选探测（项目、盘根链接、映射盘）合并在一个并发 ≤ 2 的池中，避免挤爆 limitUnc
+  const netTasks = [
+    ...projects.map((pr) => () => viaNetwork(String(pr.path), '项目：' + String(pr.name || pr.path).slice(0, 40), 'project')),
+    ...linkSpecs.map((sp) => () => viaNetwork(sp.path, sp.label, 'link')),
+    ...maps.map((m) => async () => {
+      const p = m.drive + '\\';
+      const mp = parsePath(m.unc);
+      const root = mp?.kind === 'unc' ? formatPath({ kind: 'unc', host: mp.host, share: mp.share, segs: [] }) : '';
+      let missing = false;
+      let denied = false;
+      let unknown = false;
+      if (root && timedOutShares.has(root.toLowerCase())) {
+        unknown = true;
+      } else {
+        const st = await statState(p, { limited: true });
+        if (st === 'hang') {
+          if (root) timedOutShares.add(root.toLowerCase());
+          unknown = true;
+        } else if (st === 'queued-timeout' || st === 'busy' || st === 'budget') {
+          unknown = true;
+        } else if (st === 'denied') {
+          denied = true;
+        } else if (st === 'missing') {
+          // 只有映射盘明确指向共享下子目录（segs 非空）且共享根通时才标 missing；直接映射共享根时 ENOENT 可能是离线，按未知保留
+          if (mp?.kind === 'unc' && mp.segs.length > 0) {
+            const stRoot = await statState(root, { limited: true });
+            if (stRoot === 'ok') missing = true;
+            else if (stRoot === 'hang') { timedOutShares.add(root.toLowerCase()); unknown = true; }
+            else if (stRoot === 'queued-timeout' || stRoot === 'busy' || stRoot === 'budget') unknown = true;
+          }
+        }
+      }
+      return {
+        path: p, label: '映射盘 ' + m.drive, uncText: m.unc, via: 'mapped', source: 'mapped',
+        ...(missing ? { missing: true } : denied ? { denied: true } : unknown ? { unknown: true } : {}),
+      };
+    }),
+  ];
+
+  // 本机共享（本机盘符路径）不走 limitUnc，直接带时限 stat
   const sharesTask = () => mapPool(shares, 4, async (s) => {
-    const st = await statState(s.path);
-    return { path: s.path, label: '本机共享 ' + s.name, uncText: '', via: 'server-share', source: 'share', ...(st === 'missing' ? { missing: true } : {}) };
+    const sp = parsePath(s.path);
+    const isLocalDrive = sp?.kind === 'drive' && netUseOk && !mappedByDrive.has(sp.root);
+    const st = await statState(s.path, { limited: !isLocalDrive });
+    return {
+      path: s.path, label: '本机共享 ' + s.name, uncText: '', via: 'server-share', source: 'share',
+      ...(st === 'missing' ? { missing: true } : st === 'denied' ? { denied: true } : (st === 'hang' || st === 'queued-timeout' || st === 'busy' || st === 'budget') ? { unknown: true } : {}),
+    };
   });
 
-  const [projOut, linkOut, mapOut, shareOut] = await Promise.all([projectsTask(), linksTask(), mappedTask(), sharesTask()]);
+  const [netOut, shareOut] = await Promise.all([mapPool(netTasks, NET_CONCURRENCY, (fn) => fn()), sharesTask()]);
 
   const alive = [];
   const gone = [];
   const seen = new Set();
-  for (const c of [...projOut, ...linkOut, ...mapOut, ...shareOut]) {
+  for (const c of [...netOut, ...shareOut]) {
     if (!c) continue;
     const k = c.path.toLowerCase();
     if (seen.has(k)) continue;

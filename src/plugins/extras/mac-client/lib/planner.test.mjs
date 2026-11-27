@@ -261,3 +261,40 @@ test('refreshMembers：给在线的成员 Mac 推 admin 任务并等上报', asy
 test('locKey 导出可用（和 mount-plan 一致）', () => {
   assert.equal(locKey('D:\\A\\B'), 'd:\\a\\b');
 });
+
+test('locate 遇到 EBUSY（返回 busy:true 或抛 EBUSY）时不进缓存，不覆盖已有结果，下次刷新重新定位', async () => {
+  let calls = 0;
+  let mode = 'busy-res';
+  const planner = createPlanner({
+    getRules: () => normalizeRules([{ server: '\\\\nas.example\\share\\p', mac: '/Volumes/share/p' }]).rules,
+    getConfig: () => ({ memberRule: { enabled: false, mac: '', wide: false }, automount: true, members: false }),
+    core: { usersRootInfo: async () => null, listAccounts: async () => [] },
+    locate: async (p) => {
+      calls++;
+      if (mode === 'busy-res') return { input: p, kind: 'unc', unc: { host: 'nas.example', share: 'share', segs: ['p'] }, uncText: p, via: 'unc', chain: [p], reachable: false, code: 'server-unreachable', busy: true };
+      if (mode === 'busy-throw') throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+      return UL('nas.example', 'share', ['p']);
+    },
+    serverIdentity: () => ({ names: ['SRV'], addrs: ['192.0.2.5'] }),
+    ownDevices: async () => [],
+    channel: { getReport: () => null, getMemberReport: () => null, lastSeen: () => 0, pushMounts: () => {}, waitReport: async () => null },
+    creds: { info: () => ({ set: false }) },
+    deliveries: { lastFor: () => null },
+    intervalMs: 0,
+  });
+  await planner.ready;
+  assert.equal(calls, 1);
+  // busy: true 不进缓存，再 refresh（非 force）仍会重新定位
+  mode = 'ok';
+  await planner.refresh();
+  assert.equal(calls, 2, 'busy:true 结果未入缓存，再次 refresh 重新定位');
+  const plan1 = await planner.planOf({ id: 'd-admin', owner: 'admin', name: 'MacBook' });
+  assert.equal(plan1.items.length, 1);
+  // 已有缓存时 force 刷新遇到 EBUSY 抛错：不覆盖已有有效缓存
+  mode = 'busy-throw';
+  await planner.refresh({ force: true });
+  assert.equal(calls, 3);
+  const plan2 = await planner.planOf({ id: 'd-admin', owner: 'admin', name: 'MacBook' });
+  assert.equal(plan2.items.length, 1, 'EBUSY 不覆盖之前已缓存的有效定位结果');
+  planner.dispose();
+});

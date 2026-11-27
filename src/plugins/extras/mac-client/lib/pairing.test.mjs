@@ -90,6 +90,7 @@ test('配不上的原因码：每个都有中文 message 和 hint', () => {
     'mac-sharing-off': pair(unc('mac-mini', 'bridge-ws'), { report: { ...REPORT, fileSharing: { on: false } } }),
     'server-unreachable': pair(unc('nas', 'Projects', [], { reachable: false, code: 'server-unreachable' })),
     'target-missing': pair(unc('nas', 'Projects', ['old-folder'], { reachable: false, code: 'target-missing' })),
+    'target-denied': pair(unc('nas', 'Projects', ['secret-folder'], { reachable: false, code: 'target-denied' })),
   };
   for (const [code, r] of Object.entries(codes)) {
     assert.equal(r.ok, false, code);
@@ -103,6 +104,8 @@ test('配不上的原因码：每个都有中文 message 和 hint', () => {
   assert.match(codes['server-unreachable'].message, /\\\\nas\\Projects/);
   assert.match(codes['target-missing'].message, /NAS 能连上，但没有这个文件夹（可能被改名或删了）/);
   assert.match(codes['target-missing'].hint, /重新选择|修正/);
+  assert.match(codes['target-denied'].message, /NAS 能连上，但服务端没有权限读这个文件夹/);
+  assert.match(codes['target-denied'].hint, /权限/);
   // 每个码都登记了说明
   for (const code of ['report-stale', 'mount-suffixed', 'mount-duplicate', 'sub-outside', 'not-host-device', 'open-failed']) assert.ok(MESSAGES[code], code);
   assert.equal(explain('mystery', {}, '兜底').message, '兜底');

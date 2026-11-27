@@ -167,13 +167,16 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
             ? { type: 'text', text: '正在扫描候选……', tone: 'muted' }
             : {
               type: 'list', empty: '没有找到候选，可以用下面的浏览或直接输入路径',
-              items: cand.list.map((c) => ({
-                id: c.path, title: c.path,
-                desc: `${c.label}${c.uncText ? ' → ' + c.uncText : ''}${c.missing ? ' · 目标文件夹不存在' : ''}`,
-                icon: 'folder',
-                ...(c.missing ? { tone: 'warn', badge: '不存在' } : {}),
-                action: { name: 'pick', args: { path: c.path } },
-              })),
+              items: cand.list.map((c) => {
+                const suffix = c.missing ? ' · 目标文件夹不存在' : c.denied ? ' · 服务端没有权限读取' : c.unknown ? ' · 暂时没查到' : '';
+                return {
+                  id: c.path, title: c.path,
+                  desc: `${c.label}${c.uncText ? ' → ' + c.uncText : ''}${suffix}`,
+                  icon: 'folder',
+                  ...(c.missing ? { tone: 'warn', badge: '不存在' } : c.denied ? { tone: 'warn', badge: '无权限' } : {}),
+                  action: { name: 'pick', args: { path: c.path } },
+                };
+              }),
             },
           { type: 'buttons', items: [{ label: '浏览服务端文件夹', action: { name: 'browse', args: { path: '' } }, style: 'secondary' }, { label: '重新扫描', action: 'rescan', style: 'secondary' }] },
           {
@@ -336,7 +339,11 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
       return [...out, { type: 'empty', title: m.message, desc: m.hint, icon: 'folder' }];
     }
     const problemText = located.reachable === false
-      ? (located.code === 'target-missing' ? '，NAS 能连上，但没有这个文件夹（可能被改名或删了）' : '，服务端现在连不上')
+      ? (located.code === 'target-missing'
+        ? '，NAS 能连上，但没有这个文件夹（可能被改名或删了）'
+        : located.code === 'target-denied'
+          ? '，NAS 能连上，但服务端没有权限读这个文件夹'
+          : '，服务端现在连不上')
       : '';
     const lines = [`网络位置：${located.uncText}（${VIA_TEXT[located.via] || ''}${problemText}）`];
     if (located.chain?.length > 2) lines.push('经过：' + located.chain.join(' → '));

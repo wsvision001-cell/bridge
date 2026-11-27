@@ -105,8 +105,8 @@ test('candidates：目标不存在的条目（项目、链接、映射盘、本�
     'E:\\link-gone': { kind: 'unc', uncText: '\\\\nas.example\\share\\old2', via: 'symlink', reachable: false, code: 'target-missing' },
     'E:\\link-ok': { kind: 'unc', uncText: '\\\\nas.example\\share\\ok2', via: 'symlink', reachable: true },
   };
-  let limitCalls = 0;
-  const limit = (fn) => { limitCalls++; return fn(); };
+  const limitPaths = [];
+  const limit = (fn) => { limitPaths.push(1); return fn(); };
   const fs = {
     readdir: async (p) => (p === 'E:\\' ? [ent('link-gone', 'link'), ent('link-ok', 'link')] : []),
     stat: async (p) => {
@@ -122,13 +122,152 @@ test('candidates：目标不存在的条目（项目、链接、映射盘、本�
     netUse: async () => [{ drive: 'Y:', unc: '\\\\nas.example\\share\\old-sub' }, { drive: 'Z:', unc: '\\\\nas.example\\share' }],
     regShares: async () => [{ name: 'gone', path: 'D:\\share-gone' }, { name: 'ok', path: 'D:\\share-ok' }],
   });
-  assert.ok(limitCalls >= 4, '映射盘与本机共享的探测走限流器');
+  assert.equal(limitPaths.length, 3, '仅映射盘与共享根探测走限流器，本机共享与本机盘根 readdir 不走 limitUnc');
   const alive = list.filter((c) => !c.missing).map((c) => c.path);
   const missing = list.filter((c) => c.missing).map((c) => c.path);
   assert.deepEqual(alive, ['E:\\proj-ok', 'E:\\link-ok', 'Z:\\', 'D:\\share-ok']);
   assert.deepEqual(missing, ['E:\\proj-gone', 'E:\\link-gone', 'Y:\\', 'D:\\share-gone']);
   // 正常项全部排在不存在项前面
   assert.deepEqual(list.map((c) => c.path), [...alive, ...missing]);
+});
+
+test('candidates：映射盘直接映射到共享根（segs 为空）时 ENOENT 不标 missing；本机共享不走限流器', async () => {
+  const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+  const limitedCalls = [];
+  const limit = (fn) => { limitedCalls.push(1); return fn(); };
+  const fs = {
+    readdir: async () => [],
+    stat: async (p) => {
+      if (p === 'X:\\' || p === 'D:\\gone-share') throw enoent();
+      return {};
+    },
+  };
+  const list = await candidates({
+    fs, limit,
+    listDrives: async () => [],
+    netUse: async () => [{ drive: 'X:', unc: '\\\\nas.example\\share' }],
+    regShares: async () => [{ name: 'gone', path: 'D:\\gone-share' }, { name: 'ok', path: 'D:\\ok-share' }],
+  });
+  const mappedRoot = list.find((c) => c.path === 'X:\\');
+  assert.ok(mappedRoot && !mappedRoot.missing, '映射盘直接指共享根时 ENOENT 不能误标 missing');
+  assert.equal(list.find((c) => c.path === 'D:\\gone-share')?.missing, true);
+  assert.equal(limitedCalls.length, 1, '只有映射盘 X:\\ 走限流器，两条本机共享都不走 limitUnc');
+});
+
+test('candidates：已知网络位置的项目与链接在超时、预算耗尽、EBUSY、locate 报错时不消失（标 unknown），普通本地项目不误列', async () => {
+  const hang = () => new Promise(() => {});
+  const fs = {
+    readdir: async (p) => (p === 'E:\\' ? [ent('net-link', 'link'), ent('local-link', 'link')] : []),
+    readlink: async (p) => (p === 'E:\\net-link' ? '\\\\nas.example\\share\\sub' : 'D:\\plain'),
+    stat: async () => ({}),
+  };
+  const ops = {
+    call: async () => ({
+      projects: [
+        { id: 1, name: 'UncHang', path: '\\\\192.0.2.50\\dead\\p1' },
+        { id: 2, name: 'MappedErr', path: 'Z:\\proj' },
+        { id: 3, name: 'BusyUnc', path: '\\\\192.0.2.51\\s\\p2' },
+        { id: 4, name: 'LocalErr', path: 'D:\\plain-local' },
+      ],
+    }),
+  };
+  const locate = async (p) => {
+    if (p.includes('192.0.2.50')) return hang();
+    if (p === 'Z:\\proj') throw new Error('boom');
+    if (p.includes('192.0.2.51')) return { kind: 'unc', uncText: p, via: 'unc', reachable: false, code: 'server-unreachable', busy: true };
+    if (p === 'E:\\net-link') throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    throw new Error('fail-local');
+  };
+  const list = await candidates({
+    ops, who: { kind: 'admin' }, locate, fs, limit: (f) => f(),
+    listDrives: async () => [{ path: 'E:\\', name: 'E:' }],
+    netUse: async () => [{ drive: 'Z:', unc: '\\\\nas.example\\data' }],
+    regShares: async () => [],
+    probeMs: 50, budgetMs: 250,
+  });
+  const byPath = new Map(list.map((c) => [c.path, c]));
+  assert.ok(byPath.get('\\\\192.0.2.50\\dead\\p1')?.unknown && !byPath.get('\\\\192.0.2.50\\dead\\p1')?.missing);
+  assert.ok(byPath.get('Z:\\proj')?.unknown && !byPath.get('Z:\\proj')?.missing);
+  assert.ok(byPath.get('\\\\192.0.2.51\\s\\p2')?.unknown && !byPath.get('\\\\192.0.2.51\\s\\p2')?.missing);
+  assert.ok(byPath.get('E:\\net-link')?.unknown && !byPath.get('E:\\net-link')?.missing);
+  assert.equal(byPath.get('E:\\net-link')?.uncText, '\\\\nas.example\\share\\sub');
+  assert.equal(byPath.has('D:\\plain-local'), false, '无法判断是否网络位置的本地项目不误列');
+  assert.equal(byPath.has('E:\\local-link'), false, '指向本地目录的链接不误列');
+});
+
+test('candidates：限流排队超时 / EBUSY 不拉黑共享进 timedOutShares，且网络探测并发不超过 2', async () => {
+  const { createLimiter } = await import('./locate.mjs');
+  let active = 0;
+  let peak = 0;
+  const statCalls = [];
+  // 前两路占用并发 2 的限流器，第三条在排队阶段收到 EBUSY，第四条同一共享应仍能发探测
+  let busyOnce = true;
+  const realLim = createLimiter(2, 32);
+  const limit = (fn, ms) => {
+    if (busyOnce) {
+      busyOnce = false;
+      return Promise.reject(Object.assign(new Error('busy'), { code: 'EBUSY' }));
+    }
+    return realLim(async () => {
+      active++;
+      peak = Math.max(peak, active);
+      try { return await fn(); } finally { active--; }
+    }, ms);
+  };
+  const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+  const fs = {
+    readdir: async () => [],
+    stat: async (p) => {
+      statCalls.push(p);
+      await new Promise((r) => setTimeout(r, 15));
+      if (p === 'W:\\') throw enoent();
+      return {};
+    },
+  };
+  const list = await candidates({
+    fs, limit,
+    listDrives: async () => [],
+    netUse: async () => [
+      { drive: 'V:', unc: '\\\\nas.example\\shared\\sub1' },
+      { drive: 'W:', unc: '\\\\nas.example\\shared\\sub2' },
+      { drive: 'X:', unc: '\\\\nas.example\\other1' },
+      { drive: 'Y:', unc: '\\\\nas.example\\other2' },
+      { drive: 'Z:', unc: '\\\\nas.example\\other3' },
+    ],
+    regShares: async () => [],
+    probeMs: 500, budgetMs: 2000,
+  });
+  assert.ok(peak <= 2, `网络候选探测并发应 ≤ 2，实际 ${peak}`);
+  assert.ok(statCalls.includes('W:\\'), 'V:\\ 遇到 EBUSY 后不应拉黑同共享 \\\\nas.example\\shared，W:\\ 仍应探测');
+  assert.equal(list.find((c) => c.path === 'W:\\')?.missing, true);
+  assert.equal(list.find((c) => c.path === 'V:\\')?.unknown, true);
+
+  // 排队等限流器超时（底层 stat 从未启动）：同样不能拉黑该共享
+  const qStats = [];
+  const lim1 = createLimiter(1, 32);
+  let releaseBlocker;
+  const blocker = lim1(() => new Promise((r) => { releaseBlocker = r; }), 5000);
+  const fs2 = {
+    readdir: async () => [],
+    stat: async (p) => { qStats.push(p); if (p === 'W:\\') throw enoent(); return {}; },
+  };
+  // 并发 2 路：前两条 U:\、V:\ 先在 lim1 里排队 40ms 超时（never started）；释放 blocker 后，第 3 条同共享 W:\ 才开始探测
+  setTimeout(() => releaseBlocker(), 60);
+  const list2 = await candidates({
+    fs: fs2, limit: lim1,
+    listDrives: async () => [],
+    netUse: async () => [
+      { drive: 'U:', unc: '\\\\nas.example\\shared\\sub0' },
+      { drive: 'V:', unc: '\\\\nas.example\\shared\\sub1' },
+      { drive: 'W:', unc: '\\\\nas.example\\shared\\sub2' },
+    ],
+    regShares: async () => [],
+    probeMs: 40, budgetMs: 500,
+  });
+  await blocker;
+  assert.ok(qStats.includes('W:\\'), '排队超时未启动底层 stat 时，同共享不应被拉黑');
+  assert.equal(list2.find((c) => c.path === 'W:\\')?.missing, true);
+  assert.equal(list2.find((c) => c.path === 'U:\\')?.unknown, true);
 });
 
 test('candidates：挂死的共享不卡住整页，受总耗时上限约束且不把超时误标为不存在', async () => {

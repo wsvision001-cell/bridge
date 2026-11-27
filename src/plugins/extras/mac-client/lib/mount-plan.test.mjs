@@ -202,10 +202,16 @@ test('memberPlan：服务端那一侧的各种问题给对应的码', () => {
   assert.equal(run(UL('nas', 's', ['x', 'alice']), { ok: false, problem: 'p' }).code, 'template-invalid');
   assert.equal(run(UL('nas', 's', ['x', 'bob'])).code, 'template-mismatch', '网络位置的最后一段不是账号 id');
   assert.equal(run(UL('nas', 's', ['x', 'alice']), TPL('/Volumes/y-{账号}')).code, 'template-invalid');
-  // 解析出了 UNC 但服务端现在连不上：照样出计划，带 warn
+  // 解析出了 UNC 但服务端现在连不上 / 文件夹不存在 / 没有权限：照样出计划，warn 区分具体原因
   const r = run(UL('nas', 's', ['x', 'alice'], { reachable: false, code: 'server-unreachable' }));
   assert.equal(r.ok, true);
   assert.equal(r.warn, 'server-unreachable');
+  const rMiss = run(UL('nas', 's', ['x', 'alice'], { reachable: false, code: 'target-missing' }));
+  assert.equal(rMiss.ok, true);
+  assert.equal(rMiss.warn, 'target-missing');
+  const rDen = run(UL('nas', 's', ['x', 'alice'], { reachable: false, code: 'target-denied' }));
+  assert.equal(rDen.ok, true);
+  assert.equal(rDen.warn, 'target-denied');
   // 模板和位置对不上
   assert.equal(memberPlan({ id: 'alice', tpl: TPL('/Volumes/zzz/{账号}'), wide: false, located: UL('nas', 's', ['x', 'alice']), areas: AREAS }).code, 'template-mismatch');
 });

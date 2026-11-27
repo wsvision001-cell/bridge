@@ -41,7 +41,8 @@ function fakeFs({ links = {}, dirs = [], realFail = false, uncOk = true } = {}) 
         if (typeof uncOk === 'function') { if (!uncOk(p)) throw enoent(); return {}; }
         if (!uncOk) throw enoent();
         for (const v of L.values()) {
-          if (v.reachable === false && lower(v.target).startsWith(low)) throw enoent();
+          const t = lower(v.target);
+          if (v.reachable === false && (low === t || low.startsWith(t + '\\') || t.startsWith(low + '\\'))) throw enoent();
         }
       }
       return {};
@@ -260,16 +261,86 @@ test('符号链接与映射盘指向改名后的 UNC 子目录：共享根通时
   assert.equal(r2.reachable, false);
   assert.equal(r2.code, 'target-missing');
 
-  // 映射盘直接指到改名后的子目录 Z: → \\nas.example\share\old-folder，盘根打不开但共享根通
-  const fsMappedSub = fakeFs({ uncOk: (p) => lower(p) === '\\\\nas.example\\share' });
+  // 映射盘盘根打不开（即使映射到子目录、共享根通）：不误判为 target-missing，不探共享根
+  const statSub = [];
+  const fsMappedSub = { ...fakeFs({ uncOk: (p) => lower(p) === '\\\\nas.example\\share' }), async stat(p) { statSub.push(p); return {}; } };
   const r3 = await locate('Z:\\', base({ fs: fsMappedSub, netUse: async () => [{ drive: 'Z:', unc: '\\\\nas.example\\share\\old-folder' }] }));
   assert.equal(r3.via, 'mapped');
   assert.equal(r3.reachable, false);
-  assert.equal(r3.code, 'target-missing');
+  assert.equal(r3.code, 'server-unreachable');
+  assert.deepEqual(statSub, [], '映射盘盘根打不开时不探共享根');
+
+  // 映射盘盘根 lstat 遇到 EBUSY / ETIMEOUT：关掉共享根复探，EBUSY 标 busy:true
+  const statBusy = [];
+  const fsRootBusy = {
+    realpath: async () => { throw Object.assign(new Error('busy'), { code: 'EBUSY' }); },
+    lstat: async () => { throw Object.assign(new Error('busy'), { code: 'EBUSY' }); },
+    readlink: async () => { throw enoent(); },
+    stat: async (p) => { statBusy.push(p); return {}; },
+  };
+  const rBusy = await locate('Z:\\old-folder', base({ fs: fsRootBusy, netUse: async () => [{ drive: 'Z:', unc: '\\\\nas.example\\share' }] }));
+  assert.equal(rBusy.code, 'server-unreachable');
+  assert.equal(rBusy.busy, true);
+  assert.deepEqual(statBusy, []);
 
   // 映射盘直接指到共享根 Z: → \\nas.example\share 且盘根打不开：不误判为 target-missing
   const fsMappedRootDown = fakeFs({ uncOk: true });
   const r4 = await locate('Z:\\work', base({ fs: fsMappedRootDown, netUse: async () => [{ drive: 'Z:', unc: '\\\\nas.example\\share' }] }));
   assert.equal(r4.reachable, false);
   assert.equal(r4.code, 'server-unreachable');
+});
+
+test('UNC 与符号链接：EACCES/EPERM 报 target-denied，EIO 不探共享根仍报 server-unreachable，仅 ENOENT/ENOTDIR 探共享根', async () => {
+  const errWith = (code) => Object.assign(new Error(code), { code });
+  // 直接 UNC：EACCES / EPERM → target-denied（不探共享根）
+  for (const code of ['EACCES', 'EPERM']) {
+    const stats = [];
+    const fs = { ...fakeFs(), async stat(p) { stats.push(p); if (lower(p) === '\\\\nas.example\\share') return {}; throw errWith(code); } };
+    const r = await locate('\\\\nas.example\\share\\secret', base({ fs }));
+    assert.equal(r.reachable, false);
+    assert.equal(r.code, 'target-denied', code);
+    assert.deepEqual(stats, ['\\\\nas.example\\share\\secret']);
+  }
+  // 直接 UNC：EIO → server-unreachable（不探共享根，不误报 target-missing）
+  {
+    const stats = [];
+    const fs = { ...fakeFs(), async stat(p) { stats.push(p); if (lower(p) === '\\\\nas.example\\share') return {}; throw errWith('EIO'); } };
+    const r = await locate('\\\\nas.example\\share\\broken', base({ fs }));
+    assert.equal(r.code, 'server-unreachable');
+    assert.deepEqual(stats, ['\\\\nas.example\\share\\broken']);
+  }
+  // 符号链接分支：先 stat 链接目标拿到真实错误码再判（EACCES → target-denied，EIO → server-unreachable，ENOENT + 共享根通 → target-missing）
+  const linkFs = (targetErr) => {
+    const stats = [];
+    return {
+      stats,
+      realpath: async () => { throw errWith('ENOENT'); },
+      lstat: async (p) => {
+        const k = lower(p).replace(/\\$/, '');
+        if (k === 'e:') return { isSymbolicLink: () => false };
+        if (k === 'e:\\proj') return { isSymbolicLink: () => true };
+        throw errWith('ENOENT');
+      },
+      readlink: async () => '\\\\nas.example\\share\\sub',
+      stat: async (p) => {
+        stats.push(p);
+        if (lower(p) === '\\\\nas.example\\share') return {};
+        throw errWith(targetErr);
+      },
+    };
+  };
+  const fDen = linkFs('EACCES');
+  const rDen = await locate('E:\\proj', base({ fs: fDen }));
+  assert.equal(rDen.code, 'target-denied');
+  assert.deepEqual(fDen.stats, ['\\\\nas.example\\share\\sub']);
+
+  const fIo = linkFs('EIO');
+  const rIo = await locate('E:\\proj', base({ fs: fIo }));
+  assert.equal(rIo.code, 'server-unreachable');
+  assert.deepEqual(fIo.stats, ['\\\\nas.example\\share\\sub']);
+
+  const fMiss = linkFs('ENOTDIR');
+  const rMiss = await locate('E:\\proj', base({ fs: fMiss }));
+  assert.equal(rMiss.code, 'target-missing');
+  assert.deepEqual(fMiss.stats, ['\\\\nas.example\\share\\sub', '\\\\nas.example\\share']);
 });

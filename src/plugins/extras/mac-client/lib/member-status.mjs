@@ -18,6 +18,8 @@ export const MEMBER_MESSAGES = {
   'server-dir-missing': () => ({ message: '服务端上还没有他的目录', hint: '成员第一次登录时服务端会建目录' }),
   'not-network': () => ({ message: '他的目录在服务端本机盘上，没有共享出去，Mac 挂不了', hint: '把 usersRoot 放到 NAS 上，或在 Windows 上共享它（「迁移到…」以后提供）' }),
   'server-unreachable': () => ({ message: '服务端连不上他的目录所在的网络位置', hint: '对方可能没开共享、已睡眠或掉线，请在服务端手动打开一次试试' }),
+  'target-missing': () => ({ message: 'NAS 能连上，但服务端上没有他的文件夹（可能被改名或删了）', hint: '请检查 NAS 上他的目录是否存在，或修正对应的目录符号链接 / 路径' }),
+  'target-denied': () => ({ message: 'NAS 能连上，但服务端没有权限读他的文件夹', hint: '请检查 NAS 上的权限设置，或服务端访问 NAS 使用的账号' }),
   'template-mismatch': () => ({ message: '路径模板和网络位置对不上（挂出来的名字不是 Mac 路径里的那一段）', hint: '改模板，或者改 NAS 上的目录结构' }),
   'mountpoint-not-allowed': () => ({ message: '模板要求挂在不允许的位置', hint: '挂载点要在 /Volumes 下面，或在成员的用户目录下面' }),
   'wide-blocked': () => ({ message: '模板会让成员的 Mac 挂上整个共享（包含别人的目录）', hint: WIDE_HINT }),
@@ -46,6 +48,8 @@ export const MEMBER_MESSAGES = {
   'bridge-dir-visible': () => ({ message: '已挂上，他在 Mac 上看得到自己目录里的 .bridge', hint: '完全信任档的命令行与服务进程同一系统账户，.bridge 本来就没有隔离，不用处理；想多一层保险，可选在 NAS 上对成员账号拒绝 .bridge' }),
   'wide-on': () => ({ message: '已挂上，但挂的范围比他自己的目录大', hint: '「允许挂上整个共享」开着：他的 Mac 挂到了整个共享（完全信任档的命令行本来就能读到服务端上的这些）' }),
   'server-warn': () => ({ message: '已挂上，但服务端现在连不上他的目录', hint: '服务端要看到这个位置才能换算路径，请检查' }),
+  'server-target-missing': () => ({ message: '已挂上，但 NAS 上找不到服务端对应的文件夹（可能被改名或删了）', hint: '服务端要看到这个位置才能换算路径，请检查目录名或符号链接' }),
+  'server-target-denied': () => ({ message: '已挂上，但服务端没有权限读他的文件夹', hint: '服务端要能读这个位置才能换算路径，请检查 NAS 权限或服务端账号' }),
   ok: () => ({ message: '已挂上', hint: '' }),
 };
 
@@ -77,6 +81,8 @@ function evalDevice({ dev, account, plan, planRev, report, lastSeen, now }) {
     const bridgeDirVisible = item.bridgeDirVisible === true;
     if (bridgeDirVisible) return { rank: 1, level: 'ok', mountedOk: true, bridgeDirVisible, ...msg('bridge-dir-visible') };
     if (plan.warn === 'wide') return { rank: 1, level: 'warn', mountedOk: true, ...msg('wide-on') };
+    if (plan.warn === 'target-missing') return { rank: 1, level: 'warn', mountedOk: true, ...msg('server-target-missing') };
+    if (plan.warn === 'target-denied') return { rank: 1, level: 'warn', mountedOk: true, ...msg('server-target-denied') };
     if (plan.warn === 'server-unreachable') return { rank: 1, level: 'warn', mountedOk: true, ...msg('server-warn') };
     return { rank: 0, level: 'ok', mountedOk: true, ...msg('ok') };
   }
