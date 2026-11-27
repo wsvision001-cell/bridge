@@ -69,11 +69,23 @@ function makeEnv(opts = {}) {
   };
 
   const kc = { item: env.kc };   // { rev, account, password }
+  const smbKc = opts.smbKeychain || null;   // 可选：Map/函数 host -> { account, isMember } | null
   const keychain = {
     async hasItem(arg) { env.kcCalls.push(['hasItem', arg]); if (opts.kcLocked) throw Object.assign(new Error('x'), { code: 'keychain-locked' }); return kc.item ? { rev: kc.item.rev, account: kc.item.account } : null; },
     async read(arg) { env.kcCalls.push(['read', arg]); return kc.item ? kc.item.password : null; },
     async write(arg) { env.kcCalls.push(['write', { ...arg, password: '<pw>' }]); kc.item = { rev: arg.rev, account: arg.domain ? `${arg.domain};${arg.user}` : arg.user, password: arg.password }; return true; },
     async removeAll() { env.kcCalls.push(['removeAll']); if (env.kcRemoveFails) throw Object.assign(new Error('x'), { code: 'keychain-locked' }); const had = !!kc.item; kc.item = null; return had ? 1 : 0; },
+    ...(smbKc ? {
+      async findSmbHost(host) {
+        env.kcCalls.push(['findSmbHost', host]);
+        const hit = typeof smbKc === 'function' ? await smbKc(host) : smbKc[host];
+        return hit ? { host, account: hit.account || '', isMember: !!hit.isMember } : null;
+      },
+      async findMemberItem() {
+        env.kcCalls.push(['findMemberItem']);
+        return opts.memberKcItem || (kc.item ? { account: kc.item.account, host: 'nas', rev: kc.item.rev } : null);
+      },
+    } : {}),
   };
   env.keychain = kc;
 
@@ -137,6 +149,7 @@ function makeEnv(opts = {}) {
     platform: opts.platform || 'darwin',
     enabled: () => env.enabled,
     onChange: () => { env.changes++; },
+    ...(opts.keychainTryBudgetMs !== undefined ? { keychainTryBudgetMs: opts.keychainTryBudgetMs } : {}),
   });
   env.am = am;
   env.start = async () => { am.start(); await clock.advance(0); };
@@ -393,13 +406,15 @@ test('auth-failed 以后凭据 rev 变了（计划变了）就解封再试', asy
   assert.equal(itemOf(env).state, 'ok');
 });
 
-test('keychain 方式的项认证失败报 auth-needed，同样 6 小时内不重试', async () => {
+test('keychain 方式的项认证失败：试完所有候选仍失败才报 auth-needed，且 6 小时内不再重试', async () => {
   const env = makeEnv({ plan: ADMIN_PLAN });
   env.mountImpl = async () => ({ rc: 80, points: [] });
   await env.start();
   assert.equal(env.am.status().items[0].state, 'auth-needed');
+  const tried = env.mountCalls.length;
+  assert.ok(tried >= 2, '会尝试原主机与补齐的 .local 候选');
   await env.clock.advance(3600_000);
-  assert.equal(env.mountCalls.length, 1);
+  assert.equal(env.mountCalls.length, tried, '全部失败后 6 小时内不重试');
 });
 
 test('服务端不给凭据：403 → no-credential 且 6 小时内不再要；404 → no-credential 等计划变化；429 → 按 retryAfterSec 等', async () => {
@@ -1259,4 +1274,108 @@ test('clearCredential: true 遇到钥匙串被锁：5 分钟后重试直到删�
   await env.clock.advance(5 * 60_000 + 1000);
   assert.equal(env.keychain.item, null, '解锁后重试删掉');
   assert.equal(env.umountCalls.length, 0);
+});
+
+// ---- keychain 多主机候选、钥匙串优先排序、成员账号隔离、上报 host、预算与 finally 兜底 ----
+
+test('keychain 多主机回退：大写 NAS1 返回 80 后继续试小写 nas1 挂上；支持 Bonjour 候选、IP 放最后、上报实际 host', async () => {
+  const { expandKeychainHosts } = require('./mac-automount.cjs');
+  assert.deepEqual(
+    expandKeychainHosts(['NAS1', 'NAS1.local', '192.0.2.6'], ['NAS1._smb._tcp.local']),
+    ['NAS1', 'nas1', 'NAS1.local', 'nas1.local', 'NAS1._smb._tcp.local', 'nas1._smb._tcp.local', '192.0.2.6'],
+  );
+  // 没见过 Bonjour 时不凭空拼 Bonjour 名
+  assert.deepEqual(
+    expandKeychainHosts(['NAS1', '192.0.2.6', 'NAS1.local'], []),
+    ['NAS1', 'nas1', 'NAS1.local', 'nas1.local', '192.0.2.6'],
+  );
+
+  const plan = {
+    ...ADMIN_PLAN,
+    items: [{ ...ADMIN_ITEM, hosts: ['NAS1', 'NAS1.local', '192.0.2.6'] }],
+  };
+  const env = makeEnv({ plan });
+  env.mountImpl = async (item, cred, e) => {
+    if (item.host !== 'nas1') return { rc: 80, points: [] };
+    e.volumes.push({ host: 'nas1', share: item.share, sub: '', mountPoint: item.mountPoint, byMe: true });
+    return { rc: 0, points: [item.mountPoint] };
+  };
+  await env.start();
+  assert.deepEqual(env.mountCalls.map((c) => c.item.host), ['NAS1', 'nas1']);
+  assert.equal(env.am.status().items[0].state, 'ok');
+  assert.equal(env.am.status().items[0].host, 'nas1');
+  assert.equal(env.notices.length, 0);
+});
+
+test('keychain 优先尝试钥匙串里已存在的主机写法：命中 nas1 直接排最前，一次挂上', async () => {
+  const plan = {
+    ...ADMIN_PLAN,
+    items: [{ ...ADMIN_ITEM, hosts: ['NAS1', 'NAS1.local', '192.0.2.6'] }],
+  };
+  const env = makeEnv({
+    plan,
+    smbKeychain: { nas1: { account: 'admin-user', isMember: false } },
+  });
+  env.mountImpl = async (item, cred, e) => {
+    if (item.host !== 'nas1') return { rc: 80, points: [] };
+    e.volumes.push({ host: 'nas1', share: item.share, sub: '', mountPoint: item.mountPoint, byMe: true });
+    return { rc: 0, points: [item.mountPoint] };
+  };
+  await env.start();
+  assert.deepEqual(env.mountCalls.map((c) => c.item.host), ['nas1'], '钥匙串已有条目的主机写法排最前，不必先试 NAS1 碰 80');
+  assert.equal(env.am.status().items[0].state, 'ok');
+  assert.equal(env.am.status().items[0].host, 'nas1');
+});
+
+test('管理员规则避让成员统一账号：命中成员账号的候选排最后且不拿它挂管理员规则；仅有它时拒挂报 auth-needed + account 警告', async () => {
+  // 1) IP 命中成员账号、nas1 命中管理员自己账号：跳过 IP、用 nas1 挂上，上报带 account: 'member-credential' 提示
+  const plan = {
+    ...ADMIN_PLAN,
+    items: [{ ...ADMIN_ITEM, hosts: ['192.0.2.6', 'NAS1'] }],
+  };
+  const env1 = makeEnv({
+    plan,
+    memberKcItem: { account: 'bridge-member', host: 'nas1', rev: CRED_REV },
+    smbKeychain: {
+      '192.0.2.6': { account: 'bridge-member', isMember: false },
+      nas1: { account: 'admin-user', isMember: false },
+    },
+  });
+  env1.mountImpl = async (item, cred, e) => {
+    e.volumes.push({ host: item.host, share: item.share, sub: '', mountPoint: item.mountPoint, byMe: true });
+    return { rc: 0, points: [item.mountPoint] };
+  };
+  await env1.start();
+  assert.deepEqual(env1.mountCalls.map((c) => c.item.host), ['nas1']);
+  assert.equal(env1.am.status().items[0].state, 'ok');
+  assert.equal(env1.am.status().items[0].host, 'nas1');
+  assert.equal(env1.am.status().items[0].account, 'member-credential');
+
+  // 2) 唯一候选 192.0.2.6 命中成员统一账号：绝不调用 mount，直接报 auth-needed 并带 account: 'member-credential'
+  const ipOnly = { ...ADMIN_PLAN, items: [{ ...ADMIN_ITEM, hosts: ['192.0.2.6'] }] };
+  const env2 = makeEnv({
+    plan: ipOnly,
+    smbKeychain: { '192.0.2.6': { account: 'bridge-member', isMember: true } },
+  });
+  await env2.start();
+  assert.equal(env2.mountCalls.length, 0, '绝不能用成员统一账号挂管理员规则');
+  assert.equal(env2.am.status().items[0].state, 'auth-needed');
+  assert.equal(env2.am.status().items[0].account, 'member-credential');
+  assert.equal(env2.notices.length, 1);
+  assert.match(env2.notices[0].body, /成员统一账号/);
+  assert.ok(!JSON.stringify({ status: env2.am.status(), logs: env2.logs, notices: env2.notices }).includes('bridge-member'), '不得泄露账号名');
+});
+
+test('keychain 多主机尝试受整体时限约束：超时后停手走退避，不误封 6 小时', async () => {
+  const plan = { ...ADMIN_PLAN, items: [{ ...ADMIN_ITEM, hosts: ['NAS1', 'NAS1.local', '192.0.2.6'] }] };
+  const env = makeEnv({ plan, keychainTryBudgetMs: 100 });
+  env.mountImpl = async () => {
+    await new Promise((r) => env.clock.setTimeout(r, 120));
+    return { rc: 80, points: [] };
+  };
+  env.am.start();
+  await env.clock.advance(200);
+  assert.equal(env.mountCalls.length, 1, '整体预算用完后不再继续试后续主机');
+  assert.notEqual(env.am.status().items[0].state, 'auth-needed', '预算耗尽不误封 6 小时 auth-needed');
+  assert.ok(env.am.status().items[0].nextRetryAt, '走退避重试');
 });

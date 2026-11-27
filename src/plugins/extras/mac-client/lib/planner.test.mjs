@@ -298,3 +298,58 @@ test('locate 遇到 EBUSY（返回 busy:true 或抛 EBUSY）时不进缓存，�
   assert.equal(plan2.items.length, 1, 'EBUSY 不覆盖之前已缓存的有效定位结果');
   planner.dispose();
 });
+
+test('planner：TTL 过期遇 busy 不返回过期 hit；成员首次遇 busy 不抖成 not-located（给 pending），已有计划则保持；ETIMEOUT 用短 TTL（30s）', async () => {
+  let now = 1_000_000;
+  let calls = 0;
+  let mode = 'busy';
+  const planner = createPlanner({
+    now: () => now,
+    getRules: () => [],
+    getConfig: () => ({ memberRule: { enabled: true, mac: '/Volumes/{账号}', wide: false }, automount: true, members: true }),
+    core: { usersRootInfo: async () => ({ root: ROOT, system: SYS }), listAccounts: async () => [ACCOUNTS[0]] },
+    locate: async (p) => {
+      calls++;
+      if (mode === 'busy') return { input: p, kind: 'invalid', code: 'open-failed', via: null, chain: [], reachable: false, busy: true };
+      if (mode === 'timeout') return { input: p, kind: 'unc', unc: { host: 'nas.example', share: 's', segs: ['users', 'alice-7k3m'] }, uncText: '\\\\nas.example\\s\\users\\alice-7k3m', via: 'symlink', reachable: false, code: 'server-unreachable', timedOut: true };
+      if (p === ROOT) return UL('nas.example', 's', ['users']);
+      if (p === SYS) return UL('nas.example', 's', ['users', '_system']);
+      return UL('nas.example', 's', ['users', 'alice-7k3m']);
+    },
+    serverIdentity: () => ({ names: ['SRV'], addrs: ['192.0.2.5'] }),
+    ownDevices: async () => [MAC_A],
+    channel: { getReport: () => null, getMemberReport: () => null, lastSeen: () => 0, pushMounts: () => {}, waitReport: async () => null },
+    creds: { info: () => ({ set: true, rev: 'CREDREV1' }) },
+    deliveries: { lastFor: () => null },
+    intervalMs: 0,
+  });
+  await planner.ready;
+  // 首次启动即遇 busy 且无缓存：不抖成 locating(not-located) / server-unreachable，而是 pending
+  assert.equal(planner.snapshot().rows[0].code, 'pending');
+
+  // 正常定位后得到有效计划
+  mode = 'ok';
+  await planner.refresh();
+  const planOk = await planner.planOf({ id: 'd-alice', owner: 'u:alice-7k3m', name: 'Alice-Mac' });
+  assert.equal(planOk.items.length, 1);
+
+  // TTL 过期后再遇 busy：不继续拿过期 hit 当新定位，但成员计划保持上一次有效结果不抖动
+  now += 11 * 60_000;
+  mode = 'busy';
+  await planner.refresh();
+  const planKept = await planner.planOf({ id: 'd-alice', owner: 'u:alice-7k3m', name: 'Alice-Mac' });
+  assert.equal(planKept.items.length, 1, 'busy 时保持上一次有效成员计划不抖动');
+
+  // ETIMEOUT（timedOut: true）：短 TTL 30s，不缓存 10 分钟
+  mode = 'timeout';
+  await planner.refresh({ force: true });
+  const cBefore = calls;
+  now += 10_000;
+  await planner.refresh();
+  assert.equal(calls, cBefore, '30 秒内命中短 TTL 缓存');
+  now += 25_000;
+  mode = 'ok';
+  await planner.refresh();
+  assert.ok(calls > cBefore, '超过 30 秒短 TTL 后重新定位，不必等 10 分钟');
+  planner.dispose();
+});

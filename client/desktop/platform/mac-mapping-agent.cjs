@@ -99,6 +99,7 @@ function createAgent({
   let watcher = null;
   const pending = new Set();   // 还没到点的定时器 / 睡眠，stop 时统一收掉
   const inflight = new Set();  // 还在飞的请求
+  const revokedAcs = new WeakSet();   // revoke() 主动中止的在途请求：不算网络失败、不累计退避
   let automount = null;        // 先留空，等下面的函数都声明完再建（建它要用到 call / fireReport）
   let amWasEnabled = false;
   let revokingCount = 0;       // revoke 清理进行中：拦住新基址的 syncBase / 轮询 / /Volumes 触发，等清理完再切过去
@@ -218,7 +219,7 @@ function createAgent({
       });
       try { json = await res.json(); } catch { json = null; }
     } catch (error) {
-      if (myGen !== gen) return { ok: false, stopped: true };
+      if (myGen !== gen || revokingCount > 0 || revokedAcs.has(ac)) return { ok: false, stopped: true };
       if (soft) { say(`${label}：连不上服务端（${errText(error)}）`); return { ok: false, network: true }; }
       const sec = backoff(label);
       say(`${label}：连不上服务端（${errText(error)}），${sec} 秒后重试`);
@@ -390,6 +391,8 @@ function createAgent({
       const r = await call('tasks', 'GET', `${TASKS_PATH}?wait=${TASK_WAIT_SEC}&v=1`, null, TASKS_TIMEOUT_MS, myGen);
       if (myGen !== gen) return;
       if (!r.ok) {
+        // revoke 主动中止的在途请求不额外睡 5 秒：直接回到循环顶（清理完就立刻重连）
+        if (r.stopped) continue;
         // 没有被要求等的失败（400 / 413 之类）也别立刻重来
         if (gate() === 0) await sleep(RETRY_MIN_MS);
         continue;
@@ -478,7 +481,7 @@ function createAgent({
     if (!automount) return {};
     // 清理完成前拦住一切基于新 / 旧基址的 sync、上报、轮询和事件触发，并中止还在飞的旧请求，避免与换服 / 换账号竞态
     revokingCount++;
-    for (const ac of inflight) { try { ac.abort(); } catch { /* 忽略 */ } }
+    for (const ac of inflight) { revokedAcs.add(ac); try { ac.abort(); } catch { /* 忽略 */ } }
     inflight.clear();
     let r;
     try {
@@ -486,7 +489,16 @@ function createAgent({
     } finally {
       revokingCount--;
     }
-    if (active && revokingCount === 0) syncBase();
+    if (active && revokingCount === 0) {
+      // 同一服务器换账号时基址不变，syncBase 不会重置退避：这里把中止旧请求留下的退避一并清零，并叫醒睡着的轮询立刻恢复
+      blockedUntil = 0;
+      for (const k of Object.keys(backoffs)) delete backoffs[k];
+      fastEmpty = 0;
+      syncBase();
+      for (const entry of [...pending]) {
+        if (entry.wake) { cancel(entry); entry.wake(); }
+      }
+    }
     return r || {};
   }
 

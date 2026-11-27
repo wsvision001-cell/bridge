@@ -203,23 +203,28 @@ export async function candidates(deps = {}) {
   }
   const shareParsed = shares.map((s) => ({ s, sp: parsePath(s.path) })).filter((x) => x.sp?.kind === 'drive');
 
-  // 不碰 SMB 就能判断是否指向网络位置：直接 UNC、映射盘路径、本地盘符号链接指向 UNC/映射盘、或落在本机共享下
+  // 不碰 SMB 就能判断是否指向网络位置：直接 UNC、映射盘路径、本地盘各级目录符号链接指向 UNC/映射盘、或落在本机共享下
   async function knownNetworkOf(p) {
     const pp = parsePath(p);
     if (!pp || pp.kind === 'posix') return null;
     if (pp.kind === 'unc') return { uncText: formatPath(pp), via: 'unc' };
     const mp = mappedByDrive.get(pp.root);
     if (mp) return { uncText: formatPath({ kind: 'unc', host: mp.host, share: mp.share, segs: [...mp.segs, ...pp.segs] }), via: 'mapped' };
-    if (netUseOk && typeof fs.readlink === 'function') {
-      const target = await raceMs(() => fs.readlink(p), Math.min(300, Math.max(50, remain())));
-      if (typeof target === 'string' && target) {
+    if (typeof fs.readlink === 'function' && pp.segs.length > 0) {
+      let cur = pp.root + '\\';
+      for (let i = 0; i < pp.segs.length; i++) {
+        cur = path.win32.join(cur, pp.segs[i]);
+        const target = await raceMs(() => fs.readlink(cur), Math.min(300, Math.max(50, remain())));
+        if (typeof target !== 'string' || !target) continue;
         let tp = parsePath(target);
-        if (!tp) tp = parsePath(path.win32.resolve(path.win32.dirname(formatPath(pp)), target));
-        if (tp?.kind === 'unc') return { uncText: formatPath(tp), via: 'symlink' };
+        if (!tp) tp = parsePath(path.win32.resolve(path.win32.dirname(cur), target));
+        const rest = pp.segs.slice(i + 1);
+        if (tp?.kind === 'unc') return { uncText: formatPath({ kind: 'unc', host: tp.host, share: tp.share, segs: [...tp.segs, ...rest] }), via: 'symlink' };
         if (tp?.kind === 'drive' && mappedByDrive.has(tp.root)) {
           const mp2 = mappedByDrive.get(tp.root);
-          return { uncText: formatPath({ kind: 'unc', host: mp2.host, share: mp2.share, segs: [...mp2.segs, ...tp.segs] }), via: 'symlink' };
+          return { uncText: formatPath({ kind: 'unc', host: mp2.host, share: mp2.share, segs: [...mp2.segs, ...tp.segs, ...rest] }), via: 'symlink' };
         }
+        break;
       }
     }
     for (const { sp } of shareParsed) {
@@ -233,7 +238,12 @@ export async function candidates(deps = {}) {
   async function viaNetwork(p, label, source) {
     const known = await knownNetworkOf(p);
     const root = uncRootOf(known?.uncText || p);
-    const fallback = () => (known ? { path: p, label, uncText: known.uncText, via: known.via, source, unknown: true } : null);
+    const fallback = () => {
+      if (known) return { path: p, label, uncText: known.uncText, via: known.via, source, unknown: true };
+      // net use 超时或失败时，盘符路径无法排除映射盘：定位超时 / 预算耗尽 / 限流忙时按 unknown 保留不消失
+      if (!netUseOk && parsePath(p)?.kind === 'drive') return { path: p, label, uncText: '', via: 'mapped', source, unknown: true };
+      return null;
+    };
     if (root && timedOutShares.has(root.toLowerCase())) return fallback();
     const ms = Math.min(probeMs, remain());
     if (!(ms > 0)) return fallback();
@@ -253,11 +263,17 @@ export async function candidates(deps = {}) {
     }
     if (!r || r.__err) return fallback();
     if (r.busy === true) return fallback();
-    if (r.kind !== 'unc' && r.kind !== 'server-share') return null;
+    if (r.kind !== 'unc' && r.kind !== 'server-share') {
+      if (known && r.kind === 'invalid' && (r.code === 'open-failed' || r.code === 'mapped-other-session')) return fallback();
+      return null;
+    }
     if (hung && root) timedOutShares.add(root.toLowerCase());
     return {
       path: p, label, uncText: r.uncText, via: r.via, source,
-      ...(r.code === 'target-missing' ? { missing: true } : r.code === 'target-denied' ? { denied: true } : {}),
+      ...(r.code === 'target-missing' ? { missing: true }
+        : r.code === 'target-denied' ? { denied: true }
+        : r.code === 'server-unreachable' ? { unknown: true }
+        : {}),
     };
   }
 
@@ -295,17 +311,21 @@ export async function candidates(deps = {}) {
         if (st === 'hang') {
           if (root) timedOutShares.add(root.toLowerCase());
           unknown = true;
-        } else if (st === 'queued-timeout' || st === 'busy' || st === 'budget') {
+        } else if (st === 'queued-timeout' || st === 'busy' || st === 'budget' || st === 'error') {
           unknown = true;
         } else if (st === 'denied') {
           denied = true;
         } else if (st === 'missing') {
-          // 只有映射盘明确指向共享下子目录（segs 非空）且共享根通时才标 missing；直接映射共享根时 ENOENT 可能是离线，按未知保留
+          // 只有映射盘明确指向共享下子目录（segs 非空）且共享根通时才标 missing；共享根不通 / 拒绝 / 缺失 / 报错或直接映射共享根一律标 unknown
           if (mp?.kind === 'unc' && mp.segs.length > 0) {
             const stRoot = await statState(root, { limited: true });
             if (stRoot === 'ok') missing = true;
-            else if (stRoot === 'hang') { timedOutShares.add(root.toLowerCase()); unknown = true; }
-            else if (stRoot === 'queued-timeout' || stRoot === 'busy' || stRoot === 'budget') unknown = true;
+            else {
+              if (stRoot === 'hang') timedOutShares.add(root.toLowerCase());
+              unknown = true;
+            }
+          } else {
+            unknown = true;
           }
         }
       }
@@ -323,7 +343,7 @@ export async function candidates(deps = {}) {
     const st = await statState(s.path, { limited: !isLocalDrive });
     return {
       path: s.path, label: '本机共享 ' + s.name, uncText: '', via: 'server-share', source: 'share',
-      ...(st === 'missing' ? { missing: true } : st === 'denied' ? { denied: true } : (st === 'hang' || st === 'queued-timeout' || st === 'busy' || st === 'budget') ? { unknown: true } : {}),
+      ...(st === 'missing' ? { missing: true } : st === 'denied' ? { denied: true } : (st === 'hang' || st === 'queued-timeout' || st === 'busy' || st === 'budget' || st === 'error') ? { unknown: true } : {}),
     };
   });
 

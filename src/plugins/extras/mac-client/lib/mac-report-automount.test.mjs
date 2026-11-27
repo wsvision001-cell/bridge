@@ -101,3 +101,21 @@ test('automount 不是对象就不要；errors 照旧清洗', () => {
   const r = sanitizeReport({ ...MEMBER_SAMPLE, errors: [{ source: 'mount', message: 'x'.repeat(500) }] }, { role: 'member' });
   assert.equal(r.report.errors[0].message.length, 200);
 });
+
+test('automount：保留诊断字段 host（去 user@）与白名单枚举 account: member-credential，不收任意账号名', () => {
+  const r = sanitizeReport({
+    ...SAMPLE,
+    automount: {
+      ...AM,
+      items: [
+        { id: 'm-00000001', state: 'ok', mountPoint: '/Volumes/Projects', how: 'mounted', host: 'user@nas1', account: 'member-credential' },
+        { id: 'm-00000002', state: 'auth-needed', mountPoint: '/Volumes/Projects', host: 'bad/host', account: 'real-user-secret' },
+      ],
+    },
+  });
+  const by = Object.fromEntries(r.report.automount.items.map((x) => [x.id, x]));
+  assert.equal(by['m-00000001'].host, 'nas1');
+  assert.equal(by['m-00000001'].account, 'member-credential');
+  assert.equal(by['m-00000002'].host, undefined);
+  assert.equal(by['m-00000002'].account, undefined, '非白名单的任意账号名必须丢掉');
+});

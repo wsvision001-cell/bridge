@@ -233,6 +233,7 @@ test('UNC 子目录不存在但共享根通：code=target-missing，共享根 st
   };
   const r4 = await locate('\\\\nas.example\\share\\old-folder', base({ fs: fsTimeout }));
   assert.equal(r4.code, 'server-unreachable');
+  assert.equal(r4.timedOut, true);
   assert.deepEqual(statCalls, ['\\\\nas.example\\share\\old-folder']);
 });
 

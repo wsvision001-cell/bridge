@@ -61,8 +61,9 @@ function buildScript({ url, mountPath, user = null, password = null, sub = false
  * 挂一项：item { host, share, path, mountPoint, method }；cred { user, password, domain } 或 null（钥匙串方式）。
  * 回 { rc, points, err? }：rc 是 NetFS 的返回码（null = 没拿到）；err 是我们自己定的码：timeout / osascript / parse / import / exception。
  */
-async function mount(item, cred, { run = secureRun } = {}) {
+async function mount(item, cred, { run = secureRun, timeout = MOUNT_TIMEOUT_MS } = {}) {
   const atDir = item.method === 'dir';
+  const ms = Number.isFinite(timeout) ? Math.min(MOUNT_TIMEOUT_MS, Math.max(1000, timeout)) : MOUNT_TIMEOUT_MS;
   const script = buildScript({
     url: urlOf(item),
     mountPath: atDir ? item.mountPoint : '/Volumes',
@@ -72,7 +73,7 @@ async function mount(item, cred, { run = secureRun } = {}) {
     atDir,
   });
   let res;
-  try { res = await run(OSASCRIPT, ['-l', 'JavaScript', '-'], { input: script, timeout: MOUNT_TIMEOUT_MS }); } catch { return { rc: null, points: [], err: 'osascript' }; }
+  try { res = await run(OSASCRIPT, ['-l', 'JavaScript', '-'], { input: script, timeout: ms }); } catch { return { rc: null, points: [], err: 'osascript' }; }
   if (!res || res.spawnFailed) return { rc: null, points: [], err: 'osascript' };
   if (res.timedOut) return { rc: null, points: [], err: 'timeout' };
   if (res.code !== 0) return { rc: null, points: [], err: 'osascript' };
@@ -117,10 +118,11 @@ async function unmount(path, { run = secureRun } = {}) {
  * 备选：mount_smbfs -N，只给钥匙串方式、挂整个共享、挂到用户自己目录（dir）的项用；用法里没有子路径，bridge 方式绝不走这里。
  * -N 会不会去钥匙串找密码没有依据，真机实测（设计稿 §11 第 14 项）。
  */
-async function mountSmbfsFallback(item, { run = secureRun } = {}) {
+async function mountSmbfsFallback(item, { run = secureRun, timeout = MOUNT_TIMEOUT_MS } = {}) {
   if (item.method !== 'dir' || item.path) return { rc: null, err: 'unsupported' };
+  const ms = Number.isFinite(timeout) ? Math.min(MOUNT_TIMEOUT_MS, Math.max(1000, timeout)) : MOUNT_TIMEOUT_MS;
   try {
-    const res = await run(MOUNT_SMBFS, ['-N', `//${item.host}/${encodeURIComponent(item.share)}`, item.mountPoint], { timeout: MOUNT_TIMEOUT_MS });
+    const res = await run(MOUNT_SMBFS, ['-N', `//${item.host}/${encodeURIComponent(item.share)}`, item.mountPoint], { timeout: ms });
     if (!res || res.spawnFailed) return { rc: null, err: 'unsupported' };
     if (res.timedOut) return { rc: null, err: 'timeout' };
     return { rc: res.code };

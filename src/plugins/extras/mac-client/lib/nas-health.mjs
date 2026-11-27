@@ -186,11 +186,12 @@ export function createNasHealth(deps) {
     return scopeList().filter((s) => [s.path, ...(s.alts || [])].some((x) => isWithinParsed(parsePath(String(x || '')), p)));
   }
 
-  /** 只看缓存里已经确认不通的范围（不发起探测），供钩子超时兜底。 */
+  /** 只看缓存里仍在 TTL 内且已经确认不通的范围（不发起探测），供钩子超时兜底。 */
   function cachedDownFor(pathText) {
+    const t = now();
     return scopesFor(pathText).filter((s) => {
       const r = stateOf(s.id);
-      return r.state === 'down' && r.fails >= o.confirmFails;
+      return r.state === 'down' && r.fails >= o.confirmFails && t - r.at < o.ttlDownMs;
     });
   }
 

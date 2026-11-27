@@ -335,3 +335,85 @@ test('networkLocations：合并 netUse、已保存对照、Mac 上报（去 .loc
   assert.equal(parentOf('\\\\studio\\Media'), '');
   assert.equal(parentOf('\\\\NAS.example\\Share\\renamed-proj'), '\\\\NAS.example\\Share');
 });
+
+test('candidates：上级目录是 UNC 链接 / net use 超时 / locate 回 invalid 或 server-unreachable / 映射盘根 error 或共享根失败均标 unknown 不消失', async () => {
+  const hang = () => new Promise(() => {});
+  const errWith = (code) => Object.assign(new Error(code), { code });
+  // 1) 上级目录 E:\nas-link 是指向 UNC 的链接，项目路径是其子目录 E:\nas-link\sub\proj
+  const fsParent = {
+    readdir: async () => [],
+    readlink: async (p) => { if (p === 'E:\\nas-link') return '\\\\nas.example\\share'; throw errWith('EINVAL'); },
+    stat: async () => ({}),
+  };
+  const list1 = await candidates({
+    ops: {
+      call: async () => ({
+        projects: [
+          { id: 1, name: 'SubHang', path: 'E:\\nas-link\\sub\\proj' },
+          { id: 2, name: 'SubInvalid', path: 'E:\\nas-link\\sub\\openfail' },
+          { id: 3, name: 'Unreach', path: '\\\\nas.example\\share\\unreach' },
+        ],
+      }),
+    },
+    who: { kind: 'admin' },
+    locate: async (p) => {
+      if (p.endsWith('\\proj')) return hang();
+      if (p.endsWith('\\openfail')) return { input: p, kind: 'invalid', code: 'open-failed', via: null, chain: [], reachable: false };
+      return { input: p, kind: 'unc', unc: { host: 'nas.example', share: 'share', segs: ['unreach'] }, uncText: p, via: 'unc', reachable: false, code: 'server-unreachable' };
+    },
+    fs: fsParent, limit: (f) => f(),
+    listDrives: async () => [],
+    netUse: async () => [],
+    regShares: async () => [],
+    probeMs: 50, budgetMs: 250,
+  });
+  const by1 = new Map(list1.map((c) => [c.path, c]));
+  assert.equal(by1.get('E:\\nas-link\\sub\\proj')?.unknown, true);
+  assert.equal(by1.get('E:\\nas-link\\sub\\proj')?.uncText, '\\\\nas.example\\share\\sub\\proj');
+  assert.equal(by1.get('E:\\nas-link\\sub\\openfail')?.unknown, true);
+  assert.equal(by1.get('\\\\nas.example\\share\\unreach')?.unknown, true);
+
+  // 2) net use 超时时，超时/预算耗尽的候选不消失（保留为 unknown）；映射盘根 error 与共享根 denied/missing/error 也标 unknown
+  const list2 = await candidates({
+    ops: { call: async () => ({ projects: [{ id: 1, name: 'NetUseDown', path: 'Z:\\proj' }] }) },
+    who: { kind: 'admin' },
+    locate: hang,
+    fs: { readdir: async () => [], stat: async () => ({}) },
+    limit: (f) => f(),
+    listDrives: async () => [],
+    netUse: hang,
+    regShares: async () => [],
+    probeMs: 40, budgetMs: 120,
+  });
+  assert.equal(list2.find((c) => c.path === 'Z:\\proj')?.unknown, true);
+
+  const list3 = await candidates({
+    fs: {
+      readdir: async () => [],
+      stat: async (p) => {
+        if (p === 'U:\\') throw errWith('EIO');
+        if (p === 'V:\\') throw errWith('ENOENT');
+        if (p === '\\\\nas.example\\s1') throw errWith('EACCES');
+        if (p === 'W:\\') throw errWith('ENOENT');
+        if (p === '\\\\nas.example\\s2') throw errWith('ENOENT');
+        if (p === 'X:\\') throw errWith('ENOENT');
+        if (p === '\\\\nas.example\\s3') throw errWith('EIO');
+        return {};
+      },
+    },
+    limit: (f) => f(),
+    listDrives: async () => [],
+    netUse: async () => [
+      { drive: 'U:', unc: '\\\\nas.example\\s0' },
+      { drive: 'V:', unc: '\\\\nas.example\\s1\\sub' },
+      { drive: 'W:', unc: '\\\\nas.example\\s2\\sub' },
+      { drive: 'X:', unc: '\\\\nas.example\\s3\\sub' },
+    ],
+    regShares: async () => [],
+  });
+  for (const drive of ['U:\\', 'V:\\', 'W:\\', 'X:\\']) {
+    const it = list3.find((c) => c.path === drive);
+    assert.equal(it?.unknown, true, drive + ' 应标 unknown');
+    assert.equal(it?.missing, undefined, drive + ' 不应标 missing');
+  }
+});
