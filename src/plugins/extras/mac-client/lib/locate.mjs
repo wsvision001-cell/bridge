@@ -82,6 +82,7 @@ export function serverIdentity(deps = {}) {
 
 const safeList = async (fn) => { try { const v = await fn(); return Array.isArray(v) ? v : []; } catch { return []; } };
 const isHidden = (e) => e && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
+const isThrottleErr = (e) => !!e && (e.code === 'ETIMEOUT' || e.code === 'EBUSY');
 
 // UNC 主机名解析成地址（配对时和 Mac 报的地址对）。解析不出就空，不影响别的
 async function hostAddrs(host, d) {
@@ -97,16 +98,26 @@ async function hostAddrs(host, d) {
 
 const fail = (input, kind, code, extra = {}) => ({ input, kind, via: null, chain: [], reachable: false, code, ...extra });
 
-async function uncResult(input, unc, { via, chain, reachable, probe }, d) {
+async function uncResult(input, unc, { via, chain, reachable, probe, probeRoot = true }, d) {
   const uncText = formatPath({ kind: 'unc', ...unc });
   let ok = reachable;
+  let err = null;
   if (probe) {
-    try { await d.limit(() => d.fs.stat(uncText), d.timeoutMs); ok = true; } catch { ok = false; }
+    try { await d.limit(() => d.fs.stat(uncText), d.timeoutMs); ok = true; } catch (e) { ok = false; err = e; }
+  }
+  let code;
+  if (!ok) {
+    code = 'server-unreachable';
+    // 整条路径 stat 失败且指向共享下的子目录时，再探一次共享根 \\host\share：共享根通说明是目标文件夹不存在
+    if (probeRoot && unc.segs.length > 0 && !isThrottleErr(err)) {
+      const shareRoot = formatPath({ kind: 'unc', host: unc.host, share: unc.share, segs: [] });
+      try { await d.limit(() => d.fs.stat(shareRoot), d.timeoutMs); code = 'target-missing'; } catch {}
+    }
   }
   return {
     input, kind: 'unc', unc: { host: unc.host, share: unc.share, segs: [...unc.segs] }, uncText, via, chain,
     reachable: ok, hostAddrs: await hostAddrs(unc.host, d),
-    ...(ok ? {} : { code: 'server-unreachable' }),
+    ...(ok ? {} : { code }),
   };
 }
 
@@ -129,12 +140,16 @@ async function localResult(input, p, chain, d) {
   };
 }
 
-// realpath 走不通（目标连不上）：从盘根往下逐段 lstat，碰到第一个符号链接就读它指向哪，再把剩下的段接上
-async function walkLinks(input, p, mapped, d, depth) {
+// realpath 走不通（目标连不上或不存在）：从盘根往下逐段 lstat，碰到第一个符号链接就读它指向哪，再把剩下的段接上
+async function walkLinks(input, p, mapped, d, depth, timedOut = false) {
   const root = p.root + '\\';
   try { await d.limit(() => d.fs.lstat(root), d.timeoutMs); }
   catch {
-    if (mapped) return uncResult(input, uncOfMapped(mapped, p.segs), { via: 'mapped', chain: [input, mapped.unc], reachable: false }, d);
+    if (mapped) {
+      const mp = parsePath(mapped.unc);
+      // 映射盘直接指向子目录（\\host\share\sub）且该子目录改名时盘根也会打不开，此时再探共享根区分 target-missing
+      return uncResult(input, uncOfMapped(mapped, p.segs), { via: 'mapped', chain: [input, mapped.unc], reachable: false, probeRoot: !timedOut && !!mp?.segs.length }, d);
+    }
     return fail(input, 'invalid', 'mapped-other-session');
   }
   let cur = root;
@@ -143,7 +158,7 @@ async function walkLinks(input, p, mapped, d, depth) {
     let st;
     try { st = await d.limit(() => d.fs.lstat(cur), d.timeoutMs); }
     catch (e) {
-      if (mapped) return uncResult(input, uncOfMapped(mapped, p.segs), { via: 'mapped', chain: [input, mapped.unc], reachable: false }, d);
+      if (mapped) return uncResult(input, uncOfMapped(mapped, p.segs), { via: 'mapped', chain: [input, mapped.unc], reachable: false, probeRoot: !timedOut && !isThrottleErr(e) }, d);
       return fail(input, 'invalid', isHidden(e) ? 'not-found' : 'open-failed');
     }
     if (!st.isSymbolicLink()) continue;
@@ -155,7 +170,7 @@ async function walkLinks(input, p, mapped, d, depth) {
     const rest = p.segs.slice(i + 1);
     if (tp.kind === 'unc') {
       const unc = { host: tp.host, share: tp.share, segs: [...tp.segs, ...rest] };
-      return uncResult(input, unc, { via: 'symlink', chain: [input, formatPath({ kind: 'unc', ...unc })], reachable: false }, d);
+      return uncResult(input, unc, { via: 'symlink', chain: [input, formatPath({ kind: 'unc', ...unc })], reachable: false, probeRoot: !timedOut }, d);
     }
     if (depth >= MAX_LINK_DEPTH) return fail(input, 'invalid', 'open-failed');
     const again = await inner(formatPath({ ...tp, segs: [...tp.segs, ...rest] }), d, depth + 1);
@@ -181,7 +196,8 @@ async function inner(input, d, depth) {
   const mappedRaw = maps.find((m) => m.drive === p.root);
   const mapped = mappedRaw && parsePath(mappedRaw.unc)?.kind === 'unc' ? mappedRaw : null;
   let real = null;
-  try { real = await d.limit(() => d.fs.realpath(text), d.timeoutMs); } catch {}
+  let realErr = null;
+  try { real = await d.limit(() => d.fs.realpath(text), d.timeoutMs); } catch (e) { realErr = e; }
   if (real) {
     const rp = parsePath(real);
     if (rp?.kind === 'unc') {
@@ -197,7 +213,7 @@ async function inner(input, d, depth) {
       return localResult(text, rp, chain, d);
     }
   }
-  return walkLinks(text, p, mapped, d, depth);
+  return walkLinks(text, p, mapped, d, depth, isThrottleErr(realErr));
 }
 
 /**
@@ -206,7 +222,7 @@ async function inner(input, d, depth) {
  *     input, kind: 'unc' | 'server-share' | 'local' | 'invalid',
  *     unc?: { host, share, segs }, uncText?, via: 'unc' | 'symlink' | 'mapped' | 'server-share' | null,
  *     chain: [经过的写法…], reachable: boolean, hostAddrs?: [UNC 主机解析出的地址],
- *     code?: 'invalid' | 'not-network' | 'mapped-other-session' | 'server-unreachable' | 'not-found' | 'open-failed'
+ *     code?: 'invalid' | 'not-network' | 'mapped-other-session' | 'server-unreachable' | 'target-missing' | 'not-found' | 'open-failed'
  *   }
  */
 export function locate(input, deps = {}) {

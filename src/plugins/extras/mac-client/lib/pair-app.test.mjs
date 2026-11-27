@@ -42,6 +42,7 @@ function build(over = {}) {
       candidates: async () => over.candidates || [{ path: 'E:\\nas-projects', label: '链接：E:\\nas-projects', uncText: '\\\\nas\\Projects', via: 'symlink', source: 'link' }],
       listDirs: async (p) => over.listing?.(p) || { ok: true, path: p, parent: '', dirs: [{ name: 'p1', path: p.replace(/\\$/, '') + '\\p1' }, { name: 'lnk', path: p.replace(/\\$/, '') + '\\lnk', link: true }], truncated: false },
       listDrives: async () => [{ path: 'C:\\', name: 'C:' }, { path: 'E:\\', name: 'E:' }],
+      netUse: async () => over.netUse || [],
       ownDevices: async () => over.devices || [MAC, WIN],
       serverIdentity: () => ({ names: ['SRV'], addrs: ['192.0.2.5'] }),
       testPairing: async (a) => { log.probes.push(a); return over.tested || { ok: true, leftovers: [] }; },
@@ -159,13 +160,35 @@ test('输入路径：manual 取表单里的 path；不是绝对路径给提示�
   assert.match((await run(app, 'manual', ADMIN, { values: { path: '/Volumes/x' } })).toast, /绝对路径/);
 });
 
-test('浏览：盘符 → 进目录 → 上一级 → 选这个', async () => {
-  const { app } = build();
+test('浏览：盘符与网络位置 → 进目录 → 上一级 → 选这个', async () => {
+  const { app } = build({
+    netUse: [{ drive: 'Z:', unc: '\\\\nas.example\\Data\\sub' }],
+    mappings: [{ server: '\\\\192.0.2.30\\Archive\\2026', mac: '/Volumes/Archive/2026' }],
+    reports: [[MAC.id, { deviceId: MAC.id, deviceName: 'MacBook', receivedAt: Date.now() - 120_000, report: { ...REPORT, mounts: [{ host: 'studio.local', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: [] }] } }]],
+  });
   let r = await run(app, 'browse', ADMIN, { path: '' });
   assert.deepEqual(r.state, { screen: 'browse', browse: '', path: '', unc: true });
   let tree = await app.view(ADMIN, { state: r.state });
-  assert.deepEqual(items(tree).map((i) => i.title), ['C:', 'E:']);
-  assert.ok(!items(tree)[0].trailing, '盘符那一层不给「选这个」');
+  const secs = find(tree, (b) => b.type === 'section');
+  const driveSec = secs.find((s) => s.title === '本机盘符');
+  const netSec = secs.find((s) => s.title === '网络位置');
+  assert.ok(driveSec && netSec, '顶层列出本机盘符与网络位置两组');
+  assert.deepEqual(items([driveSec]).map((i) => i.title), ['C:', 'E:']);
+  assert.ok(!items([driveSec])[0].trailing, '盘符那一层不给「选这个」');
+  assert.deepEqual(items([netSec]).map((i) => i.title), ['\\\\nas.example\\Data', '\\\\192.0.2.30\\Archive', '\\\\studio\\Projects']);
+  assert.deepEqual(items([netSec])[0].action, { name: 'browse', args: { path: '\\\\nas.example\\Data' } });
+  // 规范化后网络位置分组和动作都在
+  assert.equal(find(valid(app, tree), (b) => b.type === 'section' && b.title === '网络位置').length, 1);
+
+  // 点进网络位置 → 进子目录 → 上一级回到共享根 → 再上一级回到顶层
+  r = await run(app, 'browse', ADMIN, { path: '\\\\studio\\Projects' }, r.state);
+  assert.equal(r.state.browse, '\\\\studio\\Projects');
+  r = await run(app, 'browse', ADMIN, { path: '\\\\studio\\Projects\\MiaoBridge' }, r.state);
+  assert.equal(r.state.browse, '\\\\studio\\Projects\\MiaoBridge');
+  r = await run(app, 'up', ADMIN, {}, r.state);
+  assert.equal(r.state.browse, '\\\\studio\\Projects');
+  r = await run(app, 'up', ADMIN, {}, r.state);
+  assert.equal(r.state.browse, '', 'UNC 共享根的上一级回到顶层列表');
 
   r = await run(app, 'browse', ADMIN, { path: 'E:\\' });
   assert.equal(r.state.browse, 'E:\\');
@@ -186,6 +209,54 @@ test('浏览：盘符 → 进目录 → 上一级 → 选这个', async () => {
   assert.equal(r.state.browse, '', '盘根的上一级是盘符列表');
   const back = await run(app, 'back', ADMIN, {}, r.state);
   assert.equal(back.state.screen, 'home');
+});
+
+test('结果屏与首页：target-missing 区分文案；缺失候选标「目标文件夹不存在」并带 warn', async () => {
+  const missingLoc = { ...LOC_NAS, unc: { host: 'nas.example', share: 'Projects', segs: ['old-name'] }, uncText: '\\\\nas.example\\Projects\\old-name', reachable: false, code: 'target-missing' };
+  const rep = { ...REPORT, mounts: [{ host: 'nas.example', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', addrs: [] }] };
+  const { app } = build({
+    located: missingLoc,
+    reports: [[MAC.id, { deviceId: MAC.id, deviceName: 'MacBook', receivedAt: Date.now() - 60_000, report: rep }]],
+    candidates: [
+      { path: 'E:\\ok', label: '链接：E:\\ok', uncText: '\\\\nas.example\\Projects\\MiaoBridge', via: 'symlink', source: 'link' },
+      { path: 'E:\\old', label: '链接：E:\\old', uncText: '\\\\nas.example\\Projects\\old-name', via: 'symlink', source: 'link', missing: true },
+    ],
+  });
+  // 首页候选列表：缺失项带「目标文件夹不存在」和 warn
+  await app.view(ADMIN, { state: {} });
+  await new Promise((r) => setTimeout(r, 20));
+  const home = await app.view(ADMIN, { state: {} });
+  const oldCand = items(home).find((i) => i.id === 'E:\\old');
+  assert.match(oldCand.desc, /目标文件夹不存在/);
+  assert.equal(oldCand.tone, 'warn');
+  assert.equal(oldCand.badge, '不存在');
+  const okCand = items(home).find((i) => i.id === 'E:\\ok');
+  assert.doesNotMatch(okCand.desc, /目标文件夹不存在/);
+  assert.equal(okCand.tone, undefined);
+  assert.equal(items(valid(app, home)).find((i) => i.id === 'E:\\old').tone, 'warn');
+
+  // 结果屏：区分 target-missing 和 server-unreachable
+  const r = await run(app, 'pick', ADMIN, { path: 'E:\\old' });
+  const tree = await app.view(ADMIN, { state: r.state });
+  const infoText = find(tree, (b) => b.type === 'text' && /网络位置：/.test(b.text))[0];
+  assert.equal(infoText.tone, 'warn');
+  assert.match(infoText.text, /NAS 能连上，但没有这个文件夹/);
+  assert.doesNotMatch(infoText.text, /服务端现在连不上/);
+  const macRow = items(tree).find((i) => i.id === MAC.id);
+  assert.equal(macRow.badge, '配不上');
+  assert.match(macRow.desc, /NAS 能连上，但没有这个文件夹（可能被改名或删了）/);
+  assert.doesNotMatch(macRow.desc, /可能没开共享|已睡眠/);
+
+  // server-unreachable 仍保持「服务端现在连不上」
+  const downLoc = { ...missingLoc, code: 'server-unreachable' };
+  const downApp = build({
+    located: downLoc,
+    reports: [[MAC.id, { deviceId: MAC.id, deviceName: 'MacBook', receivedAt: Date.now() - 60_000, report: rep }]],
+  }).app;
+  const rDown = await run(downApp, 'pick', ADMIN, { path: 'E:\\old' });
+  const downTree = await downApp.view(ADMIN, { state: rDown.state });
+  assert.match(find(downTree, (b) => b.type === 'text' && /网络位置：/.test(b.text))[0].text, /服务端现在连不上/);
+  assert.match(items(downTree).find((i) => i.id === MAC.id).desc, /服务端连不上 \\\\nas\.example\\Projects/);
 });
 
 test('浏览读不了：说原因，不抛；页面状态过期：提示返回', async () => {
