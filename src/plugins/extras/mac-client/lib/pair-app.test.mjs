@@ -19,13 +19,14 @@ const REPORT = {
 const LOC_NAS = { input: 'E:\\nas-projects\\p1', kind: 'unc', unc: { host: 'nas', share: 'Projects', segs: ['p1'] }, uncText: '\\\\nas\\Projects\\p1', via: 'symlink', chain: ['E:\\nas-projects\\p1', '\\\\nas\\Projects\\p1'], reachable: true, hostAddrs: ['192.0.2.6'] };
 
 function build(over = {}) {
-  const log = { saved: [], probes: [], refreshes: [], locates: [], requested: [] };
+  const log = { saved: [], probes: [], refreshes: [], locates: [], requested: [], pushedMounts: [] };
   let mappings = over.mappings || [];
   const reports = new Map(over.reports || [[MAC.id, { deviceId: MAC.id, deviceName: 'MacBook', receivedAt: Date.now() - 120_000, report: REPORT }]]);
   const channel = {
     getReport: (id) => reports.get(id) || null,
     listReports: () => [...reports.values()],
     requestReport: (ids) => { log.requested.push(ids); },
+    pushMounts: (ids, reason, opts) => { log.pushedMounts.push([ids, reason, opts]); return (ids || []).length; },
     waitReport: async (id) => (over.noFresh ? null : reports.get(id)),
     dispatchProbe: async () => ({ ok: true }),
     onReport: () => () => {},
@@ -442,19 +443,107 @@ test('registerPairApp：有声明式应用能力才登记，登记项是只给�
   void json;
 });
 
-test('已保存对照行的自动挂载 tag：auth-needed / auth-failed 带 blockedUntil 时显示暂停到什么时候', async () => {
-  const { app } = build({
-    mappings: [{ server: 'E:\\nas-projects\\p1', mac: '/Volumes/Projects/p1', device: MAC.id }],
+test('已保存对照行的自动挂载 tag 与「重试挂载」按钮：auth 封锁显示按钮，点按推 retryAuth:true，桶满旁注提示，成员 403', async () => {
+  const nowMs = new Date(2026, 10, 27, 10, 0, 0).getTime();
+  const sixHoursLater = new Date(nowMs + 6 * 3600_000).toISOString();
+  const fourMinLater = new Date(nowMs + 4 * 60_000).toISOString();
+  const retryCalls = [];
+  const { app, log } = build({
+    mappings: [
+      { server: 'E:\\nas-projects\\p1', mac: '/Volumes/Projects/p1', device: MAC.id },
+      { server: 'E:\\nas-projects\\p2', mac: '/Volumes/Projects/p2', device: MAC.id },
+      { server: 'E:\\nas-projects\\p3', mac: '/Volumes/Projects/p3', device: MAC.id },
+    ],
     members: {
-      planner: { adminTags: () => [{ device: 'MacBook', state: 'auth-needed', blockedUntil: '2026-11-27T12:30:00Z' }], snapshot: () => ({ rows: [], counts: { ok: 0, bad: 0, total: 0 } }) },
+      planner: {
+        adminTags: (n) => (n === 1
+          ? [{ device: 'MacBook', state: 'auth-needed', blockedUntil: sixHoursLater }]
+          : n === 2
+            ? [{ device: 'MacBook', state: 'auth-needed', blockedUntil: sixHoursLater, retryAfter: fourMinLater }]
+            : [{ device: 'MacBook', state: 'ok' }]),
+        adminAuthTargets: (n) => (n === 1
+          ? [{ deviceId: MAC.id, device: 'MacBook', state: 'auth-needed', blockedUntil: sixHoursLater }]
+          : n === 2
+            ? [{ deviceId: MAC.id, device: 'MacBook', state: 'auth-needed', blockedUntil: sixHoursLater, retryAfter: fourMinLater }]
+            : []),
+        retryMount: (ids) => { retryCalls.push(ids); return ids.length; },
+        snapshot: () => ({ rows: [], counts: { ok: 0, bad: 0, total: 0 } }),
+      },
       getRule: () => ({ enabled: false, mac: '', wide: false }),
       creds: { info: () => ({ available: true, set: false }) },
       deliveredDevices: () => 0,
       onCredChanged: () => {},
     },
   });
-  const tree = await app.view(ADMIN, { state: { screen: 'home' } });
-  const row = items(tree).find((i) => i.desc && i.desc.includes('自动挂载'));
-  assert.ok(row, '对照行应带自动挂载 tag');
-  assert.match(row.desc, /暂停到 \d\d:\d\d/, '应显示暂停到 HH:MM');
+  // 用固定 now 验证精确的 HH:MM 文案
+  const fixedApp = createPairApp({
+    ctx: { ops: {}, has: () => true, setConfig: async () => {}, ui: { refresh: () => {} } },
+    channel: {
+      getReport: () => null, listReports: () => [], requestReport: () => {}, waitReport: async () => null, onReport: () => () => {},
+      pushMounts: (ids, reason, opts) => { log.pushedMounts.push([ids, reason, opts]); return ids.length; },
+    },
+    getMappings: () => [
+      { server: 'E:\\nas-projects\\p1', mac: '/Volumes/Projects/p1', device: MAC.id },
+      { server: 'E:\\nas-projects\\p2', mac: '/Volumes/Projects/p2', device: MAC.id },
+      { server: 'E:\\nas-projects\\p3', mac: '/Volumes/Projects/p3', device: MAC.id },
+    ],
+    isHost: async (w) => w?.kind === 'admin',
+    members: {
+      planner: {
+        adminTags: (n) => (n === 1
+          ? [{ device: 'MacBook', state: 'auth-needed', blockedUntil: sixHoursLater }]
+          : n === 2
+            ? [{ device: 'MacBook', state: 'auth-needed', blockedUntil: sixHoursLater, retryAfter: fourMinLater }]
+            : [{ device: 'MacBook', state: 'ok' }]),
+        adminAuthTargets: (n) => (n === 1
+          ? [{ deviceId: MAC.id, device: 'MacBook', state: 'auth-needed', blockedUntil: sixHoursLater }]
+          : n === 2
+            ? [{ deviceId: MAC.id, device: 'MacBook', state: 'auth-needed', blockedUntil: sixHoursLater, retryAfter: fourMinLater }]
+            : []),
+        retryMount: (ids) => { retryCalls.push(ids); return ids.length; },
+        snapshot: () => ({ rows: [], counts: { ok: 0, bad: 0, total: 0 } }),
+      },
+      getRule: () => ({ enabled: false, mac: '', wide: false }),
+      creds: { info: () => ({ available: true, set: false }) },
+      deliveredDevices: () => 0,
+      onCredChanged: () => {},
+    },
+    deps: {
+      candidates: async () => [],
+      ownDevices: async () => [MAC, WIN],
+      now: () => nowMs,
+      refresh: () => {},
+    },
+  });
+  const tree = await fixedApp.view(ADMIN, { state: { screen: 'home' } });
+  const norm = valid(fixedApp, tree);
+  const rows = items(norm);
+  const r1 = rows.find((i) => i.id === 'row0');
+  const r2 = rows.find((i) => i.id === 'row1');
+  const r3 = rows.find((i) => i.id === 'row2');
+  assert.match(r1.desc, /暂停到 16:00/, '第 1 行应显示暂停到 HH:MM');
+  assert.equal(r1.trailing?.type, 'button', 'auth 封锁行应显示「重试挂载」按钮');
+  assert.equal(r1.trailing?.label, '重试挂载');
+  assert.equal(r1.trailing?.action?.name, 'retryMount');
+  assert.doesNotMatch(r1.desc, /为避免 NAS 封锁/, '未满桶时不显示桶满等待提示');
+  assert.equal(r2.trailing?.label, '重试挂载');
+  assert.match(r2.desc, /为避免 NAS 封锁，10:04 后才能再试/, '桶满时按钮旁显示等待提示');
+  assert.equal(r3.trailing, undefined, '正常已挂上行不显示重试挂载按钮');
+
+  // 点击第 1 行按钮：经 planner.retryMount 推 retryAuth:true
+  const res1 = await run(fixedApp, 'retryMount', ADMIN, r1.trailing.action.args);
+  assert.deepEqual(retryCalls, [[MAC.id]]);
+  assert.match(res1.toast, /已通知/);
+  // 点击第 2 行（桶满）按钮：仍推任务并提示到 HH:MM 才能再试
+  const res2 = await run(fixedApp, 'retryMount', ADMIN, r2.trailing.action.args);
+  assert.equal(retryCalls.length, 2);
+  assert.match(res2.toast, /为避免 NAS 封锁，10:04 后才能再试/);
+  // 成员调用 retryMount 必须 403，且 view 为空
+  assert.deepEqual(await fixedApp.view(MEMBER, { state: { screen: 'home' } }), []);
+  await assert.rejects(run(fixedApp, 'retryMount', MEMBER, { row: 1, deviceId: MAC.id }), (e) => e.status === 403);
+  // 伪造不属于管理员的设备 id：拒绝推送
+  const badRes = await run(fixedApp, 'retryMount', ADMIN, { row: 1, deviceId: 'd-stranger' });
+  assert.equal(retryCalls.length, 2);
+  assert.match(badRes.toast, /找不到|不在你的设备/);
+  void app;
 });
