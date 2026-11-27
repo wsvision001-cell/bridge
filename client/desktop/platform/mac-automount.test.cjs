@@ -91,9 +91,9 @@ function makeEnv(opts = {}) {
 
   const netfs = {
     ...realNetfs,
-    async mount(item, cred) {
-      env.mountCalls.push({ item: { ...item }, cred: cred ? { ...cred } : null });
-      if (env.mountImpl) { const r = await env.mountImpl(item, cred, env); if (r) return r; }
+    async mount(item, cred, mountOpts) {
+      env.mountCalls.push({ item: { ...item }, cred: cred ? { ...cred } : null, opts: mountOpts ? { ...mountOpts } : {} });
+      if (env.mountImpl) { const r = await env.mountImpl(item, cred, env, mountOpts); if (r) return r; }
       const mp = env.forceSuffix ? item.mountPoint + '-1' : item.mountPoint;
       env.volumes.push({ host: item.host, share: item.share, sub: item.path, mountPoint: mp, byMe: true });
       return { rc: 0, points: [mp] };
@@ -122,6 +122,7 @@ function makeEnv(opts = {}) {
   const dns = {
     async lookup(host) {
       if (env.dnsDown.has('*') || env.dnsDown.has(host)) throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' });
+      if (typeof opts.dnsLookup === 'function') return opts.dnsLookup(host);
       return [{ address: '192.0.2.6', family: 4 }];
     },
   };
@@ -1327,8 +1328,8 @@ test('keychain 优先尝试钥匙串里已存在的主机写法：命中 nas1 �
   assert.equal(env.am.status().items[0].host, 'nas1');
 });
 
-test('管理员规则避让成员统一账号：命中成员账号的候选排最后且不拿它挂管理员规则；仅有它时拒挂报 auth-needed + account 警告', async () => {
-  // 1) IP 命中成员账号、nas1 命中管理员自己账号：跳过 IP、用 nas1 挂上，上报带 account: 'member-credential' 提示
+test('管理员规则避让成员统一账号：用管理员条目挂上时不带 account 警告；仅命中成员条目时拒挂报 auth-needed + account 警告', async () => {
+  // 1) IP 命中成员账号、nas1 命中管理员自己账号：跳过 IP、用 nas1 挂上，不带 account: 'member-credential'
   const plan = {
     ...ADMIN_PLAN,
     items: [{ ...ADMIN_ITEM, hosts: ['192.0.2.6', 'NAS1'] }],
@@ -1349,9 +1350,9 @@ test('管理员规则避让成员统一账号：命中成员账号的候选排�
   assert.deepEqual(env1.mountCalls.map((c) => c.item.host), ['nas1']);
   assert.equal(env1.am.status().items[0].state, 'ok');
   assert.equal(env1.am.status().items[0].host, 'nas1');
-  assert.equal(env1.am.status().items[0].account, 'member-credential');
+  assert.equal(env1.am.status().items[0].account, undefined, '实际用管理员条目挂上时不带 member-credential 警告');
 
-  // 2) 唯一候选 192.0.2.6 命中成员统一账号：绝不调用 mount，直接报 auth-needed 并带 account: 'member-credential'
+  // 2) 唯一命中的条目是成员统一账号：绝不调用 mount，直接报 auth-needed 并带 account: 'member-credential'
   const ipOnly = { ...ADMIN_PLAN, items: [{ ...ADMIN_ITEM, hosts: ['192.0.2.6'] }] };
   const env2 = makeEnv({
     plan: ipOnly,
@@ -1364,9 +1365,13 @@ test('管理员规则避让成员统一账号：命中成员账号的候选排�
   assert.equal(env2.notices.length, 1);
   assert.match(env2.notices[0].body, /成员统一账号/);
   assert.ok(!JSON.stringify({ status: env2.am.status(), logs: env2.logs, notices: env2.notices }).includes('bridge-member'), '不得泄露账号名');
+
+  // 3) normalizePlan 不保留未使用的 credential.user 死字段
+  const norm = normalizePlan({ ...MEMBER_PLAN, credential: { rev: CRED_REV, host: 'nas', user: 'u1' } }, '/Users/me');
+  assert.deepEqual(norm.credential, { rev: CRED_REV, host: 'nas' });
 });
 
-test('keychain 多主机尝试受整体时限约束：超时后停手走退避，不误封 6 小时', async () => {
+test('keychain 出现认证失败后预算耗尽或后续候选报错：仍按 auth 封锁 6 小时，绝不落到 backoff 反复撞认证', async () => {
   const plan = { ...ADMIN_PLAN, items: [{ ...ADMIN_ITEM, hosts: ['NAS1', 'NAS1.local', '192.0.2.6'] }] };
   const env = makeEnv({ plan, keychainTryBudgetMs: 100 });
   env.mountImpl = async () => {
@@ -1375,7 +1380,171 @@ test('keychain 多主机尝试受整体时限约束：超时后停手走退避�
   };
   env.am.start();
   await env.clock.advance(200);
-  assert.equal(env.mountCalls.length, 1, '整体预算用完后不再继续试后续主机');
-  assert.notEqual(env.am.status().items[0].state, 'auth-needed', '预算耗尽不误封 6 小时 auth-needed');
-  assert.ok(env.am.status().items[0].nextRetryAt, '走退避重试');
+  assert.equal(env.mountCalls.length, 1, '预算用完不再试后续候选');
+  assert.equal(env.am.status().items[0].state, 'auth-needed', '已发生认证失败必须封 auth，不能落到 backoff');
+  assert.equal(env.am.status().items[0].nextRetryAt, undefined);
+  await env.clock.advance(3600_000);
+  assert.equal(env.mountCalls.length, 1, '6 小时内不重试，避免反复撞认证');
+
+  // 第 1 个候选 80，第 2 个候选 60（host-unreachable）：仍封 auth 6 小时，不落到 backoff
+  const env2 = makeEnv({ plan });
+  let n = 0;
+  env2.mountImpl = async () => (++n === 1 ? { rc: 80, points: [] } : { rc: 60, points: [] });
+  await env2.start();
+  assert.equal(env2.am.status().items[0].state, 'auth-needed');
+  assert.equal(env2.am.status().items[0].nextRetryAt, undefined);
+  await env2.clock.advance(3600_000);
+  assert.equal(env2.mountCalls.length, 2);
+});
+
+// ---- 第八轮：防群晖封 IP（只试命中/首项、按 NAS 上限 2 次、auth 封锁落盘）、共享轮次预算、跨项 host-down、Bonjour ----
+
+test('防群晖封 IP（1a）：findSmbHost 有命中只试命中的非成员写法；全无命中只试原 hosts 第一个可解析项', async () => {
+  const plan = { ...ADMIN_PLAN, items: [{ ...ADMIN_ITEM, hosts: ['NAS1', 'NAS1.local', '192.0.2.6'] }] };
+  // 1) 命中 nas1 且密码错（80）：只试 nas1 这 1 次，不再试没有条目的 NAS1 / NAS1.local / 192.0.2.6
+  const envHit = makeEnv({ plan, smbKeychain: { nas1: { account: 'admin-user', isMember: false } } });
+  envHit.mountImpl = async () => ({ rc: 80, points: [] });
+  await envHit.start();
+  assert.deepEqual(envHit.mountCalls.map((c) => c.item.host), ['nas1']);
+  assert.equal(envHit.am.status().items[0].state, 'auth-needed');
+
+  // 2) 全无命中：只试原 hosts 第一个可解析项 NAS1（1 次），不展开试其余变体
+  const envMiss = makeEnv({ plan, smbKeychain: {} });
+  envMiss.mountImpl = async () => ({ rc: 80, points: [] });
+  await envMiss.start();
+  assert.deepEqual(envMiss.mountCalls.map((c) => c.item.host), ['NAS1']);
+  assert.equal(envMiss.am.status().items[0].state, 'auth-needed');
+});
+
+test('防群晖封 IP（1b+1c）：3 条规则同一 NAS 凭据全错时，一轮总认证失败 ≤ 2 且全部封锁落盘；重启后再跑一轮为 0；唤醒/网络变化不解封，计划变化解封', async () => {
+  const item1 = { ...ADMIN_ITEM, id: 'm-11111111', hosts: ['NAS1', '192.0.2.6'], share: 'Share1', mountPoint: '/Volumes/Share1' };
+  const item2 = { ...ADMIN_ITEM, id: 'm-22222222', hosts: ['nas1.local'], share: 'Share2', mountPoint: '/Volumes/Share2' };
+  const item3 = { ...ADMIN_ITEM, id: 'm-33333333', hosts: ['192.0.2.6'], share: 'Share3', mountPoint: '/Volumes/Share3' };
+  const plan = { ...ADMIN_PLAN, rev: '1234567890abcdef', items: [item1, item2, item3] };
+  const sharedFiles = {};
+  const env1 = makeEnv({
+    plan,
+    files: sharedFiles,
+    smbKeychain: {
+      nas1: { account: 'admin', isMember: false },
+      'nas1.local': { account: 'admin', isMember: false },
+      '192.0.2.6': { account: 'admin', isMember: false },
+    },
+  });
+  env1.mountImpl = async () => ({ rc: 80, points: [] });
+  await env1.start();
+  assert.ok(env1.mountCalls.length <= 2, `同一 NAS 一轮总认证失败必须 ≤ 2，实际 ${env1.mountCalls.length}`);
+  assert.ok(env1.mountCalls.length >= 1);
+  for (const it of env1.am.status().items) assert.equal(it.state, 'auth-needed', `${it.id} 必须被封 auth-needed`);
+  // 唤醒与网络变化不能解开 auth 封锁
+  env1.am.onWake();
+  await env1.clock.advance(9000);
+  env1.am.onNetwork();
+  await env1.clock.advance(6000);
+  assert.ok(env1.mountCalls.length <= 2, '唤醒 / 网络变化不解 auth 封锁');
+  // 拷贝落盘状态文件，新建实例模拟重启客户端
+  const persisted = { ...env1.files };
+  assert.ok(STATE_FILE in persisted, 'auth 封锁必须落盘到 mac-automount.json');
+  env1.am.stop();
+
+  const env2 = makeEnv({
+    plan,
+    files: persisted,
+    smbKeychain: {
+      nas1: { account: 'admin', isMember: false },
+      'nas1.local': { account: 'admin', isMember: false },
+      '192.0.2.6': { account: 'admin', isMember: false },
+    },
+  });
+  env2.mountImpl = async () => ({ rc: 80, points: [] });
+  await env2.start();
+  assert.equal(env2.mountCalls.length, 0, '重启后读同一状态文件再跑一轮，总认证尝试必须为 0');
+  for (const it of env2.am.status().items) assert.equal(it.state, 'auth-needed');
+
+  // 计划变化（rev 改变）解封并重新尝试
+  env2.plan = { ...plan, rev: 'fedcba0987654321' };
+  await env2.am.sync('task');
+  await env2.clock.advance(0);
+  assert.ok(env2.mountCalls.length >= 1 && env2.mountCalls.length <= 2, '计划变化后解封重试且仍受每轮 ≤ 2 约束');
+  env2.am.stop();
+});
+
+test('每轮共享预算、单次挂载不截断 45s、跨项 host-down 跳过同 NAS 不饿死另一台 NAS', async () => {
+  const a1 = { ...ADMIN_ITEM, id: 'm-aaaaaaaa', hosts: ['nas-a'], share: 'S1', mountPoint: '/Volumes/S1' };
+  const a2 = { ...ADMIN_ITEM, id: 'm-bbbbbbbb', hosts: ['192.0.2.10'], share: 'S2', mountPoint: '/Volumes/S2' };
+  const b1 = { ...ADMIN_ITEM, id: 'm-cccccccc', hosts: ['nas-b'], share: 'S3', mountPoint: '/Volumes/S3' };
+  const plan = { ...ADMIN_PLAN, items: [a1, a2, b1] };
+  const env = makeEnv({
+    plan,
+    keychainTryBudgetMs: 30_000,
+    dnsLookup: async (h) => (h === 'nas-a' ? [{ address: '192.0.2.10', family: 4 }] : [{ address: '192.0.2.20', family: 4 }]),
+    smbKeychain: {
+      'nas-a': { account: 'admin', isMember: false },
+      '192.0.2.10': { account: 'admin', isMember: false },
+      'nas-b': { account: 'admin', isMember: false },
+    },
+  });
+  env.mountImpl = async (item, cred, e) => {
+    if (item.host === 'nas-a' || item.host === '192.0.2.10') return { rc: 60, points: [] };
+    e.volumes.push({ host: item.host, share: item.share, sub: '', mountPoint: item.mountPoint, byMe: true });
+    return { rc: 0, points: [item.mountPoint] };
+  };
+  await env.start();
+  // a1 失败后同 NAS 的 a2 直接跳过不调 mount；不同 NAS 的 b1 照常挂上；且单次 mount 未传截短的 timeout
+  assert.deepEqual(env.mountCalls.map((c) => c.item.id), ['m-aaaaaaaa', 'm-cccccccc']);
+  assert.equal(env.mountCalls[0].opts.timeout, undefined, '单次挂载不截断，沿用 mac-netfs 默认 45s');
+  assert.equal(itemOf(env, 'm-aaaaaaaa').state, 'host-unreachable');
+  assert.equal(itemOf(env, 'm-bbbbbbbb').state, 'host-unreachable');
+  assert.equal(itemOf(env, 'm-cccccccc').state, 'ok');
+
+  // 共享预算耗尽：第 1 项用掉 120ms（预算 100ms），第 2 项（另一台 NAS）本轮跳过走退避，不等 N×30s
+  const p2 = { ...ADMIN_PLAN, items: [a1, b1] };
+  const envBudget = makeEnv({
+    plan: p2,
+    keychainTryBudgetMs: 100,
+    dnsLookup: async (h) => (h === 'nas-a' ? [{ address: '192.0.2.10', family: 4 }] : [{ address: '192.0.2.20', family: 4 }]),
+    smbKeychain: { 'nas-a': { account: 'admin', isMember: false }, 'nas-b': { account: 'admin', isMember: false } },
+  });
+  envBudget.mountImpl = async (item, cred, e) => {
+    await new Promise((r) => envBudget.clock.setTimeout(r, 120));
+    e.volumes.push({ host: item.host, share: item.share, sub: '', mountPoint: item.mountPoint, byMe: true });
+    return { rc: 0, points: [item.mountPoint] };
+  };
+  envBudget.am.start();
+  await envBudget.clock.advance(200);
+  assert.deepEqual(envBudget.mountCalls.map((c) => c.item.id), ['m-aaaaaaaa'], '每轮共享预算耗尽后后续项推迟到下轮');
+  assert.equal(itemOf(envBudget, 'm-aaaaaaaa').state, 'ok');
+  assert.equal(itemOf(envBudget, 'm-cccccccc').state, 'pending');
+  assert.ok(itemOf(envBudget, 'm-cccccccc').nextRetryAt);
+});
+
+test('Bonjour 候选（X._smb._tcp.local）无 A 记录时不被 getaddrinfo 过滤，仅在钥匙串有条目时直接交给 NetFS', async () => {
+  const existingBonjour = { host: 'NAS1._smb._tcp.local', share: 'Other', sub: '', mountPoint: '/Volumes/Other', byMe: true };
+  const plan = { ...ADMIN_PLAN, items: [{ ...ADMIN_ITEM, hosts: ['NAS1'] }] };
+  // 1) 钥匙串里有 NAS1._smb._tcp.local，且 DNS 对它报 ENOTFOUND（无 A 记录）：照样直接交给 NetFS 挂上
+  const envOk = makeEnv({
+    plan,
+    volumes: [existingBonjour],
+    dnsDown: ['NAS1._smb._tcp.local'],
+    smbKeychain: { 'NAS1._smb._tcp.local': { account: 'admin', isMember: false } },
+  });
+  envOk.mountImpl = async (item, cred, e) => {
+    e.volumes.push({ host: item.host, share: item.share, sub: '', mountPoint: item.mountPoint, byMe: true });
+    return { rc: 0, points: [item.mountPoint] };
+  };
+  await envOk.start();
+  assert.deepEqual(envOk.mountCalls.map((c) => c.item.host), ['NAS1._smb._tcp.local']);
+  assert.equal(envOk.am.status().items[0].state, 'ok');
+  assert.equal(envOk.am.status().items[0].host, 'NAS1._smb._tcp.local');
+
+  // 2) 钥匙串里没有 Bonjour 条目：不会拿 Bonjour 去试（只试原 hosts 第一项 NAS1）
+  const envNone = makeEnv({
+    plan,
+    volumes: [existingBonjour],
+    dnsDown: ['NAS1._smb._tcp.local'],
+    smbKeychain: {},
+  });
+  envNone.mountImpl = async () => ({ rc: 80, points: [] });
+  await envNone.start();
+  assert.deepEqual(envNone.mountCalls.map((c) => c.item.host), ['NAS1']);
 });

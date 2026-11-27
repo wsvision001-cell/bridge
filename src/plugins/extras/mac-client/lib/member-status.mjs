@@ -117,7 +117,11 @@ export function buildMemberRows({ accounts, devices, reports, lastSeen, plans, p
     if (nasDown?.(a.id)) { done({ level: 'bad', ...msg('nas-down') }); continue; }
     const plan = plans?.get?.(a.id);
     if (!plan) { done({ level: 'na', ...msg('locating') }); continue; }
-    if (!plan.ok) { done({ level: plan.code === 'not-located' ? 'na' : 'bad', ...msg(plan.code === 'not-located' ? 'locating' : plan.code) }); continue; }
+    if (!plan.ok) {
+      const locating = plan.code === 'not-located' || plan.code === 'pending';
+      done({ level: locating ? 'na' : 'bad', ...msg(locating ? 'locating' : plan.code) });
+      continue;
+    }
     base.macPath = plan.item.mountPoint;
     if (!credSet) { done({ level: 'bad', ...msg('no-credential') }); continue; }
     const macs = devices?.get?.(a.id) || [];

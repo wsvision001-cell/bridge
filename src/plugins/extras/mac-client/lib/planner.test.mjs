@@ -324,8 +324,9 @@ test('planner：TTL 过期遇 busy 不返回过期 hit；成员首次遇 busy �
     intervalMs: 0,
   });
   await planner.ready;
-  // 首次启动即遇 busy 且无缓存：不抖成 locating(not-located) / server-unreachable，而是 pending
-  assert.equal(planner.snapshot().rows[0].code, 'pending');
+  // 首次启动即遇 busy 且无缓存：不抖成报错，给中性 locating（level: na，内部为 pending）
+  assert.equal(planner.snapshot().rows[0].level, 'na');
+  assert.equal(planner.snapshot().rows[0].code, 'locating');
 
   // 正常定位后得到有效计划
   mode = 'ok';

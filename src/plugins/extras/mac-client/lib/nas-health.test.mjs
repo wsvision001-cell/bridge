@@ -359,16 +359,16 @@ test('downFor 总耗时硬上限：探测卡住超过预算时按已有缓存兜
   await cached.check('a', { force: true });
   await cached.check('a', { force: true });
   assert.equal(cached.stateOf('a').fails, 2);
-  // TTL（10s）内：cachedDownFor 命中，downFor 超时后按 TTL 内缓存继续拦
-  t.now += 5_000;
-  assert.equal(cached.cachedDownFor('\\\\nas\\s\\work\\sub\\x').length, 1);
+  // 探测间隔 15s 内（大于 ttlDownMs=10s 触发复探且复探挂死，小于 cachedDownTtlMs=20s）：消除 10s–15s 空窗，cachedDownFor 仍命中
+  mode = 'hang';
+  t.now += 15_000;
+  assert.equal(cached.cachedDownFor('\\\\nas\\s\\work\\sub\\x').length, 1, '探测周期 15s 内不能出现空窗');
   const t1 = Date.now();
   const blocked = await cached.downFor('\\\\nas\\s\\work\\sub\\x');
-  assert.equal(blocked.length, 1, 'TTL 内已有确认不通的记录：超时按缓存继续拦');
+  assert.equal(blocked.length, 1, 'cachedDownTtlMs 内已有确认不通的记录：复探挂死超时按缓存继续拦');
   assert.ok(Date.now() - t1 < 500, '同样必须在预算内返回');
-  // 超过 TTL（10s）：cachedDownFor 不再用过期 down，新探测挂死超时也不拿陈旧缓存拦
-  mode = 'hang';
-  t.now += 10_000;
-  assert.equal(cached.cachedDownFor('\\\\nas\\s\\work\\x').length, 0, '超过 ttlDownMs 的过期 down 不能再用');
+  // 超过 cachedDownTtlMs（20s）：cachedDownFor 不再用过期 down，新探测挂死超时也不拿陈旧缓存拦
+  t.now += 6_000;
+  assert.equal(cached.cachedDownFor('\\\\nas\\s\\work\\x').length, 0, '超过 cachedDownTtlMs 的过期 down 不能再用');
   assert.equal((await cached.downFor('\\\\nas\\s\\work\\x')).length, 0, '缓存过期且新探测挂死时超时不拿陈旧缓存拦');
 });

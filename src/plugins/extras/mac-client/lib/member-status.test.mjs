@@ -52,6 +52,10 @@ test('服务端这一侧：全员共有的问题、停用、位置问题、没�
     assert.equal(r.status, '没挂上');
   }
   assert.equal(rows({ plan: { ok: false, code: 'not-located' } }).code, 'locating');
+  const pend = rows({ plan: { ok: false, code: 'pending' } });
+  assert.equal(pend.code, 'locating', '计划尚在定位（pending）应显示为中性「正在定位」');
+  assert.equal(pend.level, 'na');
+  assert.equal(pend.status, '不适用');
   assert.equal(rows({ credSet: false }).code, 'no-credential');
 });
 

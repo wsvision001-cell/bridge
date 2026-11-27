@@ -15,7 +15,7 @@ import { parsePath, isWithinParsed } from './paths.mjs';
 import { createLimiter } from './locate.mjs';
 
 export const NAS_DOWN_TEXT = '工作空间所在的 NAS 无法访问，请管理员检查';
-const DEFAULTS = { ttlOkMs: 20_000, ttlDownMs: 10_000, confirmFails: 2, intervalMs: 15_000, downBudgetMs: 5500 };
+const DEFAULTS = { ttlOkMs: 20_000, ttlDownMs: 10_000, cachedDownTtlMs: 20_000, confirmFails: 2, intervalMs: 15_000, downBudgetMs: 5500 };
 const shareKey = (s) => String(s || '').toLowerCase();
 
 /**
@@ -186,12 +186,13 @@ export function createNasHealth(deps) {
     return scopeList().filter((s) => [s.path, ...(s.alts || [])].some((x) => isWithinParsed(parsePath(String(x || '')), p)));
   }
 
-  /** 只看缓存里仍在 TTL 内且已经确认不通的范围（不发起探测），供钩子超时兜底。 */
+  /** 只看缓存里仍在兜底 TTL 内且已经确认不通的范围（不发起探测），供钩子超时兜底；TTL 至少覆盖一个探测周期加余量，避免空窗。 */
   function cachedDownFor(pathText) {
     const t = now();
+    const maxAge = Math.max(o.cachedDownTtlMs, o.ttlDownMs, o.intervalMs ? o.intervalMs + 5000 : 0);
     return scopesFor(pathText).filter((s) => {
       const r = stateOf(s.id);
-      return r.state === 'down' && r.fails >= o.confirmFails && t - r.at < o.ttlDownMs;
+      return r.state === 'down' && r.fails >= o.confirmFails && t - r.at < maxAge;
     });
   }
 
