@@ -11,9 +11,27 @@ import { runNetUse, runRegShares } from './win-net.mjs';
 
 export const MAX_DIRS = 300;
 export const MAX_CANDIDATES = 40;
+export const MAX_NETWORK_LOCATIONS = 60;
 const HIDDEN = new Set(['system volume information', '$recycle.bin', 'config.msi']);
 const LETTERS = 'CDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
 const IO_MS = 5000;
+const CAND_BUDGET_MS = 6000;
+const CAND_PROBE_MS = 2000;
+const BONJOUR = /\._[a-z0-9-]+\._(?:tcp|udp)(?=\.|$)/i;
+const isMissingErr = (e) => !!e && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
+const isThrottleErr = (e) => !!e && (e.code === 'ETIMEOUT' || e.code === 'EBUSY');
+
+function uncRootOf(raw) {
+  const p = parsePath(String(raw || ''));
+  if (!p || p.kind !== 'unc') return '';
+  return formatPath({ kind: 'unc', host: p.host, share: p.share, segs: [] });
+}
+
+function cleanMountHost(raw) {
+  let h = String(raw || '').trim().replace(/\.$/, '').replace(BONJOUR, '');
+  if (/\.local$/i.test(h)) h = h.slice(0, -6);
+  return h;
+}
 
 const FS = {
   stat: (p) => fsp.stat(p),
@@ -25,7 +43,7 @@ const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
 
 export const isHiddenName = (name) => name.startsWith('$') || HIDDEN.has(name.toLowerCase());
 
-/** 上一级：盘根 / UNC 共享根的上一级是「盘符列表」，用空串表示。 */
+/** 上一级：盘根 / UNC 共享根的上一级是顶层列表（盘符与网络位置），用空串表示。 */
 export function parentOf(input) {
   const p = parsePath(input);
   if (!p || p.kind === 'posix' || !p.segs.length) return '';
@@ -91,61 +109,197 @@ export async function listDirs(input, deps = {}) {
   return { ok: true, path: text, parent: parentOf(text), dirs, truncated };
 }
 
+const TIMEOUT_SYM = Symbol('timeout');
+
+function raceMs(fn, ms) {
+  if (!(ms > 0)) return Promise.resolve(TIMEOUT_SYM);
+  const pr = Promise.resolve().then(() => (typeof fn === 'function' ? fn() : fn));
+  pr.catch(() => {});
+  return new Promise((resolve) => {
+    const t = setTimeout(() => resolve(TIMEOUT_SYM), ms);
+    t.unref?.();
+    pr.then(
+      (v) => { clearTimeout(t); resolve(v); },
+      (e) => { clearTimeout(t); resolve({ __err: e }); },
+    );
+  });
+}
+
+async function mapPool(list, concurrency, fn) {
+  const out = new Array(list.length);
+  let i = 0;
+  const worker = async () => {
+    while (i < list.length) {
+      const idx = i++;
+      out[idx] = await fn(list[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, list.length) }, worker));
+  return out;
+}
+
 /**
  * 候选：已经能通到网络位置（UNC、本机共享）的服务端文件夹。来源按顺序：
  *   1. 管理员的 Claude 项目（projects.list，只有 admin 才带 path）；
  *   2. 各盘根目录下的符号链接；
  *   3. 映射盘符；
  *   4. 服务端本机共享。
- * deps：{ ops, who, locate, netUse, regShares, listDrives, fs, limit }。→ [{ path, label, uncText, via, source }]
+ * 目标文件夹已不存在的条目带 missing: true 并排到后面；探测走限流器且受总耗时上限（budgetMs）约束，不因单个挂死共享卡住整页。
+ * deps：{ ops, who, locate, netUse, regShares, listDrives, fs, limit, budgetMs, probeMs, now }。→ [{ path, label, uncText, via, source, missing? }]
  */
 export async function candidates(deps = {}) {
   const locate = deps.locate || realLocate;
   const fs = deps.fs || FS;
   const limit = deps.limit || limitUnc;
-  const out = [];
-  const seen = new Set();
-  const add = (c) => {
-    const k = c.path.toLowerCase();
-    if (seen.has(k) || out.length >= MAX_CANDIDATES) return;
-    seen.add(k);
-    out.push(c);
-  };
-  const viaNetwork = async (path, label, source) => {
-    const l = await locate(path).catch(() => null);
-    if (l && (l.kind === 'unc' || l.kind === 'server-share')) add({ path, label, uncText: l.uncText, via: l.via, source });
-  };
+  const now = deps.now || Date.now;
+  const budgetMs = deps.budgetMs ?? CAND_BUDGET_MS;
+  const probeMs = deps.probeMs ?? CAND_PROBE_MS;
+  const deadline = now() + budgetMs;
+  const remain = () => Math.max(0, deadline - now());
+  const timedOutShares = new Set();
 
-  if (deps.ops) {
-    let projects = [];
-    try { projects = (await deps.ops.call('projects.list', {}, deps.who ? { who: deps.who } : {}))?.projects || []; } catch {}
-    for (const pr of projects.filter((x) => x && x.path && !x.temporary).slice(0, 12)) await viaNetwork(String(pr.path), '项目：' + String(pr.name || pr.path).slice(0, 40), 'project');
+  async function statState(p) {
+    if (typeof fs.stat !== 'function') return 'skip';
+    const ms = Math.min(probeMs, remain());
+    if (!(ms > 0)) return 'timeout';
+    const r = await raceMs(() => limit(() => fs.stat(p), ms), ms);
+    if (r === TIMEOUT_SYM) return 'timeout';
+    if (r && r.__err) {
+      if (isThrottleErr(r.__err)) return 'timeout';
+      return isMissingErr(r.__err) ? 'missing' : 'error';
+    }
+    return 'ok';
   }
 
-  let drives = [];
-  try { drives = await (deps.listDrives || listDrives)({ fs, limit }); } catch {}
-  let links = 0;
-  for (const d of drives) {
-    if (links >= 20) break;
-    let entries = [];
-    try { entries = await limit(() => fs.readdir(d.path), IO_MS); } catch { continue; }
-    for (const e of entries) {
-      if (links >= 20) break;
-      if (!e.isSymbolicLink?.() || isHiddenName(e.name)) continue;
-      links++;
-      await viaNetwork(d.path + e.name, '链接：' + d.path + e.name, 'link');
+  async function viaNetwork(p, label, source) {
+    const root = uncRootOf(p);
+    if (root && timedOutShares.has(root.toLowerCase())) return null;
+    const ms = Math.min(probeMs, remain());
+    if (!(ms > 0)) return null;
+    const r = await raceMs(() => locate(p, { limit, timeoutMs: ms }), ms);
+    if (r === TIMEOUT_SYM) {
+      if (root) timedOutShares.add(root.toLowerCase());
+      return null;
+    }
+    if (!r || r.__err) return null;
+    if (r.kind !== 'unc' && r.kind !== 'server-share') return null;
+    return { path: p, label, uncText: r.uncText, via: r.via, source, ...(r.code === 'target-missing' ? { missing: true } : {}) };
+  }
+
+  // 四类来源的元数据先并行拿齐，防止慢来源拖住后面的来源
+  const [projRes, drivesRes, mapsRes, sharesRes] = await Promise.all([
+    deps.ops ? raceMs(() => deps.ops.call('projects.list', {}, deps.who ? { who: deps.who } : {}), Math.min(probeMs, remain())) : Promise.resolve(null),
+    raceMs(() => (deps.listDrives || listDrives)({ fs, limit, ...(deps.netUse ? { netUse: deps.netUse } : {}), statMs: Math.min(1500, remain()) }), Math.min(probeMs, remain())),
+    raceMs(() => (deps.netUse || runNetUse)(), Math.min(probeMs, remain())),
+    raceMs(() => (deps.regShares || runRegShares)(), Math.min(probeMs, remain())),
+  ]);
+
+  const projects = (projRes && projRes !== TIMEOUT_SYM && !projRes.__err && Array.isArray(projRes.projects) ? projRes.projects : [])
+    .filter((x) => x && x.path && !x.temporary).slice(0, 12);
+  const drives = drivesRes && drivesRes !== TIMEOUT_SYM && !drivesRes.__err && Array.isArray(drivesRes) ? drivesRes : [];
+  const maps = mapsRes && mapsRes !== TIMEOUT_SYM && !mapsRes.__err && Array.isArray(mapsRes) ? mapsRes : [];
+  const shares = (sharesRes && sharesRes !== TIMEOUT_SYM && !sharesRes.__err && Array.isArray(sharesRes) ? sharesRes : [])
+    .filter((s) => s && !/\$$/.test(s.name) && parsePath(s.path));
+
+  // 收集各盘根目录下的符号链接（最多 20 个），与项目/映射盘/本机共享并发探测
+  const linksTask = async () => {
+    const specs = [];
+    for (const d of drives) {
+      if (specs.length >= 20 || remain() <= 0) break;
+      const ms = Math.min(probeMs, remain());
+      const entries = await raceMs(() => limit(() => fs.readdir(d.path), ms), ms);
+      if (!Array.isArray(entries)) continue;
+      for (const e of entries) {
+        if (specs.length >= 20) break;
+        if (!e?.isSymbolicLink?.() || isHiddenName(e.name)) continue;
+        specs.push({ path: d.path + e.name, label: '链接：' + d.path + e.name });
+      }
+    }
+    return mapPool(specs, 4, (sp) => viaNetwork(sp.path, sp.label, 'link'));
+  };
+
+  const projectsTask = () => mapPool(projects, 4, (pr) => viaNetwork(String(pr.path), '项目：' + String(pr.name || pr.path).slice(0, 40), 'project'));
+
+  const mappedTask = () => mapPool(maps, 4, async (m) => {
+    const p = m.drive + '\\';
+    const mp = parsePath(m.unc);
+    const root = mp?.kind === 'unc' ? formatPath({ kind: 'unc', host: mp.host, share: mp.share, segs: [] }) : '';
+    let missing = false;
+    if (!(root && timedOutShares.has(root.toLowerCase()))) {
+      const st = await statState(p);
+      if (st === 'timeout') {
+        if (root) timedOutShares.add(root.toLowerCase());
+      } else if (st === 'missing') {
+        if (mp?.kind === 'unc' && mp.segs.length > 0) {
+          const stRoot = await statState(root);
+          if (stRoot === 'ok') missing = true;
+          else if (stRoot === 'timeout') timedOutShares.add(root.toLowerCase());
+        } else {
+          missing = true;
+        }
+      }
+    }
+    return { path: p, label: '映射盘 ' + m.drive, uncText: m.unc, via: 'mapped', source: 'mapped', ...(missing ? { missing: true } : {}) };
+  });
+
+  const sharesTask = () => mapPool(shares, 4, async (s) => {
+    const st = await statState(s.path);
+    return { path: s.path, label: '本机共享 ' + s.name, uncText: '', via: 'server-share', source: 'share', ...(st === 'missing' ? { missing: true } : {}) };
+  });
+
+  const [projOut, linkOut, mapOut, shareOut] = await Promise.all([projectsTask(), linksTask(), mappedTask(), sharesTask()]);
+
+  const alive = [];
+  const gone = [];
+  const seen = new Set();
+  for (const c of [...projOut, ...linkOut, ...mapOut, ...shareOut]) {
+    if (!c) continue;
+    const k = c.path.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    (c.missing ? gone : alive).push(c);
+  }
+  return [...alive, ...gone].slice(0, MAX_CANDIDATES);
+}
+
+/**
+ * 浏览顶层的「网络位置」列表（UNC 共享根）。列表阶段不做 stat，连不上的点进去走 listDirs 再报超时 / 不可读。
+ * 来源：服务端 net use 的映射 UNC 根、已保存对照表里的 UNC 共享根、各 Mac 上报 mounts 的 host+share（去 .local / Bonjour 后缀）、候选里出现过的 UNC 共享根。
+ * 按大小写不敏感去重。→ [{ name, path, desc }]
+ */
+export async function networkLocations({ netUse, mappings = [], reports = [], candidates: cands = [] } = {}) {
+  const out = [];
+  const seen = new Set();
+  const add = (raw, desc) => {
+    const root = uncRootOf(raw);
+    if (!root) return;
+    const k = root.toLowerCase();
+    if (seen.has(k) || out.length >= MAX_NETWORK_LOCATIONS) return;
+    seen.add(k);
+    out.push({ name: root, path: root, desc });
+  };
+
+  let maps = [];
+  try { maps = await (netUse || runNetUse)(); } catch {}
+  for (const m of Array.isArray(maps) ? maps : []) add(m?.unc, m?.drive ? '映射盘 ' + m.drive : '映射盘');
+
+  for (const r of Array.isArray(mappings) ? mappings : []) add(r?.server, '已保存对照');
+
+  for (const e of Array.isArray(reports) ? reports : []) {
+    const mounts = e?.report?.mounts || e?.mounts || [];
+    const label = e?.deviceName ? 'Mac 挂载（' + e.deviceName + '）' : 'Mac 挂载';
+    for (const m of Array.isArray(mounts) ? mounts : []) {
+      const host = cleanMountHost(m?.host);
+      const share = String(m?.share || '').trim();
+      if (!host || !share) continue;
+      add('\\\\' + host + '\\' + share, label);
     }
   }
 
-  let maps = [];
-  try { maps = await (deps.netUse || runNetUse)(); } catch {}
-  for (const m of maps) add({ path: m.drive + '\\', label: '映射盘 ' + m.drive, uncText: m.unc, via: 'mapped', source: 'mapped' });
-
-  let shares = [];
-  try { shares = await (deps.regShares || runRegShares)(); } catch {}
-  for (const s of shares) {
-    if (/\$$/.test(s.name) || !parsePath(s.path)) continue;
-    add({ path: s.path, label: '本机共享 ' + s.name, uncText: '', via: 'server-share', source: 'share' });
+  for (const c of Array.isArray(cands) ? cands : []) {
+    add(c?.uncText, '候选');
+    add(c?.path, '候选');
   }
+
   return out;
 }

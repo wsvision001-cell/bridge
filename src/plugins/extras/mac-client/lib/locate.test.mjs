@@ -35,7 +35,15 @@ function fakeFs({ links = {}, dirs = [], realFail = false, uncOk = true } = {}) 
     },
     async readlink(p) { return L.get(lower(p)).target; },
     async stat(p) {
-      if (String(p).startsWith('\\\\') && !uncOk) throw enoent();
+      this.calls.push(['stat', p]);
+      const low = lower(p);
+      if (String(p).startsWith('\\\\')) {
+        if (typeof uncOk === 'function') { if (!uncOk(p)) throw enoent(); return {}; }
+        if (!uncOk) throw enoent();
+        for (const v of L.values()) {
+          if (v.reachable === false && lower(v.target).startsWith(low)) throw enoent();
+        }
+      }
       return {};
     },
   };
@@ -190,4 +198,78 @@ test('限流器：排队太多直接拒绝', async () => {
 test('serverIdentity：主机名和非回环地址', () => {
   const id = serverIdentity({ os: base().os });
   assert.deepEqual(id, { names: ['SRV'], addrs: ['192.0.2.5'] });
+});
+
+test('UNC 子目录不存在但共享根通：code=target-missing，共享根 stat 走限流器；共享根也不通才是 server-unreachable', async () => {
+  const limited = [];
+  const limit = (fn) => { limited.push(1); return fn(); };
+  // 共享根 \\nas.example\share 通，旧文件夹名改名后不存在
+  const fsMissing = fakeFs({ uncOk: (p) => lower(p) === '\\\\nas.example\\share' });
+  const r1 = await locate('\\\\nas.example\\share\\old-folder', base({ fs: fsMissing, limit }));
+  assert.equal(r1.kind, 'unc');
+  assert.equal(r1.reachable, false);
+  assert.equal(r1.code, 'target-missing');
+  assert.deepEqual(fsMissing.calls.filter(([op]) => op === 'stat').map(([, p]) => p), ['\\\\nas.example\\share\\old-folder', '\\\\nas.example\\share']);
+  assert.equal(limited.length, 2, '整条路径与共享根两次 stat 都走限流器');
+
+  // 共享根也不通：server-unreachable
+  const fsDown = fakeFs({ uncOk: false });
+  const r2 = await locate('\\\\nas.example\\share\\old-folder', base({ fs: fsDown }));
+  assert.equal(r2.reachable, false);
+  assert.equal(r2.code, 'server-unreachable');
+
+  // 本身就是共享根且不通：不重复 stat 第二次
+  const fsRoot = fakeFs({ uncOk: false });
+  const r3 = await locate('\\\\nas.example\\share', base({ fs: fsRoot }));
+  assert.equal(r3.code, 'server-unreachable');
+  assert.equal(fsRoot.calls.filter(([op]) => op === 'stat').length, 1);
+
+  // 整条路径 stat 超时：不再等第二次 stat，直接 server-unreachable
+  const statCalls = [];
+  const fsTimeout = {
+    ...fakeFs(),
+    async stat(p) { statCalls.push(p); throw Object.assign(new Error('timeout'), { code: 'ETIMEOUT' }); },
+  };
+  const r4 = await locate('\\\\nas.example\\share\\old-folder', base({ fs: fsTimeout }));
+  assert.equal(r4.code, 'server-unreachable');
+  assert.deepEqual(statCalls, ['\\\\nas.example\\share\\old-folder']);
+});
+
+test('符号链接与映射盘指向改名后的 UNC 子目录：共享根通时判 target-missing', async () => {
+  const fsLink = fakeFs({
+    links: { 'E:\\proj': { target: '\\\\nas.example\\share\\old-folder', reachable: false } },
+    dirs: ['E:'],
+    uncOk: (p) => lower(p) === '\\\\nas.example\\share',
+  });
+  const r1 = await locate('E:\\proj', base({ fs: fsLink }));
+  assert.equal(r1.kind, 'unc');
+  assert.equal(r1.via, 'symlink');
+  assert.equal(r1.uncText, '\\\\nas.example\\share\\old-folder');
+  assert.equal(r1.reachable, false);
+  assert.equal(r1.code, 'target-missing');
+
+  // 映射盘 Z: → \\nas.example\share，Z:\ 盘根通但 Z:\old-folder 不存在
+  const fsMapped = {
+    realpath: async () => { throw enoent(); },
+    lstat: async (p) => { if (lower(p).replace(/\\$/, '') === 'z:') return { isSymbolicLink: () => false }; throw enoent(); },
+    readlink: async () => { throw enoent(); },
+    stat: async (p) => { if (lower(p) === '\\\\nas.example\\share') return {}; throw enoent(); },
+  };
+  const r2 = await locate('Z:\\old-folder', base({ fs: fsMapped, netUse: async () => [{ drive: 'Z:', unc: '\\\\nas.example\\share' }] }));
+  assert.equal(r2.via, 'mapped');
+  assert.equal(r2.reachable, false);
+  assert.equal(r2.code, 'target-missing');
+
+  // 映射盘直接指到改名后的子目录 Z: → \\nas.example\share\old-folder，盘根打不开但共享根通
+  const fsMappedSub = fakeFs({ uncOk: (p) => lower(p) === '\\\\nas.example\\share' });
+  const r3 = await locate('Z:\\', base({ fs: fsMappedSub, netUse: async () => [{ drive: 'Z:', unc: '\\\\nas.example\\share\\old-folder' }] }));
+  assert.equal(r3.via, 'mapped');
+  assert.equal(r3.reachable, false);
+  assert.equal(r3.code, 'target-missing');
+
+  // 映射盘直接指到共享根 Z: → \\nas.example\share 且盘根打不开：不误判为 target-missing
+  const fsMappedRootDown = fakeFs({ uncOk: true });
+  const r4 = await locate('Z:\\work', base({ fs: fsMappedRootDown, netUse: async () => [{ drive: 'Z:', unc: '\\\\nas.example\\share' }] }));
+  assert.equal(r4.reachable, false);
+  assert.equal(r4.code, 'server-unreachable');
 });

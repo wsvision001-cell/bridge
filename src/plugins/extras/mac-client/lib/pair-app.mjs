@@ -14,7 +14,8 @@
 
 import { parsePath, formatPath, normalizeRules } from './paths.mjs';
 import { locate as realLocate, serverIdentity as realIdentity } from './locate.mjs';
-import { listDirs as realListDirs, listDrives as realListDrives, candidates as realCandidates, parentOf } from './browse.mjs';
+import { listDirs as realListDirs, listDrives as realListDrives, candidates as realCandidates, networkLocations as realNetworkLocations, parentOf } from './browse.mjs';
+import { runNetUse as realNetUse } from './win-net.mjs';
 import { ownDevices as realOwnDevices, isMacDevice } from './devices.mjs';
 import { pairOne, explain, AUTO_NOTE, isAutoNote } from './pairing.mjs';
 import { testPairing as realTestPairing, probeMessage } from './probe.mjs';
@@ -77,6 +78,7 @@ const forbidden = () => Object.assign(new Error('只有服务器主机能用路�
 export function createPairApp({ ctx, channel, getMappings, isHost, members = null, health = null, deps = {} }) {
   const D = {
     locate: realLocate, candidates: realCandidates, listDirs: realListDirs, listDrives: realListDrives,
+    networkLocations: realNetworkLocations, netUse: realNetUse,
     ownDevices: (who) => realOwnDevices(ctx.ops, who), testPairing: realTestPairing, serverIdentity: realIdentity, now: Date.now,
     refresh: (who) => { try { ctx.ui?.refresh?.(APP_ID, who ? { who } : {}); } catch {} },
     ...deps,
@@ -166,7 +168,10 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
             : {
               type: 'list', empty: '没有找到候选，可以用下面的浏览或直接输入路径',
               items: cand.list.map((c) => ({
-                id: c.path, title: c.path, desc: `${c.label}${c.uncText ? ' → ' + c.uncText : ''}`, icon: 'folder',
+                id: c.path, title: c.path,
+                desc: `${c.label}${c.uncText ? ' → ' + c.uncText : ''}${c.missing ? ' · 目标文件夹不存在' : ''}`,
+                icon: 'folder',
+                ...(c.missing ? { tone: 'warn', badge: '不存在' } : {}),
                 action: { name: 'pick', args: { path: c.path } },
               })),
             },
@@ -289,14 +294,33 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
         ...(st.browse && listing?.ok !== false ? [{ label: '选这个文件夹', action: { name: 'pick', args: { path: st.browse } }, style: 'primary' }] : []),
         { label: '返回', action: 'back', style: 'secondary' },
       ] },
-      { type: 'text', text: `当前位置：${st.browse || '（盘符）'}`, tone: 'muted' },
+      { type: 'text', text: `当前位置：${st.browse || '（盘符与网络位置）'}`, tone: 'muted' },
     ];
     if (!listing) return [...top, { type: 'empty', title: '没有读到这个位置', desc: '页面状态过期了，点「返回」重新开始', icon: 'folder' }];
     if (listing.ok === false) return [...top, { type: 'empty', title: '读不了这个位置', desc: listing.message, icon: 'folder' }];
+    if (!st.browse) {
+      const driveItems = listing.dirs.map((d) => ({
+        id: d.path, title: d.name || d.path, desc: '', icon: 'folder',
+        action: { name: 'browse', args: { path: d.path } },
+      }));
+      const netItems = (listing.network || []).map((n) => ({
+        id: n.path, title: n.name || n.path, desc: n.desc || '', icon: 'folder',
+        action: { name: 'browse', args: { path: n.path } },
+        trailing: { type: 'button', label: '选这个', action: { name: 'pick', args: { path: n.path } } },
+      }));
+      return [
+        ...top,
+        { type: 'section', title: '本机盘符', children: [{ type: 'list', items: driveItems, empty: '没有可用的盘符' }] },
+        {
+          type: 'section', title: '网络位置', desc: '来自映射盘、已保存对照、Mac 上报和候选；连不上的点进去再提示。',
+          children: [{ type: 'list', items: netItems, empty: '还没有发现网络位置，可返回直接输入 \\\\主机\\共享 路径' }],
+        },
+      ];
+    }
     const items = listing.dirs.map((d) => ({
       id: d.path, title: d.name || d.path, desc: d.link ? '符号链接' : '', icon: 'folder',
       action: { name: 'browse', args: { path: d.path } },
-      ...(st.browse ? { trailing: { type: 'button', label: '选这个', action: { name: 'pick', args: { path: d.path } } } } : {}),
+      trailing: { type: 'button', label: '选这个', action: { name: 'pick', args: { path: d.path } } },
     }));
     return [...top, { type: 'list', items, empty: '这里没有子文件夹' }, ...(listing.truncated ? [{ type: 'text', text: '只显示前 300 个，请进到更深一层或直接输入路径。', tone: 'muted' }] : [])];
   }
@@ -311,7 +335,10 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
       const m = explain(located.code || 'invalid', {});
       return [...out, { type: 'empty', title: m.message, desc: m.hint, icon: 'folder' }];
     }
-    const lines = [`网络位置：${located.uncText}（${VIA_TEXT[located.via] || ''}${located.reachable === false ? '，服务端现在连不上' : ''}）`];
+    const problemText = located.reachable === false
+      ? (located.code === 'target-missing' ? '，NAS 能连上，但没有这个文件夹（可能被改名或删了）' : '，服务端现在连不上')
+      : '';
+    const lines = [`网络位置：${located.uncText}（${VIA_TEXT[located.via] || ''}${problemText}）`];
     if (located.chain?.length > 2) lines.push('经过：' + located.chain.join(' → '));
     out.push({ type: 'text', text: lines.join('\n'), tone: located.reachable === false ? 'warn' : undefined });
     const throughLink = located.kind === 'unc' && located.via !== 'unc';
@@ -440,8 +467,16 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
       const path = clip(typeof args?.path === 'string' ? args.path : '', 400);
       const s = sessionOf(who);
       if (!path) {
-        const drives = await D.listDrives({});
-        s.listing = { ok: true, path: '', parent: '', dirs: drives.map((d) => ({ name: d.name, path: d.path })), truncated: false };
+        const [drives, network] = await Promise.all([
+          D.listDrives({}),
+          D.networkLocations({ netUse: D.netUse, mappings: getMappings() || [], reports: channel.listReports(), candidates: cand.list }),
+        ]);
+        s.listing = {
+          ok: true, path: '', parent: '',
+          dirs: drives.map((d) => ({ name: d.name, path: d.path })),
+          network: Array.isArray(network) ? network : [],
+          truncated: false,
+        };
       } else {
         s.listing = await D.listDirs(path, {});
         if (s.listing.ok === false) s.listing = { ...s.listing, path: formatPath(parsePath(path) || {}) || path };

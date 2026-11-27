@@ -93,6 +93,10 @@ export const MESSAGES = {
     message: `服务端连不上 ${p.unc ? bs(p.unc) : '这个共享'}`,
     hint: '可能是对方没开共享、已睡眠或掉线，或者凭据不对。请在服务端的资源管理器里手动打开一次试试',
   }),
+  'target-missing': (p) => ({
+    message: 'NAS 能连上，但没有这个文件夹（可能被改名或删了）',
+    hint: `服务端能访问 ${p.unc ? bs(p.unc) : '这个共享'}，但里面没有这个目录。请重新选择文件夹，或修正对应的项目路径 / 目录符号链接`,
+  }),
   'device-offline': () => ({ message: '这台 Mac 现在不在线', hint: '请打开那台 Mac 上的 Bridge 客户端' }),
   'no-report': () => ({
     message: '还没有收到这台 Mac 的上报',
@@ -162,7 +166,7 @@ export function pairOne({ located, report, device, server }) {
   const r = l.kind === 'unc' && !isServer && hostsMatch(macAl, hostAl)
     ? pairOwnShare(l, report, ctx, segs)
     : pairMount(l, report, ctx, segs, isServer ? srvAl : hostAl, isServer ? 'C' : 'A');
-  if (r.ok && l.reachable === false) return fail('server-unreachable', ctx);
+  if (r.ok && l.reachable === false) return fail(l.code === 'target-missing' ? 'target-missing' : 'server-unreachable', ctx);
   return r;
 }
 
