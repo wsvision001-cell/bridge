@@ -430,7 +430,11 @@ export function createPlanner(deps) {
       if (!id && !skipped) continue;
       if (skipped) { out.push({ device: st.name || deviceId, state: skipped.code }); continue; }
       const it = deps.channel.getReport(deviceId)?.report?.automount?.items?.find((x) => x.id === id);
-      out.push({ device: st.name || deviceId, state: it ? it.state : 'pending' });
+      out.push({
+        device: st.name || deviceId,
+        state: it ? it.state : 'pending',
+        ...(it?.blockedUntil ? { blockedUntil: it.blockedUntil } : {}),
+      });
     }
     return out;
   }

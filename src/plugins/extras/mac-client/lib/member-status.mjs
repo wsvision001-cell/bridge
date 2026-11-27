@@ -4,6 +4,7 @@
 const WIDE_HINT = '改成以 {账号} 结尾的模板（一人一个共享更稳妥）；确实要挂整个共享时再打开「允许挂上整个共享」，挂上的范围会比他自己的目录大';
 
 const retryText = (p) => (p.nextRetryAt ? `（下次重试：${p.nextRetryAt}）` : '');
+const blockedText = (p) => (p.blockedUntil ? `（暂停重试到 ${p.blockedUntil}）` : '');
 
 /** 原因码 → { message, hint }。p 是上下文（problem、mountPoints、nextRetryAt、tier）。 */
 export const MEMBER_MESSAGES = {
@@ -31,8 +32,8 @@ export const MEMBER_MESSAGES = {
   'client-old': () => ({ message: 'Mac 在线，但客户端不会自动挂载', hint: '升级 Mac 上的 Bridge 客户端' }),
   pending: (p) => ({ message: '正在挂载或等待重试' + (p.nextRetryAt ? `（下次重试：${p.nextRetryAt}）` : ''), hint: 'NAS 没开或者网络不通时，客户端会自己重试' }),
   // 客户端报来的结果码
-  'auth-failed': () => ({ message: 'NAS 拒绝了统一账号的用户名或密码', hint: '检查插件里配的凭据；客户端不会反复重试，免得把 NAS 账号锁了' }),
-  'auth-needed': () => ({ message: '需要先在访达里连一次并记住密码', hint: '在访达里连一次 smb://…，勾选「在钥匙串中记住此密码」' }),
+  'auth-failed': (p = {}) => ({ message: 'NAS 拒绝了统一账号的用户名或密码' + blockedText(p), hint: '检查插件里配的凭据；客户端不会反复重试，免得把 NAS 账号锁了' }),
+  'auth-needed': (p = {}) => ({ message: '需要先在访达里连一次并记住密码' + blockedText(p), hint: '在访达里连一次 smb://…，勾选「在钥匙串中记住此密码」' }),
   'host-unreachable': (p) => ({ message: 'Mac 连不上 NAS' + retryText(p), hint: '检查 NAS 是否开机、Mac 的网络' }),
   'path-missing': () => ({ message: 'NAS 上没有这个共享或子目录', hint: '检查共享名、子目录是否存在' }),
   suffixed: (p) => ({ message: `Mac 把它挂成了 ${(p.mountPoints || [])[0] || '/Volumes/…-1'}，说明已经有一个同名的卷`, hint: '请在访达里推出多余的那个，客户端会自动重挂' }),
@@ -86,7 +87,7 @@ function evalDevice({ dev, account, plan, planRev, report, lastSeen, now }) {
     if (plan.warn === 'server-unreachable') return { rank: 1, level: 'warn', mountedOk: true, ...msg('server-warn') };
     return { rank: 0, level: 'ok', mountedOk: true, ...msg('ok') };
   }
-  const p = { mountPoints: item.mountPoints || (item.mountPoint ? [item.mountPoint] : []), nextRetryAt: item.nextRetryAt || '' };
+  const p = { mountPoints: item.mountPoints || (item.mountPoint ? [item.mountPoint] : []), nextRetryAt: item.nextRetryAt || '', blockedUntil: item.blockedUntil || '' };
   return { rank: item.state === 'pending' ? 2 : 4, level: 'bad', ...msg(item.state, p) };
 }
 

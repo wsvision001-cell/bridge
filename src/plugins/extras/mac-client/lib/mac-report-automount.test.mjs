@@ -119,3 +119,21 @@ test('automount：保留诊断字段 host（去 user@）与白名单枚举 accou
   assert.equal(by['m-00000002'].host, undefined);
   assert.equal(by['m-00000002'].account, undefined, '非白名单的任意账号名必须丢掉');
 });
+
+test('automount：auth-failed / auth-needed 放行合法 ISO blockedUntil，非 auth 状态或非法时间丢弃', () => {
+  const r = sanitizeReport({
+    ...SAMPLE,
+    automount: {
+      ...AM,
+      items: [
+        { id: 'm-00000001', state: 'auth-needed', mountPoint: '/Volumes/Projects', blockedUntil: '2026-11-27T12:30:00Z' },
+        { id: 'm-00000002', state: 'auth-failed', mountPoint: '/Volumes/Projects', blockedUntil: 'not-a-date' },
+        { id: 'm-00000003', state: 'ok', mountPoint: '/Volumes/Projects', blockedUntil: '2026-11-27T12:30:00Z' },
+      ],
+    },
+  });
+  const by = Object.fromEntries(r.report.automount.items.map((x) => [x.id, x]));
+  assert.equal(by['m-00000001'].blockedUntil, '2026-11-27T12:30:00Z');
+  assert.equal(by['m-00000002'].blockedUntil, undefined);
+  assert.equal(by['m-00000003'].blockedUntil, undefined);
+});

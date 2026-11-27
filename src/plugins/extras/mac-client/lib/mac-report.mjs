@@ -53,6 +53,7 @@ export const AUTOMOUNT_STATES = Object.freeze([
 ]);
 // 客户端按退避梯子重试的状态：这些状态会带下一次重试的时间（别的状态是封锁或终态，不重试）
 const RETRY_STATES = ['pending', 'host-unreachable', 'mount-failed', 'keychain-locked', 'keychain-error'];
+const AUTH_STATES = ['auth-failed', 'auth-needed'];
 const ITEM_ID_RE =/^m-[0-9a-f]{8}$/;
 const PLAN_REV_RE = /^[0-9a-f]{16}$/;
 const CRED_REV_RE = /^[A-Za-z0-9_-]{1,40}$/;
@@ -86,6 +87,7 @@ export function sanitizeAutomount(raw, { planIds = null } = {}) {
     if (it.account === 'member-credential') out.account = 'member-credential';
     if (typeof it.bridgeDirVisible === 'boolean') out.bridgeDirVisible = it.bridgeDirVisible;
     if (RETRY_STATES.includes(it.state) && isoOk(it.nextRetryAt)) out.nextRetryAt = it.nextRetryAt;
+    if (AUTH_STATES.includes(it.state) && isoOk(it.blockedUntil)) out.blockedUntil = it.blockedUntil;
     if (it.state === 'mount-failed' && Number.isInteger(it.rc) && Math.abs(it.rc) < 2 ** 31) out.rc = it.rc;
     if (isoOk(it.at)) out.at = it.at;
     items.push(out);

@@ -90,6 +90,7 @@ function createAgent({
   let curBase = '';
   let halted = false;          // 401：停到基址变了为止
   let blockedUntil = 0;
+  let rateLimitedUntil = 0;    // 服务端 429 带来的限频截止时间：同服务器 revoke() 不得清除它
   const backoffs = {};         // 各接口各自的退避秒数（报告成功不该冲掉长轮询的退避）
   let fastEmpty = 0;
   let reportIntervalMs = DEFAULT_REPORT_SEC * 1000;
@@ -136,6 +137,7 @@ function createAgent({
     curBase = b;
     halted = false;
     blockedUntil = 0;
+    rateLimitedUntil = 0;
     for (const k of Object.keys(backoffs)) delete backoffs[k];
     fastEmpty = 0;
     if (b) {
@@ -189,6 +191,8 @@ function createAgent({
       case 400: say(`${label}：服务端认为请求不合法（${body?.code || 400}）`); break;
       case 429: {
         const sec = clamp(Number(body?.retryAfterSec) || 30, 5, 600);
+        const until = clock.now() + sec * 1000;
+        rateLimitedUntil = Math.max(rateLimitedUntil, until);
         blockFor(sec * 1000); say(`${label}：被限频，${sec} 秒后再试`); break;
       }
       default: {
@@ -298,7 +302,7 @@ function createAgent({
     if (task?.type === 'report') await doReport('admin').catch((error) => say('上报出错：' + errText(error)));
     else if (task?.type === 'probe') await doProbe(task, myGen);
     // 挂载可能要几十秒（NAS 慢、要等密码弹窗）：不等它做完，长轮询接着走
-    else if (task?.type === 'mounts' && automount) Promise.resolve(automount.sync('task')).catch((error) => say('挂载出错：' + errText(error)));
+    else if (task?.type === 'mounts' && automount) Promise.resolve(automount.sync('task', task.retryAuth === true ? { retryAuth: true } : undefined)).catch((error) => say('挂载出错：' + errText(error)));
   }
 
   // ---- 自动挂载 ----
@@ -490,8 +494,10 @@ function createAgent({
       revokingCount--;
     }
     if (active && revokingCount === 0) {
-      // revoke 主动中止的请求已在 call() 里跳过 backoff，不碰服务端限频（429 等）留下的 blockedUntil；
-      // 若基址已换，syncBase 会整体清零；清理完毕且当前未受限频阻塞时叫醒因 revokingCount 睡着的轮询立刻恢复
+      // 重置旧账号的退避阶梯与空轮询计数；但保留服务端 429 限频带来的 blockedUntil（若基址已换，syncBase 会整体清零）
+      for (const k of Object.keys(backoffs)) delete backoffs[k];
+      fastEmpty = 0;
+      if (blockedUntil > rateLimitedUntil) blockedUntil = rateLimitedUntil;
       syncBase();
       if (gate() === 0) {
         for (const entry of [...pending]) {

@@ -203,6 +203,27 @@ test('管理员 Mac 的计划：按规则和定位结果；没定位到的规则
   assert.deepEqual(tags, [{ device: 'MacBook', state: 'pending' }]);
   assert.deepEqual(planner.adminTags(2).map((t) => t.state), ['not-found']);
   planner.dispose();
+
+  // adminTags 带出 auth 封锁的 blockedUntil，供配对页对照行 tag 显示暂停到什么时候
+  const b2 = build({
+    mappings: [{ server: '\\\\nas\\Projects\\p1', mac: '/Volumes/Projects/p1', device: 'd-admin' }],
+    locs: {
+      [ROOT]: UL('nas', 's', ['users']), [SYS]: UL('nas', 's', ['users', '_system']),
+      '\\\\nas\\Projects\\p1': UL('nas', 'Projects', ['p1']),
+    },
+    adminReports: {
+      'd-admin': {
+        report: {
+          host: { names: ['Mac'], addrs: [] }, mounts: [], shares: [],
+          automount: { planRev: 'x'.repeat(16), items: [{ id: plan.items[0].id, state: 'auth-needed', blockedUntil: '2026-11-27T12:30:00Z' }] },
+        },
+      },
+    },
+  });
+  await b2.planner.ready;
+  await b2.planner.planOf({ id: 'd-admin', owner: 'admin', name: 'MacBook' });
+  assert.deepEqual(b2.planner.adminTags(1), [{ device: 'MacBook', state: 'auth-needed', blockedUntil: '2026-11-27T12:30:00Z' }]);
+  b2.planner.dispose();
 });
 
 test('管理员 Mac：automount 关着回空清单', async () => {

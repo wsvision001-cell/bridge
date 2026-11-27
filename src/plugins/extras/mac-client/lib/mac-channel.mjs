@@ -91,7 +91,13 @@ export function createMacChannel({ ctx, deviceAuth, store = null, now = Date.now
   function enqueue(deviceId, task) {
     if (roles.get(deviceId) === 'member' && task.type !== 'mounts') return;   // 成员的设备只会收到挂载任务
     const q = queues.get(deviceId) || [];
-    if ((task.type === 'report' || task.type === 'mounts') && q.some((x) => x.type === task.type)) return;
+    if (task.type === 'report' || task.type === 'mounts') {
+      const existing = q.find((x) => x.type === task.type);
+      if (existing) {
+        if (task.type === 'mounts' && task.retryAuth === true) existing.retryAuth = true;
+        return;
+      }
+    }
     q.push({ ...task, queuedAt: now() });
     queues.set(deviceId, q);
     if (waiters.has(deviceId)) {
@@ -322,14 +328,15 @@ export function createMacChannel({ ctx, deviceAuth, store = null, now = Date.now
   // ── 给配对应用、挂载计划器用的接口 ────────────────────────────────
   const roleOf = (device) => (device.owner === 'admin' ? 'admin' : /^u:.+/.test(String(device.owner || '')) ? 'member' : null);
 
-  /** 让这些设备马上重新取一次挂载清单（计划或凭据变了、管理员点了刷新）。reason ∈ MOUNT_REASONS。 */
-  function pushMounts(deviceIds, reason = 'plan-changed') {
+  /** 让这些设备马上重新取一次挂载清单（计划或凭据变了、管理员点了刷新）。reason ∈ MOUNT_REASONS；retryAuth:true 通知客户端尝试解封认证暂停（仍受令牌桶约束）。 */
+  function pushMounts(deviceIds, reason = 'plan-changed', opts = {}) {
     const why = MOUNT_REASONS.includes(reason) ? reason : 'plan-changed';
+    const retryAuth = opts?.retryAuth === true;
     let n = 0;
     for (const id of deviceIds || []) {
       // 自己主动推的任务，设备收到后重拉清单不能被自己的 5 秒限频挡回（挡回去客户端就收不到降档 / 凭据更新）
       lastMountsAt.delete(String(id));
-      enqueue(String(id), { type: 'mounts', reason: why });
+      enqueue(String(id), { type: 'mounts', reason: why, ...(retryAuth ? { retryAuth: true } : {}) });
       n++;
     }
     return n;

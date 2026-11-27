@@ -37,6 +37,7 @@ function build(over = {}) {
   };
   const app = createPairApp({
     ctx, channel, getMappings: () => mappings, isHost: async (w) => w?.kind === 'admin',
+    ...(over.members ? { members: over.members } : {}),
     deps: {
       locate: async (p) => { log.locates.push(p); return over.located || LOC_NAS; },
       candidates: async () => over.candidates || [{ path: 'E:\\nas-projects', label: '链接：E:\\nas-projects', uncText: '\\\\nas\\Projects', via: 'symlink', source: 'link' }],
@@ -439,4 +440,21 @@ test('registerPairApp：有声明式应用能力才登记，登记项是只给�
   assert.equal(registerPairApp({ has: () => false, ui: { app() { throw new Error('不该调'); } } }, { channel, getMappings: () => [], isHost: async () => true }), null);
   assert.equal(registerPairApp({ has: () => true, ui: {} }, { channel, getMappings: () => [], isHost: async () => true }), null);
   void json;
+});
+
+test('已保存对照行的自动挂载 tag：auth-needed / auth-failed 带 blockedUntil 时显示暂停到什么时候', async () => {
+  const { app } = build({
+    mappings: [{ server: 'E:\\nas-projects\\p1', mac: '/Volumes/Projects/p1', device: MAC.id }],
+    members: {
+      planner: { adminTags: () => [{ device: 'MacBook', state: 'auth-needed', blockedUntil: '2026-11-27T12:30:00Z' }], snapshot: () => ({ rows: [], counts: { ok: 0, bad: 0, total: 0 } }) },
+      getRule: () => ({ enabled: false, mac: '', wide: false }),
+      creds: { info: () => ({ available: true, set: false }) },
+      deliveredDevices: () => 0,
+      onCredChanged: () => {},
+    },
+  });
+  const tree = await app.view(ADMIN, { state: { screen: 'home' } });
+  const row = items(tree).find((i) => i.desc && i.desc.includes('自动挂载'));
+  assert.ok(row, '对照行应带自动挂载 tag');
+  assert.match(row.desc, /暂停到 \d\d:\d\d/, '应显示暂停到 HH:MM');
 });
