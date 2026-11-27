@@ -490,13 +490,13 @@ function createAgent({
       revokingCount--;
     }
     if (active && revokingCount === 0) {
-      // 同一服务器换账号时基址不变，syncBase 不会重置退避：这里把中止旧请求留下的退避一并清零，并叫醒睡着的轮询立刻恢复
-      blockedUntil = 0;
-      for (const k of Object.keys(backoffs)) delete backoffs[k];
-      fastEmpty = 0;
+      // revoke 主动中止的请求已在 call() 里跳过 backoff，不碰服务端限频（429 等）留下的 blockedUntil；
+      // 若基址已换，syncBase 会整体清零；清理完毕且当前未受限频阻塞时叫醒因 revokingCount 睡着的轮询立刻恢复
       syncBase();
-      for (const entry of [...pending]) {
-        if (entry.wake) { cancel(entry); entry.wake(); }
+      if (gate() === 0) {
+        for (const entry of [...pending]) {
+          if (entry.wake) { cancel(entry); entry.wake(); }
+        }
       }
     }
     return r || {};

@@ -451,7 +451,7 @@ test('revoke() 进行中即使基址已换、/Volumes 触发或轮询醒来，�
   env.agent.stop();
 });
 
-test('同服务器换账号 revoke()：abort 在途请求不留退避，清理完立刻恢复轮询', async () => {
+test('同服务器换账号 revoke()：abort 在途请求不留退避，清理完立刻恢复轮询；但不清除服务端 429 限频的 blockedUntil', async () => {
   const env = makeEnv({ tasks: [LONGPOLL, LONGPOLL] });
   env.agent.start();
   await env.clock.advance(100);
@@ -461,4 +461,16 @@ test('同服务器换账号 revoke()：abort 在途请求不留退避，清理�
   await env.clock.advance(500);
   assert.equal(env.of('tasks').length, 2, 'abort 引起的退避必须被清零，revoke 完成后立刻恢复轮询而非等 5 秒退避');
   env.agent.stop();
+
+  // 服务端先回 429（60 秒限频），期间同服务器 revoke() 不得清除 429 带来的 blockedUntil
+  const rl = makeEnv({ tasks: [{ status: 429, body: { v: 1, retryAfterSec: 60 } }, LONGPOLL] });
+  rl.agent.start();
+  await rl.clock.advance(100);
+  assert.equal(rl.of('tasks').length, 1);
+  await rl.agent.revoke();
+  await rl.clock.advance(10_000);
+  assert.equal(rl.of('tasks').length, 1, 'revoke 不得清掉服务端 429 限频的 blockedUntil');
+  await rl.clock.advance(55_000);
+  assert.equal(rl.of('tasks').length, 2, '限频到期后才恢复轮询');
+  rl.agent.stop();
 });
