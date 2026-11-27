@@ -54,7 +54,7 @@ export function approvalBridge(ctx, o) {
   async function approvalCard(ev, rule = false) {
     const out = await presentCard(ctx, o, {
       qid: ev.qid, sessionId: ev.sessionId, ev, kind: 'permission',
-      questions: [{ header: 'Codex', question: ev.title + (ev.preview?.command ? '：' + ev.preview.command.slice(0, 200) : '') }],
+      questions: [{ header: 'Codex', question: ev.title + (ev.preview?.command ? '：' + E.shownCommand(ev.preview.command).slice(0, 200) : '') }],
     });
     const decision = decisionOf(out, { always: ev.canAlways, rule });
     try { o.send(E.permAnswer(ev, out.why ? 'cancelled' : decision, byOf(out, decision))); } catch {}

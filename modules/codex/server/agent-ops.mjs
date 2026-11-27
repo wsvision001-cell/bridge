@@ -11,7 +11,7 @@ import * as codexProjects from './codex-projects.mjs';
 import { codexGenKey } from './agents/codex/gen.mjs';
 import { ownsThread } from './ownership.mjs';
 
-const LABEL = 'ChatGPT · Codex';
+const LABEL = 'Codex';
 const TERMINAL = new Set(['done', 'error', 'interrupted']);
 const clip = (s, n) => { s = String(s || ''); return s.length > n ? s.slice(0, n) + '…' : s; };
 const sleep = (ms, signal) => new Promise((resolve) => {

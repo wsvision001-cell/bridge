@@ -19,5 +19,5 @@ export function codexLive(ctx) {
       asks.push({ sessionId: g.sessionId, id: String(e.qid || ''), kind: e.kind || 'question', header: clip(q?.header, 60), question: clip(q?.question, 200) });
     }
   }
-  return { agent: 'codex', label: 'ChatGPT · Codex', runs, asks };
+  return { agent: 'codex', label: 'Codex', runs, asks };
 }

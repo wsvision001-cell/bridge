@@ -4,7 +4,7 @@
 # 签名（审查 D16）：有正式签名配置就出 release 包（正式签名、不可调试），否则照旧出 debug 签名包。签名配置按顺序找：
 #   -Signing <文件>  >  环境变量 BRIDGE_ANDROID_SIGNING  >  <overlay>\android-signing\signing.properties
 #   overlay 目录：-Overlay <目录>  >  环境变量 BRIDGE_OVERLAY_DIR  >  数据根 config.json 的 overlayDir
-# overlay 只提供签名配置：前端（原版视觉资源 web/src/visuals/、Codex 分页的界面 web/public/chatgpt/）都在本仓库，
+# overlay 只提供签名配置：前端（原版视觉资源 web/src/visuals/）都在本仓库，
 # 私有版、公开版构建出同一套前端。
 # 签名配置是 .properties（storeFile / storePassword / keyAlias / keyPassword / certSha256 / enabled），密钥库与口令只在
 # 私有 overlay 里，不进本仓库。写了 enabled 且不是 true 的配置不用：从 overlay 自动找到的照旧出 debug 包（首发当天才切换），
@@ -136,11 +136,6 @@ try {
 }
 if ($LASTEXITCODE -ne 0) { throw "frontend build failed (exit $LASTEXITCODE)" }
 if (-not (Test-Path "$stage\index.html") -or -not (Test-Path "$stage\quick.html")) { throw "apk 前端构建产物不完整（$stage 缺 index.html/quick.html）" }
-# 源码带 Codex 扩展：包里必须有 Codex 分页的界面，别出一个打开 Codex 只显示「此版本未包含」的包
-# （web/scripts/chatgpt-page.mjs 在构建期已经拦过一道，这里再核对进包的暂存目录）。
-if ((Test-Path "$root\modules\codex\bridge-module.json") -and -not (Test-Path "$stage\chatgpt\index.html")) {
-  throw "前端产物里没有 chatgpt\index.html：web/public/chatgpt/ 缺了 Codex 分页的界面"
-}
 
 Write-Host '[2/4] copying frontend into android assets/www/app...' -ForegroundColor Cyan
 $dst = "$root\android\app\src\main\assets\www\app"
@@ -187,9 +182,7 @@ if ($LASTEXITCODE -ne 0) { Get-Content "$root\gradle-build.log" -Tail 25; throw 
 Write-Host '[4/4] verifying + writing apk to repo root...' -ForegroundColor Cyan
 $apk = if ($signFile) { "$root\android\app\build\outputs\apk\release\app-release.apk" } else { "$root\android\app\build\outputs\apk\debug\app-debug.apk" }
 # 进包核对（公开版、私有版都做）：暂存 assets 里的每个文件都得在 apk 里，被打包规则吞掉的当场报错。
-# 源码带 Codex 扩展：再点名断言 Codex 分页的界面在包里（和上面 [1/4] 对暂存目录的检查同一条件）。
 $needInApk = @()
-if (Test-Path "$root\modules\codex\bridge-module.json") { $needInApk += 'www/app/chatgpt/index.html' }
 $nAssets = Assert-ApkAssets $apk "$root\android\app\src\main\assets" $needInApk
 Write-Host "    进包核对通过：assets 下 $nAssets 个文件全在 apk 里" -ForegroundColor DarkGray
 $code = (Select-String -Path "$root\src\config\versions.mjs" -Pattern 'APP_VERSION_CODE = (\d+)').Matches[0].Groups[1].Value

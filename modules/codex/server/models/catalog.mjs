@@ -12,6 +12,11 @@ import { setModelSupport } from '../pool/router.mjs';
 const TTL_MS = 30 * 60_000;
 const cache = new Map();     // accountId -> { models, at }
 const pending = new Map();
+const listeners = new Set();
+
+/** 某个号的目录变了（第一次拉到，或型号有增减）：fn(accountId)。界面据此重拉选择器。 */
+export function onCatalogChange(fn) { listeners.add(fn); return () => listeners.delete(fn); }
+const sig = (list) => (list || []).map((m) => m.id).join('|');
 
 export function normalizeModel(m) {
   if (!m || typeof m !== 'object' || !m.model) return null;
@@ -49,7 +54,9 @@ export async function modelsFor(accountId, { force = false } = {}) {
         cursor = r?.nextCursor || null;
         if (!cursor) break;
       }
+      const changed = !hit || sig(hit.models) !== sig(out);
       cache.set(accountId, { models: out, at: Date.now() });
+      if (changed) for (const fn of listeners) { try { fn(accountId); } catch {} }
       return out;
     })().catch(() => hit?.models || null).finally(() => pending.delete(accountId)));
   }

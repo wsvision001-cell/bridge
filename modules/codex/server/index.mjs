@@ -1,4 +1,4 @@
-// Codex 功能扩展入口：ChatGPT · Codex 分页（每号一个常驻 codex app-server）。只做导出与编排。
+// Codex 功能扩展入口：Codex 分页（每号一个常驻 codex app-server）。只做导出与编排。
 // 钩子约定见核心 src/modules/registry.mjs 顶部。
 
 import { codexInstalled } from './codex.mjs';
@@ -9,6 +9,7 @@ import { registerCodexPoolRoutes } from './routes/pool.mjs';
 import { registerCodexThreadRoutes } from './routes/threads.mjs';
 import { registerCodexSettingsRoutes } from './routes/settings.mjs';
 import { registerCodexModelRoutes } from './routes/models.mjs';
+import { registerCodexAssetRoutes } from './routes/assets.mjs';
 import { registerCodexHubRoutes } from './hub/router.mjs';
 import { startPool, registerVirtualAccount } from './pool/index.mjs';
 import { HUB_ID, hubThreadRoute, hubAvailable } from './hub/provider.mjs';
@@ -28,6 +29,7 @@ export function register(router, { authOk, identify }) {
   registerCodexThreadRoutes(router, { identify });             // /api/codex/thread/*
   registerCodexSettingsRoutes(router, { identify });           // /api/codex/settings
   registerCodexModelRoutes(router, { identify });              // /api/codex/models
+  registerCodexAssetRoutes(router, { identify });              // /api/codex/assets/*：本机桌面版的官方素材
   registerCodexHubRoutes(router);                              // 本机 + 令牌：hub 进程的提供方地址
   registerVirtualAccount(HUB_ID, hubThreadRoute);              // 模型中心的会话：会话操作与删除路由到 hub 进程
   setCodexHubProbe(hubAvailable);                              // 模型中心界面据此给出「Codex」去向
@@ -47,3 +49,5 @@ export const agentOps = { codex: codexAgentOps };
 
 // POST /api/chat agent:'codex'
 export const chat = { codex: codexChatEntry };
+// 会话消息通知自己发（一轮收尾 agents/codex/notices.mjs、审批 / 提问的卡带 agent:'codex'）：hello 的 noticeAgents 里有它
+export const notices = true;

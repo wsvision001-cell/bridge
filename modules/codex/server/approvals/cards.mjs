@@ -57,7 +57,8 @@ export async function presentCard(ctx, o, { qid, sessionId, ev, kind, questions 
   const key = ctx?.key || 'admin';
   const announce = () => { if (sessionId) busPublish(key, { type: 'question', sessionId, pending: pendingFor(sessionId, key), kind }); };
   try { o.send(ev); } catch {}
-  if (sessionId) sessionQuestions.set(sessionId, { qid, kind, ownerKey: key, questions, ts: Date.now() });
+  // agent：核心据此给通知标上 Codex（不然横幅署名成 Claude、点开也去错页）
+  if (sessionId) sessionQuestions.set(sessionId, { qid, kind, ownerKey: key, questions, ts: Date.now(), agent: 'codex' });
   announce();
 
   const unattended = unattendedOf(o)();

@@ -4,13 +4,24 @@
 
 import * as tools from '../../tools/index.mjs';
 import * as approvals from '../../approvals/index.mjs';
-import { effectiveSettings } from '../../settings.mjs';
+import { effectiveSettings, behaviorThreadParams } from '../../settings.mjs';
 
-/** tools.threadTooling 的结果，config 里并进审批桥要的特性开关（线程级 features 是认的，不写各号 home 的配置）。 */
+/**
+ * tools.threadTooling 的结果，再并进设置里的 Codex 行为：config 覆盖（网页搜索、推理摘要、回复详略、联网）、
+ * 审批桥要的特性开关（线程级 features 是认的，不写各号 home 的配置）、自定义指令（拼在 developerInstructions 末尾）。
+ */
 export async function threadSetup(ctx, { cwd, server, tooling = null, resume = false }) {
   const t = await tools.threadTooling(ctx, { cwd, server, tooling, resume });
+  const b = behaviorThreadParams();
   const cfg = t.params.config || {};
-  t.params.config = { ...cfg, features: { ...(cfg.features || {}), ...approvals.homeFeatures() } };
+  // 审批桥按设置打开的实验特性（如提问工具）每开一条线程 Codex 都会报一句「Under-development features enabled」，对用户只是噪音
+  t.params.config = {
+    ...cfg, ...b.config, suppress_unstable_features_warning: true,
+    features: { ...(cfg.features || {}), ...approvals.homeFeatures(b.features) },
+  };
+  if (b.instructions) {
+    t.params.developerInstructions = [t.params.developerInstructions, '## 用户的自定义指令\n' + b.instructions].filter(Boolean).join('\n\n');
+  }
   return t;
 }
 

@@ -10,11 +10,13 @@ import { codexCtxOf } from './common.mjs';
 import { ownsThread, threadAccount, forgetThread } from '../ownership.mjs';
 import { forgetOwner } from '../agents/codex/adopt.mjs';
 import { generatedDir } from '../agents/codex/artifacts.mjs';
+import { quoteCodexThread } from '../session-quote.mjs';
 import { writeSseHeaders } from '@bridge/core/runtime/sse.mjs';
 import { getCurrentGen, getLiveGens, findGenBySession, genWrite, genSubscribe } from '@bridge/core/runtime/gen.mjs';
 import { realpathSync, statSync } from 'node:fs';
 import { isPathInside, streamFile } from '@bridge/core/runtime/http-file.mjs';
 import { isHtmlFile, respondHtmlSite } from '@bridge/core/runtime/html-site.mjs';
+import os from 'node:os';
 import path from 'node:path';
 
 function streamArtifact(req, res, file, downloadName, download) {
@@ -121,7 +123,7 @@ export function registerCodexHistoryRoutes(router, { authOk, identify }) {
     const ctx = codexCtx(req, res); if (!ctx) return;
     migrateLegacySessions(ctx);
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ projects: codexProjects.listProjects(ctx.codexProjects) }));
+    res.end(JSON.stringify({ projects: codexProjects.listProjectsWithBranch(ctx.codexProjects), host: os.hostname() }));
   });
 
   router.on('POST', '/api/codex/project/create', async (req, res) => {
@@ -173,6 +175,17 @@ export function registerCodexHistoryRoutes(router, { authOk, identify }) {
       res.writeHead(error?.status || 404, { 'Content-Type': 'text/plain' });
       res.end(error?.status === 403 ? 'forbidden' : 'not found');
     }
+  });
+
+  // 引用线程：侧栏把一条线程拖进输入栏 / 另一条线程。整理成 Markdown 落进本人 uploads，回 { path, name, count }
+  router.on('POST', '/api/codex/session/quote', async (req, res) => {
+    const ctx = codexCtx(req, res); if (!ctx) return;
+    let body; try { body = JSON.parse(await readBody(req)); } catch { res.writeHead(400); res.end('bad json'); return; }
+    const id = String(body.id || '');
+    const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (!ownsThread(ctx, id)) { send(404, { ok: false, error: '找不到这条线程' }); return; }
+    try { send(200, await quoteCodexThread(ctx, { id, title: body.title || '' })); }
+    catch (e) { send(e?.status || 500, { ok: false, error: e?.message || '引用失败' }); }
   });
 
   router.on('POST', '/api/codex/session/delete', async (req, res) => {

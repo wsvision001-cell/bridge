@@ -42,7 +42,7 @@ param(
   # （表单里勾选，或在对话里同意 Claude 代报）。-NoFeedbackRelay = 这个安装包没有反馈外发通道（开服管理员连开关都看不到）。
   # 公开源码里没有默认值，这个默认只在维护者的打包脚本里。
   # 用的是官方中继时，一并写去向声明 feedbackDest（The Bridge 的公开 GitHub Issue）：界面与 Claude 据此告诉提交人「会公开」，
-  # 服务端推送时带 distro:'bridge'，中继据此开 claude-bridge-releases 的 Issue（src/config/distro.mjs 的 channelFeedback / relayDistro）。
+  # 服务端推送时带 distro:'bridge'，中继据此开 Wode44398/bridge 的 Issue（11-24 前是 claude-bridge-releases；src/config/distro.mjs 的 channelFeedback / relayDistro）。
   [string]$FeedbackRelay = $(if ($env:BRIDGE_FEEDBACK_RELAY) { $env:BRIDGE_FEEDBACK_RELAY } else { 'https://muse-bridge-feedback.huole8610.workers.dev' }),
   [switch]$NoFeedbackRelay
 )

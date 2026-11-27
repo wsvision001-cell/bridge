@@ -217,6 +217,7 @@ export class AppServerClient {
       activeTurns: this.turns.size,
       loadedThreads: this.loadedThreads.size,
       pendingServerRequests: this.serverRequests.size,
+      version: this.version || null,
     };
   }
 
@@ -258,7 +259,9 @@ export class AppServerClient {
     });
 
     try {
-      await this._requestRaw('initialize', { clientInfo: CLIENT_INFO, capabilities: CLIENT_CAPABILITIES }, 20_000);
+      const init = await this._requestRaw('initialize', { clientInfo: CLIENT_INFO, capabilities: CLIENT_CAPABILITIES }, 20_000);
+      // userAgent 形如 「claude_bridge/0.171.0 (Windows 10.0.26200; x86_64) …」：斜杠后那段是这个进程的 Codex 版本（设置页显示）
+      this.version = /^[^/\s]+\/(\S+)/.exec(String(init?.userAgent || ''))?.[1] || this.version || null;
       this._notify('initialized', {});
       this.ready = true;
       this.readyAt = Date.now();

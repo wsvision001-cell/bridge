@@ -178,8 +178,17 @@ export function setPoolSettings(patch = {}) {
   if (Object.hasOwn(patch, 'idleStopMinutes')) { const n = num(patch.idleStopMinutes, 0, 24 * 60); if (n !== undefined) s.idleStopMinutes = n; }
   if (Object.hasOwn(patch, 'memberMaxRuns')) { const n = num(patch.memberMaxRuns, 1, 20); if (n !== undefined) s.memberMaxRuns = n; }
   if (Object.hasOwn(patch, 'goalsEnabled')) s.goalsEnabled = patch.goalsEnabled === true;
-  for (const k of ['approval', 'features']) {
+  for (const k of ['features', 'behavior']) {
     if (Object.hasOwn(patch, k) && patch[k] && typeof patch[k] === 'object') s[k] = { ...(s[k] || {}), ...patch[k] };
+  }
+  // 审批按身份再合一层：只改管理员的审批策略时，不能把他已存的沙箱档冲掉
+  if (Object.hasOwn(patch, 'approval') && patch.approval && typeof patch.approval === 'object') {
+    const cur = s.approval && typeof s.approval === 'object' ? s.approval : {};
+    const next = { ...cur };
+    for (const [who, v] of Object.entries(patch.approval)) {
+      if (v && typeof v === 'object') next[who] = { ...(cur[who] || {}), ...v };
+    }
+    s.approval = next;
   }
   save('settings');
   return { ...s };

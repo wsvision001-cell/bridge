@@ -35,6 +35,15 @@ export async function removeAppServer(id, { graceful = true } = {}) {
   return stopped;
 }
 
+/** 同步摘下某个实例（下一次 getAppServer 就按新参数起一个新的），旧进程在后台优雅停掉。只在它空闲时用。 */
+export function retireAppServer(id) {
+  const server = instances.get(id);
+  if (!server) return false;
+  instances.delete(id);
+  server.stop({ graceful: true }).catch(() => {});
+  return true;
+}
+
 // 额度：60 秒软缓存。进程没在跑就不为了读额度去拉起它——回上次的缓存（标 stale），没有缓存就说明没在跑。
 let usageSnapshot = null;
 let usagePending = null;

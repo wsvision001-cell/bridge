@@ -36,7 +36,7 @@ node build\publish-github.mjs               # 发到公开仓库的 GitHub Relea
 
 桌面客户端「检查更新」问的是**它连着的那台服务端**（设备令牌：`/d/<令牌>/client/version`）。服务端读自己的发版目录
 `client-dist\latest.json`（维护者的正式服 `config.clientDist` 指向这里的 `dist\`）；第三方服务器和本机服务端没有自己的发版目录，
-就去问上游的公开发布清单（GitHub `claude-bridge-releases` 的 latest.json，见 bridge 仓 `src/runtime/client-release.mjs`）。
+就去问上游的公开发布清单（GitHub 开源库 `Wode44398/bridge` 的 latest.json，11-24 前在 `claude-bridge-releases`；见 bridge 仓 `src/runtime/client-release.mjs`）。
 
 下载时**先试清单里的镜像，再退回服务端**：把同一个 exe 放到客户端能直连的地方（GitHub Release、对象存储），
 在 `build\mirrors.json` 登记（`{file}` `{version}` `{sha256}` 三个占位符），出包时写进 latest.json：

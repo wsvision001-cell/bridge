@@ -109,6 +109,7 @@ export function loadConversation(id, dir = HIST, { home } = {}) {
       || [...messages].reverse().find((m) => m.role === 'assistant');
     if (lastAssistant && generated.length) lastAssistant.attachments = (lastAssistant.attachments || []).concat(generated);
     return {
+      title: j.title || '',
       projectId: j.projectId || null,
       projectName: j.projectName || '',
       accountId: j.accountId || null,

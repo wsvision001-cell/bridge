@@ -9,6 +9,7 @@ import { AppServerClient } from '../runtime/client.mjs';
 import { approvalHandler, askTool, homeFeatureLines, homeFeatures } from './index.mjs';
 import { _resetToolGrants, askToolCard } from './bridge.mjs';
 import { qidOf, UNATTENDED_WAIT_MS } from './cards.mjs';
+import * as E from './events.mjs';
 
 const ADMIN = { kind: 'admin', key: 'admin' };
 const TID = 'thread-1';
@@ -464,4 +465,10 @@ test('home 的特性开关：默认打开默认模式下的 request_user_input',
   assert.deepEqual(homeFeatures(), { default_mode_request_user_input: true });
   assert.deepEqual(homeFeatures({ userInputInDefaultMode: false }), { default_mode_request_user_input: false });
   assert.deepEqual(homeFeatureLines(), ['default_mode_request_user_input = true']);
+});
+
+test('通知里的命令去掉 powershell / bash 包装，只留真正要跑的那句', () => {
+  assert.equal(E.shownCommand(String.raw`"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -Command 'Set-Content -Path probe.txt -Value hi'`), 'Set-Content -Path probe.txt -Value hi');
+  assert.equal(E.shownCommand("/bin/bash -lc 'npm test'"), 'npm test');
+  assert.equal(E.shownCommand('npm run build'), 'npm run build');
 });

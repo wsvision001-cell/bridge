@@ -6,6 +6,7 @@ import {
   tryStartGen, clearCurrentGenIfMatches, genEmit, genSubscribe, genFinish,
 } from '@bridge/core/runtime/gen.mjs';
 import { busPublish } from '@bridge/core/runtime/bus.mjs';
+import { noticeCodexEnd } from './notices.mjs';
 
 export function codexGenKey(key = 'admin') { return `codex:${key}`; }
 
@@ -82,6 +83,7 @@ export function openCodexGen(req, res, ctx, { sessionId, projectId, userText, ac
       genFinish(gen);
       settle();
       publishRun(ctx, gen);
+      try { noticeCodexEnd(ctx, gen); } catch (e) { console.log('[codex] 收尾通知没发出去：', e?.message || e); }
       setTimeout(() => { clearCurrentGenIfMatches(key, gen); }, KEEP_DONE_MS).unref?.();
     },
   };

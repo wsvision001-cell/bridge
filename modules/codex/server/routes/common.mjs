@@ -14,7 +14,7 @@ export function codexCtxOf(identify) {
     const ctx = requireCtx(identify, req, res);
     if (!ctx) return null;
     if (!ctx.allowCodex) {
-      replyJson(res, 403, { error: '这个账号没有开通 ChatGPT · Codex（需要管理员开放给完全信任的成员）' });
+      replyJson(res, 403, { error: '这个账号没有开通 Codex（需要管理员开放给完全信任的成员）' });
       return null;
     }
     return ctx;

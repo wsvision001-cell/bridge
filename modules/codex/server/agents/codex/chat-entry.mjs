@@ -52,7 +52,14 @@ function projectOf(ctx, sessionId, wantId) {
   const project = codexProjects.getProject(ctx.codexProjects, projectId);
   if (!project) return { status: 400, error: '项目不存在或无权访问' };
   try { return { project: { ...project, path: codexProjects.authorizeProjectPath(ctx, project.path) } }; }
-  catch (e) { return { status: e?.status || 400, error: e?.message || '项目路径不可用' }; }
+  catch (e) {
+    // 项目文件夹被删 / 改名后，项目记录还在：说清是哪个项目、哪个路径，用户才知道去改路径或移除项目
+    const gone = e?.status === 404;
+    const error = gone
+      ? `项目「${project.name || project.id}」的文件夹不存在了：${project.path}。把文件夹放回原处，或换一个项目发消息`
+      : (e?.message || '项目路径不可用');
+    return { status: e?.status || 400, error };
+  }
 }
 
 export function codexChatEntry(req, res, { parsed, message, sessionId, ctx, attachments, client = null }) {

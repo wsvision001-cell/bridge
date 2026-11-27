@@ -11,8 +11,9 @@ import { randomBytes } from 'node:crypto';
 import { PORT } from '@bridge/core/config/index.mjs';
 import { modelServices, serviceHash } from '@bridge/core/runtime/model-services.mjs';
 import { registryDir } from '../pool/accounts.mjs';
-import { getAppServer } from '../runtime/instances.mjs';
-import { touch } from '../pool/hosts.mjs';
+import { getAppServer, listAppServers, retireAppServer } from '../runtime/instances.mjs';
+import { touch, busy } from '../pool/hosts.mjs';
+import { buildHubCatalog } from './catalog.mjs';
 import { codexInstalled } from '../runtime/binary.mjs';
 
 export const HUB_ID = 'hub';
@@ -28,9 +29,11 @@ let baseOverride = '';
 export function _setHubBaseForTest(url) { baseOverride = url || ''; }
 export function hubBaseUrl() { return baseOverride || `http://127.0.0.1:${PORT}/api/internal/codex-hub`; }
 
-export function hubConfig() {
+export function hubConfig({ catalog = '' } = {}) {
   return [
     `model_provider = "${HUB_PROVIDER}"`,
+    // 模型中心各模型的资料（hub/catalog.mjs）：TOML 单引号字面量，Windows 路径的反斜杠不用转义
+    ...(catalog ? [`model_catalog_json = '${catalog}'`] : []),
     'cli_auth_credentials_store = "file"',
     '',
     // 没登录 ChatGPT：关掉应用目录与插件市场（否则会去连 chatgpt.com、往 home 里拉几十 MB 插件仓库）
@@ -51,20 +54,43 @@ export function hubConfig() {
   ].join('\n');
 }
 
+const writeIfChanged = (file, text) => {
+  let have = null;
+  try { have = readFileSync(file, 'utf8'); } catch {}
+  if (have === text) return false;
+  writeFileSync(file, text);
+  return true;
+};
+
+/** 写 hub home 的配置与模型资料表；返回这两样有没有变（变了要重起进程才生效）。 */
 function ensureHubHome() {
   const home = hubHome();
   mkdirSync(home, { recursive: true });
-  const file = path.join(home, 'config.toml');
-  const want = hubConfig();
-  let have = '';
-  try { have = readFileSync(file, 'utf8'); } catch {}
-  if (have !== want) writeFileSync(file, want);
-  return home;
+  const services = modelServices('codex').filter((s) => s.responsesUrl)
+    .map((s) => ({ tag: serviceTag(s), models: s.models, defaultModel: s.defaultModel }));
+  let catalog = '';
+  let changed = false;
+  try {
+    const data = buildHubCatalog(services);
+    if (data) {
+      catalog = path.join(home, 'model_catalog.json');
+      changed = writeIfChanged(catalog, JSON.stringify(data, null, 1)) || changed;
+    }
+  } catch (e) { console.warn('[codex-hub] 模型资料表没写成：', e?.message || e); catalog = ''; }
+  changed = writeIfChanged(path.join(home, 'config.toml'), hubConfig({ catalog })) || changed;
+  return { home, changed };
 }
 
-/** 模型中心的那个进程（懒启动，空闲回收同号池）。 */
+/** 模型中心的那个进程（懒启动，空闲回收同号池）。配置或资料表变了、进程又空着：先停掉，下面按新配置重起。 */
+// 资料表 / 配置变了、但当时进程正忙没能重起：记着，等它空下来那次再重起
+let stale = false;
 export function hubServer() {
-  const home = ensureHubHome();
+  const { home, changed } = ensureHubHome();
+  if (changed || stale) {
+    const running = listAppServers().find((s) => s.id === HUB_ID);
+    if (running && busy(running)) stale = true;
+    else { stale = false; if (running) retireAppServer(HUB_ID); }
+  }
   return getAppServer(HUB_ID, { home, inherit: 'pool', env: { [TOKEN_ENV]: token }, label: '模型中心' });
 }
 

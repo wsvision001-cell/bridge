@@ -9,6 +9,31 @@ const DIFF = 20_000;
 const VALUE = 1500;
 
 const s = (v, n = PREVIEW) => (typeof v === 'string' ? clip(v, n) : '');
+
+// Codex 给的命令是整条 argv 拼起来的（Windows 上带着 "C:\…\powershell.exe" -Command '…' 那层包装、路径反斜杠还是双写的）。
+// 通知、卡片标题这类给人看的地方只留真正要跑的那一句；和前端 lib/codex/turns.js 的 displayCommand 同一套规则。
+const SHELL_WRAP = [
+  /^\s*"?[^"\s]*?(?:powershell|pwsh)(?:\.exe)?"?\s+(?:-(?:NoProfile|NoLogo|NonInteractive|ExecutionPolicy\s+\S+|OutputFormat\s+\S+)\s+)*-(?:Command|c)\s+([\s\S]+)$/i,
+  /^\s*"?(?:\/usr)?(?:\/bin\/)?(?:ba|z)?sh"?\s+-l?c\s+([\s\S]+)$/i,
+  /^\s*"?[^"\s]*?cmd(?:\.exe)?"?\s+\/[cC]\s+([\s\S]+)$/,
+];
+const unquote = (v) => {
+  const t = v.trim();
+  if (t.length >= 2 && ((t[0] === '"' && t.at(-1) === '"') || (t[0] === "'" && t.at(-1) === "'"))) {
+    const inner = t.slice(1, -1);
+    return t[0] === "'" ? inner.replace(/'\''/g, "'").replace(/''/g, "'") : inner.replace(/\\"/g, '"').replace(/`"/g, '"');
+  }
+  return t;
+};
+export function shownCommand(cmd) {
+  let v = Array.isArray(cmd) ? cmd.join(' ') : String(cmd ?? '');
+  for (let i = 0; i < 2; i++) {
+    const re = SHELL_WRAP.find((r) => r.test(v));
+    if (!re) break;
+    v = unquote(re.exec(v)[1]);
+  }
+  return v.trim();
+}
 const shown = (v) => (typeof v === 'string' ? clip(v, VALUE) : clip(JSON.stringify(v ?? null), VALUE));
 
 /** 卡片上的键值行（Claude 页 preview.kind:'fields' 同形）。 */

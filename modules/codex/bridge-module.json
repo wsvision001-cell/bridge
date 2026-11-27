@@ -1,6 +1,6 @@
 {
   "id": "codex",
-  "label": "ChatGPT · Codex",
+  "label": "Codex",
   "version": "dev",
   "entry": "server/index.mjs"
 }

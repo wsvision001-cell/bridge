@@ -94,7 +94,7 @@ test('通知 → 回调：正文、过程说明、推理分段、补全尾巴、
   } finally { server.shutdown(); }
 });
 
-test('工具事件映射：六种 item 的 started / completed 形状，未知类型不发', async () => {
+test('工具事件映射：各种 item 的 started / completed 形状，未知类型不发', async () => {
   const { server, emit, started } = stubServer();
   const rec = recorder();
   try {
@@ -117,8 +117,8 @@ test('工具事件映射：六种 item 的 started / completed 形状，未知�
     emit('turn/completed', { turn: { status: 'completed' } });
     await pending;
     assert.deepEqual(rec.seen.map(([, t]) => t), [
-      { kind: 'command', id: 'c1', status: 'inProgress', command: 'ls', output: null, exitCode: null },
-      { kind: 'command', id: 'c1', status: 'inProgress', command: 'ls', output: null, exitCode: null },
+      { kind: 'command', id: 'c1', status: 'inProgress', command: 'ls', output: null, exitCode: null, commandActions: [], durationMs: null, cwd: 'x' },
+      { kind: 'command', id: 'c1', status: 'inProgress', command: 'ls', output: null, exitCode: null, commandActions: [], durationMs: null, cwd: 'x' },
       { kind: 'file_change', id: 'f1', status: 'completed', changes: [{ path: 'a.txt', kind: { type: 'add' }, diff: 'hi' }] },
       { kind: 'dynamic_tool', id: 'd1', status: 'completed', tool: 'echo', namespace: null, success: true, contentItems: [{ type: 'inputText', text: 'x' }] },
       { kind: 'dynamic_tool', id: 'd2', status: 'failed', tool: 'echo', namespace: 'ns', success: false, contentItems: [] },

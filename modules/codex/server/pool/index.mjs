@@ -2,15 +2,16 @@
 //   accounts.mjs 注册表、homes.mjs 每号的 CODEX_HOME、hosts.mjs 每号的进程、login.mjs 加号 / 删号、
 //   limits.mjs 额度与冷却、router.mjs 选号。这里只做「这一轮 / 这个会话用哪个号」与快照、总线推送。
 
-import { busPublish } from '@bridge/core/runtime/bus.mjs';
+import { busPublish, busPublishAll } from '@bridge/core/runtime/bus.mjs';
 import * as accounts from './accounts.mjs';
 import { homeOf, strayHomes, removeHome, hasAuthFile } from './homes.mjs';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { useHost, hostOf, hostStatus, startReaper } from './hosts.mjs';
 import { pickAccount, loggedIn } from './router.mjs';
-import { readLimits, cooling, resetCredits, onLimitsChange } from './limits.mjs';
+import { readLimits, cachedLimits, cooling, resetCredits, onLimitsChange } from './limits.mjs';
 import { activeFlows, onLoginChange, cleanupPending } from './login.mjs';
+import { onCatalogChange } from '../models/catalog.mjs';
 
 export { LOCAL_ID } from './accounts.mjs';
 
@@ -113,7 +114,12 @@ function schedulePush() {
   if (pushTimer) return;
   pushTimer = setTimeout(async () => {
     pushTimer = null;
-    try { busPublish('admin', { type: 'codex.pool', pool: await poolSnapshot({ kind: 'admin', key: 'admin' }) }); } catch {}
+    try {
+      const pool = await poolSnapshot({ kind: 'admin', key: 'admin' });
+      // 带上已经读到的额度（只读缓存，不发请求）：号刚起来、额度刚读到时设置页的用量条能跟着出来；没读过的不带，前端沿用旧值
+      for (const a of pool.accounts) { const l = cachedLimits(a.id); if (l) a.limits = l; }
+      busPublish('admin', { type: 'codex.pool', pool });
+    } catch {}
   }, 300);
   pushTimer.unref?.();
 }
@@ -135,5 +141,7 @@ export async function startPool() {
   accounts.onRegistryChange(schedulePush);
   onLimitsChange(schedulePush);
   onLoginChange((flow) => { busPublish('admin', { type: 'codex.login', flow }); schedulePush(); });
+  // 某个号的模型目录变了（号刚起来第一次拉到）：只发个信号，各端按自己的身份重拉 /api/codex/models
+  onCatalogChange(() => busPublishAll({ type: 'codex.models' }));
   startReaper();
 }

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { CodexAppServer } from './codex.mjs';
 import { pathsFromText, pathsFromTool } from './agents/codex.mjs';
 import { genEmit } from '@bridge/core/runtime/gen.mjs';
+import { toolEvent } from './runtime/turn.mjs';
 
 test('Astra model/Ultra and Fast reach App Server; disabling Fast overrides an inherited tier', async () => {
   const server = new CodexAppServer();
@@ -117,4 +118,27 @@ test('buffer merging never combines distinct process items', () => {
     { type: 'commentary', itemId: 'm1', text: 'd' },
     { type: 'commentary', itemId: 'm2', text: 'e' },
   ]);
+});
+
+test('toolEvent：命令带解析动作、耗时与目录；子 agent、看图、生图、审查、压缩各有形状', () => {
+  const actions = [{ type: 'read', command: 'cat a.txt', name: 'a.txt', path: 'a.txt' }];
+  assert.deepEqual(toolEvent({
+    type: 'commandExecution', id: 'c1', status: 'completed', command: 'cat a.txt', cwd: 'C:\repo',
+    aggregatedOutput: 'hi', exitCode: 0, durationMs: 42, commandActions: actions,
+  }), { kind: 'command', id: 'c1', status: 'completed', command: 'cat a.txt', output: 'hi', exitCode: 0, commandActions: actions, durationMs: 42, cwd: 'C:\repo' });
+  assert.deepEqual(toolEvent({
+    type: 'collabAgentToolCall', id: 'k1', tool: 'spawnAgent', status: 'inProgress', senderThreadId: 's',
+    receiverThreadIds: ['r1'], prompt: '去查', model: null, reasoningEffort: null, agentsStates: {},
+  }), { kind: 'collab_agent', id: 'k1', status: 'inProgress', tool: 'spawnAgent', prompt: '去查', receiverThreadIds: ['r1'] });
+  assert.deepEqual(toolEvent({ type: 'collabAgentToolCall', id: 'k2', tool: 'wait', status: 'completed' }).receiverThreadIds, []);
+  assert.deepEqual(toolEvent({ type: 'subAgentActivity', id: 'sa', kind: 'started', agentThreadId: 'th', agentPath: '/root/a', model: null, reasoningEffort: null }),
+    { kind: 'subagent', id: 'sa', agentThreadId: 'th', agentPath: '/root/a', activity: 'started' });
+  assert.deepEqual(toolEvent({ type: 'imageView', id: 'iv', path: 'C:\a.png' }), { kind: 'image_view', id: 'iv', path: 'C:\a.png' });
+  const gen = toolEvent({ type: 'imageGeneration', id: 'ig', status: 'completed', revisedPrompt: null, failure: null, generationId: null, result: 'A'.repeat(100), savedPath: 'C:\g.png' });
+  assert.deepEqual(gen, { kind: 'image_generation', id: 'ig', status: 'completed', path: 'C:\g.png' }, '不带 base64 结果');
+  assert.equal(toolEvent({ type: 'imageGeneration', id: 'ig2', status: 'generating', revisedPrompt: null, failure: null, generationId: null, fileId: 'f' }).path, null);
+  assert.deepEqual(toolEvent({ type: 'enteredReviewMode', id: 'r1', review: '当前改动' }), { kind: 'review', id: 'r1', phase: 'enter', review: '当前改动' });
+  assert.deepEqual(toolEvent({ type: 'exitedReviewMode', id: 'r2', review: '没问题' }), { kind: 'review', id: 'r2', phase: 'exit', review: '没问题' });
+  assert.deepEqual(toolEvent({ type: 'contextCompaction', id: 'cc' }), { kind: 'compaction', id: 'cc' });
+  assert.equal(toolEvent({ type: 'sleep', id: 'z' }), null);
 });

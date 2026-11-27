@@ -1,4 +1,4 @@
-// Local Codex projects for the ChatGPT bridge.
+// Local Codex projects for the Codex page.
 //
 // A project is intentionally small: a stable id, a display name, and an existing
 // directory on the bridge host. The directory becomes the Codex thread/turn cwd. Stores
@@ -6,6 +6,7 @@
 // so project ids and paths never cross accounts.
 
 import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { readJson, writeJson } from '@bridge/core/jsonfile.mjs';
 import { authorizeProjectPath, fold } from '@bridge/core/project-paths.mjs';
@@ -34,6 +35,43 @@ export function listProjects(file) {
     .filter((p) => p && typeof p.id === 'string' && typeof p.path === 'string')
     .sort((a, b) => (b.updated || b.created || 0) - (a.updated || a.created || 0))
     .map((p) => ({ ...p, name: dirLabel(p.path) }));
+}
+
+// 项目当前分支，直接读 .git/HEAD 而不 spawn git：列表一次可能几十个项目，起进程太贵。
+// 项目可能是仓库的子目录，所以向上找 .git；.git 是文件（worktree / submodule）时跟 gitdir:。
+// 游离 HEAD 给短哈希；不是仓库、读不了都回 null。
+export function gitBranchOf(dir) {
+  let at = path.resolve(String(dir || ''));
+  for (let depth = 0; depth < 32 && at; depth++) {
+    const dotGit = path.join(at, '.git');
+    let head = null;
+    try {
+      head = readFileSync(path.join(dotGit, 'HEAD'), 'utf8');
+    } catch {
+      try {
+        const link = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, 'utf8'));
+        if (link) head = readFileSync(path.join(path.resolve(at, link[1].trim()), 'HEAD'), 'utf8');
+      } catch {}
+    }
+    if (head != null) {
+      const ref = /^ref:\s*refs\/heads\/(.+)$/m.exec(head);
+      if (ref) return ref[1].trim();
+      const sha = /^[0-9a-f]{40,64}/i.exec(head.trim());
+      return sha ? sha[0].slice(0, 7) : null;
+    }
+    const up = path.dirname(at);
+    if (up === at) break;
+    at = up;
+  }
+  return null;
+}
+
+/** 列表加上各项目的当前分支（不是仓库的不带 branch）。 */
+export function listProjectsWithBranch(file) {
+  return listProjects(file).map((p) => {
+    const branch = gitBranchOf(p.path);
+    return branch ? { ...p, branch } : p;
+  });
 }
 
 export function getProject(file, id) {

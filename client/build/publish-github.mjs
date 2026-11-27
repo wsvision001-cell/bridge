@@ -1,6 +1,14 @@
 // 把安装包与功能扩展离线包发到 GitHub Release（公开仓库），供客户端「先镜像后中继」下载。
 //
-//   node build\publish-github.mjs [--dist <目录>] [--repo <owner/name>] [--dry-run] [--manifest-only]
+//   node build\publish-github.mjs [--dist <目录>] [--repo <owner/name>] [--legacy-repo <owner/name>|none] [--allow-untagged] [--dry-run] [--manifest-only]
+//
+// 发到哪：11-24 起发布并进开源库 Wode44398/bridge（源码与安装包同一个库，Release 的标签就是开源库里那次同步的提交）。
+// 发之前开源库必须已有同名标签 v<version>（bridge-oss 里同步、提交、打标签、推送）；没有就拒发——gh 会在默认分支
+// 最新提交上自动打标签，Release 就对不上源码了。确实要先发包再补源码时加 --allow-untagged。
+// 旧发布库 Wode44398/claude-bridge-releases 11-24 已归档（Latest 停在 2026.11.24.0643，装着更早版本的先升到它、再改问新库），
+// 所以默认不再碰旧库。--legacy-repo <owner/repo>：正式版发完往那个库建同名 Release、只放这份公开版 latest.json（镜像都
+// 指向新库；服务端与客户端的下载白名单只认 GitHub 域名、不认仓库），那个库已有这一版的完整发布就不动它；手机 App 的
+// 历史条目新库没有时也从它的 Latest 清单补。只在又要给一个旧发布库续命时用。
 //
 // 读 <dist>\latest.json（make-installer.ps1 写的；-OutDir 出到别处就用 --dist 指过去）：
 // tag = v<version>，资产 = 安装包 + latest.json 里列的离线包（文件在 client\dist\modules）+ 一份公开版 latest.json。
@@ -40,7 +48,10 @@ const DRY = argv.includes('--dry-run');
 const MANIFEST_ONLY = argv.includes('--manifest-only');
 // --prerelease：发成 GitHub 预发布（标题带 Beta、不占 releases/latest；只认正式版的更新检查和群公告都不会把它当新版）
 const PRERELEASE = argv.includes('--prerelease');
-const REPO = opt('repo', 'Wode44398/claude-bridge-releases');
+const REPO = opt('repo', 'Wode44398/bridge');
+const LEGACY_ARG = String(opt('legacy-repo', '') || '');
+const LEGACY = /^(none|off|false)?$/i.test(LEGACY_ARG) || LEGACY_ARG.toLowerCase() === REPO.toLowerCase() ? '' : LEGACY_ARG;
+const ALLOW_UNTAGGED = argv.includes('--allow-untagged');
 const DIST = path.resolve(opt('dist', path.join(CLIENT_ROOT, 'dist')));
 
 const gh = (args, { quiet = false } = {}) => execFileSync('gh', args, { encoding: 'utf8', stdio: quiet ? ['ignore', 'pipe', 'pipe'] : ['ignore', 'pipe', 'inherit'] });
@@ -86,15 +97,16 @@ if (APK) {
   android = { code, name: vget('APP_VERSION_NAME'), notes: vget('APP_RELEASE_NOTES'), size: buf.length, sha256: createHash('sha256').update(buf).digest('hex'), url: assetUrl(path.basename(file)) };
   assets.push({ file, meta: { size: android.size, sha256: android.sha256 }, apk: true });
 }
-// 上一个 Latest 清单里的 android 历史（经 gh 拉，不受本机直连 GitHub 抽风影响）；拉不到就只发这一版
-function previousAndroid() {
+// 上一个 Latest 清单里的 android 历史（经 gh 拉，不受本机直连 GitHub 抽风影响）；拉不到就只发这一版。
+// sameTag：旧库的 Latest 可能就是这一版（新库补发同一版时），它的历史照样要
+function previousAndroid(repo = REPO, { sameTag = false } = {}) {
   try {
-    const prevTag = JSON.parse(gh(['release', 'view', '--repo', REPO, '--json', 'tagName'], { quiet: true })).tagName;
-    if (!prevTag || prevTag === tag) return [];
-    const m = JSON.parse(gh(['release', 'download', prevTag, '--repo', REPO, '--pattern', 'latest.json', '--output', '-'], { quiet: true }).replace(/^﻿/, ''));
+    const prevTag = JSON.parse(gh(['release', 'view', '--repo', repo, '--json', 'tagName'], { quiet: true })).tagName;
+    if (!prevTag || (prevTag === tag && !sameTag)) return [];
+    const m = JSON.parse(gh(['release', 'download', prevTag, '--repo', repo, '--pattern', 'latest.json', '--output', '-'], { quiet: true }).replace(/^﻿/, ''));
     const list = Array.isArray(m.android) ? m.android : (m.android ? [m.android] : []);
     return list.filter((e) => e && e.code && /^https:\/\//.test(String(e.url || '')));
-  } catch (e) { console.log('⚠ 读不到上一版清单的 android 历史（' + String(e?.message || e).split('\n')[0] + '），只发这一版'); return []; }
+  } catch (e) { console.log('⚠ 读不到 ' + repo + ' 上一版清单的 android 历史（' + String(e?.message || e).split('\n')[0] + '）'); return []; }
 }
 if (!MANIFEST_ONLY) {
   for (const a of assets) {
@@ -112,7 +124,10 @@ if (latest.modules && typeof latest.modules === 'object') {
 }
 if (android) {
   const seen = new Set([android.code]);
-  publicManifest.android = [android, ...previousAndroid().filter((e) => !seen.has(e.code) && seen.add(e.code))].slice(0, 5);
+  // 新库刚开张时没有上一版：历史从旧库的 Latest 清单补（那些 apk 的地址仍指旧库，旧库归档后照样下得到）
+  const hist = [...previousAndroid(), ...(LEGACY ? previousAndroid(LEGACY, { sameTag: true }) : [])]
+    .filter((e) => !seen.has(e.code) && seen.add(e.code)).sort((a, b) => b.code - a.code);
+  publicManifest.android = [android, ...hist].slice(0, 5);
 }
 const manifestDir = mkdtempSync(path.join(os.tmpdir(), 'bridge-release-manifest-'));
 const manifestFile = path.join(manifestDir, 'latest.json');   // 资产名取文件名：必须就叫 latest.json
@@ -174,6 +189,11 @@ if (MANIFEST_ONLY) {
 }
 if (DRY) { console.log('\n（dry-run）不上传。公开版 latest.json：\n' + JSON.stringify(publicManifest, null, 2) + '\n\n发布说明：\n' + notes); process.exit(0); }
 
+// Release 要对得上源码：开源库里得先有这个标签（见文件头）
+if (!ALLOW_UNTAGGED) {
+  try { gh(['api', `repos/${REPO}/git/ref/tags/${tag}`], { quiet: true }); }
+  catch { console.error(`${REPO} 还没有标签 ${tag}：先在 bridge-oss 同步、提交、打标签 ${tag} 并推送，再发。确实要先发包就加 --allow-untagged。`); process.exit(1); }
+}
 let exists = true;
 try { gh(['release', 'view', tag, '--repo', REPO], { quiet: true }); } catch { exists = false; }
 if (MANIFEST_ONLY && !exists) throw new Error(`release ${tag} 还不存在：先不带 --manifest-only 整个发一次`);
@@ -216,6 +236,25 @@ async function fetchManifest(url) {
   if (!f.json) console.log(`⚠ 上游更新源 ${feed} 拉不到（${f.error}）：服务端检查不到新版。确认这个 release 被标成了 Latest。`);
   else if (f.json.version !== latest.version) console.log(`⚠ 上游更新源当前指向 ${f.json.version}（不是 ${latest.version}）：要它生效，把 ${tag} 标成 Latest。`);
   else console.log('✓ 上游更新源已指向这一版');
+}
+// 过渡：往旧库放同名 Release，只含这份 latest.json（见文件头）。预发布不放——旧版的更新检查只认正式版
+if (LEGACY && !PRERELEASE) {
+  let la = null;
+  try { la = JSON.parse(gh(['release', 'view', tag, '--repo', LEGACY, '--json', 'assets'], { quiet: true })).assets || []; } catch { la = null; }
+  if (la && la.some((a) => a.name !== 'latest.json')) console.log(`旧库 ${LEGACY} 已有 ${tag} 的完整发布，不动它`);
+  else if (bad) console.log(`⚠ 新库这一版有项目没核对通过，先不往旧库 ${LEGACY} 放更新清单（装着旧版的服务端暂时看不到这一版）`);
+  else {
+    const legacyNotes = [
+      `This release lives at https://github.com/${REPO}/releases/tag/${tag} (downloads, notes and source). This repository now only keeps \`latest.json\` so that older installs keep receiving updates.`,
+      '',
+      `这一版发布在 https://github.com/${REPO}/releases/tag/${tag}（下载、说明和源码都在那里）。本仓库只放一份 latest.json，让装着旧版的电脑照样收得到更新。`,
+    ].join('\n');
+    if (la) gh(['release', 'upload', tag, manifestFile, '--repo', LEGACY, '--clobber']);
+    else gh(['release', 'create', tag, manifestFile, '--repo', LEGACY, '--title', `Bridge ${latest.version}`, '--notes', legacyNotes, '--latest']);
+    const lf = await fetchManifest(`https://github.com/${LEGACY}/releases/latest/download/latest.json`);
+    if (lf.json && lf.json.version === latest.version) console.log(`✓ 旧库 ${LEGACY} 的更新源也指向这一版（只放了 latest.json，镜像指向 ${REPO}）`);
+    else { console.log(`✗ 旧库 ${LEGACY} 的更新源没指到这一版（${lf.error || '版本 ' + (lf.json && lf.json.version)}）`); bad++; }
+  }
 }
 if (!(latest.mirrors || []).some((u) => u.includes('github.com/' + REPO + '/'))) {
   console.log('\n⚠ dist\\latest.json 的镜像里没有这个 GitHub 仓库——客户端（经中继）不会去这里下。把下面的模板加进 build\\mirrors.json（或 -Mirrors）重新出包：');

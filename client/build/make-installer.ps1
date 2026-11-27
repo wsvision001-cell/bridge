@@ -21,7 +21,7 @@ param(
   [string]$OutDir = '',
   # 公开发版仓库（publish-github.mjs 的 --repo，两边要一致）。安装包里随包走的扩展清单（installer\modules.json）
   # 只用这个仓库的 GitHub 下载地址做镜像，不带 build\mirrors.json 里的对象存储——见下面「功能扩展离线包」。
-  [string]$ReleaseRepo = 'Wode44398/claude-bridge-releases'
+  [string]$ReleaseRepo = 'Wode44398/bridge'
 )
 
 $ErrorActionPreference = 'Stop'

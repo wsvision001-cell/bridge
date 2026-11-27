@@ -31,6 +31,8 @@ export function toolEvent(item) {
       return {
         kind: 'command', id: item.id, status: item.status, command: item.command,
         output: item.aggregatedOutput, exitCode: item.exitCode,
+        commandActions: Array.isArray(item.commandActions) ? item.commandActions : [],
+        durationMs: item.durationMs ?? null, cwd: item.cwd ?? null,
       };
     case 'fileChange':
       return { kind: 'file_change', id: item.id, status: item.status, changes: item.changes };
@@ -51,6 +53,23 @@ export function toolEvent(item) {
       return { kind: 'web_search', id: item.id, query: item.query, action: item.action };
     case 'plan':
       return { kind: 'todo', id: item.id, text: item.text };
+    case 'collabAgentToolCall':
+      return {
+        kind: 'collab_agent', id: item.id, status: item.status, tool: item.tool, prompt: item.prompt ?? null,
+        receiverThreadIds: Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds : [],
+      };
+    case 'subAgentActivity':
+      return { kind: 'subagent', id: item.id, agentThreadId: item.agentThreadId, agentPath: item.agentPath, activity: item.kind };
+    case 'imageView':
+      return { kind: 'image_view', id: item.id, path: item.path };
+    case 'imageGeneration':
+      // 只给落盘路径：result 可能是整张图的 base64，不往事件流里塞
+      return { kind: 'image_generation', id: item.id, status: item.status, path: item.savedPath ?? null };
+    case 'enteredReviewMode':
+    case 'exitedReviewMode':
+      return { kind: 'review', id: item.id, phase: item.type === 'enteredReviewMode' ? 'enter' : 'exit', review: item.review };
+    case 'contextCompaction':
+      return { kind: 'compaction', id: item.id };
     default:
       return null;
   }

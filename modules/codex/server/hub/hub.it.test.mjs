@@ -85,6 +85,8 @@ test('Codex 经 hub 进程跑模型中心的模型；成员只看共享的服务
   const done = res.events.find((e) => e.type === 'done');
   assert.ok(done, JSON.stringify(res.events.filter((e) => e.type === 'error')) + (res.body || ''));
   assert.equal(done.result, '上游答：vendor/model-1', '内部接口把模型名换回真名再转给服务');
+  // hub home 的模型资料表登记了「<服务>/<模型>」：Codex 不再退回通用资料（本机有官方 models_cache 时才写得出资料表）
+  assert.ok(!res.events.some((e) => e.type === 'warning' && /Model metadata for/.test(e.message || '')), '不该再报 Model metadata not found');
   assert.equal(codexHist.readThreadMeta(done.sessionId, ctx.codexHist).accountId, HUB_ID);
 
   // 续聊：仍走 hub

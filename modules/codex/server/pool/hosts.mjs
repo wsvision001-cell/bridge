@@ -1,9 +1,10 @@
 // 每个号一个 app-server 进程：懒启动、空闲回收、账号推送（account/*）分发、启动后补全账号信息。
-// 本机账号随 bridge 启动预热（首轮不付启动开销）且不回收；其余号空闲超过 idleStopMinutes 优雅停止
+// 当前号（设置里选中的那个）随 bridge 启动、切号、登录完成预热（warm.mjs），且不回收；本机账号起过就不回收（和桌面版共用登录）；
+// 其余号空闲超过 idleStopMinutes 优雅停止
 // （app-server 收 stdin EOF 不等进行中的令牌刷新就退出，所以只在没有在跑的轮、没有挂起的请求时停）。
 
 import { getAppServer, removeAppServer, listAppServers } from '../runtime/instances.mjs';
-import { LOCAL_ID, getAccount, noteAccountInfo, poolSettings } from './accounts.mjs';
+import { LOCAL_ID, getAccount, noteAccountInfo, poolSettings, activeAccountId } from './accounts.mjs';
 import { homeOf } from './homes.mjs';
 
 const lastUsed = new Map();      // accountId -> ms
@@ -87,7 +88,7 @@ export function hostStatus(id) {
   const server = factory === defaultFactory ? listAppServers().find((s) => s.id === id) : hostOf(id);
   if (!server) return { state: 'stopped', pid: null, activeTurns: 0, lastUsed: lastUsed.get(id) || null };
   const s = server.status();
-  return { state: s.state, pid: s.pid, activeTurns: s.activeTurns, pendingRequests: s.pendingServerRequests, lastError: s.lastError, lastUsed: lastUsed.get(id) || null };
+  return { state: s.state, pid: s.pid, activeTurns: s.activeTurns, pendingRequests: s.pendingServerRequests, lastError: s.lastError, lastUsed: lastUsed.get(id) || null, version: s.version || null };
 }
 
 export function busy(server) {
@@ -117,8 +118,10 @@ export async function reapIdle(now = Date.now()) {
   const minutes = Number(poolSettings().idleStopMinutes);
   if (!Number.isFinite(minutes) || minutes <= 0) return [];
   const stopped = [];
+  const active = activeAccountId();
   for (const server of listAppServers()) {
-    if (server.id === LOCAL_ID || !server.proc || busy(server)) continue;
+    // 当前号不停：选择器的模型目录、额度卡都要它在跑才读得到
+    if (server.id === LOCAL_ID || server.id === active || !server.proc || busy(server)) continue;
     // 模型中心那个 home 不在注册表里，同样按空闲回收
     const last = lastUsed.get(server.id) || server.readyAt || 0;
     if (now - last < minutes * 60_000) continue;

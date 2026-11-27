@@ -1,18 +1,16 @@
-// 扩展启动时的事：登记下载器装的 Codex、找不到就后台下载、预热本机账号的 app-server。
+// 扩展启动时的事：登记下载器装的 Codex、找不到就后台下载、预热当前号的 app-server（之后切号、登录完成也跟着预热）。
 
 import { codexInstalled, setExtraCandidate } from './binary.mjs';
-import { warmup } from './instances.mjs';
+import { warmActive, watchActive } from '../pool/warm.mjs';
 import { agentEnabled, agentSwitches, refreshAgentStatus } from '@bridge/core/runtime/agent-status.mjs';
 
-// 常驻 app-server 预热：首条消息不用等 CLI 启动、配置加载、技能发现与 MCP 拉起。
+// 常驻 app-server 预热：首条消息不用等 CLI 启动、配置加载、技能发现与 MCP 拉起，选择器和额度卡也有得读。
+// 预热的是当前号（设置里「使用中」的那个），不再固定是本机账号——见 pool/warm.mjs。
 // 只在 Codex 这个 agent 开着（找得到程序、设置里没关）时预热——关着就别白起一个常驻进程。
 export function warmIfEnabled() {
+  watchActive({ isEnabled: () => agentEnabled('codex') });
   if (agentEnabled('codex')) {
-    warmup().catch((error) => {
-      const m = String(error?.message || error);
-      if (/ENOENT/.test(m)) console.log('[codex] 未找到 Codex CLI，ChatGPT / Codex 分页不可用（需要时见 README「可选功能」）');
-      else console.warn('[codex] app-server warmup failed; the next turn will retry:', m);
-    });
+    warmActive().catch(() => {});
   } else {
     console.log('[codex] ChatGPT / Codex 未启用（没装 Codex CLI，或设置里关掉了），不预热');
   }

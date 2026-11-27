@@ -13,7 +13,7 @@ A self-hosted AI agent workspace. Run Claude Code (and optionally Gemini and dim
 
 ## Windows desktop app
 
-Download `bridge-client-setup-<version>.exe` from [Releases](https://github.com/Wode44398/claude-bridge-releases/releases). It installs for the current user, no administrator rights needed. During setup, pick one:
+Download `bridge-client-setup-<version>.exe` from [Releases](https://github.com/Wode44398/bridge/releases/latest) (releases before 2026.11.24.0643 are in [claude-bridge-releases](https://github.com/Wode44398/claude-bridge-releases/releases)). It installs for the current user, no administrator rights needed. During setup, pick one:
 
 - **Server**: this PC is the host. The full bridge runs locally, and your phone and other computers connect to it.
 - **Client**: connect to an existing host (get a pairing code from the host's tray menu). Agents run on this PC, and AI requests are relayed through the host.
@@ -26,8 +26,9 @@ The installer is the **base edition**: the Claude page plus the shared foundatio
 
 | Offline package | Adds |
 |---|---|
-| `bridge-module-vertex-<version>.zip` | The Gemini page, image / video / speech / music generation, and Claude's media tools |
-| `bridge-module-codex-<version>.zip` | The Codex page and runtime |
+| `bridge-module-studio-<version>.zip` | Media Studio: image / video / speech / music generation, and Claude's media tools |
+| `bridge-module-codex-<version>.zip` | The ChatGPT · Codex page (Codex binaries included) |
+| `bridge-module-agy-<version>.zip` | The Antigravity page (requires Google's Antigravity CLI, `agy`, installed and signed in on this PC; not included) |
 | `bridge-module-dimensio-<version>.zip` | The dimensio page |
 
 A module package must come from the same release as the installer; packages from other versions are rejected. Modules can be uninstalled or undone at any time. When the desktop app updates itself, installed modules are updated with it.
