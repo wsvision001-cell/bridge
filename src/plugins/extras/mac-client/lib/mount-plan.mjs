@@ -147,7 +147,7 @@ export function adminPlan({ rules, device, report, located, server }) {
 const sameShare = (a, b) => eq(a.host, b.host) && eq(a.share, b.share);
 const scopeContains = (scope, p) => !!p && sameShare(scope, p) && startsWith(p.segs, scope.segs);
 
-const SERVER_CODE = { 'not-found': 'server-dir-missing', 'not-network': 'not-network' };
+const SERVER_CODE = { 'not-found': 'server-dir-missing', 'not-network': 'not-network', 'target-missing': 'target-missing', 'target-denied': 'target-denied' };
 
 /**
  * 某个成员的挂载项。tpl = parseTemplate 的结果；located = locate(usersRoot\<id>) 的结果；
@@ -172,7 +172,11 @@ export function memberPlan({ id, tpl, wide = false, located, areas = {}, home = 
   const needWide = !withinOwn || coversSystem;
   if (needWide && !wide) return { ok: false, code: 'wide-blocked' };
   const it = itemOf('member', mf, hostsFor(U.host, null, located.hostAddrs, U.share));
-  const warn = needWide ? 'wide' : (located.reachable === false ? 'server-unreachable' : undefined);
+  const warn = needWide
+    ? 'wide'
+    : (located.reachable === false
+      ? (located.code === 'target-missing' || located.code === 'target-denied' ? located.code : 'server-unreachable')
+      : undefined);
   return { ok: true, item: it, ...(warn ? { warn } : {}) };
 }
 

@@ -257,6 +257,34 @@ test('结果屏与首页：target-missing 区分文案；缺失候选标「目�
   const downTree = await downApp.view(ADMIN, { state: rDown.state });
   assert.match(find(downTree, (b) => b.type === 'text' && /网络位置：/.test(b.text))[0].text, /服务端现在连不上/);
   assert.match(items(downTree).find((i) => i.id === MAC.id).desc, /服务端连不上 \\\\nas\.example\\Projects/);
+
+  // target-denied 单独提示无权限，不显示「连不上」；候选 unknown / denied 显示对应文案
+  const deniedLoc = { ...missingLoc, code: 'target-denied' };
+  const deniedApp = build({
+    located: deniedLoc,
+    reports: [[MAC.id, { deviceId: MAC.id, deviceName: 'MacBook', receivedAt: Date.now() - 60_000, report: rep }]],
+    candidates: [
+      { path: 'E:\\unk', label: '链接：E:\\unk', uncText: '\\\\nas.example\\Projects\\p', via: 'symlink', source: 'link', unknown: true },
+      { path: 'E:\\den', label: '链接：E:\\den', uncText: '\\\\nas.example\\Projects\\s', via: 'symlink', source: 'link', denied: true },
+    ],
+  }).app;
+  await deniedApp.view(ADMIN, { state: {} });
+  await new Promise((r) => setTimeout(r, 20));
+  const deniedHome = await deniedApp.view(ADMIN, { state: {} });
+  const unkCand = items(deniedHome).find((i) => i.id === 'E:\\unk');
+  assert.match(unkCand.desc, /暂时没查到/);
+  assert.doesNotMatch(unkCand.desc, /目标文件夹不存在/);
+  assert.equal(unkCand.badge, undefined);
+  const denCand = items(deniedHome).find((i) => i.id === 'E:\\den');
+  assert.match(denCand.desc, /没有权限/);
+  assert.equal(denCand.tone, 'warn');
+  assert.equal(denCand.badge, '无权限');
+  const rDen = await run(deniedApp, 'pick', ADMIN, { path: 'E:\\den' });
+  const denTree = await deniedApp.view(ADMIN, { state: rDen.state });
+  const denInfo = find(denTree, (b) => b.type === 'text' && /网络位置：/.test(b.text))[0];
+  assert.match(denInfo.text, /NAS 能连上，但服务端没有权限读这个文件夹/);
+  assert.doesNotMatch(denInfo.text, /服务端现在连不上/);
+  assert.match(items(denTree).find((i) => i.id === MAC.id).desc, /NAS 能连上，但服务端没有权限读这个文件夹/);
 });
 
 test('浏览读不了：说原因，不抛；页面状态过期：提示返回', async () => {

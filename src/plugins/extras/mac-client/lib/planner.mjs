@@ -60,8 +60,15 @@ export function createPlanner(deps) {
     const hit = locs.get(key);
     if (hit && !force && now() - hit.at < TTL_MS) return Promise.resolve(hit.res);
     if (inflight.has(key)) return inflight.get(key);
-    const pr = Promise.resolve().then(() => deps.locate(p)).catch(() => ({ kind: 'invalid', code: 'open-failed' }))
-      .then((res) => { locs.set(key, { at: now(), res }); while (locs.size > 600) locs.delete(locs.keys().next().value); return res; })
+    const pr = Promise.resolve().then(() => deps.locate(p))
+      .catch((e) => ({ kind: 'invalid', code: 'open-failed', ...(e?.code === 'EBUSY' ? { busy: true } : {}) }))
+      .then((res) => {
+        // 限流器队列满（EBUSY）是一时繁忙：不进缓存、不覆盖之前已缓存的有效结果
+        if (res?.busy === true) return hit ? hit.res : res;
+        locs.set(key, { at: now(), res });
+        while (locs.size > 600) locs.delete(locs.keys().next().value);
+        return res;
+      })
       .finally(() => inflight.delete(key));
     inflight.set(key, pr);
     return pr;

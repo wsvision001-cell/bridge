@@ -97,6 +97,10 @@ export const MESSAGES = {
     message: 'NAS 能连上，但没有这个文件夹（可能被改名或删了）',
     hint: `服务端能访问 ${p.unc ? bs(p.unc) : '这个共享'}，但里面没有这个目录。请重新选择文件夹，或修正对应的项目路径 / 目录符号链接`,
   }),
+  'target-denied': (p) => ({
+    message: 'NAS 能连上，但服务端没有权限读这个文件夹',
+    hint: `服务端能连上 ${p.unc ? bs(p.unc) : '这个共享'}，但读取这个目录被拒绝了。请检查 NAS 上的权限设置，或服务端访问 NAS 使用的账号`,
+  }),
   'device-offline': () => ({ message: '这台 Mac 现在不在线', hint: '请打开那台 Mac 上的 Bridge 客户端' }),
   'no-report': () => ({
     message: '还没有收到这台 Mac 的上报',
@@ -166,7 +170,10 @@ export function pairOne({ located, report, device, server }) {
   const r = l.kind === 'unc' && !isServer && hostsMatch(macAl, hostAl)
     ? pairOwnShare(l, report, ctx, segs)
     : pairMount(l, report, ctx, segs, isServer ? srvAl : hostAl, isServer ? 'C' : 'A');
-  if (r.ok && l.reachable === false) return fail(l.code === 'target-missing' ? 'target-missing' : 'server-unreachable', ctx);
+  if (r.ok && l.reachable === false) {
+    const code = l.code === 'target-missing' || l.code === 'target-denied' ? l.code : 'server-unreachable';
+    return fail(code, ctx);
+  }
   return r;
 }
 

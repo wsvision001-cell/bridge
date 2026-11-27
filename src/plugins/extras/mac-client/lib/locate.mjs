@@ -81,7 +81,8 @@ export function serverIdentity(deps = {}) {
 }
 
 const safeList = async (fn) => { try { const v = await fn(); return Array.isArray(v) ? v : []; } catch { return []; } };
-const isHidden = (e) => e && (e.code === 'ENOENT' || e.code === 'ENOTDIR');
+const isMissingErr = (e) => !!e && (e.code === 'ENOENT' || e.code === 'ENOTDIR' || e.code === 'ERROR_FILE_NOT_FOUND' || e.code === 'ERROR_PATH_NOT_FOUND');
+const isDeniedErr = (e) => !!e && (e.code === 'EACCES' || e.code === 'EPERM');
 const isThrottleErr = (e) => !!e && (e.code === 'ETIMEOUT' || e.code === 'EBUSY');
 
 // UNC 主机名解析成地址（配对时和 Mac 报的地址对）。解析不出就空，不影响别的
@@ -98,26 +99,37 @@ async function hostAddrs(host, d) {
 
 const fail = (input, kind, code, extra = {}) => ({ input, kind, via: null, chain: [], reachable: false, code, ...extra });
 
-async function uncResult(input, unc, { via, chain, reachable, probe, probeRoot = true }, d) {
+async function uncResult(input, unc, { via, chain, reachable, probe = false, probeTarget = false, cause = null, busy = false }, d) {
   const uncText = formatPath({ kind: 'unc', ...unc });
   let ok = reachable;
-  let err = null;
+  let err = cause;
+  let isBusy = !!busy;
   if (probe) {
-    try { await d.limit(() => d.fs.stat(uncText), d.timeoutMs); ok = true; } catch (e) { ok = false; err = e; }
+    try { await d.limit(() => d.fs.stat(uncText), d.timeoutMs); ok = true; }
+    catch (e) { ok = false; err = e; if (e?.code === 'EBUSY') isBusy = true; }
+  } else if (!ok && probeTarget) {
+    // 经符号链接落到 UNC 但 realpath 已失败：先 stat 链接目标拿到真实错误码再区分原因（不把 reachable 改回 true）
+    try { await d.limit(() => d.fs.stat(uncText), d.timeoutMs); err = null; }
+    catch (e) { err = e; if (e?.code === 'EBUSY') isBusy = true; }
   }
   let code;
   if (!ok) {
-    code = 'server-unreachable';
-    // 整条路径 stat 失败且指向共享下的子目录时，再探一次共享根 \\host\share：共享根通说明是目标文件夹不存在
-    if (probeRoot && unc.segs.length > 0 && !isThrottleErr(err)) {
+    if (isDeniedErr(err)) {
+      code = 'target-denied';
+    } else if (isMissingErr(err) && unc.segs.length > 0) {
+      // 只有明确得到找不到文件/路径且指向共享下子目录时，才再探共享根 \\host\share 区分 target-missing 与 server-unreachable
       const shareRoot = formatPath({ kind: 'unc', host: unc.host, share: unc.share, segs: [] });
-      try { await d.limit(() => d.fs.stat(shareRoot), d.timeoutMs); code = 'target-missing'; } catch {}
+      try { await d.limit(() => d.fs.stat(shareRoot), d.timeoutMs); code = 'target-missing'; }
+      catch (e) { if (e?.code === 'EBUSY') isBusy = true; code = 'server-unreachable'; }
+    } else {
+      code = 'server-unreachable';
     }
   }
   return {
     input, kind: 'unc', unc: { host: unc.host, share: unc.share, segs: [...unc.segs] }, uncText, via, chain,
     reachable: ok, hostAddrs: await hostAddrs(unc.host, d),
     ...(ok ? {} : { code }),
+    ...(isBusy ? { busy: true } : {}),
   };
 }
 
@@ -141,15 +153,17 @@ async function localResult(input, p, chain, d) {
 }
 
 // realpath 走不通（目标连不上或不存在）：从盘根往下逐段 lstat，碰到第一个符号链接就读它指向哪，再把剩下的段接上
-async function walkLinks(input, p, mapped, d, depth, timedOut = false) {
+async function walkLinks(input, p, mapped, d, depth, realErr = null) {
+  const timedOut = isThrottleErr(realErr);
+  const realBusy = realErr?.code === 'EBUSY';
   const root = p.root + '\\';
   try { await d.limit(() => d.fs.lstat(root), d.timeoutMs); }
-  catch {
+  catch (e) {
     if (mapped) {
-      const mp = parsePath(mapped.unc);
-      // 映射盘直接指向子目录（\\host\share\sub）且该子目录改名时盘根也会打不开，此时再探共享根区分 target-missing
-      return uncResult(input, uncOfMapped(mapped, p.segs), { via: 'mapped', chain: [input, mapped.unc], reachable: false, probeRoot: !timedOut && !!mp?.segs.length }, d);
+      // 映射盘盘根打不开（断开、不可用、或限流超时）：一律不探共享根、不报 target-missing
+      return uncResult(input, uncOfMapped(mapped, p.segs), { via: 'mapped', chain: [input, mapped.unc], reachable: false, busy: realBusy || e?.code === 'EBUSY' }, d);
     }
+    if (e?.code === 'EBUSY') return fail(input, 'invalid', 'open-failed', { busy: true });
     return fail(input, 'invalid', 'mapped-other-session');
   }
   let cur = root;
@@ -158,26 +172,30 @@ async function walkLinks(input, p, mapped, d, depth, timedOut = false) {
     let st;
     try { st = await d.limit(() => d.fs.lstat(cur), d.timeoutMs); }
     catch (e) {
-      if (mapped) return uncResult(input, uncOfMapped(mapped, p.segs), { via: 'mapped', chain: [input, mapped.unc], reachable: false, probeRoot: !timedOut && !isThrottleErr(e) }, d);
-      return fail(input, 'invalid', isHidden(e) ? 'not-found' : 'open-failed');
+      if (mapped) {
+        const cause = timedOut || isThrottleErr(e) ? null : e;
+        return uncResult(input, uncOfMapped(mapped, p.segs), { via: 'mapped', chain: [input, mapped.unc], reachable: false, cause, busy: realBusy || e?.code === 'EBUSY' }, d);
+      }
+      return fail(input, 'invalid', isMissingErr(e) ? 'not-found' : 'open-failed', e?.code === 'EBUSY' ? { busy: true } : {});
     }
     if (!st.isSymbolicLink()) continue;
     let target;
-    try { target = await d.limit(() => d.fs.readlink(cur), d.timeoutMs); } catch { return fail(input, 'invalid', 'open-failed'); }
+    try { target = await d.limit(() => d.fs.readlink(cur), d.timeoutMs); }
+    catch (e) { return fail(input, 'invalid', 'open-failed', e?.code === 'EBUSY' ? { busy: true } : {}); }
     let tp = parsePath(target);
     if (!tp) tp = parsePath(path.win32.resolve(path.win32.dirname(cur), String(target)));
     if (!tp || tp.kind === 'posix') return fail(input, 'invalid', 'open-failed');
     const rest = p.segs.slice(i + 1);
     if (tp.kind === 'unc') {
       const unc = { host: tp.host, share: tp.share, segs: [...tp.segs, ...rest] };
-      return uncResult(input, unc, { via: 'symlink', chain: [input, formatPath({ kind: 'unc', ...unc })], reachable: false, probeRoot: !timedOut }, d);
+      return uncResult(input, unc, { via: 'symlink', chain: [input, formatPath({ kind: 'unc', ...unc })], reachable: false, probeTarget: !timedOut, busy: realBusy }, d);
     }
     if (depth >= MAX_LINK_DEPTH) return fail(input, 'invalid', 'open-failed');
     const again = await inner(formatPath({ ...tp, segs: [...tp.segs, ...rest] }), d, depth + 1);
     return { ...again, input, chain: [input, ...again.chain.filter((x) => x !== input)] };
   }
   // 每一段都在、都不是链接，realpath 却失败了（没权限之类）
-  return fail(input, 'invalid', 'open-failed');
+  return fail(input, 'invalid', 'open-failed', realBusy ? { busy: true } : {});
 }
 
 const uncOfMapped = (m, segs) => {
@@ -213,7 +231,7 @@ async function inner(input, d, depth) {
       return localResult(text, rp, chain, d);
     }
   }
-  return walkLinks(text, p, mapped, d, depth, isThrottleErr(realErr));
+  return walkLinks(text, p, mapped, d, depth, realErr);
 }
 
 /**
@@ -222,7 +240,8 @@ async function inner(input, d, depth) {
  *     input, kind: 'unc' | 'server-share' | 'local' | 'invalid',
  *     unc?: { host, share, segs }, uncText?, via: 'unc' | 'symlink' | 'mapped' | 'server-share' | null,
  *     chain: [经过的写法…], reachable: boolean, hostAddrs?: [UNC 主机解析出的地址],
- *     code?: 'invalid' | 'not-network' | 'mapped-other-session' | 'server-unreachable' | 'target-missing' | 'not-found' | 'open-failed'
+ *     code?: 'invalid' | 'not-network' | 'mapped-other-session' | 'server-unreachable' | 'target-missing' | 'target-denied' | 'not-found' | 'open-failed',
+ *     busy?: true
  *   }
  */
 export function locate(input, deps = {}) {
