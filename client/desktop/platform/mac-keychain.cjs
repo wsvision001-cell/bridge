@@ -55,6 +55,14 @@ function labelAttr(stdout) {
   return m ? decodeBlob(m[1], m[2]) : null;
 }
 
+/** 时间属性（security 输出为 "mdat"<timedate>=0x… "20261126120000Z\000" 或 <blob>）；取不到回 ''。 */
+function dateAttr(stdout, key) {
+  const m = new RegExp(`"${key}"<(?:timedate|blob)>=(?:0x([0-9A-Fa-f]+)|"((?:[^"\\\\]|\\\\.)*)")`).exec(stdout);
+  if (!m) return '';
+  const val = decodeBlob(m[1], m[2]);
+  return val ? val.replace(/\0+$/g, '').trim() : '';
+}
+
 function createKeychain({ run = secureRun, timeout = TIMEOUT_MS } = {}) {
   /** 跑一条 security；回 { code, stdout }；超时 / 被锁 / 其它失败分别抛 keychain-locked / keychain-error，找不到回 notFound。 */
   async function exec(args, input, timeoutMs) {
@@ -132,7 +140,11 @@ function createKeychain({ run = secureRun, timeout = TIMEOUT_MS } = {}) {
     const account = blobAttr(r.stdout, 'acct') ?? '';
     const label = labelAttr(r.stdout) ?? '';
     const comment = blobAttr(r.stdout, 'icmt') ?? '';
-    return { host, account, isMember: label === LABEL || comment.startsWith(COMMENT_PREFIX) };
+    const mdat = dateAttr(r.stdout, 'mdat');
+    return {
+      host, account, isMember: label === LABEL || comment.startsWith(COMMENT_PREFIX),
+      ...(mdat ? { mdat } : {}),
+    };
   }
 
   /** 查本客户端写入的成员统一凭据条目（不带 -g / -w，不读密码）；供管理员规则避让成员统一账号。 */

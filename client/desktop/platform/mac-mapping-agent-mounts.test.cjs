@@ -473,4 +473,27 @@ test('同服务器换账号 revoke()：abort 在途请求不留退避，清理�
   await rl.clock.advance(55_000);
   assert.equal(rl.of('tasks').length, 2, '限频到期后才恢复轮询');
   rl.agent.stop();
+
+  // 旧账号累积 5xx 退避后同服务器换账号 revoke()：重置旧账号 backoffs/fastEmpty 并立即恢复轮询
+  const bo = makeEnv({ tasks: [{ status: 503 }, { status: 503 }, { status: 503 }, LONGPOLL] });
+  bo.agent.start();
+  await bo.clock.advance(5100);   // 第 1 次 503 → 退避 5s，第 2 次 503 → 退避 10s
+  assert.equal(bo.of('tasks').length, 2);
+  await bo.agent.revoke();        // 清掉旧账号退避（不是 429）
+  await bo.clock.advance(500);
+  assert.equal(bo.of('tasks').length, 3, 'revoke 清掉旧账号 5xx 退避并立刻恢复');
+  // 第 3 次又 503 时退避应从 5s 重头算（不是 20s）
+  await bo.clock.advance(5500);
+  assert.equal(bo.of('tasks').length, 4, '旧账号退避阶梯已重置回 5s');
+  bo.agent.stop();
+});
+
+test('mounts 任务带 retryAuth:true 时透传给 automount.sync', async () => {
+  const env = makeEnv({ tasks: [{ status: 200, body: { v: 1, tasks: [{ type: 'mounts', reason: 'admin', retryAuth: true }] } }, LONGPOLL] });
+  env.agent.start();
+  await env.clock.advance(100);
+  const syncCall = env.am.calls.find((c) => c[0] === 'sync' && c[1] === 'task');
+  assert.ok(syncCall, '收到 mounts 任务调用 sync(task)');
+  assert.deepEqual(syncCall[2], { retryAuth: true });
+  env.agent.stop();
 });

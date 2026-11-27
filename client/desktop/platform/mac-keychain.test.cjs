@@ -209,4 +209,17 @@ test('findSmbHost：只传 -s <host> -r "smb "（不带 -g/-w/-l），返回存�
 
   const m = await kc.createKeychain({ run: makeRun({ 'find-internet-password': () => ({ code: 0, stdout: ATTRS }) }).run }).findMemberItem();
   assert.deepEqual(m, { account: 'bridge-member', host: 'nas', rev: 'Hk2m9QxTzv0aB1cD' });
+
+  const withMdat = [
+    'class: "inet"',
+    'attributes:',
+    '    0x00000007 <blob>="nas1"',
+    '    "acct"<blob>="admin-user"',
+    '    "mdat"<timedate>=0x32303236313132363132303030305A00  "20261126120000Z\\000"',
+    '    "ptcl"<uint32>="smb "',
+    '    "srvr"<blob>="nas1"',
+    '',
+  ].join('\n');
+  const r3 = await kc.createKeychain({ run: makeRun({ 'find-internet-password': () => ({ code: 0, stdout: withMdat }) }).run }).findSmbHost('nas1');
+  assert.deepEqual(r3, { host: 'nas1', account: 'admin-user', isMember: false, mdat: '20261126120000Z' });
 });

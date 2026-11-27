@@ -82,6 +82,10 @@ test('客户端的结果码照实显示；pending 带下次重试；suffixed / d
   }
   const p = rows({ reports: { 'd-1': rep([{ id: ITEM.id, state: 'pending', nextRetryAt: '2026-11-26T09:01:00Z' }]) } });
   assert.match(p.message, /2026-11-26T09:01:00Z/);
+  const af = rows({ reports: { 'd-1': rep([{ id: ITEM.id, state: 'auth-failed', blockedUntil: '2026-11-27T12:30:00Z' }]) } });
+  assert.match(af.message, /暂停.*2026-11-27T12:30:00Z/);
+  const an = rows({ reports: { 'd-1': rep([{ id: ITEM.id, state: 'auth-needed', blockedUntil: '2026-11-27T12:30:00Z' }]) } });
+  assert.match(an.message, /暂停.*2026-11-27T12:30:00Z/);
   const s = rows({ reports: { 'd-1': rep([{ id: ITEM.id, state: 'suffixed', mountPoint: '/Volumes/alice-7k3m-1', mountPoints: ['/Volumes/alice-7k3m-1'] }]) } });
   assert.match(s.message, /alice-7k3m-1/);
   assert.match(s.hint, /推出/);

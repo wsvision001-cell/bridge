@@ -210,8 +210,17 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
     let tags = [];
     try { tags = members?.planner?.adminTags?.(n) || []; } catch { tags = []; }
     if (!tags.length) return '';
-    const text = (state) => (state === 'ok' ? '已挂上' : state === 'own-share' ? '不用挂（Mac 自己的共享）' : state === 'nas-down' ? 'NAS 连不上' : (MEMBER_MESSAGES[state]?.({}).message || state).split('（')[0]);
-    return ' · 自动挂载：' + tags.slice(0, 4).map((t) => `${clip(String(t.device), 20)} ${clip(text(t.state), 30)}`).join('；');
+    const fmtPause = (iso) => {
+      const ms = Date.parse(iso);
+      if (Number.isNaN(ms)) return '';
+      const d = new Date(ms);
+      return `（暂停到 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}）`;
+    };
+    const text = (t) => {
+      const base = t.state === 'ok' ? '已挂上' : t.state === 'own-share' ? '不用挂（Mac 自己的共享）' : t.state === 'nas-down' ? 'NAS 连不上' : (MEMBER_MESSAGES[t.state]?.({}).message || t.state).split('（')[0];
+      return base + (t.blockedUntil && (t.state === 'auth-needed' || t.state === 'auth-failed') ? fmtPause(t.blockedUntil) : '');
+    };
+    return ' · 自动挂载：' + tags.slice(0, 4).map((t) => `${clip(String(t.device), 20)} ${clip(text(t), 40)}`).join('；');
   }
 
   // ── 成员工作空间 ──────────────────────────────────────────

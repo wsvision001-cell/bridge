@@ -23,6 +23,7 @@ const nodeFs = require('node:fs');
 const nodePath = require('node:path');
 const nodeOs = require('node:os');
 const nodeNet = require('node:net');
+const nodeCrypto = require('node:crypto');
 const nodeDns = require('node:dns').promises;
 const macMounts = require('./mac-mounts.cjs');
 
@@ -40,6 +41,9 @@ const PLAN_MIN_INTERVAL_MS = 5000;
 const PLAN_RETRY_MS = 60_000;
 const PLAN_ABSENT_MS = 30 * 60_000;
 const AUTH_COOLDOWN_MS = 6 * 3600_000;
+const AUTH_WINDOW_MS = 5 * 60_000;    // 同一 NAS 任意连续 5 分钟内认证失败窗口（硬上限防群晖自动封 IP）
+const DEFER_DELAY_MS = 5000;          // 本轮预算耗尽被推迟的项：短间隔后再跑一轮且排在队首
+const KEYCHAIN_WATCH_MS = 60_000;     // 认证封锁 / 仅成员条目时定期只读钥匙串属性，检测密码更新后自动解封
 const LADDER_SEC = [15, 30, 60, 120, 300, 600];
 const MAX_REPORT_POINTS = 4;
 const DRAIN_RETRY_MS = 5 * 60_000;
@@ -76,6 +80,19 @@ const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 const nfc = (s) => String(s ?? '').normalize('NFC');
 const lcNfc = (s) => nfc(s).toLowerCase();
 const isoSec = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+const fmtHHMM = (ms) => {
+  const d = new Date(ms);
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+};
+const itemSig = (item) => (item ? JSON.stringify([item.id, item.hosts, item.share, item.path, item.auth]) : '');
+const keychainFingerprint = (entries) => {
+  // 哈希化保存（不含明文账号名），涵盖命中主机、账号、成员标记与修改时间 mdat
+  const norm = (entries || [])
+    .map((e) => `${e.host}\0${e.account || ''}\0${e.isMember ? 1 : 0}\0${e.mdat || ''}`)
+    .sort()
+    .join('\n');
+  return nodeCrypto.createHash('sha256').update(norm).digest('hex').slice(0, 24);
+};
 
 const noop = () => ({
   start() {}, stop() {}, sync: async () => {}, onWake() {}, onNetwork() {}, onVolumes() {}, revoke: async () => ({}), status: () => null, role: () => '',
@@ -248,8 +265,12 @@ function createAutomount({
   let nextTimer = null;
   const rt = new Map();       // 挂载项 id → 运行时状态
   const own = new Set();      // 本客户端自己挂上的挂载点（落盘，revoke 时只推这些）
-  const notified = new Map(); // 挂载项 id → 恢复前已经弹过通知的状态（同一原因只弹一次；变成 ok 就清掉）
+  const notified = new Map(); // 挂载项 id → 恢复前已经弹过通知的状态（落盘，重启不重弹；变成 ok 清掉）
   const seenBonjour = new Set(); // 从挂载表见过的 Bonjour SMB 服务名（<NAME>._smb._tcp.local）
+  const authBuckets = [];     // 落盘的按 NAS 簇 5 分钟认证失败时间戳桶：[{ keys: Set<string>, times: number[] }]
+  const deferred = new Set(); // 因轮次预算耗尽被推迟的挂载项 id：不累加 failures，下轮优先
+  const unblockedItems = new Set(); // 因项定义变化 / 指纹变化 / retryAuth 刚解封的项：撞上 5 分钟桶时只暂停到桶空
+  let retryAuthPending = false; // 服务端 mounts 任务带 retryAuth:true：下一轮解除 auth 封锁（仍受 5 分钟桶约束）
   let drainPending = false;   // 成员收到空清单：还没把自己挂的盘推干净、钥匙串条目还没删掉（落盘）
   let credClearPending = false; // 管理员清除了统一凭据：只删钥匙串条目、不推卷（落盘）
   const secrets = new Set();  // 见过的密码：日志里出现就抹掉（兜底，正常路径本来就不会写进去）
@@ -276,6 +297,60 @@ function createAutomount({
 
   function canRun() { try { return active && !!enabled(); } catch { return false; } }
 
+  // ---- 按 NAS 簇的 5 分钟认证失败令牌桶（跨轮、跨重启、跨计划刷新硬约束） ----
+
+  function pruneAuthBuckets(now = clock.now()) {
+    for (let i = authBuckets.length - 1; i >= 0; i--) {
+      const c = authBuckets[i];
+      c.times = c.times.filter((t) => Number.isFinite(t) && now - t < AUTH_WINDOW_MS && t <= now + 60_000).sort((a, b) => a - b);
+      if (!c.times.length || !c.keys.size) authBuckets.splice(i, 1);
+    }
+    while (authBuckets.length > 32) authBuckets.shift();
+  }
+
+  function mergeBucketCluster(keys, create = false) {
+    const cleanKeys = [...keys].map((k) => String(k || '').toLowerCase()).filter(Boolean).slice(0, 16);
+    if (!cleanKeys.length) return null;
+    const hits = authBuckets.filter((c) => cleanKeys.some((k) => c.keys.has(k)));
+    if (!hits.length) {
+      if (!create) return null;
+      const c = { keys: new Set(cleanKeys), times: [] };
+      authBuckets.push(c);
+      return c;
+    }
+    const primary = hits[0];
+    for (const k of cleanKeys) if (primary.keys.size < 16) primary.keys.add(k);
+    for (let i = 1; i < hits.length; i++) {
+      for (const k of hits[i].keys) if (primary.keys.size < 16) primary.keys.add(k);
+      primary.times.push(...hits[i].times);
+      authBuckets.splice(authBuckets.indexOf(hits[i]), 1);
+    }
+    primary.times.sort((a, b) => a - b);
+    return primary;
+  }
+
+  function bucketStatus(keys, now = clock.now()) {
+    pruneAuthBuckets(now);
+    const c = mergeBucketCluster(keys, false);
+    if (!c || c.times.length < MAX_NAS_AUTH_FAILS) return { full: false, count: c ? c.times.length : 0, unlockAt: 0 };
+    const oldest = c.times[c.times.length - MAX_NAS_AUTH_FAILS];
+    return { full: true, count: c.times.length, unlockAt: oldest + AUTH_WINDOW_MS };
+  }
+
+  async function recordAuthFailure(keys, myGen) {
+    const now = clock.now();
+    pruneAuthBuckets(now);
+    const c = mergeBucketCluster(keys, true);
+    if (c) {
+      c.times.push(now);
+      c.times.sort((a, b) => a - b);
+      if (c.times.length > 16) c.times = c.times.slice(-16);
+    }
+    // 认证失败立即落盘，不等轮末（进程被杀重启后封锁与 5 分钟令牌桶仍在）
+    await persist(myGen);
+    return bucketStatus(keys, now);
+  }
+
   // ---- 本地缓存（里面没有密码） ----
 
   function load() {
@@ -286,28 +361,57 @@ function createAutomount({
         try {
           const data = JSON.parse(await fs.readFile(stateFile, 'utf8'));
           if (data?.v === STATE_VERSION) {
+            const now = clock.now();
+            // 令牌桶不依赖缓存计划是否存在：只要未过 5 分钟窗口就恢复
+            if (Array.isArray(data.authBuckets)) {
+              for (const raw of data.authBuckets.slice(0, 32)) {
+                if (!raw || !Array.isArray(raw.keys) || !Array.isArray(raw.times)) continue;
+                const keys = new Set(raw.keys.filter((k) => typeof k === 'string' && k && k.length <= 255).map((k) => k.toLowerCase()).slice(0, 16));
+                const times = raw.times.map(Number).filter((t) => Number.isFinite(t) && now - t < AUTH_WINDOW_MS && t <= now + 60_000).sort((a, b) => a - b).slice(-16);
+                if (keys.size && times.length) {
+                  const c = mergeBucketCluster(keys, true);
+                  if (c) { c.times.push(...times); c.times.sort((a, b) => a - b); if (c.times.length > 16) c.times = c.times.slice(-16); }
+                }
+              }
+              pruneAuthBuckets(now);
+            }
             const cached = normalizePlan(data.plan, home);
             if (cached) plan = cached;
             for (const p of Array.isArray(data.own) ? data.own.slice(0, 32) : []) if (typeof p === 'string' && p.startsWith('/')) own.add(p);
             drainPending = data.drain === true && isDrainPlan(plan);
             credClearPending = data.clearCred === true && isClearCredPlan(plan);
-            // 恢复落盘的认证失败封锁：客户端重启后仍生效，直到过期、凭据变化或计划变化才解封
+            if (cached && data.notified && typeof data.notified === 'object') {
+              const knownIds = new Set(cached.items.map((i) => i.id));
+              for (const [id, list] of Object.entries(data.notified)) {
+                if (!knownIds.has(id) || !Array.isArray(list)) continue;
+                const set = new Set(list.filter((x) => typeof x === 'string' && x && x.length <= 64).slice(0, 8));
+                if (set.size) notified.set(id, set);
+              }
+            }
+            // 恢复落盘的认证失败封锁与仅成员条目等待：客户端重启后仍生效
             if (cached && data.blocks && typeof data.blocks === 'object') {
-              const now = clock.now();
               const byId = new Map(cached.items.map((i) => [i.id, i]));
               for (const [id, b] of Object.entries(data.blocks)) {
                 const item = byId.get(id);
-                if (!item || !b || typeof b !== 'object' || b.kind !== 'auth') continue;
+                if (!item || !b || typeof b !== 'object' || (b.kind !== 'auth' && b.kind !== 'member-only')) continue;
+                const sig = itemSig(item);
+                const sigMatch = typeof b.itemSig === 'string' && b.itemSig ? b.itemSig === sig : (typeof b.planRev === 'string' && b.planRev === (cached.rev || ''));
+                if (!sigMatch) continue;
+                const credRev = typeof b.credRev === 'string' ? b.credRev : '';
+                if (item.auth === 'bridge' && credRev !== (cached.credential?.rev || '')) continue;
+                const kcFp = typeof b.kcFp === 'string' && /^[0-9a-f]{16,64}$/.test(b.kcFp) ? b.kcFp : '';
+                const s = state(id);
+                if (b.kind === 'member-only') {
+                  s.block = { kind: 'member-only', until: Infinity, planRev: cached.rev || '', credRev, itemSig: sig, ...(kcFp ? { kcFp } : {}) };
+                  s.cur = { state: 'auth-needed', mountPoint: item.mountPoint, account: 'member-credential' };
+                  continue;
+                }
                 const until = Number(b.until);
                 if (!Number.isFinite(until) || until <= now) continue;
-                const planRev = typeof b.planRev === 'string' ? b.planRev : '';
-                const credRev = typeof b.credRev === 'string' ? b.credRev : '';
-                if (planRev !== (cached.rev || '') || credRev !== (cached.credential?.rev || '')) continue;
                 const st = b.state === 'auth-failed' ? 'auth-failed' : 'auth-needed';
-                const s = state(id);
-                s.block = { kind: 'auth', until, planRev, credRev };
+                s.block = { kind: 'auth', until, planRev: cached.rev || '', credRev, itemSig: sig, ...(kcFp ? { kcFp } : {}) };
                 s.cur = {
-                  state: st, mountPoint: item.mountPoint,
+                  state: st, mountPoint: item.mountPoint, blockedUntil: until,
                   ...(b.account === 'member-credential' ? { account: 'member-credential' } : {}),
                 };
               }
@@ -325,18 +429,34 @@ function createAutomount({
     if (!stateFile || revoking || expectedGen !== gen) return;
     try {
       const tmp = stateFile + '.tmp';
-      const blocks = {};
       const now = clock.now();
+      pruneAuthBuckets(now);
+      const blocks = {};
       for (const item of plan?.items || []) {
         const s = rt.get(item.id);
         const b = s?.block;
-        if (!b || b.kind !== 'auth' || !Number.isFinite(b.until) || b.until <= now) continue;
-        blocks[item.id] = {
-          kind: 'auth', until: b.until, planRev: b.planRev || '', credRev: b.credRev || '',
-          state: s.cur?.state === 'auth-failed' ? 'auth-failed' : 'auth-needed',
-          ...(s.cur?.account === 'member-credential' ? { account: 'member-credential' } : {}),
-        };
+        if (!b) continue;
+        if (b.kind === 'auth') {
+          if (!Number.isFinite(b.until) || b.until <= now) continue;
+          blocks[item.id] = {
+            kind: 'auth', until: b.until, planRev: b.planRev || '', credRev: b.credRev || '',
+            itemSig: b.itemSig || itemSig(item),
+            state: s.cur?.state === 'auth-failed' ? 'auth-failed' : 'auth-needed',
+            ...(b.kcFp ? { kcFp: b.kcFp } : {}),
+            ...(s.cur?.account === 'member-credential' ? { account: 'member-credential' } : {}),
+          };
+        } else if (b.kind === 'member-only') {
+          blocks[item.id] = {
+            kind: 'member-only', planRev: b.planRev || '', credRev: b.credRev || '',
+            itemSig: b.itemSig || itemSig(item),
+            state: 'auth-needed', account: 'member-credential',
+            ...(b.kcFp ? { kcFp: b.kcFp } : {}),
+          };
+        }
       }
+      const savedBuckets = authBuckets.map((c) => ({ keys: [...c.keys], times: [...c.times] }));
+      const savedNotified = {};
+      for (const [id, set] of notified) if (set.size) savedNotified[id] = [...set].slice(0, 8);
       const data = {
         v: STATE_VERSION,
         plan: plan ? {
@@ -346,13 +466,15 @@ function createAutomount({
         } : null,
         own: [...own], drain: drainPending, clearCred: credClearPending,
         ...(Object.keys(blocks).length ? { blocks } : {}),
+        ...(savedBuckets.length ? { authBuckets: savedBuckets } : {}),
+        ...(Object.keys(savedNotified).length ? { notified: savedNotified } : {}),
       };
       const json = JSON.stringify(data);
       if (json === lastPersisted) return;
       await fs.writeFile(tmp, json, { mode: 0o600 });
       if (revoking || expectedGen !== gen) { try { await fs.unlink(tmp); } catch {} return; }
-      lastPersisted = json;
       await fs.rename(tmp, stateFile);
+      lastPersisted = json;
     } catch (error) { say('写本地缓存失败：' + String(error?.code || 'error')); }
   }
 
@@ -362,7 +484,7 @@ function createAutomount({
     const s = state(item.id);
     const next = { state: 'pending', mountPoint: item.mountPoint, ...patch };
     if (!REPORT_STATES.has(next.state)) next.state = 'mount-failed';
-    const key = (c) => JSON.stringify([c.state, c.mountPoint, c.how, c.host, c.account, c.mountPoints, c.rc, c.bridgeDirVisible, c.nextRetryAt]);
+    const key = (c) => JSON.stringify([c.state, c.mountPoint, c.how, c.host, c.account, c.mountPoints, c.rc, c.bridgeDirVisible, c.nextRetryAt, c.blockedUntil]);
     if (key(next) !== key(s.cur) || !s.at) s.at = clock.now();
     s.cur = next;
     return next;
@@ -380,6 +502,7 @@ function createAutomount({
       if (c.account === 'member-credential') out.account = 'member-credential';
       if (c.mountPoints?.length) out.mountPoints = c.mountPoints.slice(0, MAX_REPORT_POINTS).map((p) => String(p).slice(0, 1024));
       if (c.nextRetryAt) out.nextRetryAt = isoSec(c.nextRetryAt);
+      if ((c.state === 'auth-needed' || c.state === 'auth-failed') && Number.isFinite(c.blockedUntil) && c.blockedUntil > 0) out.blockedUntil = isoSec(c.blockedUntil);
       if (Number.isInteger(c.rc) && c.state === 'mount-failed') out.rc = c.rc;
       if (item.checkBridgeDir && typeof c.bridgeDirVisible === 'boolean') out.bridgeDirVisible = c.bridgeDirVisible;
       items.push(out);
@@ -406,6 +529,7 @@ function createAutomount({
   /** 暂时性失败：按梯子退避。 */
   function backoff(item, patch) {
     const s = state(item.id);
+    deferred.delete(item.id);
     s.failures += 1;
     const steps = ladder();
     const sec = steps[Math.min(s.failures - 1, steps.length - 1)];
@@ -414,32 +538,72 @@ function createAutomount({
     return setCur(item, { ...patch, nextRetryAt: until });
   }
 
-  /** 不按退避重试的封锁：kind 为 auth / cred / ejected / plan（plan 变化或到点才解开；ejected 只有唤醒 / 网络变化 / 计划变化解开）。 */
-  function block(item, kind, ms, patch) {
+  /** 轮次预算耗尽被推迟：不算失败、不累加 failures、不弹通知，下轮排在队首优先执行。 */
+  function deferItem(item) {
     const s = state(item.id);
-    s.block = { kind, until: ms === Infinity ? Infinity : clock.now() + ms, credRev: plan?.credential?.rev || '', planRev: plan?.rev || '' };
-    return setCur(item, patch);
+    deferred.add(item.id);
+    const until = clock.now() + DEFER_DELAY_MS;
+    s.block = { kind: 'deferred', until };
+    return setCur(item, { state: 'pending', nextRetryAt: until });
+  }
+
+  /** 不按退避重试的封锁：kind 为 auth / member-only / cred / ejected / plan。 */
+  function block(item, kind, ms, patch, extra = {}) {
+    const s = state(item.id);
+    deferred.delete(item.id);
+    const until = ms === Infinity ? Infinity : clock.now() + ms;
+    s.block = {
+      kind, until, credRev: plan?.credential?.rev || '', planRev: plan?.rev || '', itemSig: itemSig(item),
+      ...(extra.kcFp ? { kcFp: extra.kcFp } : {}),
+    };
+    const nextPatch = kind === 'auth' && Number.isFinite(until) ? { ...patch, blockedUntil: until } : patch;
+    return setCur(item, nextPatch);
   }
 
   function resetBackoffs() {
     for (const s of rt.values()) {
       s.failures = 0;
-      if (s.block && (s.block.kind === 'backoff' || s.block.kind === 'ejected')) s.block = null;
+      if (s.block && (s.block.kind === 'backoff' || s.block.kind === 'ejected' || s.block.kind === 'deferred')) s.block = null;
       s.wasOk = false;
     }
   }
 
-  function clearPlanBlocks() {
-    for (const s of rt.values()) if (s.block && s.block.kind !== 'backoff') s.block = null;
+  /** 计划刷新时：auth / member-only 只解封「该项自身定义变了（或 bridge 凭据 rev 变了）」的项，避免 rev 变化顺手把整台 NAS 全解封。 */
+  function clearPlanBlocks(prev, next) {
+    const prevById = new Map((prev?.items || []).map((i) => [i.id, i]));
+    const nextById = new Map((next?.items || []).map((i) => [i.id, i]));
+    const credChanged = (prev?.credential?.rev || '') !== (next?.credential?.rev || '');
+    for (const [id, s] of rt) {
+      if (!s.block || s.block.kind === 'backoff' || s.block.kind === 'deferred') continue;
+      if (s.block.kind === 'auth' || s.block.kind === 'member-only') {
+        const pItem = prevById.get(id);
+        const nItem = nextById.get(id);
+        const sameItem = !!pItem && !!nItem && itemSig(pItem) === itemSig(nItem);
+        const bridgeCredChanged = nItem?.auth === 'bridge' && credChanged;
+        if (sameItem && !bridgeCredChanged) {
+          s.block.planRev = next?.rev || '';
+          continue;
+        }
+        s.block = null;
+        if (nItem) unblockedItems.add(id);
+        continue;
+      }
+      s.block = null;
+    }
   }
 
-  /** 这一项现在被封着吗（回封锁记录）；到点的、因计划 / 凭据变化而作废的顺手解开。 */
+  /** 这一项现在被封着吗（回封锁记录）；到点的、因本项定义 / 凭据变化而作废的顺手解开。 */
   function activeBlock(item) {
     const s = state(item.id);
     const b = s.block;
     if (!b) return null;
     if (clock.now() >= b.until) { s.block = null; return null; }
-    if ((b.kind === 'auth' || b.kind === 'cred') && ((plan?.credential?.rev || '') !== b.credRev || (plan?.rev || '') !== b.planRev)) { s.block = null; return null; }
+    if (b.kind === 'auth' || b.kind === 'member-only') {
+      if (b.itemSig && b.itemSig !== itemSig(item)) { s.block = null; unblockedItems.add(item.id); return null; }
+      if (item.auth === 'bridge' && (plan?.credential?.rev || '') !== b.credRev) { s.block = null; unblockedItems.add(item.id); return null; }
+      return b;
+    }
+    if (b.kind === 'cred' && ((plan?.credential?.rev || '') !== b.credRev || (plan?.rev || '') !== b.planRev)) { s.block = null; return null; }
     return b;
   }
 
@@ -613,38 +777,13 @@ function createAutomount({
     backoff(item, { state: 'mount-failed', rc: result.rc });
   }
 
-  /** 这一轮所有挂载项共享的状态：总预算、按 NAS 合并的认证失败计数、跨项 host-down 记忆。 */
+  /** 这一轮所有挂载项共享的状态：总预算与跨项 host-down 记忆（认证失败计数已升格为持久化的 5 分钟令牌桶）。 */
   function makeRound() {
     const deadline = clock.now() + keychainTryBudgetMs;
-    const authClusters = [];   // [{ keys: Set<string>, fails: number, blocked: boolean }]
     const downKeys = new Set();
-    const getCluster = (keys) => {
-      const hits = authClusters.filter((c) => [...keys].some((k) => c.keys.has(k)));
-      if (!hits.length) {
-        const c = { keys: new Set(keys), fails: 0, blocked: false };
-        authClusters.push(c);
-        return c;
-      }
-      const primary = hits[0];
-      for (const k of keys) primary.keys.add(k);
-      for (let i = 1; i < hits.length; i++) {
-        for (const k of hits[i].keys) primary.keys.add(k);
-        primary.fails += hits[i].fails;
-        primary.blocked = primary.blocked || hits[i].blocked;
-        authClusters.splice(authClusters.indexOf(hits[i]), 1);
-      }
-      return primary;
-    };
     return {
       attempted: 0,
       remain: () => deadline - clock.now(),
-      isAuthBlocked: (keys) => keys.size > 0 && getCluster(keys).blocked,
-      recordAuthFail(keys) {
-        const c = getCluster(keys);
-        c.fails += 1;
-        if (c.fails >= MAX_NAS_AUTH_FAILS) c.blocked = true;
-        return c;
-      },
       isHostDown: (keys) => [...keys].some((k) => downKeys.has(k)),
       markHostDown: (keys) => { for (const k of keys) downKeys.add(k); },
     };
@@ -656,6 +795,46 @@ function createAutomount({
       for (const a of ctx.aliasesOf(h)) if (a) keys.add(a);
     }
     return keys;
+  }
+
+  /** 只读查询钥匙串里与本项匹配的 SMB 条目属性（不读密码），生成指纹并分离管理员/成员条目；途中预算耗尽或查询超时/失败回 { incomplete: true }。 */
+  async function probeKeychainForItem(item, round, myGen, checkBudget = true) {
+    const TIMEOUT = Symbol('kc-timeout');
+    const raceTimeout = (promise, ms) => {
+      let handle;
+      const timer = new Promise((resolve) => { handle = clock.setTimeout(() => resolve(TIMEOUT), ms); handle?.unref?.(); });
+      return Promise.race([promise, timer]).finally(() => clock.clearTimeout(handle));
+    };
+    const expanded = expandKeychainHosts(item.hosts, [...seenBonjour]);
+    const memberAccts = new Set();
+    if (item.kind === 'admin' && typeof keychain?.findMemberItem === 'function') {
+      if (checkBudget && round.attempted > 0 && round.remain() <= 0) return { incomplete: true };
+      try {
+        const m = await raceTimeout(Promise.resolve().then(() => keychain.findMemberItem(KEYCHAIN_LOOKUP_MS)), KEYCHAIN_LOOKUP_MS);
+        if (m === TIMEOUT) return { incomplete: true };
+        if (m?.account) memberAccts.add(String(m.account).toLowerCase());
+      } catch { return { incomplete: true }; }
+      if (myGen !== gen) return { incomplete: true, aborted: true };
+    }
+    const entries = [];
+    const preferredRaw = [];
+    let sawMemberCred = false;
+    for (let i = 0; i < expanded.length; i++) {
+      const h = expanded[i];
+      if (checkBudget && (i > 0 || round.attempted > 0) && round.remain() <= 0) return { incomplete: true };
+      let entry = null;
+      try {
+        entry = await raceTimeout(Promise.resolve().then(() => keychain.findSmbHost(h, KEYCHAIN_LOOKUP_MS)), KEYCHAIN_LOOKUP_MS);
+      } catch { return { incomplete: true }; }
+      if (myGen !== gen) return { incomplete: true, aborted: true };
+      if (entry === TIMEOUT) return { incomplete: true };
+      if (!entry) continue;
+      const isMemberCred = item.kind === 'admin' && (entry.isMember || (entry.account && memberAccts.has(String(entry.account).toLowerCase())));
+      entries.push({ host: h, account: entry.account || '', isMember: isMemberCred, mdat: entry.mdat || '' });
+      if (isMemberCred) { sawMemberCred = true; continue; }
+      preferredRaw.push(h);
+    }
+    return { incomplete: false, preferredRaw, sawMemberCred, entries, fingerprint: keychainFingerprint(entries) };
   }
 
   /** 把一项做到底；返回后 state(item).cur 就是结果。 */
@@ -671,6 +850,7 @@ function createAutomount({
 
     if (verdict.kind === 'present') {
       s.block = null; s.failures = 0; s.wasOk = true;
+      deferred.delete(item.id); unblockedItems.delete(item.id);
       const presentHost = typeof verdict.found[0]?.host === 'string' && HOST_RE.test(verdict.found[0].host) ? verdict.found[0].host : '';
       setCur(item, {
         state: 'ok', how: 'present', mountPoint: item.mountPoint,
@@ -698,13 +878,41 @@ function createAutomount({
       if (reachable) { block(item, 'ejected', Infinity, { state: 'ejected' }); say(`${item.id} 被推出，到下一次唤醒 / 网络变化 / 计划变化之前不再自动重挂`); return; }
     }
 
+    let kcProbe = null;
     const b = activeBlock(item);
-    if (b) return;   // 状态保持上一次的结果
+    if (b) {
+      // 认证封锁 / 仅成员条目等待期间：每轮只读钥匙串属性，若指纹变了（用户在钥匙串更新了密码或新增了管理员条目）就自动解封
+      if ((b.kind === 'auth' || b.kind === 'member-only') && item.auth === 'keychain' && typeof keychain?.findSmbHost === 'function' && b.kcFp) {
+        kcProbe = await probeKeychainForItem(item, round, myGen, false);
+        if (myGen !== gen) return;
+        if (!kcProbe.incomplete && kcProbe.fingerprint !== b.kcFp) {
+          s.block = null;
+          unblockedItems.add(item.id);
+          say(`${item.id} 检测到钥匙串条目变化，解除封锁准备重试`);
+        } else {
+          return;
+        }
+      } else {
+        return;   // 状态保持上一次的结果
+      }
+    }
 
+    const wasExplicitUnblock = unblockedItems.delete(item.id);
     const nasKeys = nasKeysOf(item.hosts, ctx);
-    if (round.isAuthBlocked(nasKeys)) {
-      block(item, 'auth', AUTH_COOLDOWN_MS, { state: item.auth === 'keychain' ? 'auth-needed' : 'auth-failed' });
-      say(`${item.id} 同一 NAS 本轮认证失败已达上限，跳过并封锁 6 小时`);
+    // 跨轮 / 跨重启 / 跨计划刷新的 5 分钟按 NAS 认证失败令牌桶：满了绝不发挂载
+    const bk = bucketStatus(nasKeys);
+    if (bk.full) {
+      if (!kcProbe && item.auth === 'keychain' && typeof keychain?.findSmbHost === 'function') {
+        // 同 NAS 连带封锁的项也只读记下当前钥匙串指纹，避免改完密码后只解封首项、其余项傻等 6 小时
+        kcProbe = await probeKeychainForItem(item, round, myGen, false);
+        if (myGen !== gen) return;
+      }
+      const authState = item.auth === 'keychain' ? 'auth-needed' : 'auth-failed';
+      const waitMs = wasExplicitUnblock ? Math.max(1000, bk.unlockAt - clock.now()) : AUTH_COOLDOWN_MS;
+      block(item, 'auth', waitMs, { state: authState }, { kcFp: kcProbe && !kcProbe.incomplete ? kcProbe.fingerprint : '' });
+      considerNotify(item);
+      await persist(myGen);
+      say(`${item.id} 同一 NAS 5 分钟内认证失败已达上限，暂停自动重试到 ${isoSec(clock.now() + waitMs)}`);
       return;
     }
     if (round.isHostDown(nasKeys)) {
@@ -713,43 +921,31 @@ function createAutomount({
       return;
     }
     if (round.attempted > 0 && round.remain() <= 0) {
-      backoff(item, { state: 'pending' });
-      say(`${item.id} 本轮挂载总时限已用完，推迟到下轮重试`);
+      deferItem(item);
+      say(`${item.id} 本轮挂载总时限已用完，推迟到下轮优先执行`);
       return;
     }
+    deferred.delete(item.id);
 
     const before = new Set(snap.rows.map((r) => lcNfc(r.mountPoint)));
 
     if (item.auth === 'keychain') {
-      const expanded = expandKeychainHosts(item.hosts, [...seenBonjour]);
       let tryList = [];
-      let sawMemberCred = false;
 
       if (typeof keychain?.findSmbHost === 'function') {
-        const memberAccts = new Set();
-        if (item.kind === 'admin' && typeof keychain.findMemberItem === 'function') {
-          try {
-            const m = await withTimer(Promise.resolve().then(() => keychain.findMemberItem(KEYCHAIN_LOOKUP_MS)), KEYCHAIN_LOOKUP_MS);
-            if (m?.account) memberAccts.add(String(m.account).toLowerCase());
-          } catch { /* 查不到成员条目不影响后续 */ }
+        if (!kcProbe) {
+          kcProbe = await probeKeychainForItem(item, round, myGen, true);
           if (myGen !== gen) return;
         }
-        const preferredRaw = [];
-        for (const h of expanded) {
-          if (round.attempted > 0 && round.remain() <= 0) break;
-          let entry = null;
-          try {
-            entry = await withTimer(Promise.resolve().then(() => keychain.findSmbHost(h, KEYCHAIN_LOOKUP_MS)), KEYCHAIN_LOOKUP_MS);
-          } catch { entry = null; }
-          if (myGen !== gen) return;
-          if (!entry) continue;
-          const isMemberCred = item.kind === 'admin' && (entry.isMember || (entry.account && memberAccts.has(String(entry.account).toLowerCase())));
-          if (isMemberCred) { sawMemberCred = true; continue; }
-          preferredRaw.push(h);
+        // 查钥匙串途中预算耗尽：直接推迟到下轮优先执行，不退化为「没命中→试第一个 host」
+        if (kcProbe.incomplete) {
+          deferItem(item);
+          say(`${item.id} 查询钥匙串时达到本轮时限，推迟到下轮优先执行`);
+          return;
         }
-        if (preferredRaw.length) {
+        if (kcProbe.preferredRaw.length) {
           // 钥匙串有命中：只试命中的非成员写法，不再试没有条目的主机名；Bonjour 无 A 记录，直接交给 NetFS
-          for (const h of preferredRaw) {
+          for (const h of kcProbe.preferredRaw) {
             if (BONJOUR_RE.test(h)) { tryList.push(h); continue; }
             if (await ctx.resolves(h)) tryList.push(h);
             if (myGen !== gen) return;
@@ -760,9 +956,12 @@ function createAutomount({
             say(`${item.id} 主机都解析不了，稍后重试`);
             return;
           }
-        } else if (sawMemberCred) {
-          block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-needed', account: 'member-credential' });
-          say(`${item.id} 钥匙串里只有成员统一账号，不用来挂管理员共享`);
+        } else if (kcProbe.sawMemberCred) {
+          // 仅剩成员条目拒挂：未发起认证，不封 6 小时，等钥匙串指纹变化后自动重试
+          block(item, 'member-only', Infinity, { state: 'auth-needed', account: 'member-credential' }, { kcFp: kcProbe.fingerprint });
+          considerNotify(item);
+          await persist(myGen);
+          say(`${item.id} 钥匙串里只有成员统一账号，不用来挂管理员共享（等待钥匙串更新）`);
           return;
         } else {
           // 钥匙串里全无命中：只试原 hosts 的第一个可解析项（等同旧行为，避免批量撞认证触发 NAS 封 IP）
@@ -781,7 +980,8 @@ function createAutomount({
           tryList = [firstHost];
         }
       } else {
-        // 未注入 findSmbHost 的场景：不含 Bonjour（Bonjour 只在钥匙串有条目时才用），且受同一 NAS 每轮 ≤ 2 次认证失败硬上限约束
+        // 未注入 findSmbHost 的场景：不含 Bonjour（Bonjour 只在钥匙串有条目时才用），且受 5 分钟令牌桶硬上限约束
+        const expanded = expandKeychainHosts(item.hosts, [...seenBonjour]);
         for (const h of expanded) {
           if (BONJOUR_RE.test(h)) continue;
           if (await ctx.resolves(h)) tryList.push(h);
@@ -804,8 +1004,9 @@ function createAutomount({
       let budgetHit = false;
       for (let i = 0; i < tryList.length; i++) {
         if ((i > 0 || round.attempted > 0) && round.remain() <= 0) { budgetHit = true; break; }
-        if (round.isAuthBlocked(nasKeys)) break;
         const host = tryList[i];
+        const hostKeys = new Set([...nasKeys, ...ctx.aliasesOf(host)]);
+        if (bucketStatus(hostKeys).full) break;
         round.attempted += 1;
         // 单次挂载给足 mac-netfs 默认 45s，不按轮次预算截短，避免唤醒慢的 NAS 被误判不可达
         const result = await netfs.mount({ ...item, host }, null, {});
@@ -816,6 +1017,10 @@ function createAutomount({
           const fb = await netfs.mountSmbfsFallback({ ...item, host }, {});
           if (myGen !== gen) return;
           if (fb && fb.rc === 0) st = 'ok';
+          else if (fb && Number.isInteger(fb.rc)) {
+            const fbSt = (fb.rc === 77 || fb.rc === 1) ? 'auth-failed' : netfs.rcToState(fb.rc, fb.err);
+            if (fbSt === 'auth-failed') st = 'auth-failed';
+          }
         }
 
         if (st === 'ok') {
@@ -828,19 +1033,21 @@ function createAutomount({
         }
         if (st === 'unsupported') { block(item, 'plan', AUTH_COOLDOWN_MS, { state: 'unsupported' }); say(`${item.id} 本机不支持这种挂载方式`); return; }
         if (st === 'path-missing') {
+          // 若本项本轮已出现过认证失败，不再落到 backoff 梯子反复重撞认证，直接转 auth 封锁
+          if (authFails > 0) { lastOther = { st, rc: result.rc }; break; }
           backoff(item, { state: 'path-missing', rc: result.rc });
           say(`${item.id} 挂载失败：path-missing${Number.isInteger(result.rc) ? ' rc=' + result.rc : ''}`);
           return;
         }
         if (st === 'auth-failed') {
           authFails++;
-          const hostKeys = new Set([...nasKeys, ...ctx.aliasesOf(host)]);
-          const c = round.recordAuthFail(hostKeys);
-          if (c.blocked) break;
+          const stBk = await recordAuthFailure(hostKeys, myGen);
+          if (myGen !== gen) return;
+          if (stBk.full) break;
           continue;
         }
         if (st === 'host-unreachable') {
-          round.markHostDown(new Set([...nasKeys, ...ctx.aliasesOf(host)]));
+          round.markHostDown(hostKeys);
           lastOther = { st, rc: result.rc };
           break;
         }
@@ -853,15 +1060,17 @@ function createAutomount({
         lastOther = { st, rc: result.rc };
       }
 
-      // 只要本项已出现认证失败（或同 NAS 达上限），一律封 auth 6 小时，绝不落到 backoff 按梯子反复撞认证
-      if (authFails > 0 || round.isAuthBlocked(nasKeys)) {
-        block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-needed' });
-        say(`${item.id} 认证失败，6 小时内或计划变化之前不再重试`);
+      // 只要本项已出现认证失败（或同 NAS 令牌桶已满），一律封 auth 6 小时并立即落盘，绝不落到 backoff 按梯子反复撞认证
+      if (authFails > 0 || bucketStatus(nasKeys).full) {
+        block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-needed' }, { kcFp: kcProbe?.fingerprint || '' });
+        considerNotify(item);
+        await persist(myGen);
+        say(`${item.id} 认证失败，6 小时内或钥匙串 / 规则变化之前不再重试`);
         return;
       }
       if (budgetHit) {
-        backoff(item, { state: lastOther?.st || 'pending', ...(lastOther && Number.isInteger(lastOther.rc) ? { rc: lastOther.rc } : {}) });
-        say(`${item.id} 多主机尝试达到本轮时限，稍后按退避重试`);
+        deferItem(item);
+        say(`${item.id} 多主机尝试达到本轮时限，推迟到下轮优先执行`);
         return;
       }
       if (lastOther) {
@@ -869,8 +1078,10 @@ function createAutomount({
         say(`${item.id} 挂载失败：${lastOther.st}${Number.isInteger(lastOther.rc) ? ' rc=' + lastOther.rc : ''}`);
         return;
       }
-      block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-needed' });
-      say(`${item.id} 全部主机候选均认证失败，6 小时内或计划变化之前不再重试`);
+      block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-needed' }, { kcFp: kcProbe?.fingerprint || '' });
+      considerNotify(item);
+      await persist(myGen);
+      say(`${item.id} 全部主机候选均认证失败，6 小时内或钥匙串 / 规则变化之前不再重试`);
       return;
     }
 
@@ -919,6 +1130,14 @@ function createAutomount({
       try { await fs.mkdir(item.mountPoint, { recursive: true }); } catch { backoff(item, { state: 'mount-failed' }); return; }
     }
 
+    const bridgeHostKeys = new Set([...nasKeys, ...ctx.aliasesOf(host)]);
+    if (bucketStatus(bridgeHostKeys).full) {
+      block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-failed' });
+      considerNotify(item);
+      await persist(myGen);
+      say(`${item.id} 同一 NAS 5 分钟内认证失败已达上限，暂停重试`);
+      return;
+    }
     round.attempted += 1;
     const result = await netfs.mount({ ...item, host }, cred, {});
     cred = null;
@@ -930,14 +1149,17 @@ function createAutomount({
       st = 'mount-failed';
     }
     if (st === 'auth-failed') {
-      round.recordAuthFail(new Set([...nasKeys, ...ctx.aliasesOf(host)]));
+      await recordAuthFailure(bridgeHostKeys, myGen);
+      if (myGen !== gen) return;
       block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-failed' });
+      considerNotify(item);
+      await persist(myGen);
       say(`${item.id} 认证失败，6 小时内或凭据 / 计划变化之前不再重试`);
       return;
     }
     if (st === 'unsupported') { block(item, 'plan', AUTH_COOLDOWN_MS, { state: 'unsupported' }); say(`${item.id} 本机不支持这种挂载方式`); return; }
     if (st !== 'ok') {
-      if (st === 'host-unreachable') round.markHostDown(new Set([...nasKeys, ...ctx.aliasesOf(host)]));
+      if (st === 'host-unreachable') round.markHostDown(bridgeHostKeys);
       backoff(item, { state: st, rc: result.rc });
       say(`${item.id} 挂载失败：${st}${Number.isInteger(result.rc) ? ' rc=' + result.rc : ''}`);
       return;
@@ -982,10 +1204,12 @@ function createAutomount({
     if (plan && plan.rev === next.rev && plan.drain === next.drain && plan.clearCredential === next.clearCredential) return false;
     const prev = plan;
     plan = next;
-    clearPlanBlocks();
+    clearPlanBlocks(prev, next);
     const known = new Set(next.items.map((i) => i.id));
     for (const id of [...rt.keys()]) if (!known.has(id)) rt.delete(id);
     for (const id of [...notified.keys()]) if (!known.has(id)) notified.delete(id);
+    for (const id of [...deferred]) if (!known.has(id)) deferred.delete(id);
+    for (const id of [...unblockedItems]) if (!known.has(id)) unblockedItems.delete(id);
     // 成员的 drain 清单（降成普通档 / 账号停用）走整体清理；clearCredential: true 只删钥匙串不推卷；
     // 成员别的空清单（关了自动挂载等）不动凭据；管理员清单里凭据没了，只删钥匙串条目
     if (isDrainPlan(next)) {
@@ -1010,16 +1234,21 @@ function createAutomount({
 
   // ---- 轮次 ----
 
-  /** 一项失败到值得告诉用户的程度就弹一条系统通知：同一原因只弹一次，变成 ok 才清掉（恢复时不弹）。 */
+  /** 一项失败到值得告诉用户的程度就弹一条系统通知：同一原因只弹一次，变成 ok 才清掉（恢复时不弹）；notified 会落盘，重启不重弹。 */
   function considerNotify(item) {
     if (!notify || !plan?.items.some((i) => i.id === item.id)) return;
     const s = state(item.id);
     const c = s.cur;
     if (c.state === 'ok') { notified.delete(item.id); return; }
-    const reason = (c.state === 'auth-needed' && c.account === 'member-credential') ? MEMBER_CRED_AUTH_REASON : NOTIFY_REASONS[c.state];
+    let reason = (c.state === 'auth-needed' && c.account === 'member-credential') ? MEMBER_CRED_AUTH_REASON : NOTIFY_REASONS[c.state];
     if (!reason) return;
-    // 会按退避自动重试的，连着失败几次才算；认证被拒这类 6 小时内不会再试的，等不起，马上说
-    const final = s.block && ['auth', 'cred', 'plan'].includes(s.block.kind);
+    if ((c.state === 'auth-needed' || c.state === 'auth-failed') && c.account !== 'member-credential' && Number.isFinite(c.blockedUntil) && c.blockedUntil > 0) {
+      const hhmm = fmtHHMM(c.blockedUntil);
+      const hint = c.state === 'auth-needed' ? '在「钥匙串访问」里更新密码后会自动重试' : '管理员更新凭据后会自动重试';
+      reason = `${reason}。为避免 NAS 封锁这台 Mac，暂停自动重试到 ${hhmm}；${hint}`;
+    }
+    // 会按退避自动重试的，连着失败几次才算；认证被拒 / 仅成员条目这类不会按梯子重试的，等不起，马上说
+    const final = s.block && ['auth', 'cred', 'plan', 'member-only'].includes(s.block.kind);
     if (!final && s.failures < NOTIFY_AFTER_FAILURES) return;
     const seen = notified.get(item.id) || new Set();
     const notifyKey = c.account ? `${c.state}:${c.account}` : c.state;
@@ -1066,7 +1295,12 @@ function createAutomount({
     // 成员的缓存清单没联网确认过就不挂：离线期间可能已被降档，挂了再推出有一段暴露窗口
     const unconfirmed = roundPlan.role === 'member' && !planConfirmed;
     if (unconfirmed && roundPlan.items.length) say('成员的挂载清单还没联网确认，先不挂');
-    for (const item of unconfirmed ? [] : roundPlan.items) {
+    // 上轮因预算耗尽被推迟的项排到队首优先执行，避免永远被排在后面的项饿死
+    const ordered = unconfirmed ? [] : [
+      ...roundPlan.items.filter((i) => deferred.has(i.id)),
+      ...roundPlan.items.filter((i) => !deferred.has(i.id)),
+    ];
+    for (const item of ordered) {
       if (!canRun() || myGen !== gen || plan !== roundPlan) break;
       try { await doItem(item, ctx, myGen, 0, round); } catch (error) {
         setCur(item, { state: 'mount-failed' });
@@ -1099,6 +1333,10 @@ function createAutomount({
     for (const item of plan?.items || []) {
       const b = state(item.id).block;
       if (b && b.until !== Infinity) at = Math.min(at, b.until);
+      // 认证封锁 / 仅成员条目等待期间定期只读钥匙串属性，以便更新密码后自动解封重试
+      if (b && (b.kind === 'auth' || b.kind === 'member-only') && b.kcFp && item.auth === 'keychain' && typeof keychain?.findSmbHost === 'function') {
+        at = Math.min(at, now + KEYCHAIN_WATCH_MS);
+      }
     }
     if (planFailures > 0) at = Math.min(at, now + PLAN_RETRY_MS);
     if (planRetryAt > 0) at = Math.min(at, planRetryAt);
@@ -1116,6 +1354,15 @@ function createAutomount({
     const myGen = gen;
     await load();
     if (myGen !== gen || revoking || !canRun()) return;
+    if (retryAuthPending) {
+      retryAuthPending = false;
+      for (const [id, s] of rt) {
+        if (s.block && (s.block.kind === 'auth' || s.block.kind === 'member-only')) {
+          s.block = null;
+          unblockedItems.add(id);
+        }
+      }
+    }
     if (reason === 'start' && plan) {
       if (plan.role === 'member') {
         // 成员：先联网确认缓存的清单还有效（拿不到就不挂成员项，runRound 里把关；确认前若已被降档会直接拿到 drain 清单）
@@ -1141,8 +1388,9 @@ function createAutomount({
   const HIGH_REASONS = ['start', 'task', 'wake', 'network'];
   const pickReason = (cur, next) => (HIGH_REASONS.includes(cur) ? cur : next);
 
-  function sync(reason = 'manual') {
+  function sync(reason = 'manual', opts = null) {
     if (!active) return Promise.resolve();
+    if (opts?.retryAuth === true) retryAuthPending = true;
     // 清理进行中时把新的同步排到清理完成之后，避免换服 / 换账号时旧清理删掉新账号刚写入的钥匙串与缓存
     if (revoking) {
       afterRevoke = pickReason(afterRevoke, reason);
@@ -1207,6 +1455,7 @@ function createAutomount({
       if (!loaded) await load();
       const mine = new Set([...own].map(lcNfc));
       plan = null; loaded = true; own.clear(); rt.clear(); secrets.clear(); notified.clear(); seenBonjour.clear();
+      authBuckets.length = 0; deferred.clear(); unblockedItems.clear(); retryAuthPending = false;
       drainPending = false; credClearPending = false; lastStatusJson = '';
       planFetchedAt = 0; planBlockedUntil = 0; planFailures = 0; planRetryAt = 0; planConfirmed = false; lastPlanFail = null;
       let unmounted = 0;
