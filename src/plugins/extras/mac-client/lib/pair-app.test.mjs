@@ -183,8 +183,8 @@ test('浏览：盘符与网络位置 → 进目录 → 上一级 → 选这个',
   // 点进网络位置 → 进子目录 → 上一级回到共享根 → 再上一级回到顶层
   r = await run(app, 'browse', ADMIN, { path: '\\\\studio\\Projects' }, r.state);
   assert.equal(r.state.browse, '\\\\studio\\Projects');
-  r = await run(app, 'browse', ADMIN, { path: '\\\\studio\\Projects\\MiaoBridge' }, r.state);
-  assert.equal(r.state.browse, '\\\\studio\\Projects\\MiaoBridge');
+  r = await run(app, 'browse', ADMIN, { path: '\\\\studio\\Projects\\renamed-proj' }, r.state);
+  assert.equal(r.state.browse, '\\\\studio\\Projects\\renamed-proj');
   r = await run(app, 'up', ADMIN, {}, r.state);
   assert.equal(r.state.browse, '\\\\studio\\Projects');
   r = await run(app, 'up', ADMIN, {}, r.state);
@@ -218,7 +218,7 @@ test('结果屏与首页：target-missing 区分文案；缺失候选标「目�
     located: missingLoc,
     reports: [[MAC.id, { deviceId: MAC.id, deviceName: 'MacBook', receivedAt: Date.now() - 60_000, report: rep }]],
     candidates: [
-      { path: 'E:\\ok', label: '链接：E:\\ok', uncText: '\\\\nas.example\\Projects\\MiaoBridge', via: 'symlink', source: 'link' },
+      { path: 'E:\\ok', label: '链接：E:\\ok', uncText: '\\\\nas.example\\Projects\\renamed-proj', via: 'symlink', source: 'link' },
       { path: 'E:\\old', label: '链接：E:\\old', uncText: '\\\\nas.example\\Projects\\old-name', via: 'symlink', source: 'link', missing: true },
     ],
   });

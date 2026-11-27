@@ -194,5 +194,5 @@ test('networkLocations：合并 netUse、已保存对照、Mac 上报（去 .loc
     '\\\\archive.example\\Vault',
   ]);
   assert.equal(parentOf('\\\\studio\\Media'), '');
-  assert.equal(parentOf('\\\\NAS.example\\Share\\MiaoBridge'), '\\\\NAS.example\\Share');
+  assert.equal(parentOf('\\\\NAS.example\\Share\\renamed-proj'), '\\\\NAS.example\\Share');
 });
