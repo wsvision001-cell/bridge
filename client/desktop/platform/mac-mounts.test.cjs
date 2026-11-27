@@ -358,6 +358,16 @@ test('parseMount：传入当前用户名时每行带 byMe，不传就没有这�
   assert.ok(!('byMe' in mm.parseMount(SAMPLE_MOUNT)[0]));
 });
 
+test('parseMount：includeUser:true 时保留 SMB 挂载用户名（仅客户端内存核验用）；collectReport 绝不上报用户名', async () => {
+  const rows = mm.parseMount(MOUNT_OUT + '//plain/Share on /Volumes/Share (smbfs, nodev, mounted by me)\n', { me: 'me', includeUser: true });
+  assert.deepEqual(rows.map((r) => r.user || ''), ['admin', 'WORKGROUP;me', 'me', 'me', '']);
+  assert.ok(!('user' in rows[4]), '没有 user@ 时不带 user 字段');
+  const table = norm({ ...TABLE, '/sbin/mount ': SAMPLE_MOUNT });
+  const report = await mm.collectReport({ run: makeRun(table), os: OS, dns: DNS, net: fakeNet('connect'), version: '1', platform: 'darwin' });
+  assert.ok(!JSON.stringify(report).includes('bridge-member'), '上报给服务端绝不能带用户名');
+  assert.ok(report.mounts.every((m) => !('user' in m)));
+});
+
 test('collectReport：不上报 byMe', async () => {
   const table = norm({ ...TABLE, '/sbin/mount ': SAMPLE_MOUNT });
   const report = await mm.collectReport({ run: makeRun(table), os: OS, dns: DNS, net: fakeNet('connect'), version: '1', platform: 'darwin' });

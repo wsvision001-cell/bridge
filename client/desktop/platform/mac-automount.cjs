@@ -59,7 +59,7 @@ const BONJOUR_RE = /\._smb\._tcp\.local$/i;
 const SHORT_SECRET = 4;               // 短于这个长度的密码不做逐字替换
 
 // 值得弹通知的状态与原因（文字里不放主机、地址、用户名、挂载点，只说共享名）
-const MEMBER_CRED_AUTH_REASON = '钥匙串里只有成员统一账号，不能用来挂管理员共享；请先在访达用管理员账号连一次并记住密码';
+const MEMBER_CRED_AUTH_REASON = '这台 Mac 的钥匙串里，这台 NAS 只存了成员统一账号，请在访达里用管理员账号连一次并存入钥匙串';
 const NOTIFY_REASONS = {
   'host-unreachable': '连不上 NAS（可能没开机，或网络不通）',
   'path-missing': 'NAS 上找不到这个共享或文件夹',
@@ -98,6 +98,68 @@ const hostStaticKeys = (host) => {
   for (const a of macMounts.hostAliases(host, [])) if (a) out.add(String(a).toLowerCase());
   return out;
 };
+
+/** 清洗管理员计划里的 avoidAccounts（只含成员统一凭据用户名及域写法，大小写不敏感去重，绝不含密码）。 */
+function normalizeAvoidAccounts(raw) {
+  const out = [];
+  const seen = new Set();
+  for (const x of Array.isArray(raw) ? raw : []) {
+    if (typeof x !== 'string') continue;
+    const s = nfc(x).trim();
+    if (!s || [...s].length > 128 || CONTROL_RE.test(s)) continue;
+    const k = s.toLowerCase();
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(s);
+    if (out.length >= 16) break;
+  }
+  return out;
+}
+
+/** 展开一个账号串的等价写法（纯名、DOMAIN\user、DOMAIN;user、user@DOMAIN），全小写，用于大小写不敏感匹配。 */
+function accountForms(raw) {
+  const s = nfc(String(raw || '')).trim().toLowerCase();
+  const out = new Set();
+  if (!s) return out;
+  out.add(s);
+  const sep = s.indexOf('\\') >= 0 ? '\\' : s.indexOf(';') >= 0 ? ';' : '';
+  if (sep) {
+    const idx = s.indexOf(sep);
+    const dom = s.slice(0, idx).trim();
+    const user = s.slice(idx + 1).trim();
+    if (user) {
+      out.add(user);
+      if (dom) { out.add(`${dom}\\${user}`); out.add(`${dom};${user}`); out.add(`${user}@${dom}`); }
+    }
+  } else if (s.includes('@')) {
+    const idx = s.lastIndexOf('@');
+    const user = s.slice(0, idx).trim();
+    const dom = s.slice(idx + 1).trim();
+    if (user) {
+      out.add(user);
+      if (dom) { out.add(`${dom}\\${user}`); out.add(`${dom};${user}`); out.add(`${user}@${dom}`); }
+    }
+  }
+  return out;
+}
+
+/** 账号是否命中管理员需要避开的成员统一账号（来自服务端 avoidAccounts 或本机钥匙串成员条目）。 */
+function isAvoidedAccount(rawAcct, avoidList = [], memberAccts = null) {
+  const candidate = accountForms(rawAcct);
+  if (!candidate.size) return false;
+  const targets = new Set();
+  for (const a of Array.isArray(avoidList) ? avoidList : []) {
+    for (const f of accountForms(a)) targets.add(f);
+  }
+  if (memberAccts) {
+    for (const a of memberAccts) {
+      for (const f of accountForms(a)) targets.add(f);
+    }
+  }
+  if (!targets.size) return false;
+  for (const c of candidate) if (targets.has(c)) return true;
+  return false;
+}
 const itemSig = (item) => (item ? JSON.stringify([item.id, item.hosts, item.share, item.path, item.auth]) : '');
 const keychainFingerprint = (entries) => {
   // 哈希化保存（不含明文账号名），涵盖命中主机、账号、成员标记与修改时间 mdat
@@ -169,7 +231,8 @@ function normalizePlan(body, home) {
   const role = body.role === 'member' ? 'member' : 'admin';
   const drain = body.drain === true;
   const clearCredential = role === 'member' && !credential && !drain && body.clearCredential === true;
-  return { rev: body.rev, role, items, credential, retry: { minSec, maxSec }, drain, clearCredential, reason };
+  const avoidAccounts = role === 'admin' ? normalizeAvoidAccounts(body.avoidAccounts) : [];
+  return { rev: body.rev, role, items, credential, retry: { minSec, maxSec }, drain, clearCredential, reason, ...(role === 'admin' ? { avoidAccounts } : {}) };
 }
 
 /**
@@ -255,7 +318,7 @@ function createAutomount({
   const me = (() => { try { return os.userInfo().username; } catch { return ''; } })();
   const listMounts = mounts?.list || (async () => {
     const text = await macMounts.defaultRun('/sbin/mount', []);
-    return macMounts.parseMount(text, { me });
+    return macMounts.parseMount(text, { me, includeUser: true });
   });
 
   let active = false;
@@ -642,6 +705,7 @@ function createAutomount({
             rev: plan.rev, role: plan.role, items: plan.items,
             credential: plan.credential ? { rev: plan.credential.rev, host: plan.credential.host } : null,
             retry: plan.retry, drain: plan.drain, clearCredential: plan.clearCredential, reason: plan.reason,
+            ...(plan.role === 'admin' && Array.isArray(plan.avoidAccounts) ? { avoidAccounts: plan.avoidAccounts } : {}),
           } : null,
           own: [...own], drain: drainPending, clearCred: credClearPending,
           ...(Object.keys(blocks).length ? { blocks } : {}),
@@ -971,8 +1035,8 @@ function createAutomount({
     return { cred };
   }
 
-  /** 挂后复查：落在 -1 上的（并发造成的）把刚由我们挂上的那个推出。 */
-  async function finishMount(item, ctx, before, host, result, extraCur, myGen) {
+  /** 挂后复查：落在 -1 上的（并发造成的）把刚由我们挂上的那个推出；管理员卷若核验到实际用了成员统一账号，立刻卸载刚挂上的卷。 */
+  async function finishMount(item, ctx, before, host, result, extraCur, myGen, verifyOpts = {}) {
     const s = state(item.id);
     let after;
     try { after = await snapshot(item, ctx); } catch {
@@ -985,8 +1049,25 @@ function createAutomount({
     if (myGen !== gen) return;
     const post = classify(item, after.found);
     const fresh = after.found.filter((r) => !before.has(lcNfc(r.mountPoint)));
-    const mountedHere = fresh.some((r) => lcNfc(r.mountPoint) === lcNfc(item.mountPoint));
+    const mountedRow = fresh.find((r) => lcNfc(r.mountPoint) === lcNfc(item.mountPoint));
+    const mountedHere = !!mountedRow;
     if (post.kind === 'present' || (post.kind === 'duplicate' && mountedHere)) {
+      // 挂后核验：仅管理员项且是本轮刚挂上的卷，若 mount 显示实际账号命中成员统一账号，立即卸载刚挂上的卷（绝不碰用户原有挂载）
+      if (item.kind === 'admin' && mountedRow && mountedRow.user && isAvoidedAccount(mountedRow.user, plan?.avoidAccounts, verifyOpts.memberAccts)) {
+        await netfs.unmount(mountedRow.mountPoint, {});
+        if (myGen !== gen) return;
+        let kcFp = verifyOpts.kcFp || '';
+        if (!kcFp && item.auth === 'keychain' && typeof keychain?.findSmbHost === 'function') {
+          const probed = await probeKeychainForItem(item, verifyOpts.round || makeRound(), myGen, false);
+          if (myGen !== gen) return;
+          if (!probed.incomplete) kcFp = probed.fingerprint;
+        }
+        block(item, 'member-only', Infinity, { state: 'auth-needed', account: 'member-credential' }, { kcFp });
+        considerNotify(item);
+        await persist(myGen);
+        say(`${item.id} 挂上后核验到实际使用的是成员统一账号，已立即卸载刚挂上的卷`);
+        return;
+      }
       s.failures = 0; s.block = null; s.wasOk = true;
       own.add(item.mountPoint);
       if (post.kind === 'duplicate') {
@@ -1095,12 +1176,12 @@ function createAutomount({
       if (myGen !== gen) return { incomplete: true, aborted: true };
       if (entry === TIMEOUT) return { incomplete: true };
       if (!entry) continue;
-      const isMemberCred = item.kind === 'admin' && (entry.isMember || (entry.account && memberAccts.has(String(entry.account).toLowerCase())));
+      const isMemberCred = item.kind === 'admin' && (entry.isMember || isAvoidedAccount(entry.account, plan?.avoidAccounts, memberAccts));
       entries.push({ host: h, account: entry.account || '', isMember: isMemberCred, mdat: entry.mdat || '' });
       if (isMemberCred) { sawMemberCred = true; continue; }
       preferredRaw.push(h);
     }
-    return { incomplete: false, preferredRaw, sawMemberCred, entries, fingerprint: keychainFingerprint(entries) };
+    return { incomplete: false, preferredRaw, sawMemberCred, entries, memberAccts, fingerprint: keychainFingerprint(entries) };
   }
 
   /** 把一项做到底；返回后 state(item).cur 就是结果。 */
@@ -1117,10 +1198,14 @@ function createAutomount({
     if (verdict.kind === 'present') {
       s.block = null; s.failures = 0; s.wasOk = true;
       deferred.delete(item.id); unblockedItems.delete(item.id);
-      const presentHost = typeof verdict.found[0]?.host === 'string' && HOST_RE.test(verdict.found[0].host) ? verdict.found[0].host : '';
+      const presentRow = verdict.found[0];
+      const presentHost = typeof presentRow?.host === 'string' && HOST_RE.test(presentRow.host) ? presentRow.host : '';
+      // 用户自己已挂着、但实际账号是成员统一账号的管理员卷：绝不卸载，上报 account:'member-credential' 告警
+      const presentMemberCred = item.kind === 'admin' && presentRow?.user && isAvoidedAccount(presentRow.user, plan?.avoidAccounts);
       setCur(item, {
         state: 'ok', how: 'present', mountPoint: item.mountPoint,
         ...(presentHost ? { host: presentHost } : {}),
+        ...(presentMemberCred ? { account: 'member-credential' } : {}),
         bridgeDirVisible: await bridgeVisible(item, item.mountPoint, snap.rows),
       });
       return;
@@ -1251,19 +1336,9 @@ function createAutomount({
           if (bkAfterKc.full) return handleBucketFull(bkAfterKc);
         }
         if (kcProbe.preferredRaw.length) {
-          // 钥匙串有命中：只试命中的非成员写法，不再试没有条目的主机名；Bonjour 无 A 记录，直接交给 NetFS
-          for (const h of kcProbe.preferredRaw) {
-            if (BONJOUR_RE.test(h)) { tryList.push(h); continue; }
-            if (await ctx.resolves(h)) tryList.push(h);
-            if (myGen !== gen) return;
-          }
-          if (!tryList.length) {
-            unblockedItems.delete(item.id);
-            round.markHostDown(nasKeys);
-            backoff(item, { state: 'host-unreachable' });
-            say(`${item.id} 主机都解析不了，稍后重试`);
-            return;
-          }
+          // 钥匙串有命中：只试命中的非成员写法；已命中的写法（如短名 nas1 或 Bonjour 服务名）
+          // 在 Mac 上可能只能靠 NetBIOS / Bonjour 解析，不再因 getaddrinfo 失败而丢弃，直接交给 NetFS
+          tryList = [...kcProbe.preferredRaw];
         } else if (kcProbe.sawMemberCred) {
           // 仅剩成员条目拒挂：未发起认证，不封 6 小时，等钥匙串指纹变化后自动重试
           unblockedItems.delete(item.id);
@@ -1351,7 +1426,11 @@ function createAutomount({
         if (myGen !== gen) return;
 
         if (st === 'ok') {
-          return finishMount(item, ctx, before, host, result, {}, myGen);
+          return finishMount(item, ctx, before, host, result, {}, myGen, {
+            memberAccts: kcProbe?.memberAccts,
+            kcFp: kcProbe && !kcProbe.incomplete ? kcProbe.fingerprint : '',
+            round,
+          });
         }
         if (st === 'exists') {
           if (depth === 0) return doItem(item, ctx, myGen, depth + 1, round);

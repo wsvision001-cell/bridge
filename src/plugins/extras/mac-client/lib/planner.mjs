@@ -6,7 +6,7 @@
 
 import { parsePath, formatPath, isWithinParsed, ruleFitsDevice } from './paths.mjs';
 import { parseTemplate, instantiate, memberRules, buildUserAreas, fenceFor, ACCOUNT_ID_RE } from './member-rule.mjs';
-import { adminPlan, memberPlan, buildPlan, locKey } from './mount-plan.mjs';
+import { adminPlan, memberPlan, buildPlan, locKey, avoidAccountsFromCred } from './mount-plan.mjs';
 import { buildMemberRows } from './member-status.mjs';
 import { isMacDevice } from './devices.mjs';
 
@@ -273,12 +273,13 @@ export function createPlanner(deps) {
   async function computePlan(device) {
     const c = cfg();
     if (device.owner === 'admin') {
-      if (!c.automount) { adminState.set(device.id, { name: device.name, byRule: {}, skipped: [] }); return buildPlan({ role: 'admin', items: [], reason: 'disabled' }); }
+      const avoidAccounts = avoidAccountsFromCred(deps.creds?.info?.());
+      if (!c.automount) { adminState.set(device.id, { name: device.name, byRule: {}, skipped: [] }); return buildPlan({ role: 'admin', items: [], reason: 'disabled', avoidAccounts }); }
       const report = deps.channel.getReport(device.id)?.report || null;
       const r = adminPlan({ rules: deps.getRules() || [], device: { id: device.id, name: device.name }, report, located: locMap(), server: deps.serverIdentity() });
       adminState.set(device.id, { name: device.name, byRule: r.byRule, skipped: r.skipped, items: Object.fromEntries(r.items.map((x) => [x.id, { share: x.share, mountPoint: x.mountPoint }])) });
       if (r.skipped.some((s) => s.code === 'not-located')) schedule();
-      return buildPlan({ role: 'admin', items: r.items });
+      return buildPlan({ role: 'admin', items: r.items, avoidAccounts });
     }
     const id = String(device.owner || '').slice(2);
     const credRev = deps.creds.info().rev || '';
@@ -435,6 +436,7 @@ export function createPlanner(deps) {
         state: it ? it.state : 'pending',
         ...(it?.blockedUntil ? { blockedUntil: it.blockedUntil } : {}),
         ...(it?.retryAfter ? { retryAfter: it.retryAfter } : {}),
+        ...(it?.account === 'member-credential' ? { account: 'member-credential' } : {}),
       });
     }
     return out;

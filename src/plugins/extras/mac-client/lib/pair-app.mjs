@@ -159,10 +159,12 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
             const bucketWait = bucketWaitOf(authTargets, now);
             const waitNote = bucketWait ? ` · 为避免 NAS 封锁，${fmtTimeLabel(bucketWait, now)} 后才能再试` : '';
             const ids = authTargets.map((t) => t.deviceId).filter(Boolean);
+            const memberWarn = hasMemberCredMounted(n);
             return {
               id: 'row' + i, title: `${clip(String(r.server || ''), 80)} ↔ ${clip(String(r.mac || ''), 80)}`,
               desc: `${r.device ? '设备 ' + clip(String(r.device), 40) : '所有 Mac'}${r.note ? ' · ' + clip(String(r.note), 60) : ''}${mountTags(n, now)}${waitNote}`,
               ...(isAutoNote(r.note) ? { badge: '自动配对' } : {}),
+              ...(memberWarn ? { tone: 'warn' } : {}),
               ...(authTargets.length ? {
                 trailing: {
                   type: 'button', label: '重试挂载', style: 'secondary',
@@ -249,6 +251,13 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
     return latest;
   }
 
+  function hasMemberCredMounted(n) {
+    try {
+      const tags = members?.planner?.adminTags?.(n) || [];
+      return tags.some((t) => t.state === 'ok' && t.account === 'member-credential');
+    } catch { return false; }
+  }
+
   // 已保存的行在每台管理员 Mac 上的自动挂载情况：「 · 自动挂载：MacBook 已挂上」
   function mountTags(n, nowMs = D.now()) {
     let tags = [];
@@ -260,7 +269,15 @@ export function createPairApp({ ctx, channel, getMappings, isHost, members = nul
       return `（暂停到 ${fmtTimeLabel(ms, nowMs)}）`;
     };
     const text = (t) => {
-      const base = t.state === 'ok' ? '已挂上' : t.state === 'own-share' ? '不用挂（Mac 自己的共享）' : t.state === 'nas-down' ? 'NAS 连不上' : (MEMBER_MESSAGES[t.state]?.({}).message || t.state).split('（')[0];
+      const base = t.state === 'ok'
+        ? (t.account === 'member-credential' ? '已挂上（当前用的是成员统一账号）' : '已挂上')
+        : t.state === 'own-share'
+          ? '不用挂（Mac 自己的共享）'
+          : t.state === 'nas-down'
+            ? 'NAS 连不上'
+            : (t.state === 'auth-needed' && t.account === 'member-credential')
+              ? '当前用的是成员统一账号'
+              : (MEMBER_MESSAGES[t.state]?.({}).message || t.state).split('（')[0];
       return base + (t.blockedUntil && (t.state === 'auth-needed' || t.state === 'auth-failed') ? fmtPause(t.blockedUntil) : '');
     };
     return ' · 自动挂载：' + tags.slice(0, 4).map((t) => `${clip(String(t.device), 20)} ${clip(text(t), 40)}`).join('；');

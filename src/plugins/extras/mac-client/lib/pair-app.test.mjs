@@ -547,3 +547,26 @@ test('已保存对照行的自动挂载 tag 与「重试挂载」按钮：auth �
   assert.match(badRes.toast, /找不到|不在你的设备/);
   void app;
 });
+
+test('已保存对照行：用户手挂了成员统一账号卷（state:ok, account:member-credential）显示告警文案且不显示密码或账号名', async () => {
+  const { app } = build({
+    mappings: [{ server: 'E:\\nas-projects\\p1', mac: '/Volumes/Projects/p1', device: MAC.id }],
+    members: {
+      planner: {
+        adminTags: () => [{ device: 'MacBook', state: 'ok', account: 'member-credential' }],
+        adminAuthTargets: () => [],
+        snapshot: () => ({ rows: [], counts: { ok: 0, bad: 0, total: 0 } }),
+      },
+      getRule: () => ({ enabled: false, mac: '', wide: false }),
+      creds: { info: () => ({ available: true, set: false }) },
+      deliveredDevices: () => 0,
+      onCredChanged: () => {},
+    },
+  });
+  const tree = await app.view(ADMIN, { state: { screen: 'home' } });
+  const row = items(valid(app, tree)).find((i) => i.id === 'row0');
+  assert.ok(row);
+  assert.match(row.desc, /当前用的是成员统一账号/);
+  assert.equal(row.tone, 'warn');
+  assert.equal(row.trailing, undefined, '已挂上的成员账号卷不是 auth 封锁，不弹重试按钮');
+});

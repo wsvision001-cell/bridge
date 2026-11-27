@@ -69,10 +69,12 @@ const MOUNT_LINE = /^\/\/(\S+) on (\/.*) \(smbfs[,)]/;
 const MOUNTED_BY = /mounted by (\S+?)[,)]/;
 
 /**
- * mount 的输出 → [{ host, share, sub, mountPoint }]，只收 smbfs；用户名与域丢掉；共享名 / 子路径已解码。
- * 传了 me（当前登录用户名）时每行多一个 byMe：这个卷是不是本人挂的。byMe 只在本机判断用，不进上报，用户名本身也不留。
+ * mount 的输出 → [{ host, share, sub, mountPoint }]，只收 smbfs；默认用户名与域丢掉；共享名 / 子路径已解码。
+ * 传了 me（当前登录用户名）时每行多一个 byMe：这个卷是不是本人挂的。
+ * 传了 includeUser: true 时另保留 user（SMB 来源 //user@host/share 的 user 段，含域写法）：
+ * byMe 与 user 只在客户端本机内存核验用，绝不进上报。
  */
-function parseMount(text, { me = '' } = {}) {
+function parseMount(text, { me = '', includeUser = false } = {}) {
   if (typeof text !== 'string') return [];
   const rows = [];
   for (const line of text.split(/\r?\n/)) {
@@ -82,8 +84,12 @@ function parseMount(text, { me = '' } = {}) {
     const slash = source.indexOf('/');
     if (slash < 0) continue;
     let authority = source.slice(0, slash);
+    let user = '';
     const at = authority.lastIndexOf('@');
-    if (at >= 0) authority = authority.slice(at + 1);
+    if (at >= 0) {
+      if (includeUser) user = nfc(decodePart(authority.slice(0, at)));
+      authority = authority.slice(at + 1);
+    }
     let host;
     if (authority.startsWith('[')) {
       const end = authority.indexOf(']');
@@ -96,6 +102,7 @@ function parseMount(text, { me = '' } = {}) {
     if (!host || !segs.length) continue;
     const row = { host, share: nfc(segs[0]), sub: nfc(segs.slice(1).join('/')), mountPoint: nfc(m[2]) };
     if (me) row.byMe = (MOUNTED_BY.exec(line) || [])[1] === me;
+    if (includeUser && user) row.user = user;
     rows.push(row);
   }
   return rows;
@@ -381,7 +388,7 @@ async function collectReport({
     .slice(0, LIMITS.shares);
 
   const mounts = mountRows
-    .map(({ byMe, ...m }) => ({ ...m, host: bonjourHost(m.host) }))
+    .map(({ byMe, user, ...m }) => ({ ...m, host: bonjourHost(m.host) }))
     .filter((m) => m.host.length <= LIMITS.nameLen && m.share.length <= LIMITS.shareNameLen && m.sub.length <= LIMITS.subLen && m.mountPoint.length <= LIMITS.pathLen)
     .slice(0, LIMITS.mounts);
 

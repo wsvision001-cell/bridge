@@ -2228,3 +2228,113 @@ test('第十轮(#8)：通知跨天带「明天 HH:MM」；deferred 保留显式�
   assert.equal(itemOf(envFp, ADMIN_ITEM.id).state, 'ok');
   envFp.am.stop();
 });
+
+// ---- 第十一轮（真机现场）：钥匙串命中免 getaddrinfo、avoidAccounts 识别手存成员条目、挂后核验卸载、已存在成员卷告警 ----
+
+test('第十一轮(1+2+3)：复现真机现场——nas1 查不到 DNS 但钥匙串命中 admin-user，192.0.2.6 命中手存 member-user；改用 nas1 挂上，绝不用 member-user', async () => {
+  const item = { ...ADMIN_ITEM, id: 'm-11111111', hosts: ['NAS1', 'NAS1.local', '192.0.2.6'], share: 'Projects', mountPoint: '/Volumes/Projects' };
+  const plan = { ...ADMIN_PLAN, items: [item], avoidAccounts: ['member-user', 'CORP\\member-user', 'member-user@CORP'] };
+  const env = makeEnv({
+    plan,
+    dnsDown: ['nas1', 'NAS1', 'NAS1.local'],   // Mac 上 getaddrinfo 查不到短名（只能 NetBIOS/Bonjour 解析），但 NetFS 能挂上
+    smbKeychain: {
+      nas1: { account: 'admin-user', isMember: false },
+      '192.0.2.6': { account: 'member-user', isMember: false },   // 用户手存，没有 Bridge 的 label，isMember=false
+    },
+  });
+  env.mountImpl = async (it, cred, e) => {
+    const user = it.host === 'nas1' ? 'admin-user' : 'member-user';
+    e.volumes.push({ host: it.host, share: it.share, sub: '', mountPoint: it.mountPoint, byMe: true, user });
+    return { rc: 0, points: [it.mountPoint] };
+  };
+  await env.start();
+  assert.deepEqual(env.mountCalls.map((c) => c.item.host), ['nas1'], '钥匙串命中的 nas1 不能被 getaddrinfo 过滤，应直接交给 NetFS');
+  assert.equal(itemOf(env, 'm-11111111').state, 'ok');
+  assert.equal(itemOf(env, 'm-11111111').host, 'nas1');
+  assert.equal(itemOf(env, 'm-11111111').account, undefined);
+  assert.equal(env.umountCalls.length, 0);
+  const leaked = JSON.stringify({ status: env.am.status(), logs: env.logs, notices: env.notices });
+  assert.ok(!leaked.includes('member-user') && !leaked.includes('admin-user'), '状态/日志/通知不得出现任何账号名');
+  env.am.stop();
+
+  // 仅剩 IP -> 手存 member-user（含域写法大小写变体 CORP\Member-User / member-user@corp）：绝不挂载，不封 6 小时，弹约定文案
+  for (const acct of ['member-user', 'CORP\\Member-User', 'Member-User@corp', 'CORP;member-user']) {
+    const ipOnly = { ...ADMIN_PLAN, items: [{ ...item, hosts: ['192.0.2.6'] }], avoidAccounts: ['member-user', 'CORP\\member-user', 'member-user@CORP'] };
+    const envOnly = makeEnv({
+      plan: ipOnly,
+      smbKeychain: { '192.0.2.6': { account: acct, isMember: false, mdat: '20261127100000Z' } },
+    });
+    await envOnly.start();
+    assert.equal(envOnly.mountCalls.length, 0, `${acct} 命中 avoidAccounts，绝不调用 mount`);
+    const st = itemOf(envOnly, 'm-11111111');
+    assert.equal(st.state, 'auth-needed');
+    assert.equal(st.account, 'member-credential');
+    assert.equal(st.blockedUntil, undefined, '仅成员条目不封 6 小时，等钥匙串指纹变化');
+    assert.equal(envOnly.notices.length, 1);
+    assert.match(envOnly.notices[0].body, /这台 Mac 的钥匙串里，这台 NAS 只存了成员统一账号，请在访达里用管理员账号连一次并存入钥匙串/);
+    const out = JSON.stringify({ status: envOnly.am.status(), logs: envOnly.logs, notices: envOnly.notices });
+    assert.ok(!out.toLowerCase().includes('member-user'), '不得泄露账号名');
+    envOnly.am.stop();
+  }
+
+  // avoidAccounts 变化导致 planRev 变化时，不解封已有 auth 封锁的无关项（不破坏第十轮约束）
+  const envLock = makeEnv({
+    plan: { ...ADMIN_PLAN, rev: '1111111111111111', items: [{ ...item, hosts: ['NAS1'] }], avoidAccounts: [] },
+    smbKeychain: { nas1: { account: 'admin-user', isMember: false } },
+  });
+  envLock.mountImpl = async () => ({ rc: 80, points: [] });
+  await envLock.start();
+  assert.equal(envLock.mountCalls.length, 1);
+  envLock.plan = { ...ADMIN_PLAN, rev: '2222222222222222', items: [{ ...item, hosts: ['NAS1'] }], avoidAccounts: ['member-user'] };
+  await envLock.am.sync('task');
+  await envLock.clock.advance(0);
+  assert.equal(envLock.mountCalls.length, 1, '仅 avoidAccounts / planRev 变化不得解封已有 auth 封锁');
+  envLock.am.stop();
+});
+
+test('第十一轮(4)：系统自选条目挂出成员账号卷时立即卸载并报 auth-needed；用户自己手挂的成员账号卷不卸只报 present 警告', async () => {
+  const item = { ...ADMIN_ITEM, id: 'm-11111111', hosts: ['NAS1', '192.0.2.6'], share: 'Projects', mountPoint: '/Volumes/Projects' };
+  const plan = { ...ADMIN_PLAN, items: [item], avoidAccounts: ['member-user', 'CORP\\member-user', 'member-user@CORP'] };
+
+  // 1) 系统自选了成员条目（钥匙串查找无命中，但 NetFS 复用 SMB 会话挂上了 WORKGROUP;member-user）：立即卸载本轮刚挂的卷，不动原有其它卷
+  const existingOther = { host: 'other', share: 'Docs', sub: '', mountPoint: '/Volumes/Docs', byMe: true, user: 'member-user' };
+  const envPost = makeEnv({
+    plan,
+    volumes: [existingOther],
+    smbKeychain: {},
+  });
+  envPost.mountImpl = async (it, cred, e) => {
+    e.volumes.push({ host: it.host, share: it.share, sub: '', mountPoint: it.mountPoint, byMe: true, user: 'WORKGROUP;member-user' });
+    return { rc: 0, points: [it.mountPoint] };
+  };
+  await envPost.start();
+  assert.equal(envPost.mountCalls.length, 1);
+  assert.deepEqual(envPost.umountCalls, ['/Volumes/Projects'], '挂后核验命中成员账号必须立即卸载刚挂上的卷，不碰原有卷');
+  assert.ok(envPost.volumes.some((v) => v.mountPoint === '/Volumes/Docs'), '用户原有挂载完好不动');
+  assert.ok(!envPost.volumes.some((v) => v.mountPoint === '/Volumes/Projects'));
+  const stPost = itemOf(envPost, 'm-11111111');
+  assert.equal(stPost.state, 'auth-needed');
+  assert.equal(stPost.account, 'member-credential');
+  assert.equal(stPost.blockedUntil, undefined);
+  assert.equal(envPost.notices.length, 1);
+  assert.match(envPost.notices[0].body, /这台 Mac 的钥匙串里，这台 NAS 只存了成员统一账号，请在访达里用管理员账号连一次并存入钥匙串/);
+  assert.ok(!JSON.stringify({ status: envPost.am.status(), logs: envPost.logs, notices: envPost.notices }).toLowerCase().includes('member-user'));
+  envPost.am.stop();
+
+  // 2) 用户自己已经手挂了成员账号的管理员卷：绝不卸载，报 state:'ok' + how:'present' + account:'member-credential'
+  const userMounted = { host: '192.0.2.6', share: 'Projects', sub: '', mountPoint: '/Volumes/Projects', byMe: true, user: 'member-user' };
+  const envPre = makeEnv({
+    plan,
+    volumes: [userMounted],
+    smbKeychain: { '192.0.2.6': { account: 'member-user', isMember: false } },
+  });
+  await envPre.start();
+  assert.equal(envPre.mountCalls.length, 0);
+  assert.equal(envPre.umountCalls.length, 0, '用户自己已挂上的成员账号卷绝不卸载');
+  const stPre = itemOf(envPre, 'm-11111111');
+  assert.equal(stPre.state, 'ok');
+  assert.equal(stPre.how, 'present');
+  assert.equal(stPre.account, 'member-credential');
+  assert.ok(!JSON.stringify({ status: envPre.am.status(), logs: envPre.logs, notices: envPre.notices }).toLowerCase().includes('member-user'));
+  envPre.am.stop();
+});
