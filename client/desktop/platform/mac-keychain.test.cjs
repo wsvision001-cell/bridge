@@ -177,3 +177,36 @@ test('hasItem：引号串里的 \\" 与 \\\\ 要反转义；<NULL> 的账号回�
   const r2 = await kc.createKeychain({ run: makeRun({ 'find-internet-password': () => ({ code: 0, stdout: nul }) }).run }).hasItem({ host: 'nas', user: 'u', domain: 'D' });
   assert.equal(r2.account, 'D;u');
 });
+
+test('findSmbHost：只传 -s <host> -r "smb "（不带 -g/-w/-l），返回存在性与 acct，并区分成员统一凭据条目', async () => {
+  const userAttrs = [
+    'class: "inet"',
+    'attributes:',
+    '    0x00000007 <blob>="nas1"',
+    '    "acct"<blob>="admin-user"',
+    '    "ptcl"<uint32>="smb "',
+    '    "srvr"<blob>="nas1"',
+    '',
+  ].join('\n');
+  const { run, calls } = makeRun({
+    'find-internet-password': ({ args }) => {
+      const host = args[args.indexOf('-s') + 1];
+      if (host === 'nas1') return { code: 0, stdout: userAttrs };
+      if (host === '192.0.2.6') return { code: 0, stdout: ATTRS };
+      return { code: 44, stdout: '' };
+    },
+  });
+  const k = kc.createKeychain({ run });
+  const r1 = await k.findSmbHost('nas1');
+  assert.deepEqual(r1, { host: 'nas1', account: 'admin-user', isMember: false });
+  assert.deepEqual(calls[0].args, ['find-internet-password', '-s', 'nas1', '-r', 'smb ']);
+  assert.ok(!calls[0].args.includes('-w') && !calls[0].args.includes('-g') && !calls[0].args.includes('-l'));
+
+  const r2 = await k.findSmbHost('192.0.2.6');
+  assert.deepEqual(r2, { host: '192.0.2.6', account: 'bridge-member', isMember: true });
+
+  assert.equal(await k.findSmbHost('NAS1'), null);
+
+  const m = await kc.createKeychain({ run: makeRun({ 'find-internet-password': () => ({ code: 0, stdout: ATTRS }) }).run }).findMemberItem();
+  assert.deepEqual(m, { account: 'bridge-member', host: 'nas', rev: 'Hk2m9QxTzv0aB1cD' });
+});

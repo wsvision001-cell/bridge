@@ -450,3 +450,15 @@ test('revoke() 进行中即使基址已换、/Volumes 触发或轮询醒来，�
   assert.ok(seq.indexOf('sync') > seq.indexOf('revoke:end'), 'revoke 完成后才按新基址触发 sync(start)');
   env.agent.stop();
 });
+
+test('同服务器换账号 revoke()：abort 在途请求不留退避，清理完立刻恢复轮询', async () => {
+  const env = makeEnv({ tasks: [LONGPOLL, LONGPOLL] });
+  env.agent.start();
+  await env.clock.advance(100);
+  assert.equal(env.of('tasks').length, 1, '已有在途长轮询');
+  // 同一服务器基址不变，调用 revoke() 会 abort 在途 tasks 请求
+  await env.agent.revoke();
+  await env.clock.advance(500);
+  assert.equal(env.of('tasks').length, 2, 'abort 引起的退避必须被清零，revoke 完成后立刻恢复轮询而非等 5 秒退避');
+  env.agent.stop();
+});

@@ -34,22 +34,33 @@ function quoteForSecurityI(value) {
 /** 钥匙串里的账号：有域时是「域;用户」。 */
 const accountOf = (user, domain = '') => (domain ? `${domain};${user}` : String(user));
 
+/** 解开一个属性值的十六进制或引号表示。 */
+function decodeBlob(hex, quoted) {
+  if (hex !== undefined) return hex.length % 2 === 0 ? Buffer.from(hex, 'hex').toString('utf8') : null;
+  return quoted.replace(/\\(["\\])/g, '$1');
+}
+
 /**
  * 从 security 的属性输出里取一个 blob 属性。纯 ASCII 的值是 "…" 引号串（里面的 \" 和 \\ 要还原）；
  * 含非 ASCII 字符时输出的是 0x十六进制 后面再跟一份转义过的引号串，以十六进制为准按 UTF-8 解开。取不到（含 <NULL>）回 null。
  */
 function blobAttr(stdout, key) {
   const m = new RegExp(`"${key}"<blob>=(?:0x([0-9A-Fa-f]+)|"((?:[^"\\\\]|\\\\.)*)")`).exec(stdout);
-  if (!m) return null;
-  if (m[1] !== undefined) return m[1].length % 2 === 0 ? Buffer.from(m[1], 'hex').toString('utf8') : null;
-  return m[2].replace(/\\(["\\])/g, '$1');
+  return m ? decodeBlob(m[1], m[2]) : null;
+}
+
+/** 条目标签（security 输出为 0x00000007 <blob>=… 或 "labl"<blob>=…）。 */
+function labelAttr(stdout) {
+  const m = /(?:0x00000007\s+|"labl")<blob>=(?:0x([0-9A-Fa-f]+)|"((?:[^"\\]|\\.)*)")/.exec(stdout);
+  return m ? decodeBlob(m[1], m[2]) : null;
 }
 
 function createKeychain({ run = secureRun, timeout = TIMEOUT_MS } = {}) {
   /** 跑一条 security；回 { code, stdout }；超时 / 被锁 / 其它失败分别抛 keychain-locked / keychain-error，找不到回 notFound。 */
-  async function exec(args, input) {
+  async function exec(args, input, timeoutMs) {
+    const t = timeoutMs === undefined ? timeout : Math.min(timeout, Math.max(500, timeoutMs));
     let res;
-    try { res = await run(SECURITY, args, { input, timeout }); } catch { throw new KeychainError('keychain-error'); }
+    try { res = await run(SECURITY, args, { input, timeout: t }); } catch { throw new KeychainError('keychain-error'); }
     if (!res || res.spawnFailed) throw new KeychainError('keychain-error');
     if (res.timedOut) throw new KeychainError('keychain-locked');
     if (res.code === 0) return { notFound: false, stdout: String(res.stdout ?? '') };
@@ -110,7 +121,31 @@ function createKeychain({ run = secureRun, timeout = TIMEOUT_MS } = {}) {
     return true;
   }
 
-  return { hasItem, read, write, removeAll };
+  /**
+   * 查钥匙串里有没有这一主机写法的 SMB 条目：只传 -s <host> -r 'smb '（不带 -g / -w / -l，不读密码、不弹窗）。
+   * 回 { host, account, isMember } 或 null；参数里只出现主机名，绝不出现密码。
+   */
+  async function findSmbHost(host, timeoutMs) {
+    if (typeof host !== 'string' || !host || /[\r\n\0]/.test(host)) return null;
+    const r = await exec(['find-internet-password', '-s', host, '-r', PROTOCOL], undefined, timeoutMs);
+    if (r.notFound) return null;
+    const account = blobAttr(r.stdout, 'acct') ?? '';
+    const label = labelAttr(r.stdout) ?? '';
+    const comment = blobAttr(r.stdout, 'icmt') ?? '';
+    return { host, account, isMember: label === LABEL || comment.startsWith(COMMENT_PREFIX) };
+  }
+
+  /** 查本客户端写入的成员统一凭据条目（不带 -g / -w，不读密码）；供管理员规则避让成员统一账号。 */
+  async function findMemberItem(timeoutMs) {
+    const r = await exec(['find-internet-password', '-r', PROTOCOL, '-l', LABEL], undefined, timeoutMs);
+    if (r.notFound) return null;
+    const account = blobAttr(r.stdout, 'acct') ?? '';
+    const host = blobAttr(r.stdout, 'srvr') ?? '';
+    const comment = blobAttr(r.stdout, 'icmt') ?? '';
+    return { account, host, rev: comment.startsWith(COMMENT_PREFIX) ? comment.slice(COMMENT_PREFIX.length) : '' };
+  }
+
+  return { hasItem, read, write, removeAll, findSmbHost, findMemberItem };
 }
 
 module.exports = { createKeychain, quoteForSecurityI, accountOf, KeychainError, LABEL, PROTOCOL, SECURITY };

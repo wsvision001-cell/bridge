@@ -81,6 +81,9 @@ export function sanitizeAutomount(raw, { planIds = null } = {}) {
       out.mountPoint = actual.length && typeof it.mountPoint === 'string' && absPath(it.mountPoint) ? absPath(it.mountPoint) : pts[0];
     }
     if (it.how === 'mounted' || it.how === 'present') out.how = it.how;
+    const h = cleanHost(it.host);
+    if (h) out.host = h;
+    if (it.account === 'member-credential') out.account = 'member-credential';
     if (typeof it.bridgeDirVisible === 'boolean') out.bridgeDirVisible = it.bridgeDirVisible;
     if (RETRY_STATES.includes(it.state) && isoOk(it.nextRetryAt)) out.nextRetryAt = it.nextRetryAt;
     if (it.state === 'mount-failed' && Number.isInteger(it.rc) && Math.abs(it.rc) < 2 ** 31) out.rc = it.rc;

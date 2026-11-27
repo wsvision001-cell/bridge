@@ -11,6 +11,7 @@ import { buildMemberRows } from './member-status.mjs';
 import { isMacDevice } from './devices.mjs';
 
 const TTL_MS = 10 * 60_000;
+const SHORT_TTL_MS = 30_000;
 const READY_BUDGET_MS = 8000;
 const child = (p, name) => ({ ...p, segs: [...p.segs, name] });
 const pathOf = (rootText, name) => { const p = parsePath(rootText); return p ? formatPath(child(p, name)) : ''; };
@@ -58,14 +59,24 @@ export function createPlanner(deps) {
   function locateCached(p, force = false) {
     const key = locKey(p);
     const hit = locs.get(key);
-    if (hit && !force && now() - hit.at < TTL_MS) return Promise.resolve(hit.res);
+    const hitFresh = !!hit && now() - hit.at < (hit.ttl || TTL_MS);
+    if (hitFresh && !force) return Promise.resolve(hit.res);
     if (inflight.has(key)) return inflight.get(key);
     const pr = Promise.resolve().then(() => deps.locate(p))
-      .catch((e) => ({ kind: 'invalid', code: 'open-failed', ...(e?.code === 'EBUSY' ? { busy: true } : {}) }))
+      .catch((e) => ({
+        kind: 'invalid', code: 'open-failed',
+        ...(e?.code === 'EBUSY' ? { busy: true } : {}),
+        ...(e?.code === 'ETIMEOUT' ? { timedOut: true } : {}),
+      }))
       .then((res) => {
-        // 限流器队列满（EBUSY）是一时繁忙：不进缓存、不覆盖之前已缓存的有效结果
-        if (res?.busy === true) return hit ? hit.res : res;
-        locs.set(key, { at: now(), res });
+        // 限流器队列满（EBUSY）是一时繁忙：不进缓存；过期旧缓存顺手清掉，force 或 TTL 已过期时不返回旧 hit
+        if (res?.busy === true) {
+          if (hit && !hitFresh) locs.delete(key);
+          return (!force && hitFresh) ? hit.res : res;
+        }
+        // 限流器超时（ETIMEOUT）用短 TTL，不缓存 10 分钟
+        const ttl = res?.timedOut ? SHORT_TTL_MS : TTL_MS;
+        locs.set(key, { at: now(), ttl, res });
         while (locs.size > 600) locs.delete(locs.keys().next().value);
         return res;
       })
@@ -91,33 +102,50 @@ export function createPlanner(deps) {
   async function doRefresh({ force = false, devices = true } = {}) {
     await loadCore();
     const c = cfg();
+    const busyMembers = new Set();
+    let anyBusy = false;
     if (info && (c.enabled || c.members)) {
-      rootLoc = await locateCached(info.root, force);
-      systemLoc = await locateCached(info.system, force);
+      const rl = await locateCached(info.root, force);
+      if (rl?.busy) anyBusy = true;
+      if (!rl?.busy || !rootLoc) rootLoc = rl;
+      const sl = await locateCached(info.system, force);
+      if (sl?.busy) anyBusy = true;
+      if (!sl?.busy || !systemLoc) systemLoc = sl;
       const memberUnc = {};
       const ids = accountList().filter((a) => ACCOUNT_ID_RE.test(a.id));
       for (const a of ids) {
         const l = await locateCached(pathOf(info.root, a.id), force);
-        if (l?.unc?.host) memberUnc[a.id] = uncText(l);
+        if (l?.busy) {
+          anyBusy = true;
+          busyMembers.add(a.id);
+          if (areas?.memberUnc?.[a.id]) memberUnc[a.id] = formatPath(areas.memberUnc[a.id]);
+        } else if (l?.unc?.host) {
+          memberUnc[a.id] = uncText(l);
+        }
       }
       areas = buildUserAreas({ root: info.root, system: info.system, rootUnc: uncText(rootLoc), systemUnc: uncText(systemLoc), memberUnc });
     } else if (info) {
       areas = buildUserAreas({ root: info.root, system: info.system });
-      rootLoc = await locateCached(info.root, force);   // 只为 NAS 连通性：成员目录在不在网络上
+      const rl = await locateCached(info.root, force);   // 只为 NAS 连通性：成员目录在不在网络上
+      if (rl?.busy) anyBusy = true;
+      if (!rl?.busy || !rootLoc) rootLoc = rl;
     }
-    recomputeMembers();
+    recomputeMembers(busyMembers);
     if (devices && memberOn()) await refreshDevices();
     // 规则的网络位置：自动挂载要用，NAS 连通性检查（哪些规则前缀在网络上）也要用
     const seen = new Set();
     for (const r of deps.getRules() || []) {
       if (r.member || seen.has(locKey(r.server))) continue;
       seen.add(locKey(r.server));
-      await locateCached(formatPath(r.server), force);
+      const l = await locateCached(formatPath(r.server), force);
+      if (l?.busy) anyBusy = true;
     }
+    if (anyBusy) schedule();
     await pushChanged();
   }
 
-  function recomputeMembers() {
+  function recomputeMembers(busyMembers = null) {
+    const prev = new Map(memberPlans);
     memberPlans.clear();
     const c = cfg();
     const tpl = template();
@@ -125,6 +153,11 @@ export function createPlanner(deps) {
     const areaUnc = { root: rootLoc?.unc || null, system: systemLoc?.unc || null };
     for (const a of accountList()) {
       if (!ACCOUNT_ID_RE.test(a.id)) continue;
+      if (busyMembers?.has(a.id)) {
+        // 限流器忙时不让成员计划抖成 not-located：有上一次结果就保持，否则标 pending 等下轮补定位
+        memberPlans.set(a.id, prev.get(a.id) || { ok: false, code: 'pending' });
+        continue;
+      }
       memberPlans.set(a.id, memberPlan({ id: a.id, tpl, wide: c.wide, located: locSync(pathOf(info.root, a.id)), areas: areaUnc }));
     }
   }
@@ -223,8 +256,14 @@ export function createPlanner(deps) {
   /** 成员的挂载项（memberPlan 的结果）：缓存里有就用；刚建的账号缓存里还没有，现算一次并记下。调用前要 memberOn()。 */
   async function memberPlanFor(id) {
     let r = memberPlans.get(id);
-    if (!r) {
+    if (!r || r.code === 'pending') {
       const l = await locateCached(pathOf(info.root, id));
+      if (l?.busy) {
+        schedule();
+        const pending = { ok: false, code: 'pending' };
+        if (!r) memberPlans.set(id, pending);
+        return r || pending;
+      }
       r = memberPlan({ id, tpl: template(), wide: cfg().wide, located: l, areas: { root: rootLoc?.unc || null, system: systemLoc?.unc || null } });
       memberPlans.set(id, r);
     }

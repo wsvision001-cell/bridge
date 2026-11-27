@@ -352,18 +352,23 @@ test('downFor 总耗时硬上限：探测卡住超过预算时按已有缓存兜
   let mode = 'down';
   const t = { now: 1_000_000 };
   const cached = createNasHealth({
-    scopes: () => [SC('a', '\\\\nas\\s\\work')],
-    probe: () => (mode === 'hang' ? hang() : Promise.resolve(mode)),
+    scopes: () => [SC('a', '\\\\nas\\s\\work'), SC('b', '\\\\nas\\s\\work\\sub')],
+    probe: (s) => (mode === 'hang' || s.id === 'b' ? hang() : Promise.resolve(mode)),
     now: () => t.now, intervalMs: 0, warn: () => {}, downBudgetMs: 40,
   });
-  await cached.tick();
-  t.now += 15_000;
-  await cached.tick();
+  await cached.check('a', { force: true });
+  await cached.check('a', { force: true });
   assert.equal(cached.stateOf('a').fails, 2);
-  mode = 'hang';
-  t.now += 15_000;   // 缓存过期，触发重新探测，但新探测挂死
+  // TTL（10s）内：cachedDownFor 命中，downFor 超时后按 TTL 内缓存继续拦
+  t.now += 5_000;
+  assert.equal(cached.cachedDownFor('\\\\nas\\s\\work\\sub\\x').length, 1);
   const t1 = Date.now();
-  const blocked = await cached.downFor('\\\\nas\\s\\work\\x');
-  assert.equal(blocked.length, 1, '缓存里已有确认不通的记录：超时按缓存继续拦');
+  const blocked = await cached.downFor('\\\\nas\\s\\work\\sub\\x');
+  assert.equal(blocked.length, 1, 'TTL 内已有确认不通的记录：超时按缓存继续拦');
   assert.ok(Date.now() - t1 < 500, '同样必须在预算内返回');
+  // 超过 TTL（10s）：cachedDownFor 不再用过期 down，新探测挂死超时也不拿陈旧缓存拦
+  mode = 'hang';
+  t.now += 10_000;
+  assert.equal(cached.cachedDownFor('\\\\nas\\s\\work\\x').length, 0, '超过 ttlDownMs 的过期 down 不能再用');
+  assert.equal((await cached.downFor('\\\\nas\\s\\work\\x')).length, 0, '缓存过期且新探测挂死时超时不拿陈旧缓存拦');
 });

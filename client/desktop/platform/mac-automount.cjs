@@ -47,9 +47,14 @@ const NOTIFY_AFTER_FAILURES = 3;
 const MEMBER_CONFIRM_MS = 4000;       // 启动时成员的缓存清单要先联网确认，最多等这么久
 const PLAN_SHORT_RETRY_MS = 15_000;   // 凭据被拒后核对清单没核成（限频 / 网络错）：隔这么久补拉
 const PROBE_TIMEOUT_MS = 2000;        // 探挂载点（lstat / 读目录 / 看 .bridge）的上限：挂死的 SMB 卷会让它一直不返回
+const KEYCHAIN_TRY_BUDGET_MS = 30_000; // keychain 方式多主机尝试的整体时限，防止一轮同步拖太久
+const KEYCHAIN_LOOKUP_MS = 2000;      // 单次查询钥匙串是否存在该主机写法的上限
+const MAX_KEYCHAIN_HOSTS = 12;        // 展开后的 keychain 候选主机上限
+const BONJOUR_RE = /\._smb\._tcp\.local$/i;
 const SHORT_SECRET = 4;               // 短于这个长度的密码不做逐字替换
 
 // 值得弹通知的状态与原因（文字里不放主机、地址、用户名、挂载点，只说共享名）
+const MEMBER_CRED_AUTH_REASON = '钥匙串里只有成员统一账号，不能用来挂管理员共享；请先在访达用管理员账号连一次并记住密码';
 const NOTIFY_REASONS = {
   'host-unreachable': '连不上 NAS（可能没开机，或网络不通）',
   'path-missing': 'NAS 上找不到这个共享或文件夹',
@@ -123,7 +128,10 @@ function normalizePlan(body, home) {
   }
   let credential = null;
   const c = body.credential;
-  if (c && typeof c === 'object' && typeof c.rev === 'string' && REV_RE.test(c.rev) && typeof c.host === 'string' && HOST_RE.test(c.host)) credential = { rev: c.rev, host: c.host };
+  if (c && typeof c === 'object' && typeof c.rev === 'string' && REV_RE.test(c.rev) && typeof c.host === 'string' && HOST_RE.test(c.host)) {
+    credential = { rev: c.rev, host: c.host };
+    if (typeof c.user === 'string' && c.user && c.user.length <= 128 && !CONTROL_RE.test(c.user)) credential.user = c.user;
+  }
   const minSec = clamp(Number(body.retry?.minSec) || LADDER_SEC[0], 5, 60);
   const maxSec = clamp(Number(body.retry?.maxSec) || LADDER_SEC[LADDER_SEC.length - 1], 60, 3600);
   // drain 只认布尔 true：服务端明确说「档位被降为普通档 / 账号被停用或删除」才清盘；老服务端没有这个字段，一律不清
@@ -142,6 +150,56 @@ function normalizePlan(body, home) {
 const isDrainPlan = (p) => !!p && p.role === 'member' && p.drain === true && p.items.length === 0;
 const isClearCredPlan = (p) => !!p && p.role === 'member' && !isDrainPlan(p) && p.clearCredential === true;
 
+/**
+ * 展开 keychain 方式的主机候选：在原 hosts 基础上补齐小写、去掉/加上 .local、挂载里见过的 Bonjour 服务名（<NAME>._smb._tcp.local），
+ * IP 放最后；按大小写敏感去重（macOS 钥匙串里的 srvr 区分大小写）。
+ */
+function expandKeychainHosts(hosts, observedBonjour = []) {
+  const bonjour = (Array.isArray(observedBonjour) ? observedBonjour : [])
+    .map((s) => String(s ?? '').trim().replace(/\.$/, ''))
+    .filter((s) => BONJOUR_RE.test(s) && HOST_RE.test(s));
+  const out = [];
+  const seen = new Set();
+  const add = (h) => {
+    if (!h || !HOST_RE.test(h) || seen.has(h)) return;
+    seen.add(h);
+    out.push(h);
+  };
+  const names = [];
+  const ips = [];
+  for (const raw of Array.isArray(hosts) ? hosts : []) {
+    const h = String(raw ?? '').trim().replace(/\.$/, '');
+    if (!h || !HOST_RE.test(h)) continue;
+    if (nodeNet.isIP(h)) ips.push(h);
+    else names.push(h);
+  }
+  for (const h of names) {
+    add(h);
+    add(h.toLowerCase());
+    let bare = h;
+    if (BONJOUR_RE.test(h)) {
+      bare = h.replace(BONJOUR_RE, '');
+      if (bare) {
+        add(bare); add(bare.toLowerCase());
+        add(bare + '.local'); add(bare.toLowerCase() + '.local');
+      }
+    } else if (/\.local$/i.test(h)) {
+      bare = h.slice(0, -6);
+      if (bare) { add(bare); add(bare.toLowerCase()); }
+    } else if (!h.includes('.')) {
+      add(h + '.local'); add(h.toLowerCase() + '.local');
+    }
+    if (bare) {
+      const want = (bare + '._smb._tcp.local').toLowerCase();
+      for (const b of bonjour) {
+        if (b.toLowerCase() === want) { add(b); add(b.toLowerCase()); }
+      }
+    }
+  }
+  for (const ip of ips) add(ip);
+  return out.slice(0, MAX_KEYCHAIN_HOSTS);
+}
+
 // ---- 主体 ----
 
 /**
@@ -155,6 +213,7 @@ function createAutomount({
   fetchPlan = async () => ({ ok: false }), fetchCred = async () => ({ ok: false }), keychain = null, netfs = null, mounts = null,
   fs = nodeFs.promises, dns = nodeDns, os = nodeOs, stateFile = '', timers = null, log = () => {}, platform = process.platform,
   enabled = () => true, onChange = () => {}, net = nodeNet, reach: reachImpl = null, notify = null,
+  keychainTryBudgetMs = KEYCHAIN_TRY_BUDGET_MS,
 } = {}) {
   if (platform !== 'darwin') return noop();
 
@@ -192,6 +251,7 @@ function createAutomount({
   const rt = new Map();       // 挂载项 id → 运行时状态
   const own = new Set();      // 本客户端自己挂上的挂载点（落盘，revoke 时只推这些）
   const notified = new Map(); // 挂载项 id → 恢复前已经弹过通知的状态（同一原因只弹一次；变成 ok 就清掉）
+  const seenBonjour = new Set(); // 从挂载表见过的 Bonjour SMB 服务名（<NAME>._smb._tcp.local）
   let drainPending = false;   // 成员收到空清单：还没把自己挂的盘推干净、钥匙串条目还没删掉（落盘）
   let credClearPending = false; // 管理员清除了统一凭据：只删钥匙串条目、不推卷（落盘）
   const secrets = new Set();  // 见过的密码：日志里出现就抹掉（兜底，正常路径本来就不会写进去）
@@ -248,7 +308,11 @@ function createAutomount({
       const tmp = stateFile + '.tmp';
       const data = {
         v: STATE_VERSION,
-        plan: plan ? { rev: plan.rev, role: plan.role, items: plan.items, credential: plan.credential, retry: plan.retry, drain: plan.drain, clearCredential: plan.clearCredential, reason: plan.reason } : null,
+        plan: plan ? {
+          rev: plan.rev, role: plan.role, items: plan.items,
+          credential: plan.credential ? { rev: plan.credential.rev, host: plan.credential.host } : null,
+          retry: plan.retry, drain: plan.drain, clearCredential: plan.clearCredential, reason: plan.reason,
+        } : null,
         own: [...own], drain: drainPending, clearCred: credClearPending,
       };
       const json = JSON.stringify(data);
@@ -266,7 +330,7 @@ function createAutomount({
     const s = state(item.id);
     const next = { state: 'pending', mountPoint: item.mountPoint, ...patch };
     if (!REPORT_STATES.has(next.state)) next.state = 'mount-failed';
-    const key = (c) => JSON.stringify([c.state, c.mountPoint, c.how, c.mountPoints, c.rc, c.bridgeDirVisible, c.nextRetryAt]);
+    const key = (c) => JSON.stringify([c.state, c.mountPoint, c.how, c.host, c.account, c.mountPoints, c.rc, c.bridgeDirVisible, c.nextRetryAt]);
     if (key(next) !== key(s.cur) || !s.at) s.at = clock.now();
     s.cur = next;
     return next;
@@ -280,6 +344,8 @@ function createAutomount({
       const c = s.cur;
       const out = { id: item.id, state: c.state, mountPoint: String(c.mountPoint || item.mountPoint).slice(0, 1024), at: isoSec(s.at || clock.now()) };
       if (c.how) out.how = c.how;
+      if (typeof c.host === 'string' && c.host && HOST_RE.test(c.host)) out.host = c.host;
+      if (c.account === 'member-credential') out.account = 'member-credential';
       if (c.mountPoints?.length) out.mountPoints = c.mountPoints.slice(0, MAX_REPORT_POINTS).map((p) => String(p).slice(0, 1024));
       if (c.nextRetryAt) out.nextRetryAt = isoSec(c.nextRetryAt);
       if (Number.isInteger(c.rc) && c.state === 'mount-failed') out.rc = c.rc;
@@ -415,6 +481,9 @@ function createAutomount({
   /** 读挂载表失败就抛出去（由调用方退避重试）：不能当成空表，否则会误判没挂载、去探挂载点甚至重复挂载。 */
   async function snapshot(item, ctx) {
     const rows = (await listMounts()) || [];
+    for (const r of rows) {
+      if (typeof r?.host === 'string' && BONJOUR_RE.test(r.host) && HOST_RE.test(r.host) && seenBonjour.size < 64) seenBonjour.add(r.host);
+    }
     await ctx.prime([...item.hosts, ...rows.map((r) => r.host)]);
     return { rows, found: macMounts.findMounts(rows, item, (h) => ctx.aliasesOf(h)) };
   }
@@ -471,6 +540,47 @@ function createAutomount({
     return { cred };
   }
 
+  /** 挂后复查：落在 -1 上的（并发造成的）把刚由我们挂上的那个推出。 */
+  async function finishMount(item, ctx, before, host, result, extraCur, myGen) {
+    const s = state(item.id);
+    let after;
+    try { after = await snapshot(item, ctx); } catch {
+      if (myGen !== gen) return;
+      // 挂上了但读不到挂载表：记下 NetFS 报的这个挂载点（以后才推得出），稍后重查
+      if (result.points?.some((p) => lcNfc(p) === lcNfc(item.mountPoint))) own.add(item.mountPoint);
+      backoff(item, { state: 'pending' });
+      return;
+    }
+    if (myGen !== gen) return;
+    const post = classify(item, after.found);
+    const fresh = after.found.filter((r) => !before.has(lcNfc(r.mountPoint)));
+    const mountedHere = fresh.some((r) => lcNfc(r.mountPoint) === lcNfc(item.mountPoint));
+    if (post.kind === 'present' || (post.kind === 'duplicate' && mountedHere)) {
+      s.failures = 0; s.block = null; s.wasOk = true;
+      own.add(item.mountPoint);
+      if (post.kind === 'duplicate') {
+        // 我们挂上的这个在，但同一个源已经有别的挂载（比如并发时用户在访达里也挂了一个）：如实报 duplicate，不冒充 ok
+        setCur(item, { state: 'duplicate', mountPoints: after.found.map((r) => r.mountPoint).slice(0, MAX_REPORT_POINTS) });
+        say(`${item.id} 已挂上，但同一个共享还有别的挂载`);
+        return;
+      }
+      setCur(item, {
+        state: 'ok', how: 'mounted', mountPoint: item.mountPoint, host, ...extraCur,
+        bridgeDirVisible: await bridgeVisible(item, item.mountPoint, after.rows),
+      });
+      say(`${item.id} 已挂上`);
+      return;
+    }
+    const ours = fresh.filter((r) => mountPointRe(lcNfc(item.mountPoint)).test(lcNfc(r.mountPoint)));
+    if (ours.length) {
+      for (const r of ours) await netfs.unmount(r.mountPoint, {});
+      setCur(item, { state: 'suffixed', mountPoints: after.found.map((r) => r.mountPoint).slice(0, MAX_REPORT_POINTS) });
+      say(`${item.id} 落到了带数字后缀的挂载点，已推出刚挂上的那个`);
+      return;
+    }
+    backoff(item, { state: 'mount-failed', rc: result.rc });
+  }
+
   /** 把一项做到底；返回后 state(item).cur 就是结果。 */
   async function doItem(item, ctx, myGen, depth = 0) {
     const s = state(item.id);
@@ -484,7 +594,12 @@ function createAutomount({
 
     if (verdict.kind === 'present') {
       s.block = null; s.failures = 0; s.wasOk = true;
-      setCur(item, { state: 'ok', how: 'present', mountPoint: item.mountPoint, bridgeDirVisible: await bridgeVisible(item, item.mountPoint, snap.rows) });
+      const presentHost = typeof verdict.found[0]?.host === 'string' && HOST_RE.test(verdict.found[0].host) ? verdict.found[0].host : '';
+      setCur(item, {
+        state: 'ok', how: 'present', mountPoint: item.mountPoint,
+        ...(presentHost ? { host: presentHost } : {}),
+        bridgeDirVisible: await bridgeVisible(item, item.mountPoint, snap.rows),
+      });
       return;
     }
     if (verdict.kind === 'duplicate') { setCur(item, { state: 'duplicate', ...report }); return; }
@@ -509,7 +624,128 @@ function createAutomount({
     const b = activeBlock(item);
     if (b) return;   // 状态保持上一次的结果
 
-    // 选主机：按顺序挑第一个能解析的
+    const before = new Set(snap.rows.map((r) => lcNfc(r.mountPoint)));
+
+    if (item.auth === 'keychain') {
+      const deadline = clock.now() + keychainTryBudgetMs;
+      const remain = () => deadline - clock.now();
+      const expanded = expandKeychainHosts(item.hosts, [...seenBonjour]);
+      const resolvable = [];
+      let resolveBudgetHit = false;
+      for (const h of expanded) {
+        if (resolvable.length > 0 && remain() <= 0) { resolveBudgetHit = true; break; }
+        if (await ctx.resolves(h)) resolvable.push(h);
+        if (myGen !== gen) return;
+      }
+      if (!resolvable.length) { backoff(item, { state: 'host-unreachable' }); say(`${item.id} 主机都解析不了，稍后重试`); return; }
+
+      let tryList = resolvable;
+      let sawMemberCred = false;
+      if (typeof keychain?.findSmbHost === 'function') {
+        const memberAccts = new Set();
+        if (item.kind === 'admin') {
+          if (plan?.credential?.user) memberAccts.add(String(plan.credential.user).toLowerCase());
+          if (typeof keychain.findMemberItem === 'function' && remain() > 0) {
+            try {
+              const t = Math.min(KEYCHAIN_LOOKUP_MS, Math.max(500, remain()));
+              const m = await withTimer(Promise.resolve().then(() => keychain.findMemberItem(t)), t);
+              if (m?.account) memberAccts.add(String(m.account).toLowerCase());
+            } catch { /* 查不到成员条目不影响后续 */ }
+            if (myGen !== gen) return;
+          }
+        }
+        const preferred = [];
+        const normal = [];
+        for (const h of resolvable) {
+          if (remain() <= 0) { normal.push(h); continue; }
+          let entry = null;
+          try {
+            const t = Math.min(KEYCHAIN_LOOKUP_MS, Math.max(500, remain()));
+            entry = await withTimer(Promise.resolve().then(() => keychain.findSmbHost(h, t)), t);
+          } catch { entry = null; }
+          if (myGen !== gen) return;
+          if (entry) {
+            const isMemberCred = item.kind === 'admin' && (entry.isMember || (entry.account && memberAccts.has(String(entry.account).toLowerCase())));
+            if (isMemberCred) { sawMemberCred = true; continue; }
+            preferred.push(h);
+          } else {
+            normal.push(h);
+          }
+        }
+        // 钥匙串已有条目的主机写法排最前；命中成员统一账号的绝不拿来挂管理员规则
+        tryList = [...preferred, ...normal];
+      }
+
+      if (!tryList.length && sawMemberCred) {
+        block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-needed', account: 'member-credential' });
+        say(`${item.id} 钥匙串里只有成员统一账号，不用来挂管理员共享`);
+        return;
+      }
+
+      if (item.method === 'dir') {
+        try { await fs.mkdir(item.mountPoint, { recursive: true }); } catch { backoff(item, { state: 'mount-failed' }); return; }
+      }
+
+      let authFails = 0;
+      let lastOther = null;
+      let budgetHit = false;
+      for (let i = 0; i < tryList.length; i++) {
+        if (i > 0 && remain() <= 0) { budgetHit = true; break; }
+        const host = tryList[i];
+        const callTimeout = Math.max(1000, remain());
+        const result = await netfs.mount({ ...item, host }, null, { timeout: callTimeout });
+        if (myGen !== gen) return;
+        let st = netfs.rcToState(result.rc, result.err);
+
+        if (st === 'unsupported' && item.method === 'dir' && !item.path && remain() > 0) {
+          const fb = await netfs.mountSmbfsFallback({ ...item, host }, { timeout: Math.max(1000, remain()) });
+          if (myGen !== gen) return;
+          if (fb && fb.rc === 0) st = 'ok';
+        }
+
+        if (st === 'ok') {
+          return finishMount(item, ctx, before, host, result, sawMemberCred ? { account: 'member-credential' } : {}, myGen);
+        }
+        if (st === 'exists') {
+          if (depth === 0) return doItem(item, ctx, myGen, depth + 1);
+          lastOther = { st: 'mount-failed', rc: result.rc };
+          break;
+        }
+        if (st === 'unsupported') { block(item, 'plan', AUTH_COOLDOWN_MS, { state: 'unsupported' }); say(`${item.id} 本机不支持这种挂载方式`); return; }
+        if (st === 'path-missing') {
+          backoff(item, { state: 'path-missing', rc: result.rc });
+          say(`${item.id} 挂载失败：path-missing${Number.isInteger(result.rc) ? ' rc=' + result.rc : ''}`);
+          return;
+        }
+        if (st === 'auth-failed') {
+          authFails++;
+          continue;
+        }
+        // 非认证类失败：若首个候选就不通（如 NAS 关机），立即按项退避，不在同一轮里重复撞其余主机
+        if (authFails === 0) {
+          backoff(item, { state: st, rc: result.rc });
+          say(`${item.id} 挂载失败：${st}${Number.isInteger(result.rc) ? ' rc=' + result.rc : ''}`);
+          return;
+        }
+        lastOther = { st, rc: result.rc };
+      }
+
+      if (budgetHit || resolveBudgetHit) {
+        backoff(item, { state: lastOther?.st || 'pending', ...(lastOther && Number.isInteger(lastOther.rc) ? { rc: lastOther.rc } : {}) });
+        say(`${item.id} 多主机尝试达到本轮时限，稍后按退避重试`);
+        return;
+      }
+      if (lastOther) {
+        backoff(item, { state: lastOther.st, rc: lastOther.rc });
+        say(`${item.id} 挂载失败：${lastOther.st}${Number.isInteger(lastOther.rc) ? ' rc=' + lastOther.rc : ''}`);
+        return;
+      }
+      block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-needed', ...(sawMemberCred ? { account: 'member-credential' } : {}) });
+      say(`${item.id} 全部主机候选均认证失败，6 小时内或计划变化之前不再重试`);
+      return;
+    }
+
+    // bridge 方式（成员统一账号）：按顺序挑第一个能解析的主机
     let host = '';
     for (const h of item.hosts) { if (await ctx.resolves(h)) { host = h; break; } }
     if (myGen !== gen) return;
@@ -554,23 +790,17 @@ function createAutomount({
       try { await fs.mkdir(item.mountPoint, { recursive: true }); } catch { backoff(item, { state: 'mount-failed' }); return; }
     }
 
-    const before = new Set(snap.rows.map((r) => lcNfc(r.mountPoint)));
     const result = await netfs.mount({ ...item, host }, cred, {});
     cred = null;
     if (myGen !== gen) return;
     let st = netfs.rcToState(result.rc, result.err);
-
-    if (st === 'unsupported' && item.auth === 'keychain' && item.method === 'dir' && !item.path) {
-      const fb = await netfs.mountSmbfsFallback({ ...item, host }, {});
-      if (fb && fb.rc === 0) st = 'ok';
-    }
 
     if (st === 'exists') {
       if (depth === 0) return doItem(item, ctx, myGen, depth + 1);
       st = 'mount-failed';
     }
     if (st === 'auth-failed') {
-      block(item, 'auth', AUTH_COOLDOWN_MS, { state: item.auth === 'keychain' ? 'auth-needed' : 'auth-failed' });
+      block(item, 'auth', AUTH_COOLDOWN_MS, { state: 'auth-failed' });
       say(`${item.id} 认证失败，6 小时内或凭据 / 计划变化之前不再重试`);
       return;
     }
@@ -580,41 +810,7 @@ function createAutomount({
       say(`${item.id} 挂载失败：${st}${Number.isInteger(result.rc) ? ' rc=' + result.rc : ''}`);
       return;
     }
-
-    // 挂后复查：落在 -1 上的（并发造成的）把刚由我们挂上的那个推出
-    let after;
-    try { after = await snapshot(item, ctx); } catch {
-      if (myGen !== gen) return;
-      // 挂上了但读不到挂载表：记下 NetFS 报的这个挂载点（以后才推得出），稍后重查
-      if (result.points?.some((p) => lcNfc(p) === lcNfc(item.mountPoint))) own.add(item.mountPoint);
-      backoff(item, { state: 'pending' });
-      return;
-    }
-    if (myGen !== gen) return;
-    const post = classify(item, after.found);
-    const fresh = after.found.filter((r) => !before.has(lcNfc(r.mountPoint)));
-    const mountedHere = fresh.some((r) => lcNfc(r.mountPoint) === lcNfc(item.mountPoint));
-    if (post.kind === 'present' || (post.kind === 'duplicate' && mountedHere)) {
-      s.failures = 0; s.block = null; s.wasOk = true;
-      own.add(item.mountPoint);
-      if (post.kind === 'duplicate') {
-        // 我们挂上的这个在，但同一个源已经有别的挂载（比如并发时用户在访达里也挂了一个）：如实报 duplicate，不冒充 ok
-        setCur(item, { state: 'duplicate', mountPoints: after.found.map((r) => r.mountPoint).slice(0, MAX_REPORT_POINTS) });
-        say(`${item.id} 已挂上，但同一个共享还有别的挂载`);
-        return;
-      }
-      setCur(item, { state: 'ok', how: 'mounted', mountPoint: item.mountPoint, bridgeDirVisible: await bridgeVisible(item, item.mountPoint, after.rows) });
-      say(`${item.id} 已挂上`);
-      return;
-    }
-    const ours = fresh.filter((r) => mountPointRe(lcNfc(item.mountPoint)).test(lcNfc(r.mountPoint)));
-    if (ours.length) {
-      for (const r of ours) await netfs.unmount(r.mountPoint, {});
-      setCur(item, { state: 'suffixed', mountPoints: after.found.map((r) => r.mountPoint).slice(0, MAX_REPORT_POINTS) });
-      say(`${item.id} 落到了带数字后缀的挂载点，已推出刚挂上的那个`);
-      return;
-    }
-    backoff(item, { state: 'mount-failed', rc: result.rc });
+    return finishMount(item, ctx, before, host, result, {}, myGen);
   }
 
   // ---- 清单 ----
@@ -688,14 +884,15 @@ function createAutomount({
     const s = state(item.id);
     const c = s.cur;
     if (c.state === 'ok') { notified.delete(item.id); return; }
-    const reason = NOTIFY_REASONS[c.state];
+    const reason = (c.state === 'auth-needed' && c.account === 'member-credential') ? MEMBER_CRED_AUTH_REASON : NOTIFY_REASONS[c.state];
     if (!reason) return;
     // 会按退避自动重试的，连着失败几次才算；认证被拒这类 6 小时内不会再试的，等不起，马上说
     const final = s.block && ['auth', 'cred', 'plan'].includes(s.block.kind);
     if (!final && s.failures < NOTIFY_AFTER_FAILURES) return;
     const seen = notified.get(item.id) || new Set();
-    if (seen.has(c.state)) return;
-    seen.add(c.state);
+    const notifyKey = c.account ? `${c.state}:${c.account}` : c.state;
+    if (seen.has(notifyKey)) return;
+    seen.add(notifyKey);
     notified.set(item.id, seen);
     try {
       notify({
@@ -876,7 +1073,7 @@ function createAutomount({
       // 尚未 load() 时先读缓存，免得在首次 start / load 前调用 revoke 漏掉上次落盘的 own 卷
       if (!loaded) await load();
       const mine = new Set([...own].map(lcNfc));
-      plan = null; loaded = true; own.clear(); rt.clear(); secrets.clear(); notified.clear();
+      plan = null; loaded = true; own.clear(); rt.clear(); secrets.clear(); notified.clear(); seenBonjour.clear();
       drainPending = false; credClearPending = false; lastStatusJson = '';
       planFetchedAt = 0; planBlockedUntil = 0; planFailures = 0; planRetryAt = 0; planConfirmed = false; lastPlanFail = null;
       let unmounted = 0;
@@ -900,11 +1097,11 @@ function createAutomount({
       const next = afterRevoke;
       afterRevoke = null;
       if (next && active) sync(next).catch(() => {});
-    });
+    }).catch(() => {});
     return p;
   }
 
   return { start, stop, sync, onWake, onNetwork, onVolumes, revoke, status, role: () => plan?.role || '' };
 }
 
-module.exports = { createAutomount, normalizePlan, normalizeItem, mountPointOk, LADDER_SEC, AUTH_COOLDOWN_MS };
+module.exports = { createAutomount, normalizePlan, normalizeItem, mountPointOk, expandKeychainHosts, LADDER_SEC, AUTH_COOLDOWN_MS };
