@@ -846,7 +846,7 @@ function createFlow({
     let proceed = false;
     try {
       const r = await box({
-        message: mt('更新 {name} 到 {version}？', { name, version: release.version }),
+        message: mt('更新 {name} Mac 客户端到 {version}？', { name, version: release.version }),
         detail: mt('当前版本：{current} → 新版本：{version}（来源：{source}）', {
           current: version(), version: release.version, source: sourceLabel(release),
         }) + '\n\n' + mt('{name} 会退出并自动重新打开，正在进行的终端和设备操作会中断。', { name }),

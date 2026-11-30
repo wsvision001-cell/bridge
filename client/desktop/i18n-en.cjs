@@ -597,7 +597,7 @@ module.exports = Object.freeze({
   'mac-update::更新校验未通过': 'Update verification failed',
   'mac-update::启动更新替换失败': 'Couldn’t start the update',
   'mac-update::该版本缺少完整性校验码（sha256），无法一键替换，请改用手动替换。': 'This release doesn’t include a sha256 checksum, so one-click update isn’t available. Replace it manually instead.',
-  'mac-update::更新 {name} 到 {version}？': 'Update {name} to {version}?',
+  'mac-update::更新 {name} Mac 客户端到 {version}？': 'Update {name} for Mac to {version}?',
   'mac-update::当前版本：{current} → 新版本：{version}（来源：{source}）': 'Current version: {current} → New version: {version} (Source: {source})',
   'mac-update::{name} 会退出并自动重新打开，正在进行的终端和设备操作会中断。': '{name} will quit and reopen automatically. Ongoing terminal and device operations will be interrupted.',
   'mac-update::更新并重启': 'Update and Restart',
