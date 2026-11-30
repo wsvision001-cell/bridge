@@ -4985,6 +4985,7 @@ function createWindow(opts = null) {
   });
   win.__hasWco = wco;
   macChrome.attach(win);
+  macWindows.attachWindow(win, { isMain: true });
   // macOS：首次加载卡死时重发；救回来的那次 ready-to-show 可能已被吞掉，载完兜底亮窗；救不回来放出系统窗控
   const created = win;
   const reveal = () => { if (!SMOKE_MODE && !silentStart && !created.isDestroyed() && !created.isVisible()) created.show(); };
@@ -5076,7 +5077,7 @@ function createWindow(opts = null) {
   });
   // 换窗（recreateMainWindow）时旧窗口的 closed 可能晚于新窗口建好才到：只清自己
   const self = win;
-  for (const ev of ['show', 'hide', 'page-title-updated']) win.on(ev, () => macWindows.onWindowsChanged());
+  for (const ev of ['show', 'hide']) win.on(ev, () => macWindows.onWindowsChanged());
   win.on('closed', () => { if (win === self) win = null; macWindows.onWindowsChanged(); });
   // 位置/大小/最大化态记忆（防抖写盘；关窗那次同步落一遍免得丢最后一次调整）
   if (winState.maximized) win.maximize();
@@ -6631,6 +6632,7 @@ function ensurePageWinMgr() {
     redactUrl,
     t,
     onWindowCreated: (pw, info) => {
+      macWindows.attachWindow(pw);
       loadWatchdog?.watch(pw, {
         name: 'page-' + (info?.id || 'win'),
         onRecovered: () => { if (!pw.isDestroyed() && !pw.isVisible()) pw.show(); },
@@ -6737,6 +6739,7 @@ function openChatWindow(sender, payload = {}) {
 
 // macOS 应用菜单（⌘C / ⌘V / ⌘Z 靠它才灵）：「退出」与托盘同走 requestQuit；语言切换后重建。非 macOS 什么都不做。
 function installMacMenu() {
+  macWindows.syncWindowTitles();
   macApp.installAppMenu({
     Menu, app, onQuit: () => requestQuit(), onShowLogs: () => shell.openPath(LOG_DIR), version: currentVersion().version,
     onCheckUpdate: () => { macUpdate.checkNow().catch((error) => log('[update] 检查更新失败：' + redactUrl(error.message))); },

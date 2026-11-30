@@ -18,7 +18,7 @@ function inLang(lang, fn) {
 
 const jsonUpload = (obj) => [{ bytes: Buffer.from(JSON.stringify(obj), 'utf8') }];
 
-function fakeWin({ id = 1, url = `${ORIGIN}/`, title = 'Bridge', visible = true, minimized = false, destroyed = false, pageKey = '', storage = null } = {}) {
+function fakeWin({ id = 1, url = `${ORIGIN}/`, title = 'Bridge', visible = true, minimized = false, destroyed = false, pageKey = '', storage = null, titleHint = null, execJs = null } = {}) {
   const w = new EventEmitter();
   const wc = new EventEmitter();
   wc.id = id;
@@ -26,13 +26,18 @@ function fakeWin({ id = 1, url = `${ORIGIN}/`, title = 'Bridge', visible = true,
   wc.send = (ch, payload) => wc.sent.push([ch, payload]);
   wc.getURL = () => url;
   wc.isDestroyed = () => w.destroyed;
-  wc.executeJavaScript = async () => storage || { c: '', a: '' };
+  wc.executeJavaScript = async (code) => {
+    if (typeof execJs === 'function') return execJs(code);
+    if (typeof code === 'string' && code.includes('localStorage')) return storage || { c: '', a: '' };
+    return titleHint || { sessionTitle: '', appTitle: '', docTitle: '' };
+  };
   Object.assign(w, {
     webContents: wc,
     destroyed,
     visible,
     minimized,
     title,
+    setTitles: [],
     __pageKey: pageKey,
     restored: 0,
     shown: 0,
@@ -41,6 +46,7 @@ function fakeWin({ id = 1, url = `${ORIGIN}/`, title = 'Bridge', visible = true,
     isVisible: () => w.visible,
     isMinimized: () => w.minimized,
     getTitle: () => w.title,
+    setTitle(next) { this.title = next; this.setTitles.push(next); },
     restore() { this.minimized = false; this.restored += 1; },
     show() { this.visible = true; this.shown += 1; },
     focus() { this.focused += 1; },
@@ -186,9 +192,11 @@ test('createMacWindows：非 macOS 全部空操作', async () => {
   for (const platform of ['win32', 'linux']) {
     const ctrl = mw.createMacWindows({ platform });
     assert.equal(ctrl.install(), false);
+    assert.equal(ctrl.attachWindow({}), false);
+    assert.deepEqual(ctrl.syncWindowTitles(), []);
     assert.equal(ctrl.openHomeWindow().ok, false);
     assert.equal((await ctrl.duplicateWindow()).ok, false);
-    assert.equal(ctrl.popupWindowMenu({}), false);
+    assert.equal(await ctrl.popupWindowMenu({}), false);
     assert.deepEqual(ctrl.windowMenuItems(), []);
     assert.equal(ctrl.refreshDockMenu(), false);
     assert.equal(ctrl.handleActivate(), false);
@@ -297,10 +305,11 @@ test('createMacWindows：macOS 旁听请求、复制窗口镜像会话、降级�
   assert.deepEqual(created[2].win.webContents.sent, []);
 
   // 标题栏右键弹出原生菜单
-  assert.equal(ctrl.handleChromeAction(main, 'window-menu', { x: 100.4, y: 19.7 }), true);
+  assert.equal(await ctrl.popupWindowMenu(main, { x: 100.4, y: 19.7 }), true);
   assert.equal(popups.length, 1);
   assert.equal(popups[0].opts.x, 100);
   assert.equal(popups[0].opts.y, 20);
+  assert.equal(ctrl.handleChromeAction(main, 'window-menu', { x: 12, y: 14 }), true);
 
   // 智能 activate：主窗隐藏、副窗存在 → 聚焦最近的副窗，绝不强弹主窗
   main.visible = false;
@@ -391,4 +400,222 @@ test('classifyWindowShortcut / isEditorTarget：.cm-editor 及各类富文本编
 
   const studioComposer = fakeEl({ cls: 'cp-field', attrs: { contenteditable: 'true' }, editable: true });
   assert.equal(preload.classifyWindowShortcut(keyEv({ target: studioComposer })), 'duplicate-window');
+});
+
+// —— 动态窗口命名：映射、主窗标注、同名序号、超时降级、setTitle 与英文 ——
+
+test('pageLabelFor 与 formatWindowTitle：中英文映射、会话标题截断、泛化标题过滤与主窗口标注', () => {
+  assert.equal(mw.pageLabelFor('home'), '首页');
+  assert.equal(mw.pageLabelFor('claude'), 'Claude');
+  assert.equal(mw.pageLabelFor('chatgpt'), 'ChatGPT');
+  assert.equal(mw.pageLabelFor('codex'), 'ChatGPT');
+  assert.equal(mw.pageLabelFor('agy'), 'Antigravity');
+  assert.equal(mw.pageLabelFor('harness'), 'dimensio');
+  assert.equal(mw.pageLabelFor('dimensio'), 'dimensio');
+  assert.equal(mw.pageLabelFor('studio'), 'Media Studio');
+  assert.equal(mw.pageLabelFor('files'), '工作空间');
+  assert.equal(mw.pageLabelFor('settings'), '设置');
+  assert.equal(mw.pageLabelFor('routines'), '定时任务');
+  assert.equal(mw.pageLabelFor('app:demo:board'), 'board');
+  assert.equal(mw.pageLabelFor('app:demo:board', '看板助手'), '看板助手');
+
+  // 会话标题拼接与 ~40 字截断
+  assert.equal(mw.formatWindowTitle({ page: 'claude', sessionTitle: '多窗口命名改造' }), 'Claude · 多窗口命名改造');
+  assert.equal(mw.formatWindowTitle({ page: 'claude', sessionTitle: '多窗口命名改造', isMain: true }), 'Claude · 多窗口命名改造（主窗口）');
+  const longTitle = '这是一个非常非常非常非常非常非常非常非常非常非常非常非常非常长的会话标题测试字符串超过四十字符';
+  const formatted = mw.formatWindowTitle({ page: 'agy', sessionTitle: longTitle });
+  assert.ok(formatted.startsWith('Antigravity · '));
+  const detailPart = formatted.slice('Antigravity · '.length);
+  assert.ok(detailPart.length <= mw.MAX_DETAIL_LEN);
+  assert.ok(detailPart.endsWith('…'));
+
+  // 泛化/占位/与页面名重复的标题不拼接
+  assert.equal(mw.formatWindowTitle({ page: 'claude', sessionTitle: 'Bridge' }), 'Claude');
+  assert.equal(mw.formatWindowTitle({ page: 'claude', sessionTitle: 'The Bridge' }), 'Claude');
+  assert.equal(mw.formatWindowTitle({ page: 'claude', sessionTitle: 'Claude' }), 'Claude');
+  assert.equal(mw.formatWindowTitle({ page: 'agy', sessionTitle: '新对话' }), 'Antigravity');
+  assert.equal(mw.formatWindowTitle({ page: 'home', sessionTitle: '不应拼在首页' }), '首页');
+  assert.equal(mw.formatWindowTitle({ page: 'settings', sessionTitle: '不应拼在设置' }), '设置');
+
+  // 英文下所有页面名与主窗标注均无中文
+  inLang('en', () => {
+    const samples = [
+      mw.formatWindowTitle({ page: 'home', isMain: true }),
+      mw.formatWindowTitle({ page: 'claude', sessionTitle: 'Fix menu titles', isMain: true }),
+      mw.formatWindowTitle({ page: 'chatgpt' }),
+      mw.formatWindowTitle({ page: 'agy', sessionTitle: 'Plan' }),
+      mw.formatWindowTitle({ page: 'harness' }),
+      mw.formatWindowTitle({ page: 'studio' }),
+      mw.formatWindowTitle({ page: 'files' }),
+      mw.formatWindowTitle({ page: 'settings' }),
+      mw.formatWindowTitle({ page: 'routines' }),
+      mw.formatWindowTitle({ page: 'app:demo:board' }),
+    ];
+    for (const s of samples) assert.ok(!CJK.test(s), s);
+    assert.equal(samples[0], 'Home (Main)');
+    assert.equal(samples[1], 'Claude · Fix menu titles (Main)');
+    assert.equal(samples[6], 'Workspace');
+    assert.equal(samples[7], 'Settings');
+    assert.equal(samples[8], 'Routines');
+  });
+});
+
+test('disambiguateLabels 与 windowListItems：同名窗口加序号，主窗隐藏仍显示「显示主窗口」', () => {
+  const deduped = mw.disambiguateLabels([
+    { label: '首页（主窗口）' },
+    { label: '首页' },
+    { label: '首页' },
+    { label: '首页' },
+    { label: 'Claude · 讨论' },
+    { label: 'Claude · 讨论' },
+  ]);
+  assert.deepEqual(deduped.map((x) => x.label), [
+    '首页（主窗口）',
+    '首页',
+    '首页 (2)',
+    '首页 (3)',
+    'Claude · 讨论',
+    'Claude · 讨论 (2)',
+  ]);
+
+  const hiddenMain = fakeWin({ visible: false, title: '首页（主窗口）' });
+  const list = mw.windowListItems({
+    mainWin: hiddenMain,
+    mainTitle: '首页（主窗口）',
+    pageItems: [
+      { id: 'pg-1', title: '首页' },
+      { id: 'pg-2', title: '首页' },
+    ],
+  });
+  assert.deepEqual(list.map((x) => x.label), ['显示主窗口', '首页', '首页 (2)']);
+});
+
+test('readWindowTitleHint：正常读会话标题；挂死超时（≤300ms）与异常均干净降级回空串', async () => {
+  const okWc = {
+    isDestroyed: () => false,
+    executeJavaScript: async () => ({ sessionTitle: '  排查构建失败  ', appTitle: '', docTitle: 'The Bridge' }),
+  };
+  assert.deepEqual(await mw.readWindowTitleHint(okWc, 'claude'), { sessionTitle: '排查构建失败', appTitle: '' });
+
+  // 插件应用优先取 appTitle
+  const appWc = {
+    isDestroyed: () => false,
+    executeJavaScript: async () => ({ sessionTitle: '', appTitle: '白板工具', docTitle: 'The Bridge' }),
+  };
+  assert.deepEqual(await mw.readWindowTitleHint(appWc, 'app:demo:board'), { sessionTitle: '', appTitle: '白板工具' });
+
+  // 挂死永不 resolve → 必须在超时内降级返回空串
+  const hangWc = {
+    isDestroyed: () => false,
+    executeJavaScript: () => new Promise(() => {}),
+  };
+  const t0 = Date.now();
+  const res = await mw.readWindowTitleHint(hangWc, 'claude', { timeoutMs: 40 });
+  const elapsed = Date.now() - t0;
+  assert.deepEqual(res, { sessionTitle: '', appTitle: '' });
+  assert.ok(elapsed < 300, `超时降级耗时过长：${elapsed}ms`);
+
+  // 抛错降级
+  const errWc = {
+    isDestroyed: () => false,
+    executeJavaScript: async () => { throw new Error('renderer gone'); },
+  };
+  assert.deepEqual(await mw.readWindowTitleHint(errWc, 'agy'), { sessionTitle: '', appTitle: '' });
+});
+
+test('createMacWindows 动态标题：切页同步 setTitle、阻止服务端 page-title-updated 打架、弹菜单超时降级', async () => {
+  const main = fakeWin({
+    id: 10,
+    url: `${ORIGIN}/`,
+    title: 'Bridge',
+    visible: true,
+    titleHint: { sessionTitle: '重构窗口列表', appTitle: '', docTitle: 'The Bridge' },
+  });
+  const sec1 = fakeWin({ id: 20, url: `${ORIGIN}/`, title: 'Bridge', visible: true });
+  const sec2 = fakeWin({
+    id: 30,
+    url: `${ORIGIN}/`,
+    title: 'Bridge',
+    visible: true,
+    // 模拟这扇副窗 JS 挂死，检验弹菜单绝不被阻塞且降级只显示页面名
+    execJs: () => new Promise(() => {}),
+  });
+  const records = [
+    { id: 'pg-1', win: sec1, lastFocusedAt: 100 },
+    { id: 'pg-2', win: sec2, lastFocusedAt: 200 },
+  ];
+  const mgr = {
+    open: () => ({ ok: false }),
+    findById: (id) => records.find((r) => r.id === id)?.win || null,
+    focusById: () => ({ ok: true }),
+    isPageWindow: (w) => records.some((r) => r.win === w),
+    list: () => ({ items: records.map((r) => ({ id: r.id, title: r.win.title })) }),
+    getRecords: () => records,
+  };
+
+  let beforeReq = null;
+  const fakeSession = { webRequest: { onBeforeRequest: (_f, fn) => { beforeReq = fn; } } };
+  const popups = [];
+  const Menu = {
+    buildFromTemplate: (tpl) => ({
+      tpl,
+      popup: (opts) => popups.push({ tpl, opts }),
+    }),
+  };
+  const app = { dock: { setMenu() {} } };
+  const ctrl = mw.createMacWindows({
+    app,
+    BrowserWindow: { getFocusedWindow: () => main },
+    Menu,
+    session: () => fakeSession,
+    pageWinMgr: () => mgr,
+    mainWin: () => main,
+    serverOrigin: () => ORIGIN,
+    platform: 'darwin',
+    titleProbeTimeoutMs: 40,
+    probeDelayMs: 10,
+  });
+
+  ctrl.install();
+  ctrl.attachWindow(main, { isMain: true });
+  ctrl.attachWindow(sec1);
+  ctrl.attachWindow(sec2);
+
+  // 初始三窗都在首页：主窗标主窗口、两副窗同名加序号
+  assert.equal(main.getTitle(), '首页（主窗口）');
+  assert.equal(sec1.getTitle(), '首页');
+  assert.equal(sec2.getTitle(), '首页 (2)');
+
+  // 服务端页面尝试把 document.title 改回 The Bridge → 被 preventDefault，维持壳侧动态标题
+  let prevented = false;
+  main.emit('page-title-updated', { preventDefault: () => { prevented = true; } }, 'The Bridge');
+  assert.equal(prevented, true);
+  assert.equal(main.getTitle(), '首页（主窗口）');
+
+  // 切页：主窗进 Claude、sec1 进工作空间、sec2 留首页
+  beforeReq({ webContentsId: 10, url: `${ORIGIN}/api/ui/state`, method: 'POST', uploadData: jsonUpload({ state: { page: 'claude' } }) }, () => {});
+  beforeReq({ webContentsId: 20, url: `${ORIGIN}/api/ui/state`, method: 'POST', uploadData: jsonUpload({ state: { page: 'files' } }) }, () => {});
+  assert.equal(main.getTitle(), 'Claude（主窗口）');
+  assert.equal(sec1.getTitle(), '工作空间');
+  assert.equal(sec2.getTitle(), '首页');
+
+  // 弹右键菜单：主窗拿到会话标题、sec2 虽挂死但在 40ms 内降级为页面名，菜单正常弹出
+  const t0 = Date.now();
+  assert.equal(await ctrl.popupWindowMenu(main, { x: 20, y: 20 }), true);
+  assert.ok(Date.now() - t0 < 300);
+  assert.equal(main.getTitle(), 'Claude · 重构窗口列表（主窗口）');
+  const labels = popups[0].tpl.filter((x) => x.type === 'checkbox').map((x) => x.label);
+  assert.deepEqual(labels, ['Claude · 重构窗口列表（主窗口）', '工作空间', '首页']);
+
+  // 本地 file:// 页不拦 page-title-updated
+  const localWin = fakeWin({ id: 99, url: 'file:///local/connect.html', title: '连接服务器' });
+  ctrl.attachWindow(localWin);
+  let localPrevented = false;
+  localWin.emit('page-title-updated', { preventDefault: () => { localPrevented = true; } }, '连接服务器');
+  assert.equal(localPrevented, false);
+
+  // 关窗清理状态
+  sec1.destroyed = true;
+  sec1.emit('closed');
+  assert.equal(ctrl.getTrackedState(20), null);
 });

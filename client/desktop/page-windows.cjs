@@ -359,7 +359,8 @@ function createPageWindowManager({
       const line = event?.lineNumber ?? legacy[2] ?? '';
       log(`[page-win:${logTag}] ${redactUrl(message).slice(0, 400)}${source ? `（${redactUrl(source).slice(-80)}:${line}）` : ''}`);
     });
-    pw.on('page-title-updated', (_e, nextTitle) => {
+    pw.on('page-title-updated', (e, nextTitle) => {
+      if (e?.defaultPrevented) return;
       const s = String(nextTitle || '').trim();
       if (s && s !== rec.lastTitle) {
         rec.lastTitle = s;

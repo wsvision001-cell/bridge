@@ -524,6 +524,12 @@ module.exports = Object.freeze({
   'mac-menu::复制当前窗口': 'Duplicate Window',
   'mac-menu::显示主窗口': 'Show Main Window',
   'mac-menu::主窗口': 'Main Window',
+  'mac-menu::首页': 'Home',
+  'mac-menu::工作空间': 'Workspace',
+  'mac-menu::设置': 'Settings',
+  'mac-menu::定时任务': 'Routines',
+  'mac-menu::插件应用': 'App',
+  'mac-menu::{title}（主窗口）': '{title} (Main)',
 
   // —— macOS 自绘窗控的悬停提示（platform/window-chrome.cjs）——
   'window-controls::最小化': 'Minimize',

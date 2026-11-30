@@ -7,19 +7,25 @@
 //     通过无侵入旁听同源 `/api/ui/state`（页面）与 `/api/session` / `/api/agy/session`（会话），叠加 `__pageKey` 与 localStorage 兜底，
 //     打开自由窗口并在载完后经现有 `window:route-action`（preload 带 15s 缓冲）定位到同一分页/会话；
 //     即使服务端改版拿不到路由，也优雅降级为打开首页自由窗口；
+//   · 动态窗口命名（页面名 / 页面名 · 会话标题、主窗口标注、同名加序号、同步 BrowserWindow.setTitle）：
+//     标题栏按钮右键菜单、应用菜单「窗口」、Dock 右键、Mission Control 与 ⌘` 一致显示当前所在页面；
 //   · 窗口列表菜单、标题栏按钮右键菜单、Dock 右键菜单与智能 activate 激活（主窗已收起而副窗可见时不把主窗强弹回前台）。
 // 非 macOS 上所有入口均为空操作，Windows 行为一处不变。
 
 const i18n = require('../i18n.cjs');
 const shell = require('./mac-shell.cjs');
 const macApp = require('./mac-app.cjs');
-const { normalizePageKey } = require('../page-windows.cjs');
+const { normalizePageKey, defaultTitleForPage } = require('../page-windows.cjs');
 
 const MENU = shell.MENU_CONTEXT;
 const mt = (zh, p) => i18n.tc(MENU, zh, p);
 
 const MAX_UPLOAD_BYTES = 64 * 1024;
 const STORAGE_READ_TIMEOUT_MS = 250;
+const TITLE_PROBE_TIMEOUT_MS = 220;
+const TITLE_PROBE_MAX_MS = 300;
+const PROBE_DELAY_MS = 350;
+const MAX_DETAIL_LEN = 40;
 const SESSION_ID_RE = /^[A-Za-z0-9._:-]{4,128}$/;
 
 // 仅匹配当前页面 / 会话线索所需的接口路径，避免截获 /api/stream SSE、静态资源或内置浏览器外网请求；
@@ -38,6 +44,21 @@ const REQUEST_FILTER = Object.freeze({
   ]),
 });
 
+const GENERIC_TITLES = new Set([
+  'bridge',
+  'the bridge',
+  'bridge-client',
+  'bridge desktop',
+  'bridge server',
+  '新对话',
+  'new chat',
+  'new conversation',
+  '（无标题）',
+  '(无标题)',
+  'untitled',
+  '未命名对话',
+]);
+
 function cleanSessionId(raw) {
   const s = typeof raw === 'string' ? raw.trim() : '';
   return SESSION_ID_RE.test(s) ? s : '';
@@ -47,8 +68,135 @@ function normalizeRoutePage(raw) {
   const s = String(raw || '').trim();
   if (!s) return '';
   const low = s.toLowerCase();
-  if (low === 'home' || low === 'routines') return low;
+  if (low === 'home' || low === 'routines' || low === 'settings') return low;
   return normalizePageKey(s);
+}
+
+/** 折叠空白并按上限截断（超出末尾补 Unicode 省略号 `…`）。 */
+function truncateTitle(raw, maxLen = MAX_DETAIL_LEN) {
+  const s = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  const limit = Math.max(4, Number(maxLen) || MAX_DETAIL_LEN);
+  if (s.length <= limit) return s;
+  return s.slice(0, limit - 1).trimEnd() + '…';
+}
+
+/** 是否为泛化/占位标题（如 Bridge / 新对话 / 无标题），不适合拼作会话副标题。 */
+function isGenericTitle(raw) {
+  const s = String(raw || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!s) return true;
+  return GENERIC_TITLES.has(s);
+}
+
+function cleanDetailTitle(raw, pageLabel = '') {
+  const s = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!s || isGenericTitle(s)) return '';
+  if (pageLabel && s.toLowerCase() === String(pageLabel).trim().toLowerCase()) return '';
+  return s;
+}
+
+/** 将页面键映射为当前语言的展示名，复用 page-windows.cjs 的 defaultTitleForPage。 */
+function pageLabelFor(page, appTitle = '') {
+  const p = normalizeRoutePage(page);
+  if (!p || p === 'home') return mt('首页');
+  if (p === 'settings') return mt('设置');
+  if (p === 'routines') return mt('定时任务');
+  if (p.startsWith('app:')) {
+    const cleanApp = cleanDetailTitle(appTitle);
+    if (cleanApp) return truncateTitle(cleanApp, MAX_DETAIL_LEN);
+    const parts = p.split(':');
+    return parts[2] || parts[1] || mt('插件应用');
+  }
+  const base = defaultTitleForPage(p, (zh) => mt(zh));
+  return base && base !== 'bridge' ? base : mt('首页');
+}
+
+/** 组合单扇窗口的展示名：`页面名` 或 `页面名 · 会话标题`；主窗加标注。 */
+function formatWindowTitle({ page = '', pageKey = '', sessionTitle = '', appTitle = '', isMain = false } = {}) {
+  const effective = normalizeRoutePage(page) || normalizeRoutePage(pageKey) || 'home';
+  const base = pageLabelFor(effective, appTitle);
+  const allowDetail = !effective.startsWith('app:') && effective !== 'home' && effective !== 'settings';
+  const detail = allowDetail ? cleanDetailTitle(sessionTitle, base) : '';
+  const core = detail ? `${base} · ${truncateTitle(detail, MAX_DETAIL_LEN)}` : base;
+  return isMain ? mt('{title}（主窗口）', { title: core }) : core;
+}
+
+/** 对同名窗口加序号区分（第 1 扇保持原名，第 2、3… 扇依次加 ` (2)`、` (3)`）。 */
+function disambiguateLabels(items) {
+  const list = Array.isArray(items) ? items : [];
+  const counts = new Map();
+  const used = new Set();
+  return list.map((item) => {
+    if (!item || item.disambiguate === false) return item;
+    const base = String(item.label || '');
+    const seen = (counts.get(base) || 0) + 1;
+    counts.set(base, seen);
+    if (seen === 1 && !used.has(base)) {
+      used.add(base);
+      return { ...item, label: base };
+    }
+    let n = Math.max(2, seen);
+    let candidate = `${base} (${n})`;
+    while (used.has(candidate)) {
+      n += 1;
+      candidate = `${base} (${n})`;
+    }
+    used.add(candidate);
+    return { ...item, label: candidate };
+  });
+}
+
+/**
+ * 在渲染进程内软探测当前会话 / 插件应用标题（带硬超时 ≤300ms，失败或超时一律降级回空串，绝不阻塞菜单）。
+ * 只用浅层常见标记 + 非泛化 document.title 兜底；服务端改版导致读不到时干净回落到页面名。
+ */
+async function readWindowTitleHint(wc, page = '', { timeoutMs = TITLE_PROBE_TIMEOUT_MS } = {}) {
+  const empty = { sessionTitle: '', appTitle: '' };
+  if (!wc || wc.isDestroyed?.() || typeof wc.executeJavaScript !== 'function') return empty;
+  const eff = normalizeRoutePage(page);
+  const limit = Math.min(TITLE_PROBE_MAX_MS, Math.max(20, Number(timeoutMs) || TITLE_PROBE_TIMEOUT_MS));
+  const script = `(() => {
+    try {
+      const pick = (sels) => {
+        for (const sel of sels) {
+          const el = document.querySelector(sel);
+          const tx = el && typeof el.textContent === 'string' ? el.textContent.replace(/\\s+/g, ' ').trim() : '';
+          if (tx) return tx;
+        }
+        return '';
+      };
+      const page = ${JSON.stringify(eff)};
+      let sessionTitle = '';
+      let appTitle = '';
+      if (page === 'claude') sessionTitle = pick(['.d-row.cur .d-title', '.d-row.cur .d-scroll']);
+      else if (page === 'agy') sessionTitle = pick(['.tb-title']);
+      else if (page === 'routines') sessionTitle = pick(['.dtitle']);
+      else if (page.startsWith('app:')) appTitle = pick(['.ap-title']);
+      const docTitle = typeof document.title === 'string' ? document.title.replace(/\\s+/g, ' ').trim() : '';
+      return { sessionTitle, appTitle, docTitle };
+    } catch {
+      return { sessionTitle: '', appTitle: '', docTitle: '' };
+    }
+  })()`;
+
+  let timer = null;
+  try {
+    const read = Promise.resolve().then(() => wc.executeJavaScript(script)).catch(() => null);
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), limit);
+      timer.unref?.();
+    });
+    const got = await Promise.race([read, timeout]);
+    if (!got || typeof got !== 'object') return empty;
+    const doc = isGenericTitle(got.docTitle) ? '' : String(got.docTitle || '').trim();
+    const appTitle = cleanDetailTitle(got.appTitle || (eff.startsWith('app:') ? doc : ''));
+    const sessionTitle = cleanDetailTitle(got.sessionTitle || (!eff.startsWith('app:') ? doc : ''));
+    return { sessionTitle, appTitle };
+  } catch {
+    return empty;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /** 解析 Chromium webRequest.onBeforeRequest 的 uploadData JSON 文本（限 64 KB，失败回 null）。 */
@@ -139,7 +287,7 @@ function routeActionFromSnapshot({
   lastClaudeSession = '', lastAgySession = '',
 } = {}) {
   const effective = normalizeRoutePage(page) || normalizeRoutePage(pageKey);
-  if (!effective || effective === 'home') return null;
+  if (!effective || effective === 'home' || effective === 'settings') return null;
   if (effective === 'routines') return { action: 'open-routines' };
   if (effective === 'claude') {
     const sid = cleanSessionId(claudeSessionId) || cleanSessionId(lastClaudeSession);
@@ -179,16 +327,17 @@ function decideActivate({ mainWin = null, pageWindows = [] } = {}) {
   return { action: 'surface-main' };
 }
 
-/** 构造所有窗口切换列表（主窗 + 全部副窗；隐藏的主窗以「显示主窗口」呈现）。 */
+/** 构造所有窗口切换列表（主窗 + 全部副窗；隐藏的主窗以「显示主窗口」呈现，同名自动加序号）。 */
 function windowListItems({ mainWin = null, pageItems = [], mainTitle = '', onFocusMain, onFocusPage } = {}) {
-  const items = [];
+  const raw = [];
   const mainAlive = Boolean(mainWin) && !(typeof mainWin.isDestroyed === 'function' && mainWin.isDestroyed());
   if (mainAlive) {
     const mainShowing = Boolean(mainWin.isVisible?.()) && !Boolean(mainWin.isMinimized?.());
     const mainFocused = mainShowing && Boolean(mainWin.isFocused?.());
     const title = String(mainTitle || mainWin.getTitle?.() || mt('主窗口')).slice(0, 80);
-    items.push({
+    raw.push({
       label: mainShowing ? title : mt('显示主窗口'),
+      disambiguate: mainShowing,
       type: mainShowing ? 'checkbox' : 'normal',
       ...(mainShowing ? { checked: mainFocused } : {}),
       click: () => { if (typeof onFocusMain === 'function') onFocusMain(); },
@@ -196,14 +345,19 @@ function windowListItems({ mainWin = null, pageItems = [], mainTitle = '', onFoc
   }
   for (const it of Array.isArray(pageItems) ? pageItems : []) {
     if (!it || !it.id) continue;
-    items.push({
+    raw.push({
       label: String(it.title || 'Bridge').slice(0, 80),
+      disambiguate: true,
       type: 'checkbox',
       checked: Boolean(it.focused),
       click: () => { if (typeof onFocusPage === 'function') onFocusPage(it.id); },
     });
   }
-  return items;
+  return disambiguateLabels(raw).map((item) => {
+    const out = { ...item };
+    delete out.disambiguate;
+    return out;
+  });
 }
 
 /** Dock 图标右键菜单模板。 */
@@ -234,9 +388,11 @@ function contextMenuTemplate({ onDuplicateWindow, onNewWindow, windowItems = [],
 
 const noopMacWindows = () => ({
   install: () => false,
+  attachWindow: () => false,
+  syncWindowTitles: () => [],
   openHomeWindow: () => ({ ok: false }),
   duplicateWindow: async () => ({ ok: false }),
-  popupWindowMenu: () => false,
+  popupWindowMenu: async () => false,
   windowMenuItems: () => [],
   refreshDockMenu: () => false,
   onWindowsChanged: () => {},
@@ -251,10 +407,14 @@ function createMacWindows({
   onMenuChange = () => {},
   log = () => {},
   platform = process.platform,
+  titleProbeTimeoutMs = TITLE_PROBE_TIMEOUT_MS,
+  probeDelayMs = PROBE_DELAY_MS,
 } = {}) {
   if (!shell.isMac(platform)) return noopMacWindows();
 
-  const tracked = new Map();   // webContentsId -> { page, claudeSessionId, agySessionId, at }
+  const tracked = new Map();       // webContentsId -> { page, claudeSessionId, agySessionId, sessionTitle, appTitle, at }
+  const attached = new WeakSet();  // BrowserWindow -> 已挂接标题同步与清理监听
+  const probeTimers = new Map();   // webContentsId -> timer
   let observerInstalled = false;
   let menuTimer = null;
 
@@ -269,15 +429,216 @@ function createMacWindows({
     try { return new URL(String(url)).origin === new URL(origin).origin; } catch { return false; }
   }
 
+  function isWindowOnServer(w) {
+    if (!alive(w)) return false;
+    try { return isServerUrl(w.webContents?.getURL?.()); } catch { return false; }
+  }
+
+  function getLiveManagedWindows() {
+    const list = [];
+    const m = getMain();
+    if (alive(m)) list.push({ win: m, isMain: true, id: null, rec: null });
+    const mgr = getMgr();
+    if (mgr && typeof mgr.getRecords === 'function') {
+      for (const rec of mgr.getRecords()) {
+        if (rec && alive(rec.win)) list.push({ win: rec.win, isMain: false, id: rec.id, rec });
+      }
+    } else if (mgr && typeof mgr.list === 'function') {
+      const snap = mgr.list();
+      for (const it of snap?.items || []) {
+        const w = typeof mgr.findById === 'function' ? mgr.findById(it.id) : null;
+        if (alive(w)) list.push({ win: w, isMain: false, id: it.id, rec: it });
+      }
+    }
+    return list;
+  }
+
+  function findWindowByWcId(wcId) {
+    if (!Number.isInteger(wcId) || wcId <= 0) return null;
+    for (const entry of getLiveManagedWindows()) {
+      if (entry.win.webContents?.id === wcId) return entry.win;
+    }
+    return null;
+  }
+
+  function clearProbeTimer(wcId) {
+    const t = probeTimers.get(wcId);
+    if (t) {
+      clearTimeout(t);
+      probeTimers.delete(wcId);
+    }
+  }
+
+  function effectivePageOf(w) {
+    const wcId = w?.webContents?.id;
+    const st = Number.isInteger(wcId) ? tracked.get(wcId) : null;
+    const pageKey = typeof w?.__pageKey === 'string' ? w.__pageKey : '';
+    return normalizeRoutePage(st?.page) || normalizeRoutePage(pageKey) || 'home';
+  }
+
+  async function probeWindowTitle(w, { timeoutMs = titleProbeTimeoutMs } = {}) {
+    if (!alive(w) || !isWindowOnServer(w)) return false;
+    const wc = w.webContents;
+    const wcId = wc?.id;
+    if (!Number.isInteger(wcId) || wcId <= 0) return false;
+    const page = effectivePageOf(w);
+    const prev = tracked.get(wcId) || { page, claudeSessionId: '', agySessionId: '', sessionTitle: '', appTitle: '', at: 0 };
+    const hint = await readWindowTitleHint(wc, page, { timeoutMs });
+    if (!alive(w)) return false;
+    const cur = tracked.get(wcId) || prev;
+    // 若探测期间页面已经切走，放弃旧页结果
+    if (effectivePageOf(w) !== page) return false;
+    const nextSessionTitle = hint.sessionTitle || '';
+    const nextAppTitle = hint.appTitle || '';
+    if (nextSessionTitle === (cur.sessionTitle || '') && nextAppTitle === (cur.appTitle || '')) return false;
+    tracked.set(wcId, {
+      ...cur,
+      sessionTitle: nextSessionTitle,
+      appTitle: nextAppTitle,
+      at: Date.now(),
+    });
+    return true;
+  }
+
+  function scheduleProbeByWcId(wcId) {
+    if (!Number.isInteger(wcId) || wcId <= 0) return;
+    clearProbeTimer(wcId);
+    const delay = Math.max(0, Number(probeDelayMs) || 0);
+    const t = setTimeout(() => {
+      probeTimers.delete(wcId);
+      const w = findWindowByWcId(wcId);
+      if (!alive(w) || !isWindowOnServer(w)) return;
+      probeWindowTitle(w).then((changed) => {
+        if (changed) {
+          syncWindowTitles();
+          onWindowsChanged();
+        }
+      }).catch(() => {});
+    }, delay);
+    t.unref?.();
+    probeTimers.set(wcId, t);
+  }
+
+  function buildTitleEntries() {
+    const raw = [];
+    for (const entry of getLiveManagedWindows()) {
+      const w = entry.win;
+      const wcId = w.webContents?.id;
+      const st = Number.isInteger(wcId) ? tracked.get(wcId) : null;
+      const onServer = isWindowOnServer(w);
+      let label = '';
+      if (onServer) {
+        label = formatWindowTitle({
+          page: st?.page || '',
+          pageKey: typeof w.__pageKey === 'string' ? w.__pageKey : '',
+          sessionTitle: st?.sessionTitle || '',
+          appTitle: st?.appTitle || '',
+          isMain: entry.isMain,
+        });
+      } else {
+        label = String(w.getTitle?.() || (entry.isMain ? mt('主窗口') : 'Bridge')).slice(0, 80);
+      }
+      raw.push({
+        ...entry,
+        onServer,
+        label,
+        disambiguate: true,
+      });
+    }
+    return disambiguateLabels(raw);
+  }
+
+  /** 按当前所在页面与会话标题刷新全部受管服务端窗口的 BrowserWindow 标题（Dock / Mission Control / ⌘` 同步可见）。 */
+  function syncWindowTitles() {
+    const entries = buildTitleEntries();
+    for (const e of entries) {
+      if (!e.onServer || !alive(e.win) || typeof e.win.setTitle !== 'function') continue;
+      try {
+        const cur = typeof e.win.getTitle === 'function' ? e.win.getTitle() : '';
+        if (cur !== e.label) e.win.setTitle(e.label);
+      } catch {}
+    }
+    return entries;
+  }
+
   function noteHint(wcId, hint) {
     if (!Number.isInteger(wcId) || wcId <= 0 || !hint) return;
-    const prev = tracked.get(wcId) || { page: '', claudeSessionId: '', agySessionId: '', at: 0 };
-    tracked.set(wcId, { ...prev, ...hint, at: Date.now() });
+    const prev = tracked.get(wcId) || { page: '', claudeSessionId: '', agySessionId: '', sessionTitle: '', appTitle: '', at: 0 };
+    const next = { ...prev, ...hint, at: Date.now() };
+    const pageChanged = Boolean(hint.page && hint.page !== prev.page);
+    const sessChanged = Boolean(
+      (hint.claudeSessionId && hint.claudeSessionId !== prev.claudeSessionId)
+      || (hint.agySessionId && hint.agySessionId !== prev.agySessionId),
+    );
+    if (pageChanged) {
+      next.sessionTitle = '';
+      next.appTitle = '';
+    } else if (sessChanged) {
+      next.sessionTitle = '';
+    }
+    tracked.set(wcId, next);
     // 控制规模，避免长跑积累已销毁窗口的条目
     if (tracked.size > 128) {
       const oldest = [...tracked.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, tracked.size - 64);
       for (const [k] of oldest) tracked.delete(k);
     }
+    if (pageChanged || sessChanged) {
+      syncWindowTitles();
+      onWindowsChanged();
+      scheduleProbeByWcId(wcId);
+    }
+  }
+
+  /** 挂接窗口生命周期：在服务端页拦截 page-title-updated 防打架并统一由壳侧设标题，关窗时清状态。 */
+  function attachWindow(w, { isMain = false } = {}) {
+    if (!alive(w) || attached.has(w)) return false;
+    attached.add(w);
+    const wc = w.webContents;
+    const wcId = wc?.id;
+
+    if (typeof w.on === 'function') {
+      w.on('page-title-updated', (e, nextTitle) => {
+        if (!alive(w) || !isWindowOnServer(w)) return;
+        try { e?.preventDefault?.(); } catch {}
+        const clean = cleanDetailTitle(nextTitle);
+        if (clean && Number.isInteger(wcId) && wcId > 0) {
+          const eff = effectivePageOf(w);
+          const cur = tracked.get(wcId) || { page: eff, claudeSessionId: '', agySessionId: '', sessionTitle: '', appTitle: '', at: 0 };
+          if (eff.startsWith('app:') && !cur.appTitle) {
+            tracked.set(wcId, { ...cur, appTitle: clean, at: Date.now() });
+          } else if (!eff.startsWith('app:') && eff !== 'home' && eff !== 'settings' && !cur.sessionTitle) {
+            const base = pageLabelFor(eff, cur.appTitle);
+            const detail = cleanDetailTitle(clean, base);
+            if (detail) tracked.set(wcId, { ...cur, sessionTitle: detail, at: Date.now() });
+          }
+        }
+        syncWindowTitles();
+        onWindowsChanged();
+      });
+
+      w.on('closed', () => {
+        if (Number.isInteger(wcId) && wcId > 0) {
+          clearProbeTimer(wcId);
+          tracked.delete(wcId);
+        }
+        onWindowsChanged();
+      });
+    }
+
+    if (wc && typeof wc.on === 'function') {
+      wc.on('did-finish-load', () => {
+        if (!alive(w) || !isWindowOnServer(w)) return;
+        syncWindowTitles();
+        if (Number.isInteger(wcId) && wcId > 0) scheduleProbeByWcId(wcId);
+        onWindowsChanged();
+      });
+    }
+
+    if (isWindowOnServer(w)) {
+      syncWindowTitles();
+      if (!isMain && Number.isInteger(wcId) && wcId > 0) scheduleProbeByWcId(wcId);
+    }
+    return true;
   }
 
   function install() {
@@ -332,15 +693,23 @@ function createMacWindows({
 
   async function readLocalSessionFallback(wc) {
     if (!wc || wc.isDestroyed?.() || typeof wc.executeJavaScript !== 'function') return { lastClaudeSession: '', lastAgySession: '' };
-    const read = Promise.resolve().then(() => wc.executeJavaScript(
-      '(() => { try { return { c: localStorage.getItem("bridge-last-session") || "", a: localStorage.getItem("bridge-agy-session") || "" }; } catch { return { c: "", a: "" }; } })()',
-    )).catch(() => null);
-    const timeout = new Promise((r) => setTimeout(() => r(null), STORAGE_READ_TIMEOUT_MS));
-    const got = await Promise.race([read, timeout]);
-    return {
-      lastClaudeSession: cleanSessionId(got?.c),
-      lastAgySession: cleanSessionId(got?.a),
-    };
+    let timer = null;
+    try {
+      const read = Promise.resolve().then(() => wc.executeJavaScript(
+        '(() => { try { return { c: localStorage.getItem("bridge-last-session") || "", a: localStorage.getItem("bridge-agy-session") || "" }; } catch { return { c: "", a: "" }; } })()',
+      )).catch(() => null);
+      const timeout = new Promise((r) => {
+        timer = setTimeout(() => r(null), STORAGE_READ_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      const got = await Promise.race([read, timeout]);
+      return {
+        lastClaudeSession: cleanSessionId(got?.c),
+        lastAgySession: cleanSessionId(got?.a),
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   function openHomeWindow(sourceWin = null) {
@@ -348,7 +717,15 @@ function createMacWindows({
     const mgr = getMgr();
     if (!origin || !mgr) return { ok: false, error: 'no server origin' };
     const src = resolveSourceWindow(sourceWin);
-    return mgr.open(src?.webContents || null, { free: true }, getMain());
+    const res = mgr.open(src?.webContents || null, { free: true }, getMain());
+    if (res?.ok) {
+      const nw = typeof mgr.findById === 'function' ? mgr.findById(res.id) : null;
+      if (alive(nw) && Number.isInteger(nw.webContents?.id)) {
+        tracked.set(nw.webContents.id, { page: 'home', claudeSessionId: '', agySessionId: '', sessionTitle: '', appTitle: '', at: Date.now() });
+        syncWindowTitles();
+      }
+    }
+    return res;
   }
 
   async function duplicateWindow(sourceWin = null) {
@@ -378,9 +755,23 @@ function createMacWindows({
 
     const res = mgr.open(wc, { free: true }, getMain());
     if (!res?.ok) return res;
-    if (routeAction) {
-      const nw = typeof mgr.findById === 'function' ? mgr.findById(res.id) : null;
-      if (alive(nw) && nw.webContents) {
+    const nw = typeof mgr.findById === 'function' ? mgr.findById(res.id) : null;
+    if (alive(nw) && nw.webContents) {
+      if (Number.isInteger(nw.webContents.id)) {
+        const seedPage = routeAction
+          ? (effective || 'home')
+          : 'home';
+        tracked.set(nw.webContents.id, {
+          page: seedPage,
+          claudeSessionId: seedPage === 'claude' ? (st?.claudeSessionId || fallback.lastClaudeSession || '') : '',
+          agySessionId: seedPage === 'agy' ? (st?.agySessionId || fallback.lastAgySession || '') : '',
+          sessionTitle: seedPage === effective ? (st?.sessionTitle || '') : '',
+          appTitle: seedPage === effective ? (st?.appTitle || '') : '',
+          at: Date.now(),
+        });
+        syncWindowTitles();
+      }
+      if (routeAction) {
         // 新窗口载完后经现有 window:route-action 投递（preload.cjs 带 15s 缓冲，等页面完成认证后重放）
         nw.webContents.once('did-finish-load', () => {
           if (!alive(nw)) return;
@@ -398,11 +789,18 @@ function createMacWindows({
   }
 
   function windowMenuItems() {
-    const mgr = getMgr();
-    const list = mgr && typeof mgr.list === 'function' ? mgr.list() : { items: [] };
+    const entries = buildTitleEntries();
+    const mainEntry = entries.find((e) => e.isMain) || null;
+    const pageEntries = entries.filter((e) => !e.isMain);
+    const pageItems = pageEntries.map((e) => ({
+      id: e.id,
+      title: e.label,
+      focused: Boolean(e.win.isFocused?.()),
+    }));
     return windowListItems({
-      mainWin: getMain(),
-      pageItems: list.items || [],
+      mainWin: mainEntry ? mainEntry.win : null,
+      mainTitle: mainEntry ? mainEntry.label : '',
+      pageItems,
       onFocusMain: () => { if (typeof surfaceMain === 'function') surfaceMain(); },
       onFocusPage: (id) => focusPageById(id),
     });
@@ -422,14 +820,26 @@ function createMacWindows({
     clearTimeout(menuTimer);
     menuTimer = setTimeout(() => {
       menuTimer = null;
+      syncWindowTitles();
       refreshDockMenu();
       try { onMenuChange(); } catch {}
     }, 120);
     menuTimer.unref?.();
   }
 
-  function popupWindowMenu(targetWin, point = null) {
+  async function refreshLiveTitles({ timeoutMs = titleProbeTimeoutMs } = {}) {
+    const live = getLiveManagedWindows().filter((e) => e.onServer !== false && isWindowOnServer(e.win));
+    if (!live.length) return false;
+    const results = await Promise.all(live.map((e) => probeWindowTitle(e.win, { timeoutMs }).catch(() => false)));
+    const changed = results.some(Boolean);
+    if (changed) syncWindowTitles();
+    return changed;
+  }
+
+  async function popupWindowMenu(targetWin, point = null) {
     if (!alive(targetWin) || !Menu || typeof Menu.buildFromTemplate !== 'function') return false;
+    try { await refreshLiveTitles({ timeoutMs: titleProbeTimeoutMs }); } catch {}
+    if (!alive(targetWin)) return false;
     const tpl = contextMenuTemplate({
       hasServer: Boolean(getOrigin()),
       onDuplicateWindow: () => { duplicateWindow(targetWin).catch((e) => log('[mac-windows] 复制窗口失败：' + (e?.message || e))); },
@@ -479,13 +889,16 @@ function createMacWindows({
       return true;
     }
     if (action === 'window-menu') {
-      return popupWindowMenu(targetWin, extra);
+      popupWindowMenu(targetWin, extra).catch((e) => log('[mac-windows] 弹出窗口菜单失败：' + (e?.message || e)));
+      return true;
     }
     return false;
   }
 
   return {
     install,
+    attachWindow,
+    syncWindowTitles,
     openHomeWindow,
     duplicateWindow,
     popupWindowMenu,
@@ -501,6 +914,14 @@ function createMacWindows({
 
 module.exports = {
   REQUEST_FILTER,
+  MAX_DETAIL_LEN,
+  TITLE_PROBE_TIMEOUT_MS,
+  truncateTitle,
+  isGenericTitle,
+  pageLabelFor,
+  formatWindowTitle,
+  disambiguateLabels,
+  readWindowTitleHint,
   parseUiStateBody,
   extractRequestHint,
   routeActionFromSnapshot,
