@@ -116,18 +116,27 @@ SHA-256 钉在 `build/mac-electron.sha256`，升级 Electron 时一起改。脚�
 2. 打开「系统设置 → 隐私与安全性」，拉到底，点 Bridge 旁边的「仍要打开」，再输一次登录密码；
 3. 或者在终端里一条命令去掉隔离标记：`xattr -dr com.apple.quarantine /Applications/Bridge.app`（自己构建的包通常本来就没有这个标记）。
 
-之后和普通应用一样用。用自签名证书签的包，升级时覆盖安装后「本地网络」「麦克风」的授权还在；临时签名每次构建身份都变，授权要重新给。
+之后和普通应用一样用。用自签名证书签的包，升级时覆盖安装后「本地网络」「麦克风」的授权还在，也支持客户端内一键更新；临时签名每次构建身份都变，授权要重新给，且出于安全校验要求不能一键替换（会退回手动替换）。
+
+### 发布新版（macOS）
+
+客户端一键更新默认优先查询 GitHub Releases，仅在 GitHub 请求失败（网络错误、超时、5xx、403/429 限流）时回退到所连服务端的 `/client/mac/version`。
+
+- **资产命名约定**：打包好的 zip 必须命名为 `Bridge-mac-arm64-<版本>.zip`（版本号形如 `2026.11.29.1530`，与包内 `Contents/Resources/version.json` 一致）；
+- **发布位置**：上传到配置仓库的任意 GitHub Release（包括 prerelease 预发布，跳过 draft 草稿），无需额外写清单文件；
+- **校验码**：GitHub 会自动为 Release 资产生成 `digest`（`sha256:...`），客户端下载后逐字节校验并校验证书签名一致性（要求使用固定签名证书，非临时签名）；
+- **更新源配置**：仓库名配置在 `client/desktop/platform/mac-update-source.json` 的 `githubRepo` 字段；置为空字符串即关闭 GitHub 来源，仅走服务端插件。
 
 已知限制：
 
-- 更新靠「新版本提示 + 手动替换」，没有自动安装；
+- 仅用固定证书签名的 `Bridge.app` 且位于可写目录（非 App Translocation / 只读卷）时支持一键替换，其余情况自动退回手动替换；
 - 不公证、不开 hardened runtime；
 - 只支持 arm64，不出 Intel 包；
 - 这一期没有屏幕、键鼠控制，也就不申请「屏幕录制」「辅助功能」权限；
 - 设备运行时来自服务端源码里的一小批零依赖文件，清单在 `build/mac-device-runtime.txt`（`node build/mac-device-runtime.mjs` 重新生成，
   `build/*.test.mjs` 会核对清单没过期）；清单里的 `runtime/claude-browser.mjs` 是浏览器实例池，不是 Claude Code。
 
-日志：`~/Library/Application Support/bridge-client/data/logs/desktop.log`。
+日志：`~/Library/Application Support/bridge-client/data/logs/desktop.log`；一键更新替换日志：`~/Library/Application Support/bridge-client/native-profile/logs/update.log`。
 
 ## 排障
 

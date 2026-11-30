@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, shell, protocol, WebContentsView, webContents, Notification, globalShortcut, dialog, powerSaveBlocker, powerMonitor, session, clipboard, sharedTexture } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, shell, protocol, WebContentsView, webContents, Notification, globalShortcut, dialog, powerSaveBlocker, powerMonitor, session, clipboard, sharedTexture, net: electronNet } = require('electron');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const http = require('node:http');
@@ -50,7 +50,7 @@ const macShell = require('./platform/mac-shell.cjs');
 const macApp = require('./platform/mac-app.cjs');
 // macOS：登录项（开机自启）、新版提示与手动替换、启动时页面加载卡死的兜底（非 macOS 上都是空操作 / null）
 const macLoginItem = require('./platform/mac-login-item.cjs');
-const macUpdateFlow = require('./platform/mac-update.cjs');
+const macUpdateFlow = require('./platform/mac-self-update.cjs');
 const macMappingAgent = require('./platform/mac-mapping-agent.cjs');
 const macLoadWatchdog = require('./platform/mac-load-watchdog.cjs');
 let loadWatchdog = null;   // app ready 后装（要用 powerMonitor）；只看主窗口、菜单栏面板、快捷浮窗，非 macOS 恒为 null
@@ -4216,13 +4216,21 @@ function notifyManualUpdate({ title, body }) {
   note.on('click', () => { macUpdate.open().catch((error) => log('[update] 打开新版提示失败：' + redactUrl(error.message))); });
   note.show();
 }
-// macOS 的新版检查与手动替换流程（启动后与每隔几小时查一次，网页那边的更新入口在这个平台上不存在，见 preload.cjs）。非 macOS 是空操作。
+// macOS 的新版检查与一键替换流程（GitHub 优先、服务端插件兜底；启动后与每隔几小时查一次）。非 macOS 是空操作。
 const macUpdate = macUpdateFlow.createFlow({
   app, dialog, shell,
   state: () => updateState,
+  setState: setUpdate,
   record: (check, { quiet = false } = {}) => macApp.manualUpdate({ check, set: setUpdate, current: () => updateState, notify: quiet ? null : notifyManualUpdate }),
   version: () => currentVersion().version,
   base: capabilityBase,
+  fetchImpl: (url, init) => electronNet.fetch(url, init),
+  onUpdated: ({ title, body }) => {
+    if (!Notification.isSupported()) return;
+    const note = new Notification({ title, body });
+    note.on('click', () => showMainWindow());
+    note.show();
+  },
   onQuit: () => requestQuit(),
   onChange: () => refreshTray(),
   log,
@@ -7323,6 +7331,7 @@ if (!app.requestSingleInstanceLock()) {
     registerIpc();
     macChrome.install(session.defaultSession);
     reconcileInstall();
+    macUpdate.onStartup();
     ensureToastIdentity();   // Windows toast 的发送者身份，必须在建窗/发通知之前钉好
     createDevice();          // 这台电脑当设备：登记与设备通道等服务端连上后再开（startBridge）
     if (!SMOKE_MODE) void startWebBridge();   // Web Bridge 扩展随时能连进来（agent 列浏览器时现查）
