@@ -13,9 +13,14 @@
 const isMac = (platform) => platform === 'darwin';
 
 // 与 Windows 11 系统窗控同尺寸：每键 46 宽，三键共 138；高度跟着 WCO 条高（main 的 WCO_HEIGHT）。
+// 服务端页面额外在最小化钮左侧摆 1 颗多窗口钮（36 宽 + 6 宽分隔线 = 42），总让出 180（≤ Workbench 的 240 上限）。
 const BUTTON_WIDTH = 46;
 const BUTTONS = Object.freeze(['minimize', 'fullscreen', 'close']);
 const INSET = BUTTON_WIDTH * BUTTONS.length;
+const MULTI_WINDOW_BUTTON_WIDTH = 36;
+const MULTI_WINDOW_SEP_WIDTH = 6;
+const MULTI_WINDOW_EXTRA = MULTI_WINDOW_BUTTON_WIDTH + MULTI_WINDOW_SEP_WIDTH;
+const MULTI_WINDOW_INSET = INSET + MULTI_WINDOW_EXTRA;
 
 /** 这扇窗要不要由壳自绘窗控：只有 macOS，且这扇窗走了无标题栏（WCO 开、服务端声明 caps.wco）。 */
 const customControls = (platform, wco) => isMac(platform) && Boolean(wco);
@@ -99,34 +104,43 @@ const ICONS = Object.freeze({
     { tag: 'path', attrs: { d: 'M2.5 2.5V1.5A1 1 0 0 1 3.5 0.5H8.5A1 1 0 0 1 9.5 1.5V6.5A1 1 0 0 1 8.5 7.5H7.5', ...STROKE } },
   ],
   close: [{ tag: 'path', attrs: { d: 'M0.5 0.5L9.5 9.5M9.5 0.5L0.5 9.5', ...STROKE } }],
+  // 双重叠窗口：单击复制当前窗口、右键弹出多窗口菜单
+  duplicate: [
+    { tag: 'rect', attrs: { x: '0.5', y: '2.5', width: '7', height: '7', rx: '1.2', ...STROKE } },
+    { tag: 'path', attrs: { d: 'M2.5 2.5V1.7A1.2 1.2 0 0 1 3.7 0.5H8.3A1.2 1.2 0 0 1 9.5 1.7V6.3A1.2 1.2 0 0 1 8.3 7.5H7.5', ...STROKE } },
+  ],
 });
 
-/** 三键的样式（挂在封闭的 Shadow DOM 里，页面样式进不来、也碰不到）。颜色走 CSS 变量，换主题 / 失焦只改变量。 */
+/** 三键（及可选多窗口钮）的样式（挂在封闭的 Shadow DOM 里，页面样式进不来、也碰不到）。颜色走 CSS 变量，换主题 / 失焦只改变量。 */
 function css(height) {
   const h = Math.max(1, Math.round(Number(height) || 40));
   return [
     ':host{all:initial}',
-    `.bar{display:flex;height:${h}px;background:var(--bg);-webkit-app-region:no-drag;`
+    `.bar{display:flex;height:${h}px;align-items:center;background:var(--bg);-webkit-app-region:no-drag;`
       + 'font:12px system-ui,-apple-system,sans-serif;-webkit-user-select:none;user-select:none;cursor:default}',
     `button{all:unset;box-sizing:border-box;display:flex;align-items:center;justify-content:center;width:${BUTTON_WIDTH}px;height:${h}px;`
       + 'color:var(--fg);background:transparent;-webkit-app-region:no-drag;transition:background-color .1s linear}',
+    `button.duplicate{width:${MULTI_WINDOW_BUTTON_WIDTH}px}`,
+    '.sep{width:1px;height:14px;margin:0 2px 0 3px;background:var(--fg);opacity:.18;flex:none;pointer-events:none}',
     'button:hover{background:var(--hover)}',
     'button:active{background:var(--press)}',
     'button.close:hover{background:var(--close-hover);color:var(--close-fg)}',
     'button.close:active{background:var(--close-press);color:var(--close-fg)}',
     'svg{width:10px;height:10px;overflow:visible;pointer-events:none}',
+    'button.duplicate svg{width:11px;height:11px}',
     // 窗口失焦：图标变淡（Windows 上失焦的窗控同样发灰）；悬停时恢复，按钮仍可点
     '.bar.blur button:not(:hover) svg{opacity:.4}',
   ].join('\n');
 }
 
 /** 提示文字（悬停 title / 读屏 aria-label），按当前界面语言出。tc 由调用方给（i18n.cjs 的 tc）。 */
-function labels(tc) {
+function labels(tc, { multiWindow = false } = {}) {
   return {
     minimize: tc('window-controls', '最小化'),
     fullscreen: tc('window-controls', '进入全屏'),
     exitFullscreen: tc('window-controls', '退出全屏'),
     close: tc('window-controls', '关闭'),
+    ...(multiWindow ? { duplicate: tc('window-controls', '复制当前窗口（右键更多）') } : {}),
   };
 }
 
@@ -203,6 +217,10 @@ module.exports = {
   BUTTON_WIDTH,
   BUTTONS,
   INSET,
+  MULTI_WINDOW_BUTTON_WIDTH,
+  MULTI_WINDOW_SEP_WIDTH,
+  MULTI_WINDOW_EXTRA,
+  MULTI_WINDOW_INSET,
   customControls,
   frameOptions,
   palette,

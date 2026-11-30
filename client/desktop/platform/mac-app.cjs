@@ -9,13 +9,30 @@ const fs = require('node:fs');
 const shell = require('./mac-shell.cjs');
 const menubarIcon = require('./menubar-icon.cjs');
 
-/** 装应用菜单与「关于」面板。语言切换后再调一次即重建。 */
-function installAppMenu({ Menu, app, onQuit, onShowLogs, onCheckUpdate, version = '', platform = process.platform }) {
+/** 装应用菜单与「关于」面板。语言切换或窗口增减后再调一次即重建。 */
+function installAppMenu({
+  Menu, app, onQuit, onShowLogs, onCheckUpdate, onNewWindow, onDuplicateWindow, canOpenWindow = true, windowItems,
+  version = '', platform = process.platform,
+}) {
   if (!shell.isMac(platform)) return false;
   const name = shell.appName(platform);
   try { app.setAboutPanelOptions(shell.aboutPanel({ name, version })); } catch { /* 老版本没有这个接口 */ }
-  Menu.setApplicationMenu(Menu.buildFromTemplate(shell.appMenuTemplate({ name, onQuit, onShowLogs, onCheckUpdate })));
+  Menu.setApplicationMenu(Menu.buildFromTemplate(shell.appMenuTemplate({
+    name, onQuit, onShowLogs, onCheckUpdate, onNewWindow, onDuplicateWindow, canOpenWindow, windowItems,
+  })));
   return true;
+}
+
+/** 装程序坞（Dock）图标右键菜单。非 macOS 什么都不做。 */
+function installDockMenu({ Menu, app, template, platform = process.platform }) {
+  if (!shell.isMac(platform) || !app || !app.dock || typeof app.dock.setMenu !== 'function') return false;
+  if (!Array.isArray(template) || !template.length) return false;
+  try {
+    app.dock.setMenu(Menu.buildFromTemplate(template));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -189,6 +206,7 @@ function watchManualUpdate({ run, log = () => {}, firstDelayMs = 60_000, everyMs
 
 module.exports = {
   installAppMenu,
+  installDockMenu,
   trayImage,
   panelLogo,
   wireStatusItem,

@@ -56,6 +56,8 @@ const macLoadWatchdog = require('./platform/mac-load-watchdog.cjs');
 let loadWatchdog = null;   // app ready 后装（要用 powerMonitor）；只看主窗口、菜单栏面板、快捷浮窗，非 macOS 恒为 null
 // macOS 上的无标题栏窗口：壳自绘右上三键 + 给页面装假的 WCO 几何（Windows 上每个入口都是空操作，见 platform/mac-window-chrome.cjs）
 const { createMacWindowChrome } = require('./platform/mac-window-chrome.cjs');
+// macOS 多窗口编排（自由窗口 / 复制当前窗口 / 窗口列表 / Dock 菜单 / 智能激活；非 macOS 全部空操作）
+const macWindowsMod = require('./platform/mac-windows.cjs');
 const INSTALL_ROOT = platformLayout.installRoot({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, dirname: __dirname });
 const configStore = require(path.join(INSTALL_ROOT, 'agent', 'config-store.cjs'));
 // 与 agent/client-config.mjs 的 baseDir() 保持一致：便携模式（exe 同级 portable.flag）
@@ -115,7 +117,19 @@ let silentStart = false;
 // macOS 没有系统的 WCO 窗控，三键由壳自绘、几何对页面与 Windows 一致（macChrome）；BRIDGE_WCO=0 同样退回系统标题栏。
 const WCO_ENABLED = process.env.BRIDGE_WCO !== '0';
 const WCO_HEIGHT = 40;
-const macChrome = createMacWindowChrome({ BrowserWindow, ipcMain, height: WCO_HEIGHT, log: (line) => log(line) });
+let macWindows = null;
+const macChrome = createMacWindowChrome({
+  BrowserWindow,
+  ipcMain,
+  height: WCO_HEIGHT,
+  log: (line) => log(line),
+  isServerWindow: (w, url) => Boolean(
+    w && !w.isDestroyed?.()
+    && (w === win || Boolean(pageWinMgr?.isPageWindow(w)))
+    && sameServerOrigin(url || w.webContents?.getURL?.()),
+  ),
+  onWindowAction: (w, action, extra) => macWindows?.handleChromeAction(w, action, extra),
+});
 // 主窗口这一只到底是不是 frameless：还要看服务端前端会不会自绘标题栏（caps.wco，Muse 现行版等不会）。建窗时定，见 createWindow。
 let winWco = false;
 
@@ -134,6 +148,18 @@ let win = null;
 let setupWin = null;   // 本机服务端「访问信息」小窗（server-setup.html?mode=access），见 openServerSetup
 let tray = null;
 const dock = macApp.createDock({ app, log });   // 非 macOS 是一组空操作
+macWindows = macWindowsMod.createMacWindows({
+  app,
+  BrowserWindow,
+  Menu,
+  session: () => session.defaultSession,
+  pageWinMgr: () => ensurePageWinMgr(),
+  mainWin: () => win,
+  serverOrigin,
+  surfaceMain: () => surfaceWindow(),
+  onMenuChange: () => installMacMenu(),
+  log: (line) => log(line),
+});
 let bridgeProc = null;
 const ownedBridgePids = new Set();
 const bridgeWatchdogs = new Map();
@@ -322,6 +348,7 @@ function saveServerChoice(server) {
   forgetServerSpec();
   forgetDeviceLink();
   forgetPrimaryRoot();
+  macWindows.onWindowsChanged();
   return Boolean(ok);
 }
 
@@ -3100,6 +3127,7 @@ async function finishBridgeUp(kind = serverSpec().kind) {
     }
   }
   setRuntime('ready', kind === 'remote' ? t('已连接 {origin}', { origin: serverOrigin() }) : isAttach() ? t('本机 bridge 已就绪') : t('本地运行时已就绪'));
+  macWindows.onWindowsChanged();
   onBridgeBack({ reload: false });   // 下面马上整页 loadURL，不用它再拉一次
   startBrowserHostHeartbeat();
   // 这台电脑当设备：登录了就登记、连上设备通道（还没登录时，网页登录成功后会调 device.refresh）
@@ -3580,7 +3608,10 @@ function setLayeredSink(sender, payload) {
   } else {
     entry.sinks.delete(sender.id);
     if (!entry.sinks.size) entry.parent = null;
-    else entry.parent = [...entry.sinks.values()].some((x) => x.kind === 'main') ? 'main' : 'device';
+    else {
+      const kinds = [...entry.sinks.values()].map((x) => x.kind);
+      entry.parent = kinds.includes('main') ? 'main' : kinds.includes('page') ? 'page' : 'device';
+    }
     if (mountedTarget === targetId && entry.parent !== 'main') mountedTarget = '';
   }
   return { ok: true, vw: entry.logicalW, vh: entry.logicalH, dpr: viewDpr(entry) };
@@ -5045,7 +5076,8 @@ function createWindow(opts = null) {
   });
   // 换窗（recreateMainWindow）时旧窗口的 closed 可能晚于新窗口建好才到：只清自己
   const self = win;
-  win.on('closed', () => { if (win === self) win = null; });
+  for (const ev of ['show', 'hide', 'page-title-updated']) win.on(ev, () => macWindows.onWindowsChanged());
+  win.on('closed', () => { if (win === self) win = null; macWindows.onWindowsChanged(); });
   // 位置/大小/最大化态记忆（防抖写盘；关窗那次同步落一遍免得丢最后一次调整）
   if (winState.maximized) win.maximize();
   for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) win.on(ev, scheduleSaveWindowState);
@@ -5116,6 +5148,12 @@ function buildTrayModel() {
 
   const macUpdateItem = macUpdate.trayItem();   // macOS 有新版时的一条提示；其它平台恒为 null
   if (macUpdateItem) model.sections.push({ items: [macUpdateItem] });
+  if (macShell.isMac() && serverOrigin()) {
+    model.sections.push({ items: [
+      { id: 'mac-new-window', icon: 'window', label: t('新建窗口') },
+      { id: 'mac-duplicate-window', icon: 'window', label: t('复制当前窗口') },
+    ] });
+  }
   model.sections.push({ items: [
     // 服务停了照样能开——它不走 bridge，是这个 app 自己的窗口。本机服务端才有可管的东西。
     ...(isServerRole() ? [{ id: 'console', icon: 'console', label: t('服务控制台'), sub: t('启停、重启与日志') }] : []),
@@ -5192,6 +5230,8 @@ function runTrayAction(id, value) {
     case 'env-container': return explainContainer();
     case 'quit': return requestQuit();
     case macUpdateFlow.ITEM_ID: return macUpdate.open();
+    case 'mac-new-window': macWindows.openHomeWindow(); return;
+    case 'mac-duplicate-window': macWindows.duplicateWindow().catch((error) => log('[mac-windows] 复制窗口失败：' + (error?.message || error))); return;
     default: log('[tray] 未知动作 ' + id);
   }
 }
@@ -6590,7 +6630,17 @@ function ensurePageWinMgr() {
     log,
     redactUrl,
     t,
-    onChanged: (snapshot) => broadcast('window:pages-changed', snapshot),
+    onWindowCreated: (pw, info) => {
+      loadWatchdog?.watch(pw, {
+        name: 'page-' + (info?.id || 'win'),
+        onRecovered: () => { if (!pw.isDestroyed() && !pw.isVisible()) pw.show(); },
+        onGiveUp: () => { macChrome.fallback(pw); if (!pw.isDestroyed() && !pw.isVisible()) pw.show(); },
+      });
+    },
+    onChanged: (snapshot) => {
+      broadcast('window:pages-changed', snapshot);
+      macWindows.onWindowsChanged();
+    },
   });
   return pageWinMgr;
 }
@@ -6690,7 +6740,12 @@ function installMacMenu() {
   macApp.installAppMenu({
     Menu, app, onQuit: () => requestQuit(), onShowLogs: () => shell.openPath(LOG_DIR), version: currentVersion().version,
     onCheckUpdate: () => { macUpdate.checkNow().catch((error) => log('[update] 检查更新失败：' + redactUrl(error.message))); },
+    onNewWindow: () => { macWindows.openHomeWindow(); },
+    onDuplicateWindow: () => { macWindows.duplicateWindow().catch((error) => log('[mac-windows] 复制窗口失败：' + (error?.message || error))); },
+    canOpenWindow: Boolean(serverOrigin()),
+    windowItems: macWindows.windowMenuItems(),
   });
+  macWindows.refreshDockMenu();
 }
 
 // 切换界面语言。网页每次启动与用户切换时、本地页面（设置向导 / 控制台）切换时都会来这一下：
@@ -7330,6 +7385,7 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     registerIpc();
     macChrome.install(session.defaultSession);
+    macWindows.install();
     reconcileInstall();
     macUpdate.onStartup();
     ensureToastIdentity();   // Windows toast 的发送者身份，必须在建窗/发通知之前钉好
@@ -7402,7 +7458,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 }
 
-app.on('activate', () => { surfaceWindow(); });   // macOS 点程序坞图标：收起或最小化的主窗口都要叫回来
+app.on('activate', () => { if (!macWindows.handleActivate()) surfaceWindow(); });   // macOS 点程序坞图标：副窗可见时优先聚焦副窗，否则叫回主窗口
 app.on('before-quit', () => {
   isQuitting = true;
   macMapping.stop();
@@ -7430,6 +7486,8 @@ app.on('before-quit', () => {
   try { if (quickWin && !quickWin.isDestroyed()) quickWin.destroy(); } catch {}
   try { if (consoleWin && !consoleWin.isDestroyed()) consoleWin.destroy(); } catch {}
   try { pageWinMgr?.closeAll('退出'); } catch {}
+  for (const cw of chatWindows.values()) { try { if (!cw.isDestroyed()) cw.destroy(); } catch {} }
+  chatWindows.clear();
   try { deviceAgent?.stop('退出'); deviceAgent?.dispose(); } catch {}
   try { hideLocalPcIndicator(); } catch {}
   try { loadLocalPcModule().then((m) => m.shutdownDesktop?.()).catch(() => {}); } catch {}

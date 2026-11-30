@@ -156,6 +156,7 @@ function createPageWindowManager({
   wcoHeight,
   // macOS 自绘窗控（platform/mac-window-chrome.cjs）：建窗选项按平台裁、建好后接管；不给 = 原样（单测、Windows 语义不变）
   windowChrome = null,
+  onWindowCreated = null,
   themeBg,
   loadJson,
   log,
@@ -164,10 +165,11 @@ function createPageWindowManager({
   onChanged,
 }) {
   const frameOptions = (opts) => (windowChrome ? windowChrome.frameOptions(opts) : opts);
-  const records = new Map(); // id -> { id, key, win, restoredBounds, saveTimer, createdAt, lastFocusedAt }
+  const records = new Map(); // id -> { id, key, free, win, restoredBounds, saveTimer, createdAt, lastFocusedAt, lastTitle }
   let seq = 0;
 
   function loadSavedPageState(key) {
+    if (!key) return null;
     const all = loadJson(windowStatePath, {});
     const pages = all && typeof all.pages === 'object' ? all.pages : null;
     return pages && pages[key] && typeof pages[key] === 'object' ? pages[key] : null;
@@ -175,7 +177,7 @@ function createPageWindowManager({
 
   function savePageState(rec) {
     const w = rec?.win;
-    if (!w || w.isDestroyed() || w.isMinimized()) return;
+    if (!w || w.isDestroyed() || w.isMinimized() || rec.free || !rec.key) return;
     try {
       const maximized = w.isMaximized() || w.isFullScreen();
       const b = w.getNormalBounds ? w.getNormalBounds() : w.getBounds();
@@ -191,6 +193,7 @@ function createPageWindowManager({
   }
 
   function scheduleSave(rec) {
+    if (rec?.free || !rec?.key) return;
     clearTimeout(rec.saveTimer);
     rec.saveTimer = setTimeout(() => savePageState(rec), 500);
     rec.saveTimer.unref?.();
@@ -201,12 +204,16 @@ function createPageWindowManager({
     const items = [];
     for (const rec of records.values()) {
       if (!rec.win || rec.win.isDestroyed()) continue;
-      counts[rec.key] = (counts[rec.key] || 0) + 1;
+      if (rec.key) counts[rec.key] = (counts[rec.key] || 0) + 1;
       items.push({
         id: rec.id,
         key: rec.key,
+        free: Boolean(rec.free),
         title: rec.win.getTitle() || defaultTitleForPage(rec.key, t),
         focused: rec.win.isFocused(),
+        visible: Boolean(rec.win.isVisible?.()),
+        minimized: Boolean(rec.win.isMinimized?.()),
+        lastFocusedAt: rec.lastFocusedAt || 0,
       });
     }
     return { counts, items };
@@ -226,11 +233,12 @@ function createPageWindowManager({
   }
 
   function open(sender, payload = {}, anchorWin = null) {
-    const key = normalizePageKey(payload?.key);
-    if (!key) return { ok: false, error: 'invalid page key' };
+    const free = Boolean(payload?.free);
+    const key = free ? '' : normalizePageKey(payload?.key);
+    if (!free && !key) return { ok: false, error: 'invalid page key' };
     const origin = serverOrigin();
     if (!origin) return { ok: false, error: 'no server origin' };
-    const url = buildPageUrl(origin, key);
+    const url = free ? `${String(origin).replace(/\/+$/, '')}/` : buildPageUrl(origin, key);
     if (!url) return { ok: false, error: 'bad url' };
 
     const senderWin = sender ? BrowserWindow.fromWebContents(sender) : null;
@@ -248,15 +256,22 @@ function createPageWindowManager({
     } catch {}
 
     let sameKeyCount = 0;
-    for (const r of records.values()) if (r.key === key && r.win && !r.win.isDestroyed()) sameKeyCount++;
+    for (const r of records.values()) {
+      if (!r.win || r.win.isDestroyed()) continue;
+      if (free ? r.free : r.key === key) sameKeyCount++;
+    }
 
+    // 自由窗口沿用源窗口尺寸并紧挨源窗做 +36 级联，不读写分页历史坐标，也不覆盖主窗位置
+    const freeSaved = free && anchorBounds && Number.isFinite(anchorBounds.width) && Number.isFinite(anchorBounds.height)
+      ? { width: anchorBounds.width, height: anchorBounds.height, maximized: false }
+      : null;
     const bounds = computePageBounds({
-      key,
-      saved: loadSavedPageState(key),
+      key: free ? 'free' : key,
+      saved: free ? freeSaved : loadSavedPageState(key),
       anchorBounds,
       workArea,
       displays,
-      cascadeIndex: sameKeyCount,
+      cascadeIndex: free ? 0 : sameKeyCount,
     });
 
     const wco = Boolean(hasWco());
@@ -288,7 +303,7 @@ function createPageWindowManager({
         sandbox: true,
         spellcheck: false,
         additionalArguments: [
-          `--bridge-page=${key}`,
+          ...(free ? [] : [`--bridge-page=${key}`]),
           `--bridge-page-id=${id}`,
           ...(isAttach() ? ['--bridge-attach'] : []),
           ...(wco ? ['--bridge-wco'] : []),
@@ -297,6 +312,7 @@ function createPageWindowManager({
       },
     });
     pw.__hasWco = wco;
+    pw.__isFreeWindow = free;
     windowChrome?.attach(pw);
     pw.__pageKey = key;
     pw.__pageId = id;
@@ -306,14 +322,18 @@ function createPageWindowManager({
     const rec = {
       id,
       key,
+      free,
       win: pw,
       restoredBounds: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height, maximized: bounds.maximized },
       saveTimer: null,
       createdAt: now,
       lastFocusedAt: now,
+      lastTitle: title,
     };
     records.set(id, rec);
+    try { onWindowCreated?.(pw, { id, key, free }); } catch {}
 
+    const logTag = free ? 'free' : key;
     const guardNav = (event, navUrl) => {
       if (trustedPageUrl(navUrl)) return;
       event.preventDefault();
@@ -329,7 +349,7 @@ function createPageWindowManager({
       try { pw.webContents.setZoomFactor(1); } catch {}
     });
     pw.webContents.on('render-process-gone', (_e, details) => {
-      log(`[page-win:${key}] 渲染进程退出：${details?.reason}（exitCode ${details?.exitCode}）`);
+      log(`[page-win:${logTag}] 渲染进程退出：${details?.reason}（exitCode ${details?.exitCode}）`);
     });
     pw.webContents.on('console-message', (event, ...legacy) => {
       const level = event?.level ?? legacy[0];
@@ -337,7 +357,14 @@ function createPageWindowManager({
       const message = String(event?.message ?? legacy[1] ?? '');
       const source = String(event?.sourceId ?? legacy[3] ?? '');
       const line = event?.lineNumber ?? legacy[2] ?? '';
-      log(`[page-win:${key}] ${redactUrl(message).slice(0, 400)}${source ? `（${redactUrl(source).slice(-80)}:${line}）` : ''}`);
+      log(`[page-win:${logTag}] ${redactUrl(message).slice(0, 400)}${source ? `（${redactUrl(source).slice(-80)}:${line}）` : ''}`);
+    });
+    pw.on('page-title-updated', (_e, nextTitle) => {
+      const s = String(nextTitle || '').trim();
+      if (s && s !== rec.lastTitle) {
+        rec.lastTitle = s;
+        notifyChanged();
+      }
     });
 
     const emitAttention = () => {
@@ -363,10 +390,30 @@ function createPageWindowManager({
       if (!pw.isDestroyed()) { pw.show(); pw.focus(); }
     });
     pw.loadURL(url).catch((error) => {
-      log(`[page-win:${key}] 加载失败：${error?.message || error}`);
+      log(`[page-win:${logTag}] 加载失败：${error?.message || error}`);
     });
     notifyChanged();
-    return { ok: true, id, key };
+    return { ok: true, id, key, free };
+  }
+
+  function focusById(id) {
+    const rec = records.get(String(id || ''));
+    if (!rec || !rec.win || rec.win.isDestroyed()) return { ok: false };
+    rec.lastFocusedAt = Date.now();
+    return { ok: focusWindow(rec.win), id: rec.id };
+  }
+
+  function findById(id) {
+    const rec = records.get(String(id || ''));
+    return rec && rec.win && !rec.win.isDestroyed() ? rec.win : null;
+  }
+
+  function getRecords() {
+    const out = [];
+    for (const rec of records.values()) {
+      if (rec.win && !rec.win.isDestroyed()) out.push(rec);
+    }
+    return out;
   }
 
   function focusByKey(key) {
@@ -424,6 +471,14 @@ function createPageWindowManager({
     return false;
   }
 
+  function isPageWindow(w) {
+    if (!w) return false;
+    for (const rec of records.values()) {
+      if (rec.win === w && !w.isDestroyed()) return true;
+    }
+    return false;
+  }
+
   function broadcast(channel, payload) {
     for (const rec of records.values()) {
       if (rec.win && !rec.win.isDestroyed()) {
@@ -444,13 +499,17 @@ function createPageWindowManager({
     open,
     list,
     focusByKey,
+    focusById,
+    findById,
     closeByKey,
     closeAll,
     anyFocused,
     findForKey,
     ownsWebContents,
+    isPageWindow,
     broadcast,
     getAllWindows,
+    getRecords,
   };
 }
 

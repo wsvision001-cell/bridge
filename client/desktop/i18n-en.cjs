@@ -517,12 +517,24 @@ module.exports = Object.freeze({
   'mac-menu::前置全部窗口': 'Bring All to Front',
   'mac-menu::帮助': 'Help',
   'mac-menu::在访达中显示日志': 'Show Logs in Finder',
+  'mac-menu::文件': 'File',
+  'mac-menu::新建窗口（⇧⌘D）': 'New Window (⇧⌘D)',
+  'mac-menu::复制当前窗口（⌘D）': 'Duplicate Window (⌘D)',
+  'mac-menu::新建窗口': 'New Window',
+  'mac-menu::复制当前窗口': 'Duplicate Window',
+  'mac-menu::显示主窗口': 'Show Main Window',
+  'mac-menu::主窗口': 'Main Window',
 
   // —— macOS 自绘窗控的悬停提示（platform/window-chrome.cjs）——
   'window-controls::最小化': 'Minimize',
   'window-controls::进入全屏': 'Enter Full Screen',
   'window-controls::退出全屏': 'Exit Full Screen',
   'window-controls::关闭': 'Close',
+  'window-controls::复制当前窗口（右键更多）': 'Duplicate window (right-click for more)',
+
+  // —— macOS 菜单栏面板多窗口动作 ——
+  '新建窗口': 'New window',
+  '复制当前窗口': 'Duplicate current window',
 
   // —— macOS 新版提示（platform/mac-shell.cjs）：自签版不自动更新，只说清楚怎么手动换 ——
   'Bridge {version} 现已推出。这台 Mac 不能自动更新，请手动替换新版应用：把新版 Bridge 拖到“应用程序”文件夹，替换旧版即可。': 'Bridge {version} is available. This Mac can’t update automatically, so replace the app by hand: drag the new Bridge into your Applications folder and replace the old one.',

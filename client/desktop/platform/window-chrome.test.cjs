@@ -175,3 +175,19 @@ test('假 WCO：重复注入不叠第二份', () => {
   assert.equal(win.navigator.windowControlsOverlay, o);
   assert.equal(o.getTitlebarAreaRect().width, 1000 - chrome.INSET);
 });
+
+test('多窗口标题栏按钮：INSET=180（138+36+6）、duplicate 图标、分隔线样式与文案', () => {
+  assert.equal(chrome.MULTI_WINDOW_BUTTON_WIDTH, 36);
+  assert.equal(chrome.MULTI_WINDOW_SEP_WIDTH, 6);
+  assert.equal(chrome.MULTI_WINDOW_INSET, 180);
+  assert.ok(Array.isArray(chrome.ICONS.duplicate) && chrome.ICONS.duplicate.length >= 2);
+  for (const p of chrome.ICONS.duplicate) {
+    assert.equal(p.attrs.stroke, 'currentColor');
+    assert.equal(p.attrs['stroke-width'], '1');
+  }
+  const s = chrome.css(40);
+  assert.match(s, /button\.duplicate\{width:36px\}/);
+  assert.match(s, /\.sep\{width:1px;height:14px/);
+  const l = chrome.labels((ctx, zh) => `${ctx}:${zh}`, { multiWindow: true });
+  assert.equal(l.duplicate, 'window-controls:复制当前窗口（右键更多）');
+});

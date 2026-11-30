@@ -299,3 +299,23 @@ test('watchManualUpdate：非 macOS 不排任何计时', (t) => {
   assert.equal(runs, 0);
   w.dispose();
 });
+
+test('installDockMenu 与 installAppMenu 多窗口透传：macOS 生效，非 macOS 不碰 Electron', () => {
+  const seen = { dock: null, appMenu: null };
+  const Menu = { buildFromTemplate: (t) => ({ t }), setApplicationMenu: (m) => { seen.appMenu = m; } };
+  const app = {
+    setAboutPanelOptions() {},
+    dock: { setMenu: (m) => { seen.dock = m; } },
+  };
+  const tpl = [{ label: '新建窗口' }, { label: '复制当前窗口' }];
+  assert.equal(macApp.installDockMenu({ Menu, app, template: tpl, platform: 'win32' }), false);
+  assert.equal(seen.dock, null);
+  assert.equal(macApp.installDockMenu({ Menu, app, template: [], platform: 'darwin' }), false);
+  assert.equal(macApp.installDockMenu({ Menu, app, template: tpl, platform: 'darwin' }), true);
+  assert.deepEqual(seen.dock.t, tpl);
+
+  assert.equal(macApp.installAppMenu({
+    Menu, app, onQuit() {}, onNewWindow() {}, onDuplicateWindow() {}, windowItems: [{ label: 'Win 1' }], platform: 'darwin',
+  }), true);
+  assert.equal(seen.appMenu.t[1].label, '文件');
+});

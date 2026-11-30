@@ -2,6 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const Module = require('node:module');
 const {
   normalizePageKey,
   minSizeForPage,
@@ -9,6 +11,7 @@ const {
   computePageBounds,
   pageKeyForAgentFunc,
   pickBestPageRecord,
+  createPageWindowManager,
 } = require('./page-windows.cjs');
 
 test('normalizePageKey accepts builtins, aliases and valid plugin app keys', () => {
@@ -82,4 +85,149 @@ test('pageKeyForAgentFunc and pickBestPageRecord pick most recently focused live
   const r3 = { id: 'pg-3', key: 'claude', win: live(true), createdAt: 30, lastFocusedAt: 300 };
   assert.equal(pickBestPageRecord([r1, r2, r3], 'claude'), r2);
   assert.equal(pickBestPageRecord([r3], 'claude'), null);
+});
+
+test('createPageWindowManager 自由窗口模式：加载根地址、不带 --bridge-page、不污染 counts、关副窗不影响主窗', () => {
+  const createdWins = [];
+  class FakeBrowserWindow extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.opts = opts;
+      this.destroyed = false;
+      this.visible = false;
+      this.minimized = false;
+      this.maximized = false;
+      this.focused = false;
+      this.title = opts.title || 'Bridge';
+      this.bounds = { x: opts.x ?? 100, y: opts.y ?? 100, width: opts.width, height: opts.height };
+      this.loadedUrl = '';
+      this.webContents = new EventEmitter();
+      this.webContents.id = 100 + createdWins.length;
+      this.webContents.setZoomFactor = () => {};
+      this.webContents.setWindowOpenHandler = () => {};
+      this.webContents.getURL = () => this.loadedUrl;
+      createdWins.push(this);
+    }
+    static fromWebContents(wc) { return createdWins.find((w) => w.webContents === wc) || null; }
+    isDestroyed() { return this.destroyed; }
+    isVisible() { return this.visible; }
+    isMinimized() { return this.minimized; }
+    isMaximized() { return this.maximized; }
+    isFocused() { return this.focused; }
+    getBounds() { return { ...this.bounds }; }
+    getTitle() { return this.title; }
+    removeMenu() {}
+    maximize() { this.maximized = true; }
+    restore() { this.minimized = false; }
+    show() { this.visible = true; }
+    focus() { this.focused = true; this.emit('focus'); }
+    flashFrame() {}
+    loadURL(u) { this.loadedUrl = u; return Promise.resolve(); }
+    close() { this.destroyed = true; this.emit('close'); this.emit('closed'); }
+    destroy() { this.destroyed = true; this.emit('closed'); }
+  }
+
+  const mainWin = new FakeBrowserWindow({ x: 80, y: 60, width: 1200, height: 800, title: 'Bridge' });
+  mainWin.show();
+  const screen = {
+    getDisplayMatching: () => ({ workArea: { x: 0, y: 25, width: 1920, height: 1055 } }),
+    getPrimaryDisplay: () => ({ workArea: { x: 0, y: 25, width: 1920, height: 1055 } }),
+  };
+  const hooked = [];
+  const changes = [];
+  const mgr = createPageWindowManager({
+    BrowserWindow: FakeBrowserWindow,
+    screen,
+    shell: { openExternal: () => Promise.resolve() },
+    preloadPath: 'preload.cjs',
+    windowStatePath: '',
+    appIconPath: () => '',
+    serverOrigin: () => 'https://bridge.example.invalid',
+    trustedPageUrl: (u) => String(u).startsWith('https://bridge.example.invalid'),
+    isAttach: () => false,
+    hasWco: () => true,
+    wcoHeight: 40,
+    themeBg: () => '#100f0d',
+    loadJson: () => ({}),
+    onWindowCreated: (pw, id) => hooked.push([pw, id]),
+    onChanged: (snap) => changes.push(snap),
+  });
+
+  const r1 = mgr.open(null, { free: true }, mainWin);
+  assert.equal(r1.ok, true);
+  assert.equal(r1.free, true);
+  const w1 = mgr.findById(r1.id);
+  assert.ok(w1);
+  assert.equal(w1.loadedUrl, 'https://bridge.example.invalid/');
+  assert.ok(!w1.opts.webPreferences.additionalArguments.some((a) => a.startsWith('--bridge-page=')));
+  assert.equal(w1.bounds.x, 116, '从主窗坐标错开 +36');
+  assert.equal(w1.bounds.y, 96);
+  assert.equal(hooked.length, 1);
+  assert.deepEqual(mgr.list().counts, {}, '自由窗口不污染单分页 counts');
+  assert.equal(mgr.isPageWindow(w1), true);
+  assert.equal(mgr.getRecords().length, 1);
+
+  w1.minimized = true;
+  assert.equal(mgr.focusById(r1.id).ok, true);
+  assert.equal(w1.minimized, false);
+
+  // 关掉副窗只移走自己，主窗完全不受影响
+  w1.close();
+  assert.equal(mgr.list().items.length, 0);
+  assert.equal(mgr.findById(r1.id), null);
+  assert.equal(mainWin.isDestroyed(), false);
+  assert.equal(mainWin.isVisible(), true);
+});
+
+test('preload.cjs window:route-action：15s 内暂存并在首个 onRouteAction 订阅时重放，超时丢弃', (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const ipcHandlers = new Map();
+  let exposed = null;
+  const fakeElectron = {
+    contextBridge: { exposeInMainWorld: (name, api) => { if (name === 'BridgeDesktop') exposed = api; } },
+    ipcRenderer: {
+      on: (ch, fn) => ipcHandlers.set(ch, fn),
+      send: () => {},
+      sendSync: (ch) => (ch === 'i18n:get-lang' ? { lang: 'zh', saved: false } : null),
+      invoke: () => Promise.resolve(null),
+    },
+    webUtils: { getPathForFile: () => '' },
+  };
+  const preloadPath = require.resolve('./preload.cjs');
+  delete require.cache[preloadPath];
+  const origLoad = Module._load;
+  Module._load = function patched(request, parent, isMain) {
+    if (request === 'electron') return fakeElectron;
+    return origLoad.call(this, request, parent, isMain);
+  };
+  try {
+    require(preloadPath);
+  } finally {
+    Module._load = origLoad;
+    delete require.cache[preloadPath];
+  }
+
+  assert.ok(exposed && exposed.window && typeof exposed.window.onRouteAction === 'function');
+  const routeHandler = ipcHandlers.get('window:route-action');
+  assert.ok(typeof routeHandler === 'function');
+
+  // 动作早于订阅到达 → 暂存，10 秒后订阅仍能收到
+  routeHandler({}, { action: 'open-session', func: 'claude', sessionId: 'sess-early' });
+  t.mock.timers.tick(10_000);
+  const got = [];
+  const off = exposed.window.onRouteAction((p) => got.push(p));
+  assert.deepEqual(got, [{ action: 'open-session', func: 'claude', sessionId: 'sess-early' }]);
+
+  // 已有订阅者时实时投递
+  routeHandler({}, { action: 'open-page', page: 'files' });
+  assert.deepEqual(got.at(-1), { action: 'open-page', page: 'files' });
+  off();
+
+  // 退订后再到一条，超过 15 秒 TTL 后新订阅者不会收到过期动作
+  routeHandler({}, { action: 'open-session', func: 'claude', sessionId: 'sess-stale' });
+  t.mock.timers.tick(16_000);
+  const got2 = [];
+  const off2 = exposed.window.onRouteAction((p) => got2.push(p));
+  assert.deepEqual(got2, []);
+  off2();
 });

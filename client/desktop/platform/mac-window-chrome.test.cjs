@@ -281,3 +281,50 @@ test('fallback：页面救不回来时放出红绿灯；非 macOS / 没接管的
   const win = createMacWindowChrome({ BrowserWindow: el.BrowserWindow, ipcMain: el.ipcMain, platform: 'win32' });
   assert.equal(win.fallback(w), false);
 });
+
+test('macOS 多窗口按钮与动作：服务端页 INSET=180 且转发动作，本地页 INSET=138 不显示，无 WCO 服务端页也接快捷键动作', () => {
+  const w = fakeWin();
+  const nonWco = fakeWin({ wco: false });
+  w.webContents.getURL = () => 'file:///local/boot.html';
+  nonWco.webContents.getURL = () => 'https://bridge.example.invalid/';
+  const el = fakeElectron([w, nonWco]);
+  const actions = [];
+  const mc = createMacWindowChrome({
+    BrowserWindow: el.BrowserWindow,
+    ipcMain: el.ipcMain,
+    platform: 'darwin',
+    height: 40,
+    isServerWindow: (_win, url) => String(url || '').startsWith('https://bridge.example.invalid'),
+    onWindowAction: (target, name, extra) => actions.push([target, name, extra]),
+    ...fakeTimers(),
+  });
+  mc.install(el.session);
+  mc.attach(w);
+
+  // 本地页（boot.html）：INSET=138、不显示多窗口按钮、不转发多窗口动作
+  const localInit = el.sendSync('mac-chrome:init', w, { parent: null, url: 'file:///local/boot.html' });
+  assert.equal(localInit.inset, 138);
+  assert.equal(localInit.multiWindow, false);
+  assert.equal(localInit.state.labels.duplicate, undefined);
+  el.on.get('mac-chrome:action')({ sender: w.webContents, senderFrame: { parent: null, url: 'file:///local/boot.html' } }, 'duplicate-window');
+  assert.deepEqual(actions, []);
+
+  // 切到服务端页（以 senderFrame.url 为准，即使 webContents.getURL() 尚未切完）：INSET=180、开启多窗口按钮
+  const srvInit = el.sendSync('mac-chrome:init', w, { parent: null, url: 'https://bridge.example.invalid/' });
+  assert.equal(srvInit.inset, 180);
+  assert.equal(srvInit.multiWindow, true);
+  assert.match(srvInit.fakeWco, /"inset":180,"height":40/);
+  assert.equal(srvInit.state.labels.duplicate, '复制当前窗口（右键更多）');
+
+  el.on.get('mac-chrome:action')({ sender: w.webContents, senderFrame: { parent: null, url: 'https://bridge.example.invalid/' } }, 'duplicate-window');
+  el.on.get('mac-chrome:action')({ sender: w.webContents, senderFrame: { parent: null, url: 'https://bridge.example.invalid/' } }, 'window-menu', { x: 42, y: 20 });
+  // 非 WCO 服务端窗口（原生标题栏）同样接收预载发来的 ⌘D / ⇧⌘D
+  el.on.get('mac-chrome:action')({ sender: nonWco.webContents, senderFrame: { parent: null, url: 'https://bridge.example.invalid/' } }, 'new-window');
+  // 子框架一律拒绝
+  el.on.get('mac-chrome:action')({ sender: w.webContents, senderFrame: { parent: {}, url: 'https://bridge.example.invalid/' } }, 'duplicate-window');
+
+  assert.equal(actions.length, 3);
+  assert.deepEqual(actions[0], [w, 'duplicate-window', undefined]);
+  assert.deepEqual(actions[1], [w, 'window-menu', { x: 42, y: 20 }]);
+  assert.deepEqual(actions[2], [nonWco, 'new-window', undefined]);
+});

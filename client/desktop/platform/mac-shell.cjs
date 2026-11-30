@@ -26,13 +26,43 @@ const mt = (zh, p) => i18n.tc(MENU, zh, p);
  * 「退出」不用 role:'quit'，走调用方的 onQuit（main 的 requestQuit），与托盘「退出」同一条路。
  * 不放「重新载入」和缩放：主窗口恒定 zoom 1，误按 ⌘R 会把正在跑的页面整页重来。
  */
-function appMenuTemplate({ name = appName('darwin'), onQuit, onShowLogs, onCheckUpdate } = {}) {
+function appMenuTemplate({
+  name = appName('darwin'), onQuit, onShowLogs, onCheckUpdate,
+  onNewWindow, onDuplicateWindow, canOpenWindow = true, windowItems,
+} = {}) {
   const help = [];
   // 这台 Mac 没有自动更新：「检查更新…」只如实告诉有没有新版、怎么手动换（见 mac-update.cjs）
   const update = typeof onCheckUpdate === 'function'
     ? [{ label: mt('检查更新…'), click: () => onCheckUpdate() }]
     : [];
   if (typeof onShowLogs === 'function') help.push({ label: mt('在访达中显示日志'), click: () => onShowLogs() });
+
+  // 文件菜单（新建窗口 / 复制当前窗口 / 关闭窗口）：
+  // 不给新建/复制窗口挂 accelerator：Electron 的 registerAccelerator:false 在 macOS 上无效，
+  // 挂了 accelerator 会被 AppKit 在页面之前抢走，破坏 CodeMirror 编辑器里的 ⌘D（删除行）。
+  // 真实快捷键由会话级预载捕获阶段处理（编辑器内放行、其余地方触发），菜单项仅展示键位并供点击。
+  const fileItems = [];
+  if (typeof onNewWindow === 'function') {
+    fileItems.push({ label: mt('新建窗口（⇧⌘D）'), enabled: Boolean(canOpenWindow), click: () => onNewWindow() });
+  }
+  if (typeof onDuplicateWindow === 'function') {
+    fileItems.push({ label: mt('复制当前窗口（⌘D）'), enabled: Boolean(canOpenWindow), click: () => onDuplicateWindow() });
+  }
+  const fileMenu = fileItems.length
+    ? [{
+      label: mt('文件'),
+      submenu: [
+        ...fileItems,
+        { type: 'separator' },
+        { role: 'close', label: mt('关闭窗口') },
+      ],
+    }]
+    : [];
+
+  const extraWindows = Array.isArray(windowItems) && windowItems.length
+    ? [{ type: 'separator' }, ...windowItems]
+    : [];
+
   return [
     {
       label: name,
@@ -49,6 +79,7 @@ function appMenuTemplate({ name = appName('darwin'), onQuit, onShowLogs, onCheck
         { label: mt('退出 {name}', { name }), accelerator: 'Command+Q', click: () => { if (typeof onQuit === 'function') onQuit(); } },
       ],
     },
+    ...fileMenu,
     {
       label: mt('编辑'),
       submenu: [
@@ -79,6 +110,7 @@ function appMenuTemplate({ name = appName('darwin'), onQuit, onShowLogs, onCheck
         { role: 'close', label: mt('关闭窗口') },
         { type: 'separator' },
         { role: 'front', label: mt('前置全部窗口') },
+        ...extraWindows,
       ],
     },
     { label: mt('帮助'), role: 'help', submenu: help },

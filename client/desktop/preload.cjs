@@ -136,13 +136,36 @@ ipcRenderer.on('window:pages-changed', (_event, payload) => {
     try { fn(payload); } catch { /* renderer callback */ }
   }
 });
-// 跨窗口投递动作（如在独立工作空间窗点「发给 Claude」、或在独立窗点击其它分页的通知横幅）
+// 跨窗口投递动作（如在独立工作空间窗点「发给 Claude」、或在独立窗点击其它分页的通知横幅、或镜像新窗口定位）：
+// 新开窗口的 App.svelte 要等 auth 完成后才注册 onRouteAction，若动作先到则按 15s TTL 暂存，首个监听者挂上时重放。
 const routeActionListeners = new Set();
+const ROUTE_ACTION_TTL_MS = 15_000;
+const ROUTE_ACTION_MAX = 8;
+const pendingRouteActions = [];
 ipcRenderer.on('window:route-action', (_event, payload) => {
+  if (!routeActionListeners.size) {
+    const now = Date.now();
+    while (pendingRouteActions.length && now - pendingRouteActions[0].at > ROUTE_ACTION_TTL_MS) pendingRouteActions.shift();
+    if (pendingRouteActions.length >= ROUTE_ACTION_MAX) pendingRouteActions.shift();
+    pendingRouteActions.push({ payload, at: now });
+    return;
+  }
   for (const fn of routeActionListeners) {
     try { fn(payload); } catch { /* renderer callback */ }
   }
 });
+function subscribeRouteAction(fn) {
+  const off = subscribe(routeActionListeners, fn);
+  if (typeof fn === 'function' && pendingRouteActions.length) {
+    const now = Date.now();
+    const queued = pendingRouteActions.splice(0, pendingRouteActions.length);
+    for (const item of queued) {
+      if (now - item.at > ROUTE_ACTION_TTL_MS) continue;
+      try { fn(item.payload); } catch { /* renderer callback */ }
+    }
+  }
+  return off;
+}
 ipcRenderer.on('agent:state', (_event, state) => {
   for (const fn of agentListeners) {
     try { fn(state); } catch { /* renderer callback */ }
@@ -563,7 +586,7 @@ contextBridge.exposeInMainWorld('BridgeDesktop', Object.freeze({
     focusMain: () => ipcRenderer.invoke('window:focus-main'),
     onPagesChanged: (fn) => subscribe(pagesChangedListeners, fn),
     routeToPage: (payload) => ipcRenderer.invoke('window:route-to-page', payload || {}),
-    onRouteAction: (fn) => subscribe(routeActionListeners, fn),
+    onRouteAction: (fn) => subscribeRouteAction(fn),
     // 当前窗口 { focused, visible }；onAttention 在焦点 / 可见性变化时回调同样的对象
     attention: () => ipcRenderer.invoke('window:attention'),
     onAttention: (fn) => subscribe(attentionListeners, fn),

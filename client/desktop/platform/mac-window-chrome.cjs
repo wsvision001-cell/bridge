@@ -25,6 +25,7 @@ const INIT_WAIT_MS = 2500;
 function createMacWindowChrome({
   BrowserWindow, ipcMain, height = 40, platform = process.platform, preloadPath = PRELOAD_PATH, log = () => {},
   initWaitMs = INIT_WAIT_MS, setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout,
+  isServerWindow = null, onWindowAction = null,
 } = {}) {
   const mac = platform === 'darwin';
   const windows = new WeakMap();   // BrowserWindow -> { colors, ready, initTimer }
@@ -32,14 +33,21 @@ function createMacWindowChrome({
 
   const alive = (w) => Boolean(w) && !(typeof w.isDestroyed === 'function' && w.isDestroyed());
   const nativeButtons = (w, visible) => { try { w.setWindowButtonVisibility(visible); } catch { /* 窗口已关 */ } };
+  const frameUrlOf = (e, w) => {
+    try { return String(e?.senderFrame?.url || e?.sender?.getURL?.() || w?.webContents?.getURL?.() || ''); } catch { return ''; }
+  };
+  const hasMultiWindow = (w, url = '') => {
+    if (!alive(w) || typeof isServerWindow !== 'function') return false;
+    try { return Boolean(isServerWindow(w, url || w.webContents?.getURL?.() || '')); } catch { return false; }
+  };
 
-  function stateOf(w) {
+  function stateOf(w, url = '') {
     const st = windows.get(w);
     return {
       palette: chrome.palette(st ? st.colors : undefined),
       focused: Boolean(w.isFocused()),
       fullscreen: Boolean(w.isFullScreen()),
-      labels: chrome.labels(i18n.tc),
+      labels: chrome.labels(i18n.tc, { multiWindow: hasMultiWindow(w, url) }),
     };
   }
 
@@ -48,12 +56,19 @@ function createMacWindowChrome({
     try { w.webContents.send('mac-chrome:state', stateOf(w)); } catch { /* 页面正在换 */ }
   }
 
-  // 只认这扇自绘窗的主框架：子框架、别的窗口、附在窗上的子视图一律不给
-  function ownerOf(e) {
+  // 只认这扇窗的主框架（非子框架、非附着子视图）
+  function topWindowOf(e) {
     let w = null;
     try { w = BrowserWindow.fromWebContents(e.sender); } catch { w = null; }
-    if (!alive(w) || !windows.has(w) || w.webContents !== e.sender) return null;
+    if (!alive(w) || w.webContents !== e.sender) return null;
     if (e.senderFrame && e.senderFrame.parent) return null;
+    return w;
+  }
+
+  // 只认这扇自绘窗的主框架：子框架、别的窗口、附在窗上的子视图一律不给
+  function ownerOf(e) {
+    const w = topWindowOf(e);
+    if (!w || !windows.has(w)) return null;
     return w;
   }
 
@@ -78,22 +93,33 @@ function createMacWindowChrome({
       st.ready = true;
       clearInitTimer(st);
       nativeButtons(w, false);
+      const url = frameUrlOf(e, w);
+      const multiWindow = hasMultiWindow(w, url);
+      const inset = multiWindow ? chrome.MULTI_WINDOW_INSET : chrome.INSET;
       e.returnValue = {
-        inset: chrome.INSET,
+        inset,
         height,
+        multiWindow,
         css: chrome.css(height),
         icons: chrome.ICONS,
-        fakeWco: chrome.fakeWcoScript({ inset: chrome.INSET, height }),
-        state: stateOf(w),
+        fakeWco: chrome.fakeWcoScript({ inset, height }),
+        state: stateOf(w, url),
       };
     });
     // 语言换了渲染端来取一次（labels 跟着当前界面语言）
     ipcMain.handle('mac-chrome:sync', (e) => {
       const w = ownerOf(e);
-      return w ? stateOf(w) : null;
+      return w ? stateOf(w, frameUrlOf(e, w)) : null;
     });
-    // 三个动作走与系统按钮 / 应用菜单同一条路：minimize = 收进程序坞；close = 触发窗口自己的 close（主窗口收起、分页窗口真关）
-    ipcMain.on('mac-chrome:action', (e, name) => {
+    // 窗控动作：minimize / fullscreen / close 仅认已 attach 的自绘窗；
+    // 多窗口动作（duplicate-window / new-window / window-menu）同时覆盖走原生标题栏的服务端窗口（快捷键 ⌘D / ⇧⌘D）。
+    ipcMain.on('mac-chrome:action', (e, name, extra) => {
+      if (name === 'duplicate-window' || name === 'new-window' || name === 'window-menu') {
+        const w = topWindowOf(e);
+        if (!w || !hasMultiWindow(w, frameUrlOf(e, w)) || typeof onWindowAction !== 'function') return;
+        try { onWindowAction(w, name, extra); } catch (error) { log(`[window] 多窗口动作失败（${name}）：${error?.message || error}`); }
+        return;
+      }
       const w = ownerOf(e);
       if (!w) return;
       if (name === 'minimize') w.minimize();
