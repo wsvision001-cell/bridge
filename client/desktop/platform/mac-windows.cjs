@@ -22,6 +22,22 @@ const MAX_UPLOAD_BYTES = 64 * 1024;
 const STORAGE_READ_TIMEOUT_MS = 250;
 const SESSION_ID_RE = /^[A-Za-z0-9._:-]{4,128}$/;
 
+// 仅匹配当前页面 / 会话线索所需的接口路径，避免截获 /api/stream SSE、静态资源或内置浏览器外网请求；
+// 回调内部仍严格校验同源（extractRequestHint）。
+// 注意：Electron 每个 session 的 webRequest.onBeforeRequest 只允许一个监听者，后装会覆盖先装；
+// 当前全仓（client/desktop/）无其它 onBeforeRequest，若未来上游在 defaultSession 新增需合并派发。
+const REQUEST_FILTER = Object.freeze({
+  urls: Object.freeze([
+    '*://*/api/ui/state*',
+    '*://*/api/session*',
+    '*://*/api/chat*',
+    '*://*/api/attach*',
+    '*://*/api/agy/session*',
+    '*://*/api/agy/chat*',
+    '*://*/api/agy/attach*',
+  ]),
+});
+
 function cleanSessionId(raw) {
   const s = typeof raw === 'string' ? raw.trim() : '';
   return SESSION_ID_RE.test(s) ? s : '';
@@ -270,7 +286,9 @@ function createMacWindows({
     const sess = typeof session === 'function' ? session() : session;
     if (sess && sess.webRequest && typeof sess.webRequest.onBeforeRequest === 'function') {
       try {
-        sess.webRequest.onBeforeRequest((details, callback) => {
+        // Electron 每个 session 的 webRequest.onBeforeRequest 仅保留最后一个监听者（后装覆盖先装）；
+        // 必须带 REQUEST_FILTER 限定路径，防止全量拦截 SSE / 静态资源 / 外网请求。
+        sess.webRequest.onBeforeRequest({ urls: [...REQUEST_FILTER.urls] }, (details, callback) => {
           try {
             const origin = getOrigin();
             if (origin && details && Number.isInteger(details.webContentsId) && details.webContentsId > 0) {
@@ -482,6 +500,7 @@ function createMacWindows({
 }
 
 module.exports = {
+  REQUEST_FILTER,
   parseUiStateBody,
   extractRequestHint,
   routeActionFromSnapshot,

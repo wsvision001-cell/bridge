@@ -7385,7 +7385,7 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     registerIpc();
     macChrome.install(session.defaultSession);
-    macWindows.install();
+    macWindows.install();   // 占 defaultSession 唯一的 webRequest.onBeforeRequest（带路径 filter；全仓目前无其它调用）
     reconcileInstall();
     macUpdate.onStartup();
     ensureToastIdentity();   // Windows toast 的发送者身份，必须在建窗/发通知之前钉好

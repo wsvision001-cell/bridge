@@ -219,8 +219,16 @@ test('createMacWindows：macOS 旁听请求、复制窗口镜像会话、降级�
     getRecords: () => created.map((x, idx) => ({ id: x.id, win: x.win, lastFocusedAt: (idx + 1) * 100 })),
   };
 
+  let beforeReqFilter = null;
   let beforeReqHandler = null;
-  const fakeSession = { webRequest: { onBeforeRequest: (fn) => { beforeReqHandler = fn; } } };
+  const fakeSession = {
+    webRequest: {
+      onBeforeRequest: (filter, fn) => {
+        beforeReqFilter = filter;
+        beforeReqHandler = fn;
+      },
+    },
+  };
   let dockTpl = null;
   const popups = [];
   const Menu = {
@@ -248,6 +256,10 @@ test('createMacWindows：macOS 旁听请求、复制窗口镜像会话、降级�
 
   assert.equal(ctrl.install(), true);
   assert.equal(ctrl.install(), false);
+  assert.ok(beforeReqFilter && Array.isArray(beforeReqFilter.urls) && beforeReqFilter.urls.length > 0, '安装 onBeforeRequest 必须传路径 filter');
+  assert.deepEqual(beforeReqFilter.urls, [...mw.REQUEST_FILTER.urls]);
+  assert.ok(beforeReqFilter.urls.every((u) => u.startsWith('*://*/api/')));
+  assert.ok(!beforeReqFilter.urls.some((u) => u.includes('/api/stream') || u === '<all_urls>'));
   assert.ok(typeof beforeReqHandler === 'function');
   assert.ok(Array.isArray(dockTpl) && dockTpl.length >= 3);
 
