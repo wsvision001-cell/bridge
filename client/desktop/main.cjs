@@ -60,6 +60,8 @@ const { createMacWindowChrome } = require('./platform/mac-window-chrome.cjs');
 const macWindowsMod = require('./platform/mac-windows.cjs');
 // macOS 原生截图直贴会话（仅写剪贴板不落盘；非 macOS 全部空操作）
 const macScreenshotMod = require('./platform/mac-screenshot.cjs');
+// macOS 局域网 HTTP 安全源（启动早期同步写入 Chromium 开关，让 Web Locks / 多窗口共享总线生效；非 macOS 空操作）
+const macSecureOrigin = require('./platform/mac-secure-origin.cjs');
 const INSTALL_ROOT = platformLayout.installRoot({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, dirname: __dirname });
 const configStore = require(path.join(INSTALL_ROOT, 'agent', 'config-store.cjs'));
 // 与 agent/client-config.mjs 的 baseDir() 保持一致：便携模式（exe 同级 portable.flag）
@@ -147,6 +149,8 @@ if (macShell.windowsSwitches()) app.commandLine.appendSwitch('disable-features',
 // 视频不走 DirectComposition 硬件叠加层（MPO）：NVIDIA 高刷 / 带鱼屏上窗口内放视频时，叠加层切换会让整块屏幕闪黑
 // （Edge 有驱动侧应用配置兜着不闪，我们的 exe 没有）。代价只是视频多一次合成拷贝；BRIDGE_VIDEO_OVERLAY=1 可恢复。
 if (macShell.windowsSwitches() && process.env.BRIDGE_VIDEO_OVERLAY !== '1') app.commandLine.appendSwitch('disable-direct-composition-video-overlays');
+// macOS：在 app.whenReady 前把已配置的 http: 服务器 origin 标为安全源，启用 navigator.locks 共享 /api/stream；非 macOS 空操作
+const macSecureOrigins = macSecureOrigin.applySecureOrigins({ app, clientHome: CLIENT_HOME, log });
 
 let win = null;
 let setupWin = null;   // 本机服务端「访问信息」小窗（server-setup.html?mode=access），见 openServerSetup
@@ -385,6 +389,7 @@ function saveServerChoice(server) {
   forgetDeviceLink();
   forgetPrimaryRoot();
   macWindows.onWindowsChanged();
+  macSecureOrigins.noteOriginChanged(serverOrigin());
   return Boolean(ok);
 }
 
