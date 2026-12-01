@@ -419,75 +419,152 @@ test('classifyWindowShortcut：⇧⌘A 触发框选截图；普通 ⌘A 保持�
   assert.equal(preload.classifyWindowShortcut(ev({ target: studioComposer })), 'screenshot-region');
 });
 
-// —— FOCUS_COMPOSER_SCRIPT 沙箱 DOM 验证（各会话页定位与降级）——
+// —— FOCUS_COMPOSER_SCRIPT 沙箱 DOM 验证（各会话页定位、降级与媒体查看器关闭）——
 
-function runFocusScript({ tier1 = [], tier2 = [], activeElement = null, hitOverride = null }) {
-  const makeNode = (spec) => ({
-    tagName: (spec.tag || 'DIV').toUpperCase(),
-    disabled: Boolean(spec.disabled),
-    readOnly: Boolean(spec.readOnly),
-    isContentEditable: Boolean(spec.editable),
-    focused: false,
-    _ancestors: spec.ancestors || [],
-    getAttribute: (k) => (k === 'contenteditable' && spec.editable ? 'true' : null),
-    closest(sel) {
-      const tokens = sel.split(',').map((s) => s.trim());
-      for (const a of this._ancestors) {
-        if (tokens.includes(a)) return { contains: () => false };
-      }
-      return null;
-    },
-    contains: (other) => other === node,
-    getBoundingClientRect: () => spec.rect || { left: 100, top: 600, right: 700, bottom: 680, width: 600, height: 80 },
-    focus() { this.focused = true; },
-  });
-  let node;
-  const t1Nodes = tier1.map((s) => { node = makeNode(s); return node; });
-  const t2Nodes = tier2.map((s) => { node = makeNode(s); return node; });
-  const document = {
+async function runFocusScript({
+  tier1 = [], tier2 = [], activeElement = null, hitOverride = null,
+  fullscreenElement = null, exitFullscreen = null,
+} = {}) {
+  const makeNode = (spec) => {
+    const n = {
+      tagName: (spec.tag || 'DIV').toUpperCase(),
+      disabled: Boolean(spec.disabled),
+      readOnly: Boolean(spec.readOnly),
+      isContentEditable: Boolean(spec.editable),
+      focused: false,
+      _ancestors: spec.ancestors || [],
+      getAttribute: (k) => (k === 'contenteditable' && spec.editable ? 'true' : null),
+      closest(sel) {
+        const tokens = sel.split(',').map((s) => s.trim());
+        for (const a of this._ancestors) {
+          if (tokens.includes(a)) return { contains: () => false };
+        }
+        return null;
+      },
+      contains: (other) => other === n,
+      getBoundingClientRect: () => spec.rect || { left: 100, top: 600, right: 700, bottom: 680, width: 600, height: 80 },
+      focus() { this.focused = true; },
+    };
+    return n;
+  };
+  const t1Nodes = tier1.map((s) => makeNode(s));
+  const t2Nodes = tier2.map((s) => makeNode(s));
+  const doc = {
     activeElement,
+    fullscreenElement,
+    exitFullscreen,
     querySelectorAll(sel) {
       if (sel.includes('data-sel-composer')) return t1Nodes;
       return t2Nodes;
     },
-    elementFromPoint: () => hitOverride,
+    elementFromPoint: (x, y) => (typeof hitOverride === 'function' ? hitOverride(x, y) : hitOverride),
   };
-  const window = {
+  class FakeKeyboardEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      Object.assign(this, init);
+    }
+  }
+  const win = {
     innerWidth: 1200,
     innerHeight: 800,
+    KeyboardEvent: FakeKeyboardEvent,
     getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
   };
-  const raw = vm.runInNewContext(shot.FOCUS_COMPOSER_SCRIPT, { document, window });
+  const raw = await vm.runInNewContext(shot.FOCUS_COMPOSER_SCRIPT, { document: doc, window: win, setTimeout, Date });
   const res = raw && typeof raw === 'object' ? { ...raw } : raw;
-  return { res, t1Nodes, t2Nodes };
+  return { res, t1Nodes, t2Nodes, doc };
 }
 
-test('FOCUS_COMPOSER_SCRIPT：忽略后台 dormant/inert 页与代码编辑器/弹窗，命中会话输入框并支持语义降级', () => {
+function makeFakeViewer({
+  classes = ['vw-root', 'mv-root'],
+  onEscape = () => {},
+} = {}) {
+  const cls = new Set(classes);
+  const viewer = {
+    events: [],
+    classList: {
+      contains: (c) => cls.has(c),
+      add: (c) => cls.add(c),
+      remove: (c) => cls.delete(c),
+    },
+    get className() { return [...cls].join(' '); },
+    closest(sel) {
+      const tokens = sel.split(',').map((s) => s.trim());
+      if (tokens.some((t) => (t === '.mv-root' && cls.has('mv-root'))
+        || (t === '.vw-root' && cls.has('vw-root'))
+        || t === '[role="dialog"]' || t === '[aria-modal="true"]')) return viewer;
+      return null;
+    },
+    contains(other) { return other === viewer; },
+    dispatchEvent(ev) {
+      viewer.events.push(ev);
+      if (ev && ev.key === 'Escape') onEscape(ev, viewer);
+      return true;
+    },
+  };
+  return viewer;
+}
+
+test('classifyBlockingElement：精准区分媒体查看器与设置/确认弹窗', () => {
+  const composer = { contains: (x) => x === composer };
+  const viewer = makeFakeViewer();
+  assert.deepEqual(shot.classifyBlockingElement(null, composer), { blocked: false, kind: 'clear', viewer: null });
+  assert.deepEqual(shot.classifyBlockingElement(composer, composer), { blocked: false, kind: 'clear', viewer: null });
+  assert.deepEqual(shot.classifyBlockingElement(viewer, composer), { blocked: true, kind: 'viewer', viewer });
+
+  // 查看器内部子元素（如图片舞台或信息抽屉）也归为 viewer
+  const innerDialog = {
+    contains: () => false,
+    closest: (sel) => (sel.includes('.mv-root') ? viewer : sel.includes('[role="dialog"]') ? innerDialog : null),
+  };
+  viewer.contains = (x) => x === viewer || x === innerDialog;
+  assert.deepEqual(shot.classifyBlockingElement(innerDialog, composer), { blocked: true, kind: 'viewer', viewer });
+
+  // 普通设置 / 确认弹窗 → modal，不可自动关
+  const settings = {
+    contains: () => false,
+    closest: (sel) => (sel.includes('[role="dialog"]') || sel.includes('.sadm') ? settings : null),
+  };
+  assert.deepEqual(shot.classifyBlockingElement(settings, composer), { blocked: true, kind: 'modal', viewer: null });
+
+  // 确认框叠在查看器之上（elementFromPoint 命中确认框，不在查看器内）→ modal，不动
+  const confirmOverViewer = {
+    contains: () => false,
+    closest: (sel) => (sel.includes('[role="dialog"]') ? confirmOverViewer : null),
+  };
+  assert.deepEqual(shot.classifyBlockingElement(confirmOverViewer, composer), { blocked: true, kind: 'modal', viewer: null });
+});
+
+test('FOCUS_COMPOSER_SCRIPT：忽略后台 dormant/inert 页与代码编辑器/弹窗，命中会话输入框并支持语义降级', async () => {
   // 首页（无任何输入框）→ focused: false
-  assert.deepEqual(runFocusScript({}).res, { focused: false, reason: 'none' });
+  assert.deepEqual((await runFocusScript({})).res, { focused: false, reason: 'none' });
 
   // 后台保活页（.dormant / [inert]）中的 composer 不误聚焦
-  const dormant = runFocusScript({ tier1: [{ ancestors: ['.dormant', '[inert]'] }] });
+  const dormant = await runFocusScript({ tier1: [{ ancestors: ['.dormant', '[inert]'] }] });
   assert.deepEqual(dormant.res, { focused: false, reason: 'none' });
   assert.equal(dormant.t1Nodes[0].focused, false);
 
   // 可见会话页 composer（Claude / Agy / Codex / Studio）→ 正常聚焦
-  const activeChat = runFocusScript({ tier1: [{ editable: true }] });
+  const activeChat = await runFocusScript({ tier1: [{ editable: true }] });
   assert.deepEqual(activeChat.res, { focused: true, kind: 'composer' });
   assert.equal(activeChat.t1Nodes[0].focused, true);
 
-  // 设置弹窗遮住底层 composer → 不误贴进底层会话
-  const coveredByModal = runFocusScript({
+  // 设置弹窗遮住底层 composer → 不误贴进底层会话，也不发 Esc
+  let modalEscCount = 0;
+  const coveredByModal = await runFocusScript({
     tier1: [{ editable: true }],
     hitOverride: {
       closest: (sel) => (sel.includes('[role="dialog"]') ? { contains: () => false } : null),
       contains: () => false,
+      dispatchEvent: () => { modalEscCount += 1; },
     },
   });
   assert.deepEqual(coveredByModal.res, { focused: false, reason: 'none' });
+  assert.equal(modalEscCount, 0);
 
   // 服务端改版去掉已知类名后，二级语义降级命中可见 textarea，但排除 .cm-editor
-  const fallback = runFocusScript({
+  const fallback = await runFocusScript({
     tier2: [
       { tag: 'textarea', ancestors: ['.cm-editor'] },
       { tag: 'textarea', ancestors: [] },
@@ -496,6 +573,80 @@ test('FOCUS_COMPOSER_SCRIPT：忽略后台 dormant/inert 页与代码编辑器/�
   assert.deepEqual(fallback.res, { focused: true, kind: 'fallback' });
   assert.equal(fallback.t2Nodes[0].focused, false);
   assert.equal(fallback.t2Nodes[1].focused, true);
+});
+
+test('FOCUS_COMPOSER_SCRIPT：媒体查看器（.mv-root / .vw-root）挡住输入框时先发 Esc 等关闭动画结束再聚焦', async () => {
+  // 1. 单层 .mv-root：收到 Esc 后进入 vw-closing，动画 90ms 后卸载 → 自动聚焦输入框
+  let open = true;
+  const viewer = makeFakeViewer({
+    onEscape: (_ev, v) => {
+      v.classList.add('vw-closing');
+      setTimeout(() => { open = false; }, 90);
+    },
+  });
+  const r1 = await runFocusScript({
+    tier1: [{ editable: true }],
+    hitOverride: () => (open ? viewer : null),
+  });
+  assert.equal(r1.res.focused, true);
+  assert.equal(r1.res.kind, 'composer');
+  assert.equal(r1.res.dismissedViewer, true);
+  assert.equal(r1.res.escCount, 1, '进入 vw-closing 后不重复发多余 Esc');
+  assert.equal(r1.t1Nodes[0].focused, true);
+  assert.equal(viewer.events.length, 1);
+  assert.equal(viewer.events[0].key, 'Escape');
+  assert.equal(viewer.events[0].bubbles, true);
+
+  // 2. 查看器处于 document.fullscreenElement：先 exitFullscreen 再发 Esc（兼容 .vw-root）
+  let fsOpen = true;
+  const order = [];
+  const fsViewer = makeFakeViewer({
+    classes: ['vw-root'],
+    onEscape: () => {
+      order.push('esc');
+      fsOpen = false;
+    },
+  });
+  let fsEl = fsViewer;
+  const r2 = await runFocusScript({
+    tier1: [{ editable: true }],
+    hitOverride: () => (fsOpen ? fsViewer : null),
+    fullscreenElement: fsEl,
+    exitFullscreen: async () => {
+      order.push('exitFullscreen');
+      fsEl = null;
+    },
+  });
+  assert.equal(r2.res.focused, true);
+  assert.deepEqual(order, ['exitFullscreen', 'esc']);
+
+  // 3. 层叠 previewLayers（需按 3 次 Esc 才完全关掉，最后一次带 vw-closing 动画）
+  let layers = 3;
+  const stacked = makeFakeViewer({
+    onEscape: (_ev, v) => {
+      layers -= 1;
+      if (layers === 0) {
+        v.classList.add('vw-closing');
+        setTimeout(() => { layers = -1; }, 60);
+      }
+    },
+  });
+  const r3 = await runFocusScript({
+    tier1: [{ editable: true }],
+    hitOverride: () => (layers >= 0 ? stacked : null),
+  });
+  assert.equal(r3.res.focused, true);
+  assert.equal(r3.res.escCount, 3);
+  assert.equal(stacked.events.length, 3);
+
+  // 4. 关不掉的查看器：最多发 3 次 Esc 后干净放弃，不卡死
+  const stubborn = makeFakeViewer({ onEscape: () => {} });
+  const r4 = await runFocusScript({
+    tier1: [{ editable: true }],
+    hitOverride: () => stubborn,
+  });
+  assert.deepEqual(r4.res, { focused: false, reason: 'none' });
+  assert.equal(stubborn.events.length, 3);
 });
 
 // —— 英文文案无残留中文 ——

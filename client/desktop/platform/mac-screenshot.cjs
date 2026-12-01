@@ -21,7 +21,11 @@ const SCREENCAPTURE_BIN = '/usr/sbin/screencapture';
 const SCREEN_PRIVACY_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture';
 const DEFAULT_HIDE_DELAY_MS = 180;
 const DEFAULT_PASTE_DELAY_MS = 40;
-const DEFAULT_FOCUS_TIMEOUT_MS = 400;
+const DEFAULT_FOCUS_TIMEOUT_MS = 1400;
+const VIEWER_DISMISS_MAX_MS = 800;
+const VIEWER_DISMISS_MAX_ESC = 3;
+const MODAL_SEL = '[role="dialog"], [aria-modal="true"], .sadm';
+const VIEWER_SEL = '.mv-root, .vw-root';
 
 /** 生成 /usr/sbin/screencapture 参数：只走 -c 剪贴板，绝不落盘。 */
 function buildScreencaptureArgs(mode = 'region') {
@@ -67,21 +71,51 @@ function classifyCaptureOutcome({
 }
 
 /**
+ * 判定 elementFromPoint 命中的节点是否构成遮挡，以及遮挡层是不是可自动关闭的媒体查看器（.mv-root / .vw-root）：
+ *   · clear ：未遮挡输入框（可直接聚焦粘贴）；
+ *   · viewer：被媒体查看器（或其内部子层如信息抽屉/菜单）遮挡，可先发 Esc 关闭再聚焦；
+ *   · modal ：被设置弹窗、确认框等其他模态层遮挡（即使叠加在查看器之上），一律不动、保持现有行为。
+ */
+function classifyBlockingElement(hit, el, { modalSel = MODAL_SEL, viewerSel = VIEWER_SEL } = {}) {
+  if (!hit || hit === el || el?.contains?.(hit) || hit.contains?.(el)) {
+    return { blocked: false, kind: 'clear', viewer: null };
+  }
+  const modal = typeof hit.closest === 'function' ? hit.closest(modalSel) : null;
+  const viewer = typeof hit.closest === 'function' ? hit.closest(viewerSel) : null;
+  if (modal && !modal.contains?.(el)) {
+    if (viewer && !viewer.contains?.(el) && (modal === viewer || viewer.contains?.(modal))) {
+      return { blocked: true, kind: 'viewer', viewer };
+    }
+    return { blocked: true, kind: 'modal', viewer: null };
+  }
+  if (viewer && !viewer.contains?.(el)) {
+    return { blocked: true, kind: 'viewer', viewer };
+  }
+  return { blocked: false, kind: 'clear', viewer: null };
+}
+
+/**
  * 渲染端聚焦当前页面会话输入框的脚本（纯 DOM、带多级降级，不改 web/src）：
  *   1. 若焦点在同源分屏 iframe（如 Claude 分屏）内且该 iframe 有可见 composer，优先聚焦它；
  *   2. 一级定位（已知会话页）：[data-sel-composer]（Claude / Antigravity / dimensio）、textarea.comp-input（Codex）、.cp-field[contenteditable="true"]（Media Studio）；
  *   3. 二级语义降级（兼容服务端改版）：可见的非代码编辑器、非弹窗/设置/定时任务表单的 textarea 或 [contenteditable="true"][role="textbox"]；
- *   4. 严格排除 .keep.dormant / [inert] / 被弹窗遮挡的隐藏输入框，避免在首页/设置页误贴进后台保活页。
+ *   4. 严格排除 .keep.dormant / [inert] / 被弹窗遮挡的隐藏输入框，避免在首页/设置页误贴进后台保活页；
+ *   5. 若挡住输入框的恰好是媒体查看器（.mv-root / .vw-root），先退全屏（如有）并向其派发 Escape（最多 3 次，适配层叠 previewLayers），
+ *      轮询等 DOM 卸载或 vw-closing 动画结束（上限 800ms）后再执行聚焦；设置/确认框等其他模态层一律不动。
  */
-const FOCUS_COMPOSER_SCRIPT = `(() => {
+const FOCUS_COMPOSER_SCRIPT = `(async () => {
   try {
-    const MODAL_SEL = '[role="dialog"], [aria-modal="true"], .sadm';
+    const MODAL_SEL = ${JSON.stringify(MODAL_SEL)};
+    const VIEWER_SEL = ${JSON.stringify(VIEWER_SEL)};
     const EDITOR_SEL = '.cm-editor, .CodeMirror, .monaco-editor, .ProseMirror, .ql-editor, .xterm';
     const EXCLUDE_FALLBACK_SEL = EDITOR_SEL + ', ' + MODAL_SEL + ', .rt, [role="search"]';
     const TIER1_SEL = '[data-sel-composer], textarea.comp-input, .cp-field[contenteditable="true"]';
     const TIER2_SEL = 'textarea:not([disabled]):not([readonly]), [contenteditable="true"][role="textbox"]';
+    const DISMISS_MAX_MS = ${VIEWER_DISMISS_MAX_MS};
+    const DISMISS_MAX_ESC = ${VIEWER_DISMISS_MAX_ESC};
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-    const isVisible = (doc, win, el) => {
+    const hasLayoutBox = (win, el) => {
       if (!el || el.disabled || el.readOnly) return false;
       if (el.closest && el.closest('[inert], .dormant, [aria-hidden="true"]')) return false;
       const cs = win.getComputedStyle ? win.getComputedStyle(el) : null;
@@ -89,16 +123,114 @@ const FOCUS_COMPOSER_SCRIPT = `(() => {
       const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
       if (!r || r.width <= 0 || r.height <= 0) return false;
       if (r.bottom <= 0 || r.right <= 0 || r.top >= win.innerHeight || r.left >= win.innerWidth) return false;
-      if (typeof doc.elementFromPoint === 'function') {
-        const cx = Math.min(Math.max(r.left + r.width / 2, 1), Math.max(1, win.innerWidth - 1));
-        const cy = Math.min(Math.max(r.top + r.height / 2, 1), Math.max(1, win.innerHeight - 1));
-        const hit = doc.elementFromPoint(cx, cy);
-        if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
-          const modal = hit.closest ? hit.closest(MODAL_SEL) : null;
-          if (modal && !modal.contains(el)) return false;
-        }
-      }
       return true;
+    };
+
+    const inspectHit = (doc, win, el) => {
+      if (typeof doc.elementFromPoint !== 'function') return { blocked: false, kind: 'clear', viewer: null };
+      const r = el.getBoundingClientRect();
+      const cx = Math.min(Math.max(r.left + r.width / 2, 1), Math.max(1, win.innerWidth - 1));
+      const cy = Math.min(Math.max(r.top + r.height / 2, 1), Math.max(1, win.innerHeight - 1));
+      const hit = doc.elementFromPoint(cx, cy);
+      if (!hit || hit === el || (el.contains && el.contains(hit)) || (hit.contains && hit.contains(el))) {
+        return { blocked: false, kind: 'clear', viewer: null };
+      }
+      const modal = hit.closest ? hit.closest(MODAL_SEL) : null;
+      const viewer = hit.closest ? hit.closest(VIEWER_SEL) : null;
+      if (modal && !(modal.contains && modal.contains(el))) {
+        if (viewer && !(viewer.contains && viewer.contains(el)) && (modal === viewer || (viewer.contains && viewer.contains(modal)))) {
+          return { blocked: true, kind: 'viewer', viewer };
+        }
+        return { blocked: true, kind: 'modal', viewer: null };
+      }
+      if (viewer && !(viewer.contains && viewer.contains(el))) {
+        return { blocked: true, kind: 'viewer', viewer };
+      }
+      return { blocked: false, kind: 'clear', viewer: null };
+    };
+
+    const isVisible = (doc, win, el) => hasLayoutBox(win, el) && !inspectHit(doc, win, el).blocked;
+
+    const candidateComposers = (doc, win) => {
+      const t1 = Array.from(doc.querySelectorAll(TIER1_SEL)).filter((el) => hasLayoutBox(win, el));
+      if (t1.length) return t1;
+      return Array.from(doc.querySelectorAll(TIER2_SEL)).filter((el) => {
+        if (!hasLayoutBox(win, el)) return false;
+        if (el.closest && el.closest(EXCLUDE_FALLBACK_SEL)) return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= 120;
+      });
+    };
+
+    const findBlockingViewer = (doc, win) => {
+      const list = candidateComposers(doc, win);
+      let viewerHit = null;
+      for (const el of list) {
+        const res = inspectHit(doc, win, el);
+        if (!res.blocked) return null;
+        if (res.kind === 'viewer' && res.viewer && !viewerHit) viewerHit = res.viewer;
+      }
+      return viewerHit;
+    };
+
+    const isViewerClosing = (viewer) => {
+      if (!viewer) return false;
+      if (viewer.classList && typeof viewer.classList.contains === 'function') {
+        return viewer.classList.contains('vw-closing');
+      }
+      return typeof viewer.className === 'string' && viewer.className.split(/\\s+/).includes('vw-closing');
+    };
+
+    const dispatchEscape = (win, viewer) => {
+      if (!viewer || typeof viewer.dispatchEvent !== 'function') return false;
+      let ev;
+      if (typeof win.KeyboardEvent === 'function') {
+        ev = new win.KeyboardEvent('keydown', {
+          key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true,
+        });
+      } else {
+        ev = { type: 'keydown', key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true };
+      }
+      viewer.dispatchEvent(ev);
+      return true;
+    };
+
+    const dismissBlockingViewer = async (doc, win) => {
+      let viewer = findBlockingViewer(doc, win);
+      if (!viewer) return { dismissed: false, escCount: 0 };
+
+      // 查看器本身处于元素全屏（如视频 / HTML 预览）时，先退全屏再发 Esc
+      const fsEl = doc.fullscreenElement || doc.webkitFullscreenElement || null;
+      if (fsEl && (fsEl === viewer || (viewer.contains && viewer.contains(fsEl)) || (fsEl.contains && fsEl.contains(viewer)))) {
+        try {
+          if (typeof doc.exitFullscreen === 'function') await doc.exitFullscreen();
+          else if (typeof doc.webkitExitFullscreen === 'function') await doc.webkitExitFullscreen();
+        } catch {}
+        await sleep(30);
+      }
+
+      const deadline = Date.now() + DISMISS_MAX_MS;
+      let escCount = 0;
+      let postLimitChecks = 0;
+      while (Date.now() < deadline) {
+        viewer = findBlockingViewer(doc, win);
+        if (!viewer) return { dismissed: true, escCount };
+        if (isViewerClosing(viewer)) {
+          await sleep(40);
+          continue;
+        }
+        if (escCount < DISMISS_MAX_ESC) {
+          dispatchEscape(win, viewer);
+          escCount += 1;
+          await sleep(50);
+          continue;
+        }
+        // 已派发上限次数仍未进入关闭动画，稍候一拍兜底后退出
+        postLimitChecks += 1;
+        if (postLimitChecks > 2) break;
+        await sleep(40);
+      }
+      return { dismissed: !findBlockingViewer(doc, win), escCount };
     };
 
     const focusEl = (doc, win, el) => {
@@ -138,6 +270,16 @@ const FOCUS_COMPOSER_SCRIPT = `(() => {
       return null;
     };
 
+    const tryDocWithDismiss = async (doc, win) => {
+      const immediate = tryDoc(doc, win);
+      if (immediate) return immediate;
+      const dismissed = await dismissBlockingViewer(doc, win);
+      if (!dismissed.dismissed) return null;
+      const after = tryDoc(doc, win);
+      if (after) return { ...after, dismissedViewer: true, escCount: dismissed.escCount };
+      return null;
+    };
+
     // 若当前焦点落在同源分屏 iframe（例如 Claude 右侧分屏），优先试它里面的 composer
     const active = document.activeElement;
     if (active && active.tagName === 'IFRAME') {
@@ -145,7 +287,7 @@ const FOCUS_COMPOSER_SCRIPT = `(() => {
         const subDoc = active.contentDocument;
         const subWin = active.contentWindow;
         if (subDoc && subWin) {
-          const subRes = tryDoc(subDoc, subWin);
+          const subRes = await tryDocWithDismiss(subDoc, subWin);
           if (subRes) {
             try { active.focus(); } catch {}
             return subRes;
@@ -154,7 +296,7 @@ const FOCUS_COMPOSER_SCRIPT = `(() => {
       } catch {}
     }
 
-    const res = tryDoc(document, window);
+    const res = await tryDocWithDismiss(document, window);
     return res || { focused: false, reason: 'none' };
   } catch {
     return { focused: false, reason: 'error' };
@@ -364,6 +506,21 @@ function createMacScreenshot({
     }
   }
 
+  /** 将已写入剪贴板的截图交付到目标窗口：恢复焦点、自动关闭挡路的媒体查看器并粘贴；无输入框时降级通知。 */
+  async function deliverToWindow(targetWin, { fallbackNotice = mt('截图已复制，可粘贴到会话') } = {}) {
+    const wc = alive(targetWin) ? targetWin.webContents : null;
+    const focused = await focusComposer(wc);
+    if (focused?.focused && wc && typeof wc.paste === 'function') {
+      await wait(pasteDelayMs);
+      if (alive(targetWin) && !wc.isDestroyed?.()) {
+        wc.paste();
+        return { ok: true, pasted: true, focusKind: focused.kind };
+      }
+    }
+    try { notify(fallbackNotice); } catch {}
+    return { ok: true, pasted: false, reason: 'no-composer' };
+  }
+
   async function capture({ mode = 'region', sourceWin = null } = {}) {
     if (capturing) return { ok: false, reason: 'busy' };
     capturing = true;
@@ -401,23 +558,12 @@ function createMacScreenshot({
         return { ok: false, reason: outcome.reason || 'failed' };
       }
 
-      // 截图成功：先恢复窗口与焦点，再聚焦会话输入框执行粘贴
+      // 截图成功：先恢复窗口与焦点，再聚焦会话输入框执行粘贴（若被媒体查看器挡住则先关查看器）
       shouldFocusTarget = true;
       restoreWindows(hiddenWins, targetWin, true);
       hiddenWins.length = 0;
 
-      const wc = alive(targetWin) ? targetWin.webContents : null;
-      const focused = await focusComposer(wc);
-      if (focused?.focused && wc && typeof wc.paste === 'function') {
-        await wait(pasteDelayMs);
-        if (alive(targetWin) && !wc.isDestroyed?.()) {
-          wc.paste();
-          return { ok: true, pasted: true, focusKind: focused.kind };
-        }
-      }
-
-      try { notify(mt('截图已复制，可粘贴到会话')); } catch {}
-      return { ok: true, pasted: false, reason: 'no-composer' };
+      return await deliverToWindow(targetWin);
     } catch (error) {
       log('[mac-screenshot] 截图异常：' + (error?.message || error));
       try { notify(mt('截图失败，请重试')); } catch {}
@@ -479,10 +625,15 @@ function createMacScreenshot({
 module.exports = {
   SCREENCAPTURE_BIN,
   SCREEN_PRIVACY_URL,
+  MODAL_SEL,
+  VIEWER_SEL,
+  VIEWER_DISMISS_MAX_MS,
+  VIEWER_DISMISS_MAX_ESC,
   FOCUS_COMPOSER_SCRIPT,
   buildScreencaptureArgs,
   clipboardImageSignature,
   classifyCaptureOutcome,
+  classifyBlockingElement,
   screenshotMenuTemplate,
   permissionDialogOptions,
   selectWindowsToHide,
