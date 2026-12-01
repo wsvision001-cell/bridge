@@ -190,4 +190,15 @@ test('多窗口标题栏按钮：INSET=180（138+36+6）、duplicate 图标、�
   assert.match(s, /\.sep\{width:1px;height:14px/);
   const l = chrome.labels((ctx, zh) => `${ctx}:${zh}`, { multiWindow: true });
   assert.equal(l.duplicate, 'window-controls:复制当前窗口（右键更多）');
+  assert.equal(l.screenshot, undefined);
+
+  assert.equal(chrome.SCREENSHOT_BUTTON_WIDTH, 36);
+  assert.equal(chrome.SERVER_TOOLS_INSET, 216);
+  assert.equal(chrome.controlsInset({}), 138);
+  assert.equal(chrome.controlsInset({ multiWindow: true }), 180);
+  assert.equal(chrome.controlsInset({ multiWindow: true, screenshot: true }), 216);
+  assert.ok(Array.isArray(chrome.ICONS.screenshot) && chrome.ICONS.screenshot.length >= 2);
+  assert.match(s, /button\.screenshot\{width:36px\}/);
+  const ls = chrome.labels((ctx, zh) => `${ctx}:${zh}`, { multiWindow: true, screenshot: true });
+  assert.equal(ls.screenshot, 'window-controls:截图（⇧⌘A，右键更多）');
 });

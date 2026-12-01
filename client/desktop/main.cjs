@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, shell, protocol, WebContentsView, webContents, Notification, globalShortcut, dialog, powerSaveBlocker, powerMonitor, session, clipboard, sharedTexture, net: electronNet } = require('electron');
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, shell, protocol, WebContentsView, webContents, Notification, globalShortcut, dialog, powerSaveBlocker, powerMonitor, session, clipboard, systemPreferences, sharedTexture, net: electronNet } = require('electron');
 const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const http = require('node:http');
@@ -58,6 +58,8 @@ let loadWatchdog = null;   // app ready 后装（要用 powerMonitor）；只看
 const { createMacWindowChrome } = require('./platform/mac-window-chrome.cjs');
 // macOS 多窗口编排（自由窗口 / 复制当前窗口 / 窗口列表 / Dock 菜单 / 智能激活；非 macOS 全部空操作）
 const macWindowsMod = require('./platform/mac-windows.cjs');
+// macOS 原生截图直贴会话（仅写剪贴板不落盘；非 macOS 全部空操作）
+const macScreenshotMod = require('./platform/mac-screenshot.cjs');
 const INSTALL_ROOT = platformLayout.installRoot({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, dirname: __dirname });
 const configStore = require(path.join(INSTALL_ROOT, 'agent', 'config-store.cjs'));
 // 与 agent/client-config.mjs 的 baseDir() 保持一致：便携模式（exe 同级 portable.flag）
@@ -118,6 +120,7 @@ let silentStart = false;
 const WCO_ENABLED = process.env.BRIDGE_WCO !== '0';
 const WCO_HEIGHT = 40;
 let macWindows = null;
+let macScreenshot = null;
 const macChrome = createMacWindowChrome({
   BrowserWindow,
   ipcMain,
@@ -129,6 +132,7 @@ const macChrome = createMacWindowChrome({
     && sameServerOrigin(url || w.webContents?.getURL?.()),
   ),
   onWindowAction: (w, action, extra) => macWindows?.handleChromeAction(w, action, extra),
+  onScreenshotAction: (w, action, extra) => macScreenshot?.handleChromeAction(w, action, extra),
 });
 // 主窗口这一只到底是不是 frameless：还要看服务端前端会不会自绘标题栏（caps.wco，Muse 现行版等不会）。建窗时定，见 createWindow。
 let winWco = false;
@@ -157,7 +161,39 @@ macWindows = macWindowsMod.createMacWindows({
   mainWin: () => win,
   serverOrigin,
   surfaceMain: () => surfaceWindow(),
+  onScreenshot: () => { macScreenshot?.capture({ mode: 'region' }).catch((error) => log('[mac-screenshot] 截图失败：' + (error?.message || error))); },
   onMenuChange: () => installMacMenu(),
+  log: (line) => log(line),
+});
+macScreenshot = macScreenshotMod.createMacScreenshot({
+  app,
+  BrowserWindow,
+  Menu,
+  clipboard,
+  dialog,
+  shell,
+  systemPreferences,
+  getWindows: () => [
+    ...(win ? [win] : []),
+    ...(pageWinMgr?.getAllWindows?.() || []),
+    ...chatWindows.values(),
+  ],
+  resolveWindow: () => macWindows.resolveSourceWindow(),
+  getHideOnCapture: () => clientConfig().mac?.hideWindowsOnScreenshot === true,
+  setHideOnCapture: (val) => {
+    updateConfigFile(CONFIG_PATH, {}, (cfg) => ({
+      ...cfg,
+      mac: { ...(cfg.mac || {}), hideWindowsOnScreenshot: Boolean(val) },
+    }), '[mac-screenshot] 写截图隐藏窗口开关失败');
+  },
+  notify: (text) => {
+    if (!text) return;
+    try {
+      if (Notification.isSupported()) new Notification({ title: shellTitle(), body: String(text), silent: true }).show();
+    } catch (error) {
+      log('[mac-screenshot] 系统通知失败：' + (error?.message || error));
+    }
+  },
   log: (line) => log(line),
 });
 let bridgeProc = null;
@@ -5153,6 +5189,7 @@ function buildTrayModel() {
     model.sections.push({ items: [
       { id: 'mac-new-window', icon: 'window', label: t('新建窗口') },
       { id: 'mac-duplicate-window', icon: 'window', label: t('复制当前窗口') },
+      { id: 'mac-screenshot', icon: 'screen', label: t('截图') },
     ] });
   }
   model.sections.push({ items: [
@@ -5233,6 +5270,7 @@ function runTrayAction(id, value) {
     case macUpdateFlow.ITEM_ID: return macUpdate.open();
     case 'mac-new-window': macWindows.openHomeWindow(); return;
     case 'mac-duplicate-window': macWindows.duplicateWindow().catch((error) => log('[mac-windows] 复制窗口失败：' + (error?.message || error))); return;
+    case 'mac-screenshot': macScreenshot.capture({ mode: 'region' }).catch((error) => log('[mac-screenshot] 截图失败：' + (error?.message || error))); return;
     default: log('[tray] 未知动作 ' + id);
   }
 }
@@ -6745,6 +6783,7 @@ function installMacMenu() {
     onCheckUpdate: () => { macUpdate.checkNow().catch((error) => log('[update] 检查更新失败：' + redactUrl(error.message))); },
     onNewWindow: () => { macWindows.openHomeWindow(); },
     onDuplicateWindow: () => { macWindows.duplicateWindow().catch((error) => log('[mac-windows] 复制窗口失败：' + (error?.message || error))); },
+    onScreenshot: () => { macScreenshot.capture({ mode: 'region' }).catch((error) => log('[mac-screenshot] 截图失败：' + (error?.message || error))); },
     canOpenWindow: Boolean(serverOrigin()),
     windowItems: macWindows.windowMenuItems(),
   });

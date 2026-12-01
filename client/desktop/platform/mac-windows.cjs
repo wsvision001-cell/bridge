@@ -361,11 +361,12 @@ function windowListItems({ mainWin = null, pageItems = [], mainTitle = '', onFoc
 }
 
 /** Dock 图标右键菜单模板。 */
-function dockMenuTemplate({ onNewWindow, onDuplicateWindow, onShowMain, hasServer = true } = {}) {
+function dockMenuTemplate({ onNewWindow, onDuplicateWindow, onScreenshot, onShowMain, hasServer = true } = {}) {
   const out = [];
   if (hasServer) {
     if (typeof onNewWindow === 'function') out.push({ label: mt('新建窗口'), click: () => onNewWindow() });
     if (typeof onDuplicateWindow === 'function') out.push({ label: mt('复制当前窗口'), click: () => onDuplicateWindow() });
+    if (typeof onScreenshot === 'function') out.push({ label: mt('截图'), click: () => onScreenshot() });
     if (out.length && typeof onShowMain === 'function') out.push({ type: 'separator' });
   }
   if (typeof onShowMain === 'function') out.push({ label: mt('显示主窗口'), click: () => onShowMain() });
@@ -390,6 +391,7 @@ const noopMacWindows = () => ({
   install: () => false,
   attachWindow: () => false,
   syncWindowTitles: () => [],
+  resolveSourceWindow: () => null,
   openHomeWindow: () => ({ ok: false }),
   duplicateWindow: async () => ({ ok: false }),
   popupWindowMenu: async () => false,
@@ -404,6 +406,7 @@ const noopMacWindows = () => ({
 function createMacWindows({
   app, BrowserWindow, Menu, session,
   pageWinMgr, mainWin, serverOrigin, surfaceMain,
+  onScreenshot = null,
   onMenuChange = () => {},
   log = () => {},
   platform = process.platform,
@@ -811,6 +814,7 @@ function createMacWindows({
       hasServer: Boolean(getOrigin()),
       onNewWindow: () => { openHomeWindow(); },
       onDuplicateWindow: () => { duplicateWindow().catch((e) => log('[mac-windows] 复制窗口失败：' + (e?.message || e))); },
+      ...(typeof onScreenshot === 'function' ? { onScreenshot: () => onScreenshot() } : {}),
       onShowMain: () => { if (typeof surfaceMain === 'function') surfaceMain(); },
     });
     return macApp.installDockMenu({ Menu, app, template, platform });
@@ -899,6 +903,7 @@ function createMacWindows({
     install,
     attachWindow,
     syncWindowTitles,
+    resolveSourceWindow,
     openHomeWindow,
     duplicateWindow,
     popupWindowMenu,

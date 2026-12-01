@@ -28,7 +28,7 @@ const mt = (zh, p) => i18n.tc(MENU, zh, p);
  */
 function appMenuTemplate({
   name = appName('darwin'), onQuit, onShowLogs, onCheckUpdate,
-  onNewWindow, onDuplicateWindow, canOpenWindow = true, windowItems,
+  onNewWindow, onDuplicateWindow, onScreenshot, canOpenWindow = true, windowItems,
 } = {}) {
   const help = [];
   // 这台 Mac 没有自动更新：「检查更新…」只如实告诉有没有新版、怎么手动换（见 mac-update.cjs）
@@ -37,9 +37,9 @@ function appMenuTemplate({
     : [];
   if (typeof onShowLogs === 'function') help.push({ label: mt('在访达中显示日志'), click: () => onShowLogs() });
 
-  // 文件菜单（新建窗口 / 复制当前窗口 / 关闭窗口）：
-  // 不给新建/复制窗口挂 accelerator：Electron 的 registerAccelerator:false 在 macOS 上无效，
-  // 挂了 accelerator 会被 AppKit 在页面之前抢走，破坏 CodeMirror 编辑器里的 ⌘D（删除行）。
+  // 文件菜单（新建窗口 / 复制当前窗口 / 截图 / 关闭窗口）：
+  // 不给新建/复制窗口/截图挂 accelerator：Electron 的 registerAccelerator:false 在 macOS 上无效，
+  // 挂了 accelerator 会被 AppKit 在页面之前抢走，破坏 CodeMirror 编辑器里的 ⌘D / ⇧⌘A。
   // 真实快捷键由会话级预载捕获阶段处理（编辑器内放行、其余地方触发），菜单项仅展示键位并供点击。
   const fileItems = [];
   if (typeof onNewWindow === 'function') {
@@ -47,6 +47,9 @@ function appMenuTemplate({
   }
   if (typeof onDuplicateWindow === 'function') {
     fileItems.push({ label: mt('复制当前窗口（⌘D）'), enabled: Boolean(canOpenWindow), click: () => onDuplicateWindow() });
+  }
+  if (typeof onScreenshot === 'function') {
+    fileItems.push({ label: mt('截图（⇧⌘A）'), enabled: Boolean(canOpenWindow), click: () => onScreenshot() });
   }
   const fileMenu = fileItems.length
     ? [{

@@ -530,6 +530,17 @@ module.exports = Object.freeze({
   'mac-menu::定时任务': 'Routines',
   'mac-menu::插件应用': 'App',
   'mac-menu::{title}（主窗口）': '{title} (Main)',
+  'mac-menu::截图（⇧⌘A）': 'Screenshot (⇧⌘A)',
+  'mac-menu::截图': 'Screenshot',
+  'mac-menu::框选截图（⇧⌘A）': 'Capture Selection (⇧⌘A)',
+  'mac-menu::截取整个屏幕': 'Capture Entire Screen',
+  'mac-menu::截图时隐藏 Bridge 窗口': 'Hide Bridge Windows While Capturing',
+  'mac-menu::截图已复制，可粘贴到会话': 'Screenshot copied. Paste it into a chat.',
+  'mac-menu::截图失败，请重试': 'Screenshot failed. Try again.',
+  'mac-menu::需要「屏幕录制」权限': 'Screen Recording Permission Needed',
+  'mac-menu::未授予「屏幕录制」权限时，截图看不到其他软件窗口的内容。请前往「系统设置 › 隐私与安全性 › 屏幕录制」允许 Bridge。': 'Without Screen Recording permission, screenshots won’t show other apps’ windows. Allow Bridge in System Settings › Privacy & Security › Screen Recording.',
+  'mac-menu::打开系统设置': 'Open System Settings',
+  'mac-menu::仍然截图': 'Capture Anyway',
 
   // —— macOS 自绘窗控的悬停提示（platform/window-chrome.cjs）——
   'window-controls::最小化': 'Minimize',
@@ -537,10 +548,12 @@ module.exports = Object.freeze({
   'window-controls::退出全屏': 'Exit Full Screen',
   'window-controls::关闭': 'Close',
   'window-controls::复制当前窗口（右键更多）': 'Duplicate window (right-click for more)',
+  'window-controls::截图（⇧⌘A，右键更多）': 'Screenshot (⇧⌘A, right-click for more)',
 
-  // —— macOS 菜单栏面板多窗口动作 ——
+  // —— macOS 菜单栏面板多窗口与截图动作 ——
   '新建窗口': 'New window',
   '复制当前窗口': 'Duplicate current window',
+  '截图': 'Screenshot',
 
   // —— macOS 新版提示（platform/mac-shell.cjs）：自签版不自动更新，只说清楚怎么手动换 ——
   'Bridge {version} 现已推出。这台 Mac 不能自动更新，请手动替换新版应用：把新版 Bridge 拖到“应用程序”文件夹，替换旧版即可。': 'Bridge {version} is available. This Mac can’t update automatically, so replace the app by hand: drag the new Bridge into your Applications folder and replace the old one.',

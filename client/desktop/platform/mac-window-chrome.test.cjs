@@ -328,3 +328,43 @@ test('macOS 多窗口按钮与动作：服务端页 INSET=180 且转发动作，
   assert.deepEqual(actions[1], [w, 'window-menu', { x: 42, y: 20 }]);
   assert.deepEqual(actions[2], [nonWco, 'new-window', undefined]);
 });
+
+test('macOS 截图按钮与快捷键动作：开启 onScreenshotAction 时服务端页 INSET=216，本地页 138 不显示，无 WCO 也接 ⇧⌘A', () => {
+  const w = fakeWin();
+  const nonWco = fakeWin({ wco: false });
+  const el = fakeElectron([w, nonWco]);
+  const shotActions = [];
+  const mc = createMacWindowChrome({
+    BrowserWindow: el.BrowserWindow,
+    ipcMain: el.ipcMain,
+    platform: 'darwin',
+    height: 40,
+    isServerWindow: (_win, url) => String(url || '').startsWith('https://bridge.example.invalid'),
+    onWindowAction: () => {},
+    onScreenshotAction: (target, name, extra) => shotActions.push([target, name, extra]),
+    ...fakeTimers(),
+  });
+  mc.install(el.session);
+  mc.attach(w);
+
+  const localInit = el.sendSync('mac-chrome:init', w, { parent: null, url: 'file:///local/boot.html' });
+  assert.equal(localInit.inset, 138);
+  assert.equal(localInit.screenshot, false);
+  el.on.get('mac-chrome:action')({ sender: w.webContents, senderFrame: { parent: null, url: 'file:///local/boot.html' } }, 'screenshot-region');
+  assert.deepEqual(shotActions, []);
+
+  const srvInit = el.sendSync('mac-chrome:init', w, { parent: null, url: 'https://bridge.example.invalid/' });
+  assert.equal(srvInit.inset, 216);
+  assert.equal(srvInit.screenshot, true);
+  assert.equal(srvInit.state.labels.screenshot, '截图（⇧⌘A，右键更多）');
+  assert.match(srvInit.fakeWco, /"inset":216,"height":40/);
+
+  el.on.get('mac-chrome:action')({ sender: w.webContents, senderFrame: { parent: null, url: 'https://bridge.example.invalid/' } }, 'screenshot-region');
+  el.on.get('mac-chrome:action')({ sender: w.webContents, senderFrame: { parent: null, url: 'https://bridge.example.invalid/' } }, 'screenshot-menu', { x: 18, y: 20 });
+  el.on.get('mac-chrome:action')({ sender: nonWco.webContents, senderFrame: { parent: null, url: 'https://bridge.example.invalid/' } }, 'screenshot-region');
+  assert.deepEqual(shotActions, [
+    [w, 'screenshot-region', undefined],
+    [w, 'screenshot-menu', { x: 18, y: 20 }],
+    [nonWco, 'screenshot-region', undefined],
+  ]);
+});

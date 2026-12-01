@@ -11,14 +11,14 @@ const menubarIcon = require('./menubar-icon.cjs');
 
 /** 装应用菜单与「关于」面板。语言切换或窗口增减后再调一次即重建。 */
 function installAppMenu({
-  Menu, app, onQuit, onShowLogs, onCheckUpdate, onNewWindow, onDuplicateWindow, canOpenWindow = true, windowItems,
+  Menu, app, onQuit, onShowLogs, onCheckUpdate, onNewWindow, onDuplicateWindow, onScreenshot, canOpenWindow = true, windowItems,
   version = '', platform = process.platform,
 }) {
   if (!shell.isMac(platform)) return false;
   const name = shell.appName(platform);
   try { app.setAboutPanelOptions(shell.aboutPanel({ name, version })); } catch { /* 老版本没有这个接口 */ }
   Menu.setApplicationMenu(Menu.buildFromTemplate(shell.appMenuTemplate({
-    name, onQuit, onShowLogs, onCheckUpdate, onNewWindow, onDuplicateWindow, canOpenWindow, windowItems,
+    name, onQuit, onShowLogs, onCheckUpdate, onNewWindow, onDuplicateWindow, onScreenshot, canOpenWindow, windowItems,
   })));
   return true;
 }

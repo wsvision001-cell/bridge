@@ -69,7 +69,7 @@ function isEditorTarget(target, activeElement = null) {
 }
 
 /**
- * 判定 ⌘D（复制当前窗口）/ ⇧⌘D（新建窗口）：
+ * 判定 ⌘D（复制当前窗口）/ ⇧⌘D（新建窗口）/ ⇧⌘A（框选截图）：
  * 焦点在编辑器内、组合键不对、重复连发、组字中或已被页面拦截时一律回 null（放行）。
  */
 function classifyWindowShortcut(e, activeElement = null) {
@@ -77,8 +77,11 @@ function classifyWindowShortcut(e, activeElement = null) {
   if (e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229) return null;
   if (!e.metaKey || e.ctrlKey || e.altKey) return null;
   const k = typeof e.key === 'string' ? e.key.toLowerCase() : '';
-  if (k !== 'd' && e.code !== 'KeyD') return null;
+  const isD = k === 'd' || e.code === 'KeyD';
+  const isShiftA = Boolean(e.shiftKey) && (k === 'a' || e.code === 'KeyA');
+  if (!isD && !isShiftA) return null;
   if (isEditorTarget(e.target, activeElement)) return null;
+  if (isShiftA) return 'screenshot-region';
   return e.shiftKey ? 'new-window' : 'duplicate-window';
 }
 
@@ -124,8 +127,11 @@ function keepLast({ html, host, moves, now, maxMoves = MOUNT_MAX_MOVES, windowMs
   try { webFrame.executeJavaScript(String(init.fakeWco || '')).catch(() => {}); } catch { /* 页面已在卸载 */ }
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
+  const hasScreenshot = Boolean(init.screenshot);
   const hasMultiWindow = Boolean(init.multiWindow);
-  const NAMES = hasMultiWindow ? ['duplicate', 'minimize', 'fullscreen', 'close'] : ['minimize', 'fullscreen', 'close'];
+  const TOOLS = [...(hasScreenshot ? ['screenshot'] : []), ...(hasMultiWindow ? ['duplicate'] : [])];
+  const NAMES = [...TOOLS, 'minimize', 'fullscreen', 'close'];
+  const lastTool = TOOLS.length ? TOOLS[TOOLS.length - 1] : '';
   let state = init.state;
 
   // 宿主元素在页面的轻 DOM 里：用自定义标签名，页面的元素选择器碰不到；关键样式全部 !important。
@@ -162,7 +168,14 @@ function keepLast({ html, host, moves, now, maxMoves = MOUNT_MAX_MOVES, windowMs
     b.type = 'button';
     b.className = name;
     b.tabIndex = -1;
-    if (name === 'duplicate') {
+    if (name === 'screenshot') {
+      b.addEventListener('click', () => ipcRenderer.send('mac-chrome:action', 'screenshot-region'));
+      b.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        ipcRenderer.send('mac-chrome:action', 'screenshot-menu', { x: Math.round(e.clientX), y: Math.round(e.clientY) });
+      });
+    } else if (name === 'duplicate') {
       b.addEventListener('click', () => ipcRenderer.send('mac-chrome:action', 'duplicate-window'));
       b.addEventListener('contextmenu', (e) => {
         e.preventDefault();
@@ -174,7 +187,7 @@ function keepLast({ html, host, moves, now, maxMoves = MOUNT_MAX_MOVES, windowMs
     }
     bar.appendChild(b);
     buttons[name] = b;
-    if (name === 'duplicate') {
+    if (lastTool && name === lastTool) {
       const sep = document.createElement('span');
       sep.className = 'sep';
       sep.setAttribute('aria-hidden', 'true');
@@ -207,13 +220,14 @@ function keepLast({ html, host, moves, now, maxMoves = MOUNT_MAX_MOVES, windowMs
     const key = full ? 'exit' : 'enter';
     if (drawnIcons !== key) {
       drawnIcons = key;
+      if (buttons.screenshot) buttons.screenshot.replaceChildren(icon('screenshot'));
       if (buttons.duplicate) buttons.duplicate.replaceChildren(icon('duplicate'));
       buttons.minimize.replaceChildren(icon('minimize'));
       buttons.fullscreen.replaceChildren(icon(full ? 'exitFullscreen' : 'fullscreen'));
       buttons.close.replaceChildren(icon('close'));
     }
     const l = state.labels || {};
-    const text = { duplicate: l.duplicate, minimize: l.minimize, fullscreen: full ? l.exitFullscreen : l.fullscreen, close: l.close };
+    const text = { screenshot: l.screenshot, duplicate: l.duplicate, minimize: l.minimize, fullscreen: full ? l.exitFullscreen : l.fullscreen, close: l.close };
     for (const name of NAMES) {
       buttons[name].title = String(text[name] || '');
       buttons[name].setAttribute('aria-label', String(text[name] || ''));

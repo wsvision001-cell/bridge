@@ -158,13 +158,14 @@ test('关于面板：版本取调用方给的号', () => {
   assert.deepEqual(shell.aboutPanel({ name: 'Bridge', version: '1.2.3' }), { applicationName: 'Bridge', applicationVersion: '1.2.3', version: '' });
 });
 
-test('应用菜单：多窗口「文件」菜单不绑 accelerator（防抢 CodeMirror ⌘D），窗口列表挂入「窗口」菜单', () => {
-  let news = 0, dups = 0, focusWin = 0;
+test('应用菜单：多窗口与截图「文件」菜单不绑 accelerator（防抢 CodeMirror ⌘D / ⇧⌘A），窗口列表挂入「窗口」菜单', () => {
+  let news = 0, dups = 0, shots = 0, focusWin = 0;
   const menu = shell.appMenuTemplate({
     name: 'Bridge',
     onQuit() {},
     onNewWindow: () => { news += 1; },
     onDuplicateWindow: () => { dups += 1; },
+    onScreenshot: () => { shots += 1; },
     canOpenWindow: true,
     windowItems: [{ label: '显示主窗口', click: () => { focusWin += 1; } }],
   });
@@ -176,24 +177,31 @@ test('应用菜单：多窗口「文件」菜单不绑 accelerator（防抢 Code
   assert.equal(file[1].label, '复制当前窗口（⌘D）');
   assert.equal(file[1].accelerator, undefined);
   assert.equal(file[1].enabled, true);
-  assert.equal(file[3].role, 'close');
+  assert.equal(file[2].label, '截图（⇧⌘A）');
+  assert.equal(file[2].accelerator, undefined, 'macOS 不可挂 accelerator，否则会早于编辑器截走 ⇧⌘A');
+  assert.equal(file[2].enabled, true);
+  assert.equal(file[4].role, 'close');
   file[0].click();
   file[1].click();
+  file[2].click();
   assert.equal(news, 1);
   assert.equal(dups, 1);
+  assert.equal(shots, 1);
 
   const winMenu = menu[4].submenu;
   assert.equal(winMenu.at(-1).label, '显示主窗口');
   winMenu.at(-1).click();
   assert.equal(focusWin, 1);
 
-  const disabled = shell.appMenuTemplate({ name: 'Bridge', onNewWindow() {}, onDuplicateWindow() {}, canOpenWindow: false });
+  const disabled = shell.appMenuTemplate({ name: 'Bridge', onNewWindow() {}, onDuplicateWindow() {}, onScreenshot() {}, canOpenWindow: false });
   assert.equal(disabled[1].submenu[0].enabled, false);
   assert.equal(disabled[1].submenu[1].enabled, false);
+  assert.equal(disabled[1].submenu[2].enabled, false);
 
   inLang('en', () => {
-    const enMenu = shell.appMenuTemplate({ name: 'Bridge', onQuit() {}, onNewWindow() {}, onDuplicateWindow() {} });
+    const enMenu = shell.appMenuTemplate({ name: 'Bridge', onQuit() {}, onNewWindow() {}, onDuplicateWindow() {}, onScreenshot() {} });
     assert.deepEqual(enMenu.map((m) => m.label), ['Bridge', 'File', 'Edit', 'View', 'Window', 'Help']);
+    assert.equal(enMenu[1].submenu[2].label, 'Screenshot (⇧⌘A)');
     for (const item of flatten(enMenu)) {
       if (item.label) assert.ok(!CJK.test(item.label), item.label);
     }

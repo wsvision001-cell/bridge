@@ -25,7 +25,7 @@ const INIT_WAIT_MS = 2500;
 function createMacWindowChrome({
   BrowserWindow, ipcMain, height = 40, platform = process.platform, preloadPath = PRELOAD_PATH, log = () => {},
   initWaitMs = INIT_WAIT_MS, setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout,
-  isServerWindow = null, onWindowAction = null,
+  isServerWindow = null, onWindowAction = null, onScreenshotAction = null,
 } = {}) {
   const mac = platform === 'darwin';
   const windows = new WeakMap();   // BrowserWindow -> { colors, ready, initTimer }
@@ -40,6 +40,7 @@ function createMacWindowChrome({
     if (!alive(w) || typeof isServerWindow !== 'function') return false;
     try { return Boolean(isServerWindow(w, url || w.webContents?.getURL?.() || '')); } catch { return false; }
   };
+  const hasScreenshot = (w, url = '') => hasMultiWindow(w, url) && typeof onScreenshotAction === 'function';
 
   function stateOf(w, url = '') {
     const st = windows.get(w);
@@ -47,7 +48,7 @@ function createMacWindowChrome({
       palette: chrome.palette(st ? st.colors : undefined),
       focused: Boolean(w.isFocused()),
       fullscreen: Boolean(w.isFullScreen()),
-      labels: chrome.labels(i18n.tc, { multiWindow: hasMultiWindow(w, url) }),
+      labels: chrome.labels(i18n.tc, { multiWindow: hasMultiWindow(w, url), screenshot: hasScreenshot(w, url) }),
     };
   }
 
@@ -95,11 +96,13 @@ function createMacWindowChrome({
       nativeButtons(w, false);
       const url = frameUrlOf(e, w);
       const multiWindow = hasMultiWindow(w, url);
-      const inset = multiWindow ? chrome.MULTI_WINDOW_INSET : chrome.INSET;
+      const screenshot = hasScreenshot(w, url);
+      const inset = chrome.controlsInset({ multiWindow, screenshot });
       e.returnValue = {
         inset,
         height,
         multiWindow,
+        screenshot,
         css: chrome.css(height),
         icons: chrome.ICONS,
         fakeWco: chrome.fakeWcoScript({ inset, height }),
@@ -112,12 +115,19 @@ function createMacWindowChrome({
       return w ? stateOf(w, frameUrlOf(e, w)) : null;
     });
     // 窗控动作：minimize / fullscreen / close 仅认已 attach 的自绘窗；
-    // 多窗口动作（duplicate-window / new-window / window-menu）同时覆盖走原生标题栏的服务端窗口（快捷键 ⌘D / ⇧⌘D）。
+    // 多窗口动作（duplicate-window / new-window / window-menu）与截图动作（screenshot-region / screenshot-fullscreen / screenshot-menu）
+    // 同时覆盖走原生标题栏的服务端窗口（快捷键 ⌘D / ⇧⌘D / ⇧⌘A）。
     ipcMain.on('mac-chrome:action', (e, name, extra) => {
       if (name === 'duplicate-window' || name === 'new-window' || name === 'window-menu') {
         const w = topWindowOf(e);
         if (!w || !hasMultiWindow(w, frameUrlOf(e, w)) || typeof onWindowAction !== 'function') return;
         try { onWindowAction(w, name, extra); } catch (error) { log(`[window] 多窗口动作失败（${name}）：${error?.message || error}`); }
+        return;
+      }
+      if (name === 'screenshot-region' || name === 'screenshot-fullscreen' || name === 'screenshot-menu') {
+        const w = topWindowOf(e);
+        if (!w || !hasScreenshot(w, frameUrlOf(e, w))) return;
+        try { onScreenshotAction(w, name, extra); } catch (error) { log(`[window] 截图动作失败（${name}）：${error?.message || error}`); }
         return;
       }
       const w = ownerOf(e);
