@@ -124,7 +124,7 @@ function createMacWindowChrome({
         try { onWindowAction(w, name, extra); } catch (error) { log(`[window] 多窗口动作失败（${name}）：${error?.message || error}`); }
         return;
       }
-      if (name === 'screenshot-region' || name === 'screenshot-fullscreen' || name === 'screenshot-menu') {
+      if (name === 'screenshot-region' || name === 'screenshot-fullscreen' || name === 'screenshot-scroll' || name === 'screenshot-menu') {
         const w = topWindowOf(e);
         if (!w || !hasScreenshot(w, frameUrlOf(e, w))) return;
         try { onScreenshotAction(w, name, extra); } catch (error) { log(`[window] 截图动作失败（${name}）：${error?.message || error}`); }

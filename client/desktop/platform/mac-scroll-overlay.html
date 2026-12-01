@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>bridge-scroll-overlay</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+    font: 12px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif;
+  }
+  body.selecting { cursor: crosshair; }
+  body.capturing { cursor: default; pointer-events: none; }
+
+  #scrim {
+    position: fixed;
+    inset: 0;
+    background: rgba(16, 15, 13, 0.36);
+    pointer-events: none;
+  }
+  .shade {
+    position: fixed;
+    background: rgba(16, 15, 13, 0.42);
+    pointer-events: none;
+    display: none;
+  }
+  #hint {
+    position: fixed;
+    top: 28px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: rgba(24, 23, 21, 0.88);
+    color: #f4f2ec;
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 8px 24px rgba(0, 0, 0, 0.32);
+    white-space: nowrap;
+    pointer-events: none;
+  }
+  #box {
+    position: fixed;
+    display: none;
+    pointer-events: none;
+    border: 2px solid #d97757;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55), 0 0 18px rgba(217, 119, 87, 0.35);
+    border-radius: 3px;
+  }
+  body.capturing #box {
+    border-color: rgba(217, 119, 87, 0.92);
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.38), 0 0 14px rgba(217, 119, 87, 0.28);
+  }
+  body.capturing.auto #box {
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { border-color: rgba(217, 119, 87, 0.95); }
+    50% { border-color: rgba(255, 180, 146, 0.95); }
+  }
+  #dim {
+    position: fixed;
+    display: none;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(24, 23, 21, 0.9);
+    color: #f4f2ec;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 4px 12px rgba(0, 0, 0, 0.3);
+    pointer-events: none;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body class="selecting">
+  <div id="scrim"></div>
+  <div id="sTop" class="shade"></div>
+  <div id="sBottom" class="shade"></div>
+  <div id="sLeft" class="shade"></div>
+  <div id="sRight" class="shade"></div>
+  <div id="box"></div>
+  <div id="dim"></div>
+  <div id="hint"></div>
+<script>
+(() => {
+  const api = window.BridgeScrollCapture;
+  if (!api) return;
+
+  const scrim = document.getElementById('scrim');
+  const sTop = document.getElementById('sTop');
+  const sBottom = document.getElementById('sBottom');
+  const sLeft = document.getElementById('sLeft');
+  const sRight = document.getElementById('sRight');
+  const box = document.getElementById('box');
+  const dim = document.getElementById('dim');
+  const hint = document.getElementById('hint');
+
+  let mode = 'select';
+  let minSize = 80;
+  let dragging = false;
+  let startX = 0;
+  let startY = 0;
+  let curRect = null;
+
+  function setShadesVisible(show) {
+    const v = show ? 'block' : 'none';
+    sTop.style.display = v;
+    sBottom.style.display = v;
+    sLeft.style.display = v;
+    sRight.style.display = v;
+  }
+
+  function renderRect(r, showDim) {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    if (!r || r.width <= 0 || r.height <= 0) {
+      box.style.display = 'none';
+      dim.style.display = 'none';
+      if (mode === 'select') {
+        scrim.style.display = 'block';
+        setShadesVisible(false);
+      }
+      return;
+    }
+    box.style.display = 'block';
+    box.style.left = r.x + 'px';
+    box.style.top = r.y + 'px';
+    box.style.width = r.width + 'px';
+    box.style.height = r.height + 'px';
+
+    if (mode === 'select') {
+      scrim.style.display = 'none';
+      setShadesVisible(true);
+      sTop.style.left = '0px'; sTop.style.top = '0px'; sTop.style.width = w + 'px'; sTop.style.height = r.y + 'px';
+      sBottom.style.left = '0px'; sBottom.style.top = (r.y + r.height) + 'px'; sBottom.style.width = w + 'px'; sBottom.style.height = Math.max(0, h - r.y - r.height) + 'px';
+      sLeft.style.left = '0px'; sLeft.style.top = r.y + 'px'; sLeft.style.width = r.x + 'px'; sLeft.style.height = r.height + 'px';
+      sRight.style.left = (r.x + r.width) + 'px'; sRight.style.top = r.y + 'px'; sRight.style.width = Math.max(0, w - r.x - r.width) + 'px'; sRight.style.height = r.height + 'px';
+    }
+
+    if (showDim) {
+      dim.style.display = 'block';
+      dim.textContent = r.width + ' × ' + r.height;
+      const dx = Math.min(Math.max(r.x, 8), Math.max(8, w - 96));
+      const dy = r.y >= 32 ? r.y - 28 : Math.min(h - 28, r.y + 8);
+      dim.style.left = dx + 'px';
+      dim.style.top = dy + 'px';
+    } else {
+      dim.style.display = 'none';
+    }
+  }
+
+  function normRect(x1, y1, x2, y2) {
+    const x = Math.round(Math.min(x1, x2));
+    const y = Math.round(Math.min(y1, y2));
+    const width = Math.round(Math.abs(x2 - x1));
+    const height = Math.round(Math.abs(y2 - y1));
+    return { x, y, width, height };
+  }
+
+  window.addEventListener('mousedown', (e) => {
+    if (mode !== 'select') return;
+    if (e.button === 2) {
+      e.preventDefault();
+      api.cancel();
+      return;
+    }
+    if (e.button !== 0) return;
+    e.preventDefault();
+    dragging = true;
+    startX = e.clientX;
+    startY = e.clientY;
+    curRect = { x: Math.round(startX), y: Math.round(startY), width: 0, height: 0 };
+    hint.style.display = 'none';
+    renderRect(curRect, false);
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (mode !== 'select' || !dragging) return;
+    curRect = normRect(startX, startY, e.clientX, e.clientY);
+    renderRect(curRect, true);
+  });
+
+  window.addEventListener('mouseup', (e) => {
+    if (mode !== 'select' || !dragging || e.button !== 0) return;
+    dragging = false;
+    const r = normRect(startX, startY, e.clientX, e.clientY);
+    curRect = r;
+    if (r.width < minSize || r.height < minSize) {
+      api.cancel();
+      return;
+    }
+    api.sendSelection(r);
+  });
+
+  window.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    if (mode === 'select') api.cancel();
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      api.cancel();
+    }
+  });
+
+  api.onState((st) => {
+    if (!st || typeof st !== 'object') return;
+    if (typeof st.minSize === 'number' && st.minSize > 0) minSize = st.minSize;
+    if (st.mode === 'select') {
+      mode = 'select';
+      document.body.className = 'selecting';
+      hint.textContent = String(st.hint || '');
+      hint.style.display = st.hint ? 'block' : 'none';
+      scrim.style.display = 'block';
+      setShadesVisible(false);
+      box.style.display = 'none';
+      dim.style.display = 'none';
+    } else if (st.mode === 'capturing') {
+      mode = 'capturing';
+      dragging = false;
+      document.body.className = st.autoScrolling ? 'capturing auto' : 'capturing';
+      scrim.style.display = 'none';
+      setShadesVisible(false);
+      hint.style.display = 'none';
+      if (st.rect) renderRect(st.rect, false);
+    }
+  });
+})();
+</script>
+</body>
+</html>

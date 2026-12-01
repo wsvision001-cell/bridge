@@ -13,8 +13,9 @@ const crypto = require('node:crypto');
 const { spawn: nodeSpawn } = require('node:child_process');
 const i18n = require('../i18n.cjs');
 const shell = require('./mac-shell.cjs');
+const scrollCaptureMod = require('./mac-scroll-capture.cjs');
 
-const MENU = shell.MENU_CONTEXT;
+const MENU = 'mac-menu';
 const mt = (zh, p) => i18n.tc(MENU, zh, p);
 
 const SCREENCAPTURE_BIN = '/usr/sbin/screencapture';
@@ -303,16 +304,18 @@ const FOCUS_COMPOSER_SCRIPT = `(async () => {
   }
 })()`;
 
-/** 标题栏截图按钮右键菜单模板（框选 / 整屏 / 隐藏窗口开关）。 */
+/** 标题栏截图按钮右键菜单模板（框选 / 整屏 / 滚动截图 / 隐藏窗口开关）。 */
 function screenshotMenuTemplate({
   hideWindows = false,
   onRegion,
   onFullscreen,
+  onScroll,
   onToggleHide,
 } = {}) {
   return [
     { label: mt('框选截图（⇧⌘A）'), click: () => { if (typeof onRegion === 'function') onRegion(); } },
     { label: mt('截取整个屏幕'), click: () => { if (typeof onFullscreen === 'function') onFullscreen(); } },
+    { label: mt('滚动截图（⇧⌘S）'), click: () => { if (typeof onScroll === 'function') onScroll(); } },
     { type: 'separator' },
     {
       label: mt('截图时隐藏 Bridge 窗口'),
@@ -351,6 +354,7 @@ function selectWindowsToHide(windows) {
 
 const noopMacScreenshot = () => ({
   capture: async () => ({ ok: false, reason: 'unsupported' }),
+  captureScroll: async () => ({ ok: false, reason: 'unsupported' }),
   popupMenu: () => false,
   handleChromeAction: () => false,
   isCapturing: () => false,
@@ -362,10 +366,15 @@ function createMacScreenshot({
   app,
   BrowserWindow,
   Menu,
+  ipcMain,
+  nativeImage,
   clipboard,
   dialog,
   shell: electronShell,
   systemPreferences,
+  getScreen = null,
+  getDesktopCapturer = null,
+  createScrollCapture = scrollCaptureMod.createMacScrollCapture,
   spawn = nodeSpawn,
   getWindows = null,
   resolveWindow = null,
@@ -574,12 +583,59 @@ function createMacScreenshot({
     }
   }
 
+  let scrollCapture = null;
+  function ensureScrollCapture() {
+    if (!scrollCapture && typeof createScrollCapture === 'function') {
+      scrollCapture = createScrollCapture({
+        BrowserWindow,
+        ipcMain,
+        clipboard,
+        nativeImage,
+        dialog,
+        shell: electronShell,
+        systemPreferences,
+        getScreen,
+        getDesktopCapturer,
+        spawn,
+        getHideOnCapture: () => getHideWindows(),
+        getWindows: () => (typeof getWindows === 'function' ? getWindows() : (BrowserWindow?.getAllWindows?.() || [])),
+        restoreWindows,
+        deliverImage: deliverToWindow,
+        notify,
+        log,
+        platform,
+        hideDelayMs,
+      });
+    }
+    return scrollCapture;
+  }
+
+  async function captureScroll({ sourceWin = null } = {}) {
+    if (capturing) return { ok: false, reason: 'busy' };
+    capturing = true;
+    const targetWin = resolveTargetWindow(sourceWin);
+    try {
+      const perm = await checkScreenPermission(targetWin);
+      if (perm !== 'proceed') return { ok: false, reason: perm };
+      const ctrl = ensureScrollCapture();
+      if (!ctrl || typeof ctrl.start !== 'function') return { ok: false, reason: 'unavailable' };
+      return await ctrl.start({ targetWin });
+    } catch (error) {
+      log('[mac-screenshot] 滚动截图异常：' + (error?.message || error));
+      try { notify(mt('截图失败，请重试')); } catch {}
+      return { ok: false, reason: String(error?.message || error) };
+    } finally {
+      capturing = false;
+    }
+  }
+
   function popupMenu(targetWin, point = null) {
     if (!alive(targetWin) || !Menu || typeof Menu.buildFromTemplate !== 'function') return false;
     const tpl = screenshotMenuTemplate({
       hideWindows: getHideWindows(),
       onRegion: () => { capture({ mode: 'region', sourceWin: targetWin }).catch(() => {}); },
       onFullscreen: () => { capture({ mode: 'fullscreen', sourceWin: targetWin }).catch(() => {}); },
+      onScroll: () => { captureScroll({ sourceWin: targetWin }).catch(() => {}); },
       onToggleHide: (val) => { setHideWindows(val); },
     });
     try {
@@ -606,6 +662,10 @@ function createMacScreenshot({
       capture({ mode: 'fullscreen', sourceWin: targetWin }).catch(() => {});
       return true;
     }
+    if (action === 'screenshot-scroll') {
+      captureScroll({ sourceWin: targetWin }).catch(() => {});
+      return true;
+    }
     if (action === 'screenshot-menu') {
       return popupMenu(targetWin, extra);
     }
@@ -614,6 +674,7 @@ function createMacScreenshot({
 
   return {
     capture,
+    captureScroll,
     popupMenu,
     handleChromeAction,
     isCapturing: () => capturing,

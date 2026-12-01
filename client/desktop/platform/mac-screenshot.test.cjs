@@ -378,7 +378,7 @@ function fakeEl({ cls = '', attrs = {}, editable = false, parent = null } = {}) 
   };
 }
 
-test('classifyWindowShortcut：⇧⌘A 触发框选截图；普通 ⌘A 保持全选放行；编辑器内放行、聊天输入框触发', () => {
+test('classifyWindowShortcut：⇧⌘A 触发框选截图、⇧⌘S 触发滚动截图；普通 ⌘A / ⌘S 保持放行；编辑器内放行、聊天输入框触发', () => {
   const ev = (over = {}) => ({
     key: 'A',
     code: 'KeyA',
@@ -395,8 +395,10 @@ test('classifyWindowShortcut：⇧⌘A 触发框选截图；普通 ⌘A 保持�
   });
 
   assert.equal(preload.classifyWindowShortcut(ev()), 'screenshot-region');
-  // 普通 ⌘A 不拦截（保持全选）
+  assert.equal(preload.classifyWindowShortcut(ev({ key: 'S', code: 'KeyS', keyCode: 83 })), 'screenshot-scroll');
+  // 普通 ⌘A（全选）与 ⌘S（保存）不拦截
   assert.equal(preload.classifyWindowShortcut(ev({ shiftKey: false, key: 'a' })), null);
+  assert.equal(preload.classifyWindowShortcut(ev({ shiftKey: false, key: 's', code: 'KeyS', keyCode: 83 })), null);
   assert.equal(preload.classifyWindowShortcut(ev({ metaKey: false, ctrlKey: true })), null);
   assert.equal(preload.classifyWindowShortcut(ev({ altKey: true })), null);
   assert.equal(preload.classifyWindowShortcut(ev({ repeat: true })), null);
@@ -405,6 +407,7 @@ test('classifyWindowShortcut：⇧⌘A 触发框选截图；普通 ⌘A 保持�
   const cmRoot = fakeEl({ cls: 'cm-editor cm-focused' });
   const cmLine = fakeEl({ cls: 'cm-line', parent: cmRoot });
   assert.equal(preload.classifyWindowShortcut(ev({ target: cmLine })), null);
+  assert.equal(preload.classifyWindowShortcut(ev({ key: 'S', code: 'KeyS', target: cmLine })), null);
   for (const cls of ['CodeMirror', 'monaco-editor', 'ProseMirror', 'ql-editor', 'xterm']) {
     const ed = fakeEl({ cls });
     assert.equal(preload.classifyWindowShortcut(ev({ target: fakeEl({ parent: ed }) })), null, cls);
@@ -412,9 +415,10 @@ test('classifyWindowShortcut：⇧⌘A 触发框选截图；普通 ⌘A 保持�
   const rich = fakeEl({ attrs: { contenteditable: 'true' }, editable: true });
   assert.equal(preload.classifyWindowShortcut(ev({ target: rich })), null);
 
-  // Bridge 聊天输入框触发截图
+  // Bridge 聊天输入框触发截图与滚动截图
   const claudeComposer = fakeEl({ cls: 'field', attrs: { 'data-sel-composer': '', contenteditable: 'true' }, editable: true });
   assert.equal(preload.classifyWindowShortcut(ev({ target: claudeComposer })), 'screenshot-region');
+  assert.equal(preload.classifyWindowShortcut(ev({ key: 'S', code: 'KeyS', target: claudeComposer })), 'screenshot-scroll');
   const studioComposer = fakeEl({ cls: 'cp-field', attrs: { contenteditable: 'true' }, editable: true });
   assert.equal(preload.classifyWindowShortcut(ev({ target: studioComposer })), 'screenshot-region');
 });
@@ -667,7 +671,8 @@ test('英文文案：截图菜单、权限对话框、提示文案与 Dock 菜�
     for (const s of texts) assert.ok(!CJK.test(s), s);
     assert.equal(menu[0].label, 'Capture Selection (⇧⌘A)');
     assert.equal(menu[1].label, 'Capture Entire Screen');
-    assert.equal(menu[3].label, 'Hide Bridge Windows While Capturing');
+    assert.equal(menu[2].label, 'Scroll Capture (⇧⌘S)');
+    assert.equal(menu[4].label, 'Hide Bridge Windows While Capturing');
     assert.equal(dlg.buttons[0], 'Open System Settings');
     assert.equal(dlg.buttons[1], 'Capture Anyway');
     assert.ok(dock.some((x) => x.label === 'Screenshot'));

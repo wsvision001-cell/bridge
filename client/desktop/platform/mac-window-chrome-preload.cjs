@@ -69,7 +69,7 @@ function isEditorTarget(target, activeElement = null) {
 }
 
 /**
- * 判定 ⌘D（复制当前窗口）/ ⇧⌘D（新建窗口）/ ⇧⌘A（框选截图）：
+ * 判定 ⌘D（复制当前窗口）/ ⇧⌘D（新建窗口）/ ⇧⌘A（框选截图）/ ⇧⌘S（滚动截图）：
  * 焦点在编辑器内、组合键不对、重复连发、组字中或已被页面拦截时一律回 null（放行）。
  */
 function classifyWindowShortcut(e, activeElement = null) {
@@ -79,9 +79,11 @@ function classifyWindowShortcut(e, activeElement = null) {
   const k = typeof e.key === 'string' ? e.key.toLowerCase() : '';
   const isD = k === 'd' || e.code === 'KeyD';
   const isShiftA = Boolean(e.shiftKey) && (k === 'a' || e.code === 'KeyA');
-  if (!isD && !isShiftA) return null;
+  const isShiftS = Boolean(e.shiftKey) && (k === 's' || e.code === 'KeyS');
+  if (!isD && !isShiftA && !isShiftS) return null;
   if (isEditorTarget(e.target, activeElement)) return null;
   if (isShiftA) return 'screenshot-region';
+  if (isShiftS) return 'screenshot-scroll';
   return e.shiftKey ? 'new-window' : 'duplicate-window';
 }
 
