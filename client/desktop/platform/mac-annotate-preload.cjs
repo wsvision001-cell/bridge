@@ -22,6 +22,17 @@ contextBridge.exposeInMainWorld('BridgeAnnotateCapture', {
     ipcRenderer.on('mac-annotate:undo', listener);
     return () => ipcRenderer.removeListener('mac-annotate:undo', listener);
   },
+  onDeactivate(cb) {
+    if (typeof cb !== 'function') return () => {};
+    const listener = () => {
+      try { cb(); } catch {}
+    };
+    ipcRenderer.on('mac-annotate:deactivate', listener);
+    return () => ipcRenderer.removeListener('mac-annotate:deactivate', listener);
+  },
+  activate() {
+    ipcRenderer.send('mac-annotate:activate');
+  },
   ready() {
     ipcRenderer.send('mac-annotate:ready');
   },

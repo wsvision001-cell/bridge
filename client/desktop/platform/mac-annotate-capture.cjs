@@ -1,13 +1,13 @@
 'use strict';
 
-// macOS 微信式框选就地标记截图（纯客户端，不改 web/src，不落盘）：
-//   1. 先通过 desktopCapturer 抓光标所在显示器原分辨率整屏图冻结画面；
-//      不可用或抓取失败时返回 { fallback: true }，由调用方无缝回退 /usr/sbin/screencapture -i -c -x；
-//   2. 在该显示器上铺全屏、screen-saver 置顶、setContentProtection(true) 的覆盖窗：
-//      支持选区拖拽、8 控制点调大小、内部拖动、实时显示物理像素「宽 × 高」、
-//      微信风工具栏（矩形 / 箭头 / 自动递增序号 ①②③… / 5 色 / 撤销 ⌘Z / 取消 Esc / 完成 Enter 或双击）；
-//   3. 确认后按物理像素裁剪冻结图并等比合成标记（Retina 2x 清晰不糊），写入剪贴板，
-//      交回 mac-screenshot.cjs 恢复窗口并走既有 deliverToWindow（含查看器自动关闭与直贴）。
+// macOS 微信式框选就地标记截图（纯客户端，不改 web/src，不落盘，支持多显示器）：
+//   1. 先通过 desktopCapturer 为 screen.getAllDisplays() 的每块屏各抓一张原分辨率整屏冻结图；
+//      单屏失败跳过该屏并记日志，全部失败时返回 { fallback: true }，由调用方无缝回退 /usr/sbin/screencapture -i -c -x；
+//   2. 在每块抓帧成功的显示器上各铺全屏、screen-saver 置顶、setContentProtection(true) 的覆盖窗：
+//      支持在任意一块屏开始拖选（切换活动屏时清空其余屏选区，选区不跨屏）、8 控制点调大小、内部拖动、
+//      实时显示物理像素「宽 × 高」、微信风工具栏（矩形 / 箭头 / 自动递增序号 ①②③… / 5 色 / 撤销 ⌘Z / 取消 Esc / 完成 Enter 或双击）；
+//   3. 确认后按活动屏自己的 scaleFactor 与冻结帧物理像素裁剪并合成标记（Retina 2x 清晰不糊），写入剪贴板，
+//      销毁全部覆盖窗后交回 mac-screenshot.cjs 恢复窗口并走既有 deliverToWindow（含查看器自动关闭与直贴）。
 // 非 macOS 一律不注册 IPC、全部空操作。
 
 const path = require('node:path');
@@ -315,16 +315,20 @@ function createMacAnnotateCapture({
     if (ipcRegistered || !ipcMain || typeof ipcMain.on !== 'function') return;
     ipcRegistered = true;
     ipcMain.on('mac-annotate:ready', (e) => {
-      if (!activeSession || !alive(activeSession.overlayWin) || activeSession.overlayWin.webContents !== e.sender) return;
-      activeSession.onReady();
+      if (!activeSession || !activeSession.hasSender(e.sender)) return;
+      activeSession.onReady(e.sender);
+    });
+    ipcMain.on('mac-annotate:activate', (e) => {
+      if (!activeSession || !activeSession.hasSender(e.sender)) return;
+      activeSession.onActivate(e.sender);
     });
     ipcMain.on('mac-annotate:confirm', (e, payload) => {
-      if (!activeSession || !alive(activeSession.overlayWin) || activeSession.overlayWin.webContents !== e.sender) return;
-      activeSession.onConfirm(payload);
+      if (!activeSession || !activeSession.hasSender(e.sender)) return;
+      activeSession.onConfirm(payload, e.sender);
     });
     ipcMain.on('mac-annotate:cancel', (e) => {
-      if (!activeSession || !alive(activeSession.overlayWin) || activeSession.overlayWin.webContents !== e.sender) return;
-      activeSession.onCancel();
+      if (!activeSession || !activeSession.hasSender(e.sender)) return;
+      activeSession.onCancel(e.sender);
     });
   }
 
@@ -336,95 +340,184 @@ function createMacAnnotateCapture({
       return { ok: false, fallback: true, reason: 'desktopCapturer-unavailable' };
     }
 
-    // 1. 抓取光标所在显示器整屏原分辨率冻结图
-    let display = null;
+    // 1. 枚举全部显示器，并为每块屏按各自物理像素（bounds × scaleFactor）抓取冻结帧
     let allDisplays = [];
-    let frozenThumb = null;
-    let imgSize = null;
-    let pngBuf = null;
+    let cursorDisplayId = null;
     try {
-      const pt = typeof screenMod.getCursorScreenPoint === 'function' ? screenMod.getCursorScreenPoint() : { x: 0, y: 0 };
-      allDisplays = typeof screenMod.getAllDisplays === 'function' ? screenMod.getAllDisplays() : [];
-      display = typeof screenMod.getDisplayNearestPoint === 'function'
-        ? screenMod.getDisplayNearestPoint(pt)
-        : (typeof screenMod.getPrimaryDisplay === 'function' ? screenMod.getPrimaryDisplay() : allDisplays[0]);
-      if (!display || !display.bounds) {
+      allDisplays = scrollCapture.listDisplays(screenMod);
+      if (!allDisplays.length) {
         return { ok: false, fallback: true, reason: 'no-display' };
       }
-      const sf = Number(display.scaleFactor) > 0 ? Number(display.scaleFactor) : 1;
+      cursorDisplayId = scrollCapture.findCursorDisplayId(screenMod, allDisplays);
+      log(`[mac-annotate] 检测到 ${allDisplays.length} 块显示器：` + allDisplays.map(scrollCapture.formatDisplaySummary).join(' | '));
+    } catch (error) {
+      log('[mac-annotate] 读取显示器列表失败：' + (error?.message || error));
+      return { ok: false, fallback: true, reason: String(error?.message || error) };
+    }
+
+    // 按唯一物理尺寸分组并发抓帧：不同缩放比/分辨率的屏各自拿到原生尺寸，相同分辨率复用一次调用
+    const sizeGroups = new Map();
+    const displaySizeKeys = [];
+    for (const d of allDisplays) {
+      const sf = Number(d.scaleFactor) > 0 ? Number(d.scaleFactor) : 1;
       const thumbSize = {
-        width: Math.max(1, Math.round(display.bounds.width * sf)),
-        height: Math.max(1, Math.round(display.bounds.height * sf)),
+        width: Math.max(1, Math.round(d.bounds.width * sf)),
+        height: Math.max(1, Math.round(d.bounds.height * sf)),
       };
-      const sources = await dc.getSources({ types: ['screen'], thumbnailSize: thumbSize });
-      const src = scrollCapture.matchDisplaySource(sources, display, allDisplays);
-      frozenThumb = src && src.thumbnail;
+      const key = `${thumbSize.width}x${thumbSize.height}`;
+      displaySizeKeys.push({ display: d, thumbSize, key });
+      if (!sizeGroups.has(key)) sizeGroups.set(key, thumbSize);
+    }
+
+    const groupResults = new Map();
+    await Promise.all(Array.from(sizeGroups.entries()).map(async ([key, thumbSize]) => {
+      try {
+        const sources = await dc.getSources({ types: ['screen'], thumbnailSize: thumbSize });
+        groupResults.set(key, { sources: Array.isArray(sources) ? sources : [], error: null });
+      } catch (error) {
+        groupResults.set(key, { sources: [], error });
+      }
+    }));
+
+    const capturedDisplays = [];
+    let lastFailReason = 'empty-thumbnail';
+    for (let i = 0; i < displaySizeKeys.length; i += 1) {
+      const { display: d, thumbSize, key } = displaySizeKeys[i];
+      const grp = groupResults.get(key);
+      if (!grp || grp.error) {
+        const msg = String(grp?.error?.message || grp?.error || 'getSources-failed');
+        lastFailReason = msg;
+        log(`[mac-annotate] 跳过显示器 ${scrollCapture.formatDisplaySummary(d)}：抓帧失败（${msg}）`);
+        continue;
+      }
+      const src = scrollCapture.matchDisplaySource(grp.sources, d, allDisplays);
+      const frozenThumb = src && src.thumbnail;
       if (!frozenThumb || (typeof frozenThumb.isEmpty === 'function' && frozenThumb.isEmpty())) {
-        return { ok: false, fallback: true, reason: 'empty-thumbnail' };
+        lastFailReason = 'empty-thumbnail';
+        log(`[mac-annotate] 跳过显示器 ${scrollCapture.formatDisplaySummary(d)}：未取到有效冻结帧`);
+        continue;
       }
-      imgSize = typeof frozenThumb.getSize === 'function' ? frozenThumb.getSize() : thumbSize;
+      const imgSize = typeof frozenThumb.getSize === 'function' ? frozenThumb.getSize() : thumbSize;
       if (!imgSize || !(imgSize.width > 0) || !(imgSize.height > 0)) {
-        return { ok: false, fallback: true, reason: 'invalid-thumbnail-size' };
+        lastFailReason = 'invalid-thumbnail-size';
+        log(`[mac-annotate] 跳过显示器 ${scrollCapture.formatDisplaySummary(d)}：冻结帧尺寸无效`);
+        continue;
       }
-      pngBuf = typeof frozenThumb.toPNG === 'function' ? frozenThumb.toPNG() : null;
+      let pngBuf = null;
+      try {
+        pngBuf = typeof frozenThumb.toPNG === 'function' ? frozenThumb.toPNG() : null;
+      } catch {
+        pngBuf = null;
+      }
       if (!pngBuf || !pngBuf.length) {
         // 允许单测假 nativeImage 只提供 toBitmap 而不实现 toPNG
-        const bmp = typeof frozenThumb.toBitmap === 'function' ? frozenThumb.toBitmap() : null;
+        let bmp = null;
+        try { bmp = typeof frozenThumb.toBitmap === 'function' ? frozenThumb.toBitmap() : null; } catch {}
         if (!bmp || bmp.length < imgSize.width * imgSize.height * 4) {
-          return { ok: false, fallback: true, reason: 'empty-png' };
+          lastFailReason = 'empty-png';
+          log(`[mac-annotate] 跳过显示器 ${scrollCapture.formatDisplaySummary(d)}：冻结帧内容为空`);
+          continue;
         }
       }
-    } catch (error) {
-      log('[mac-annotate] desktopCapturer 抓屏失败：' + (error?.message || error));
-      return { ok: false, fallback: true, reason: String(error?.message || error) };
+      capturedDisplays.push({
+        display: d,
+        displayId: d.id != null ? String(d.id) : String(i),
+        frozenThumb,
+        imgSize,
+        pngBuf,
+      });
+    }
+
+    if (!capturedDisplays.length) {
+      log('[mac-annotate] 全部显示器抓帧失败：' + lastFailReason);
+      return { ok: false, fallback: true, reason: lastFailReason };
     }
 
     ensureIpc();
 
     return await new Promise((resolve) => {
       let finished = false;
-      let shown = false;
-      let readyTimer = null;
-      let overlayWin = null;
-      let overlayBounds = { ...display.bounds };
+      const records = [];
+      let activeRec = null;
 
-      const clearReadyTimer = () => {
-        if (readyTimer) { clearTimeout(readyTimer); readyTimer = null; }
+      const findRecordBySender = (sender) => {
+        if (!sender) return null;
+        return records.find((r) => alive(r.overlayWin) && r.overlayWin.webContents === sender) || null;
       };
 
-      const showOverlay = () => {
-        if (finished || shown || !alive(overlayWin)) return;
-        shown = true;
-        clearReadyTimer();
-        // 隐藏 Bridge 窗口后系统会把焦点切给别的应用；这里只激活覆盖窗，确保首次按 Esc/Enter/⌘Z 立刻生效
-        try { app?.focus?.({ steal: true }); } catch { try { app?.focus?.(); } catch {} }
-        try { overlayWin.show(); } catch {}
-        try { overlayWin.focus(); } catch {}
-        try { overlayWin.webContents?.focus?.(); } catch {}
+      const clearRecTimer = (rec) => {
+        if (rec && rec.readyTimer) {
+          clearTimeout(rec.readyTimer);
+          rec.readyTimer = null;
+        }
+      };
+
+      const showOverlay = (rec, isPrimaryFocus) => {
+        if (finished || !rec || rec.shown || !alive(rec.overlayWin)) return;
+        rec.shown = true;
+        clearRecTimer(rec);
+        if (isPrimaryFocus) {
+          // 隐藏 Bridge 窗口后系统会把焦点切给别的应用；这里只激活光标所在屏覆盖窗，确保首次按 Esc/Enter/⌘Z 立刻生效
+          try { app?.focus?.({ steal: true }); } catch { try { app?.focus?.(); } catch {} }
+          try { rec.overlayWin.show(); } catch {}
+          try { rec.overlayWin.focus(); } catch {}
+          try { rec.overlayWin.webContents?.focus?.(); } catch {}
+        } else {
+          try {
+            if (typeof rec.overlayWin.showInactive === 'function') rec.overlayWin.showInactive();
+            else rec.overlayWin.show();
+          } catch {}
+        }
       };
 
       const finish = (result) => {
         if (finished) return;
         finished = true;
-        activeSession = null;
-        clearReadyTimer();
-        const winToDestroy = overlayWin;
-        overlayWin = null;
-        if (alive(winToDestroy)) {
-          try { winToDestroy.destroy(); } catch {}
+        const snapshot = records.splice(0, records.length);
+        activeRec = null;
+        for (const rec of snapshot) {
+          clearRecTimer(rec);
+          const winToDestroy = rec.overlayWin;
+          rec.overlayWin = null;
+          rec.frozenThumb = null;
+          rec.pngBuf = null;
+          if (alive(winToDestroy)) {
+            try { winToDestroy.destroy(); } catch {}
+          }
         }
-        frozenThumb = null;
-        pngBuf = null;
+        activeSession = null;
         resolve(result);
       };
 
-      const handleConfirm = (payload) => {
+      const handleActivate = (sender) => {
+        if (finished) return;
+        const rec = findRecordBySender(sender);
+        if (!rec) return;
+        if (activeRec !== rec) {
+          activeRec = rec;
+          log('[mac-annotate] 选中活动显示器 ' + scrollCapture.formatDisplaySummary(rec.display));
+        }
+        if (alive(rec.overlayWin) && !rec.overlayWin.isFocused?.()) {
+          try { rec.overlayWin.focus(); } catch {}
+        }
+        for (const other of records) {
+          if (other === rec || !alive(other.overlayWin)) continue;
+          try { other.overlayWin.webContents.send('mac-annotate:deactivate'); } catch {}
+        }
+      };
+
+      const handleConfirm = (payload, sender) => {
         if (finished) return;
         try {
-          if (alive(overlayWin) && typeof overlayWin.getBounds === 'function') {
-            try { overlayBounds = overlayWin.getBounds(); } catch {}
+          const rec = findRecordBySender(sender) || activeRec || records[0];
+          if (!rec) {
+            finish({ ok: false, reason: 'no-active-overlay' });
+            return;
           }
-          const mapped = overlayRectToPhysicalCrop(payload?.rect, display, overlayBounds, imgSize);
+          if (alive(rec.overlayWin) && typeof rec.overlayWin.getBounds === 'function') {
+            try { rec.overlayBounds = rec.overlayWin.getBounds(); } catch {}
+          }
+          const mapped = overlayRectToPhysicalCrop(payload?.rect, rec.display, rec.overlayBounds, rec.imgSize);
           if (!mapped) {
             finish({ ok: false, cancelled: true, reason: 'too-small' });
             return;
@@ -432,7 +525,7 @@ function createMacAnnotateCapture({
           const annotations = Array.isArray(payload?.annotations) ? payload.annotations : [];
           let outImg = null;
 
-          // 优先采用覆盖窗物理像素 canvas 导出的无损 PNG（Retina 清晰文字与抗锯齿矢量）
+          // 优先采用活动屏覆盖窗物理像素 canvas 导出的无损 PNG（Retina 清晰文字与抗锯齿矢量）
           if (typeof payload?.pngBase64 === 'string' && payload.pngBase64.length > 0
             && typeof nativeImage.createFromBuffer === 'function') {
             const rawPng = Buffer.from(payload.pngBase64, 'base64');
@@ -441,17 +534,17 @@ function createMacAnnotateCapture({
             }
           }
 
-          // 若未提供渲染端 PNG（或单测无真实 canvas），直接在主进程按物理像素裁剪并合成 BGRA
+          // 若未提供渲染端 PNG（或单测无真实 canvas），直接在主进程用活动屏冻结帧与缩放比裁剪合成 BGRA
           if (!outImg || (typeof outImg.isEmpty === 'function' && outImg.isEmpty())) {
-            const fullBmp = typeof frozenThumb?.toBitmap === 'function' ? frozenThumb.toBitmap() : null;
-            if (!fullBmp || fullBmp.length < imgSize.width * imgSize.height * 4) {
+            const fullBmp = typeof rec.frozenThumb?.toBitmap === 'function' ? rec.frozenThumb.toBitmap() : null;
+            if (!fullBmp || fullBmp.length < rec.imgSize.width * rec.imgSize.height * 4) {
               finish({ ok: false, reason: 'compose-failed' });
               return;
             }
             const composed = compositeAnnotatedBitmap(
               fullBmp,
-              imgSize.width,
-              imgSize.height,
+              rec.imgSize.width,
+              rec.imgSize.height,
               mapped.physical,
               annotations,
               {
@@ -471,9 +564,10 @@ function createMacAnnotateCapture({
 
           const outSize = typeof outImg.getSize === 'function' ? outImg.getSize() : mapped.physical;
           clipboard?.writeImage?.(outImg);
-          log(`[mac-annotate] 框选完成 size=${outSize.width}x${outSize.height} annotations=${annotations.length}`);
+          log(`[mac-annotate] 框选完成 ${scrollCapture.formatDisplaySummary(rec.display)} size=${outSize.width}x${outSize.height} annotations=${annotations.length}`);
           finish({
             ok: true,
+            displayId: rec.display.id,
             width: outSize.width,
             height: outSize.height,
             annotationCount: annotations.length,
@@ -485,94 +579,138 @@ function createMacAnnotateCapture({
         }
       };
 
+      const focusTargetDisplayId = capturedDisplays.some((c) => c.display.id === cursorDisplayId)
+        ? cursorDisplayId
+        : capturedDisplays[0].display.id;
+
       activeSession = {
-        get overlayWin() { return overlayWin; },
-        onReady: showOverlay,
+        get overlayWin() { return activeRec?.overlayWin || records[0]?.overlayWin || null; },
+        hasSender: (sender) => Boolean(findRecordBySender(sender)),
+        onReady: (sender) => {
+          const rec = findRecordBySender(sender);
+          if (rec) showOverlay(rec, rec.display.id === focusTargetDisplayId);
+        },
+        onActivate: handleActivate,
         onConfirm: handleConfirm,
         onCancel: () => finish({ ok: false, cancelled: true, reason: 'cancelled' }),
       };
 
-      try {
-        overlayWin = new BrowserWindow({
-          ...display.bounds,
-          transparent: true,
-          backgroundColor: '#00000000',
-          frame: false,
-          hasShadow: false,
-          roundedCorners: false,
-          resizable: false,
-          movable: false,
-          minimizable: false,
-          maximizable: false,
-          fullscreenable: false,
-          enableLargerThanScreen: true,
-          skipTaskbar: true,
-          alwaysOnTop: true,
-          focusable: true,
-          show: false,
-          title: 'bridge-annotate-overlay',
-          ...indicatorWindow.extraOptions(platform),
-          webPreferences: {
-            preload: PRELOAD_PATH,
-            contextIsolation: true,
-            nodeIntegration: false,
-            sandbox: true,
-          },
-        });
-        indicatorWindow.pinOnTop(overlayWin, platform);
-        try { overlayWin.setBounds?.(display.bounds); } catch {}
-        try { overlayWin.setContentProtection(true); } catch {}
-        if (typeof overlayWin.getBounds === 'function') {
-          try { overlayBounds = overlayWin.getBounds(); } catch {}
-        }
+      const labels = annotateLabels();
 
-        overlayWin.on('closed', () => {
-          if (!finished) finish({ ok: false, cancelled: true, reason: 'overlay-closed' });
-        });
-        // 拦截 ⌘Z 防止被 macOS 原生「编辑 › 撤销」菜单吞掉，直接转发给覆盖窗撤销上一条标记
-        overlayWin.webContents.on?.('before-input-event', (event, input) => {
-          if (input?.type !== 'keyDown') return;
-          const key = String(input.key || '').toLowerCase();
-          if ((input.meta || input.control) && !input.shift && !input.alt && key === 'z') {
-            event.preventDefault();
-            try { overlayWin.webContents.send('mac-annotate:undo'); } catch {}
-          }
-        });
-        overlayWin.webContents.once('did-finish-load', () => {
-          if (finished || !alive(overlayWin)) return;
+      for (const item of capturedDisplays) {
+        const rec = {
+          display: item.display,
+          displayId: item.displayId,
+          frozenThumb: item.frozenThumb,
+          imgSize: item.imgSize,
+          pngBuf: item.pngBuf,
+          overlayWin: null,
+          overlayBounds: { ...item.display.bounds },
+          shown: false,
+          readyTimer: null,
+        };
+        const isPrimaryFocus = rec.display.id === focusTargetDisplayId;
+        try {
+          const overlayWin = new BrowserWindow({
+            ...rec.display.bounds,
+            transparent: true,
+            backgroundColor: '#00000000',
+            frame: false,
+            hasShadow: false,
+            roundedCorners: false,
+            resizable: false,
+            movable: false,
+            minimizable: false,
+            maximizable: false,
+            fullscreenable: false,
+            enableLargerThanScreen: true,
+            skipTaskbar: true,
+            alwaysOnTop: true,
+            focusable: true,
+            show: false,
+            title: 'bridge-annotate-overlay',
+            ...indicatorWindow.extraOptions(platform),
+            webPreferences: {
+              preload: PRELOAD_PATH,
+              contextIsolation: true,
+              nodeIntegration: false,
+              sandbox: true,
+            },
+          });
+          rec.overlayWin = overlayWin;
+          records.push(rec);
+
+          indicatorWindow.pinOnTop(overlayWin, platform);
+          try { overlayWin.setBounds?.(rec.display.bounds); } catch {}
+          try { overlayWin.setContentProtection(true); } catch {}
           if (typeof overlayWin.getBounds === 'function') {
-            try { overlayBounds = overlayWin.getBounds(); } catch {}
+            try { rec.overlayBounds = overlayWin.getBounds(); } catch {}
           }
-          const pngDataUrl = pngBuf && pngBuf.length
-            ? ('data:image/png;base64,' + pngBuf.toString('base64'))
-            : '';
-          try {
-            overlayWin.webContents.send('mac-annotate:init', {
-              pngDataUrl,
-              displayBounds: { ...display.bounds },
-              overlayBounds: { ...overlayBounds },
-              scaleFactor: Number(display.scaleFactor) > 0 ? Number(display.scaleFactor) : 1,
-              imageWidth: imgSize.width,
-              imageHeight: imgSize.height,
-              minSize: MIN_SELECTION_SIZE,
-              colors: ANNOTATE_COLORS,
-              labels: annotateLabels(),
-            });
-          } catch {}
-          if (readyFallbackMs > 0) {
-            readyTimer = setTimeout(showOverlay, readyFallbackMs);
-            readyTimer.unref?.();
-          } else {
-            showOverlay();
-          }
-        });
-        overlayWin.loadFile(OVERLAY_HTML).catch((err) => {
-          log('[mac-annotate] 覆盖窗加载失败：' + (err?.message || err));
-          finish({ ok: false, fallback: true, reason: 'overlay-load-failed' });
-        });
-      } catch (error) {
-        log('[mac-annotate] 创建覆盖窗失败：' + (error?.message || error));
-        finish({ ok: false, fallback: true, reason: String(error?.message || error) });
+
+          overlayWin.on('closed', () => {
+            if (!finished) finish({ ok: false, cancelled: true, reason: 'overlay-closed' });
+          });
+          // 拦截 ⌘Z 防止被 macOS 原生「编辑 › 撤销」菜单吞掉，转发给活动屏覆盖窗撤销上一条标记
+          overlayWin.webContents.on?.('before-input-event', (event, input) => {
+            if (input?.type !== 'keyDown') return;
+            const key = String(input.key || '').toLowerCase();
+            if ((input.meta || input.control) && !input.shift && !input.alt && key === 'z') {
+              event.preventDefault();
+              const target = (activeRec && alive(activeRec.overlayWin)) ? activeRec : rec;
+              if (alive(target.overlayWin)) {
+                try { target.overlayWin.webContents.send('mac-annotate:undo'); } catch {}
+              }
+            }
+          });
+          overlayWin.webContents.once('did-finish-load', () => {
+            if (finished || !alive(overlayWin)) return;
+            if (typeof overlayWin.getBounds === 'function') {
+              try { rec.overlayBounds = overlayWin.getBounds(); } catch {}
+            }
+            const pngDataUrl = rec.pngBuf && rec.pngBuf.length
+              ? ('data:image/png;base64,' + rec.pngBuf.toString('base64'))
+              : '';
+            try {
+              overlayWin.webContents.send('mac-annotate:init', {
+                displayId: rec.displayId,
+                pngDataUrl,
+                displayBounds: { ...rec.display.bounds },
+                overlayBounds: { ...rec.overlayBounds },
+                scaleFactor: Number(rec.display.scaleFactor) > 0 ? Number(rec.display.scaleFactor) : 1,
+                imageWidth: rec.imgSize.width,
+                imageHeight: rec.imgSize.height,
+                minSize: MIN_SELECTION_SIZE,
+                colors: ANNOTATE_COLORS,
+                labels,
+              });
+            } catch {}
+            if (readyFallbackMs > 0) {
+              rec.readyTimer = setTimeout(() => showOverlay(rec, isPrimaryFocus), readyFallbackMs);
+              rec.readyTimer.unref?.();
+            } else {
+              showOverlay(rec, isPrimaryFocus);
+            }
+          });
+          overlayWin.loadFile(OVERLAY_HTML).catch((err) => {
+            log(`[mac-annotate] 覆盖窗加载失败（${scrollCapture.formatDisplaySummary(rec.display)}）：` + (err?.message || err));
+            clearRecTimer(rec);
+            const idx = records.indexOf(rec);
+            if (idx >= 0) records.splice(idx, 1);
+            if (alive(overlayWin)) { try { overlayWin.destroy(); } catch {} }
+            rec.overlayWin = null;
+            if (!finished && records.length === 0) {
+              finish({ ok: false, fallback: true, reason: 'overlay-load-failed' });
+            }
+          });
+        } catch (error) {
+          log(`[mac-annotate] 创建覆盖窗失败（${scrollCapture.formatDisplaySummary(rec.display)}）：` + (error?.message || error));
+          const idx = records.indexOf(rec);
+          if (idx >= 0) records.splice(idx, 1);
+        }
+      }
+
+      if (!finished && records.length === 0) {
+        finish({ ok: false, fallback: true, reason: 'overlay-create-failed' });
       }
     });
   }

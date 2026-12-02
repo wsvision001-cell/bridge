@@ -2,7 +2,7 @@
 
 // macOS 滚动长截图（任意 App 均可截取，纯客户端实现，不改 web/src）：
 //   1. 选区覆盖窗（透明、无边框、screen-saver 置顶、setContentProtection(true) 不进截图）：
-//      铺在光标所在显示器上，左键拖选矩形并实时显示尺寸，Esc / 右键 / <80×80 视为取消；
+//      铺在全部显示器上，在哪块屏左键拖选矩形就以那块屏为准并立即关闭其余屏覆盖窗，Esc / 右键 / <80×80 视为取消；
 //   2. 确定选区后覆盖窗切为鼠标穿透（setIgnoreMouseEvents(true, { forward: true })）只留描边，
 //      旁边起可点击的浮动控制条（同样置顶 + content-protected + focusable:false 不抢目标 App 焦点）：
 //      「自动滚动」「完成」「取消」+ 实时已拼接高度；
@@ -273,17 +273,64 @@ function cropBitmapRegion(bitmapBuf, fullWidth, fullHeight, rect) {
   return { width, height, data: out };
 }
 
+/** 枚举所有可用显示器；getAllDisplays 为空时按指针或主屏兜底。 */
+function listDisplays(screenMod) {
+  let displays = [];
+  if (typeof screenMod?.getAllDisplays === 'function') {
+    const raw = screenMod.getAllDisplays();
+    if (Array.isArray(raw)) {
+      displays = raw.filter((d) => d && d.bounds && Number(d.bounds.width) > 0 && Number(d.bounds.height) > 0);
+    }
+  }
+  if (!displays.length) {
+    let fallback = null;
+    try {
+      const pt = typeof screenMod?.getCursorScreenPoint === 'function' ? screenMod.getCursorScreenPoint() : { x: 0, y: 0 };
+      fallback = typeof screenMod?.getDisplayNearestPoint === 'function'
+        ? screenMod.getDisplayNearestPoint(pt)
+        : (typeof screenMod?.getPrimaryDisplay === 'function' ? screenMod.getPrimaryDisplay() : null);
+    } catch {}
+    if (fallback && fallback.bounds && Number(fallback.bounds.width) > 0 && Number(fallback.bounds.height) > 0) {
+      displays = [fallback];
+    }
+  }
+  return displays;
+}
+
+/** 格式化单块显示器摘要（供日志打印：id / bounds / scaleFactor）。 */
+function formatDisplaySummary(d) {
+  const b = d?.bounds || {};
+  const sf = Number(d?.scaleFactor) > 0 ? Number(d.scaleFactor) : 1;
+  return `id=${d?.id ?? 'unknown'} bounds=(${Math.round(Number(b.x) || 0)},${Math.round(Number(b.y) || 0)},${Math.round(Number(b.width) || 0)}x${Math.round(Number(b.height) || 0)}) scale=${sf}`;
+}
+
+/** 查找光标所在显示器 id，找不到回退第一块屏。 */
+function findCursorDisplayId(screenMod, displays) {
+  try {
+    const pt = typeof screenMod?.getCursorScreenPoint === 'function' ? screenMod.getCursorScreenPoint() : null;
+    if (pt && typeof screenMod?.getDisplayNearestPoint === 'function') {
+      const nearest = screenMod.getDisplayNearestPoint(pt);
+      if (nearest && nearest.id != null) return nearest.id;
+    }
+  } catch {}
+  return displays[0]?.id ?? null;
+}
+
 /** 从 desktopCapturer.getSources 结果中匹配指定显示器。 */
 function matchDisplaySource(sources, display, allDisplays = []) {
   if (!Array.isArray(sources) || !sources.length) return null;
   const targetId = display && display.id != null ? String(display.id) : '';
-  if (targetId) {
+  const hasAnyDisplayId = sources.some((s) => s && s.display_id != null && String(s.display_id) !== '');
+  if (targetId && hasAnyDisplayId) {
     const byId = sources.find((s) => s && String(s.display_id || '') === targetId);
     if (byId) return byId;
+    // 多屏且源列表含 display_id 时找不到对应屏，绝不拿另一块屏的画面顶替
+    if (Array.isArray(allDisplays) && allDisplays.length > 1) return null;
   }
   if (Array.isArray(allDisplays) && allDisplays.length && display) {
     const idx = allDisplays.findIndex((d) => d && d.id === display.id);
     if (idx >= 0 && sources[idx]) return sources[idx];
+    if (allDisplays.length > 1) return null;
   }
   return sources[0];
 }
@@ -368,12 +415,12 @@ function createMacScrollCapture({
     if (ipcRegistered || !ipcMain || typeof ipcMain.on !== 'function') return;
     ipcRegistered = true;
     ipcMain.on('mac-scroll:select', (e, rect) => {
-      if (!activeSession || !alive(activeSession.overlayWin) || activeSession.overlayWin.webContents !== e.sender) return;
-      activeSession.onSelect(rect);
+      if (!activeSession || !activeSession.hasOverlaySender(e.sender)) return;
+      activeSession.onSelect(rect, e.sender);
     });
     ipcMain.on('mac-scroll:cancel', (e) => {
       if (!activeSession) return;
-      const fromOverlay = alive(activeSession.overlayWin) && activeSession.overlayWin.webContents === e.sender;
+      const fromOverlay = activeSession.hasOverlaySender(e.sender);
       const fromBar = alive(activeSession.barWin) && activeSession.barWin.webContents === e.sender;
       if (!fromOverlay && !fromBar) return;
       activeSession.onCancel();
@@ -417,6 +464,7 @@ function createMacScrollCapture({
 
     return new Promise((resolve) => {
       let finished = false;
+      const selectOverlays = [];
       let overlayWin = null;
       let barWin = null;
       let manualTimer = null;
@@ -792,21 +840,40 @@ function createMacScrollCapture({
         }
       }
 
-      async function beginCapturing(rect) {
+      async function beginCapturing(rect, sender = null) {
         if (finished || phase !== 'select') return;
+        const picked = (sender && selectOverlays.find((it) => alive(it.win) && it.win.webContents === sender))
+          || selectOverlays.find((it) => alive(it.win))
+          || null;
+        if (!picked) {
+          await finishSession({ save: false, reason: 'no-overlay' });
+          return;
+        }
         let overlayBounds = null;
-        try { overlayBounds = alive(overlayWin) && typeof overlayWin.getBounds === 'function' ? overlayWin.getBounds() : null; } catch {}
-        const mapped = localToGlobalDip(rect, display.bounds, overlayBounds);
+        try { overlayBounds = typeof picked.win.getBounds === 'function' ? picked.win.getBounds() : null; } catch {}
+        const mapped = localToGlobalDip(rect, picked.display.bounds, overlayBounds);
         if (!mapped) {
           await finishSession({ save: false, cancelled: true, reason: 'too-small' });
           return;
         }
         phase = 'capturing';
+        display = picked.display;
+        overlayWin = picked.win;
         selectionLocal = mapped.local;
         selectionOverlay = mapped.overlay;
         selectionGlobal = mapped.global;
+        log(`[mac-scroll] 选中显示器 ${formatDisplaySummary(display)} 选区 global=(${selectionGlobal.x},${selectionGlobal.y},${selectionGlobal.width}x${selectionGlobal.height})`);
 
-        // 1. 选区确定：覆盖窗立刻切为鼠标穿透，只留描边
+        // 0. 选定目标屏后，立即关闭其余显示器的选区覆盖窗
+        for (const it of selectOverlays) {
+          if (it.win === overlayWin) continue;
+          if (alive(it.win)) {
+            try { it.win.destroy(); } catch {}
+          }
+        }
+        selectOverlays.length = 0;
+
+        // 1. 选区确定：选中屏的覆盖窗立刻切为鼠标穿透，只留描边
         if (alive(overlayWin)) {
           try { overlayWin.setIgnoreMouseEvents(true, { forward: true }); } catch {}
           try { overlayWin.setFocusable?.(false); } catch {}
@@ -870,6 +937,7 @@ function createMacScrollCapture({
           },
         });
         indicatorWindow.pinOnTop(barWin, platform);
+        try { barWin.setBounds?.(barBounds); } catch {}
         try { barWin.setContentProtection(true); } catch {}
         barWin.on('closed', () => {
           if (!finished && phase === 'capturing') finishSession({ save: false, cancelled: true, reason: 'bar-closed' }).catch(() => {});
@@ -934,6 +1002,12 @@ function createMacScrollCapture({
           injector = null;
         }
         for (const f of [...tempFiles]) unlinkSafe(f);
+        for (const it of selectOverlays) {
+          if (it.win && it.win !== overlayWin && alive(it.win)) {
+            try { it.win.destroy(); } catch {}
+          }
+        }
+        selectOverlays.length = 0;
         if (alive(barWin)) {
           try { barWin.destroy(); } catch {}
         }
@@ -1015,72 +1089,106 @@ function createMacScrollCapture({
         }
       }
 
+      const hasOverlaySender = (sender) => {
+        if (!sender) return false;
+        if (alive(overlayWin) && overlayWin.webContents === sender) return true;
+        return selectOverlays.some((it) => alive(it.win) && it.win.webContents === sender);
+      };
+
       activeSession = {
-        get overlayWin() { return overlayWin; },
+        get overlayWin() { return overlayWin || selectOverlays[0]?.win || null; },
         get barWin() { return barWin; },
-        onSelect: (rect) => { beginCapturing(rect).catch((err) => { log('[mac-scroll] 选区启动失败：' + (err?.message || err)); finishSession({ save: false, reason: 'error' }); }); },
+        hasOverlaySender,
+        onSelect: (rect, sender) => { beginCapturing(rect, sender).catch((err) => { log('[mac-scroll] 选区启动失败：' + (err?.message || err)); finishSession({ save: false, reason: 'error' }); }); },
         onCancel: () => { finishSession({ save: false, cancelled: true, reason: 'cancelled' }); },
         onBarAction: (name) => { onBarAction(name).catch((err) => log('[mac-scroll] 控制条动作失败：' + (err?.message || err))); },
         cancel: () => { finishSession({ save: false, cancelled: true, reason: 'cancelled' }); },
       };
 
       try {
-        const pt = typeof screenMod.getCursorScreenPoint === 'function' ? screenMod.getCursorScreenPoint() : { x: 0, y: 0 };
-        allDisplays = typeof screenMod.getAllDisplays === 'function' ? screenMod.getAllDisplays() : [];
-        display = typeof screenMod.getDisplayNearestPoint === 'function'
-          ? screenMod.getDisplayNearestPoint(pt)
-          : (typeof screenMod.getPrimaryDisplay === 'function' ? screenMod.getPrimaryDisplay() : allDisplays[0]);
-        if (!display || !display.bounds) {
+        allDisplays = listDisplays(screenMod);
+        if (!allDisplays.length) {
           throw new Error('no display available');
         }
+        log(`[mac-scroll] 检测到 ${allDisplays.length} 块显示器：` + allDisplays.map(formatDisplaySummary).join(' | '));
+        const cursorDisplayId = findCursorDisplayId(screenMod, allDisplays);
 
-        overlayWin = new BrowserWindow({
-          ...display.bounds,
-          transparent: true,
-          backgroundColor: '#00000000',
-          frame: false,
-          hasShadow: false,
-          roundedCorners: false,
-          resizable: false,
-          movable: false,
-          minimizable: false,
-          maximizable: false,
-          fullscreenable: false,
-          enableLargerThanScreen: true,
-          skipTaskbar: true,
-          alwaysOnTop: true,
-          focusable: true,
-          show: false,
-          title: 'bridge-scroll-overlay',
-          ...indicatorWindow.extraOptions(platform),
-          webPreferences: {
-            preload: PRELOAD_PATH,
-            contextIsolation: true,
-            nodeIntegration: false,
-            sandbox: true,
-          },
-        });
-        indicatorWindow.pinOnTop(overlayWin, platform);
-        try { overlayWin.setBounds?.(display.bounds); } catch {}
-        try { overlayWin.setContentProtection(true); } catch {}
-        overlayWin.on('closed', () => {
-          if (!finished) finishSession({ save: false, cancelled: true, reason: 'overlay-closed' }).catch(() => {});
-        });
-        overlayWin.webContents.once('did-finish-load', () => {
-          pushOverlayState({
-            mode: 'select',
-            minSize: MIN_SELECTION_SIZE,
-            hint: mt('拖选滚动区域 · Esc 或右键取消'),
-          });
-          if (alive(overlayWin)) {
-            try { overlayWin.show(); } catch {}
-            try { overlayWin.focus(); } catch {}
+        for (const d of allDisplays) {
+          try {
+            const win = new BrowserWindow({
+              ...d.bounds,
+              transparent: true,
+              backgroundColor: '#00000000',
+              frame: false,
+              hasShadow: false,
+              roundedCorners: false,
+              resizable: false,
+              movable: false,
+              minimizable: false,
+              maximizable: false,
+              fullscreenable: false,
+              enableLargerThanScreen: true,
+              skipTaskbar: true,
+              alwaysOnTop: true,
+              focusable: true,
+              show: false,
+              title: 'bridge-scroll-overlay',
+              ...indicatorWindow.extraOptions(platform),
+              webPreferences: {
+                preload: PRELOAD_PATH,
+                contextIsolation: true,
+                nodeIntegration: false,
+                sandbox: true,
+              },
+            });
+            indicatorWindow.pinOnTop(win, platform);
+            try { win.setBounds?.(d.bounds); } catch {}
+            try { win.setContentProtection(true); } catch {}
+            const entry = { display: d, win };
+            selectOverlays.push(entry);
+
+            win.on('closed', () => {
+              if (!finished && (phase === 'select' || win === overlayWin)) {
+                finishSession({ save: false, cancelled: true, reason: 'overlay-closed' }).catch(() => {});
+              }
+            });
+            win.webContents.once('did-finish-load', () => {
+              if (finished || phase !== 'select' || !alive(win)) return;
+              try {
+                win.webContents.send('mac-scroll:state', {
+                  mode: 'select',
+                  minSize: MIN_SELECTION_SIZE,
+                  hint: mt('拖选滚动区域 · Esc 或右键取消'),
+                });
+              } catch {}
+              const shouldFocus = d.id === cursorDisplayId || selectOverlays[0]?.win === win && !selectOverlays.some((it) => it.display.id === cursorDisplayId);
+              if (shouldFocus) {
+                try { win.show(); } catch {}
+                try { win.focus(); } catch {}
+              } else {
+                try {
+                  if (typeof win.showInactive === 'function') win.showInactive();
+                  else win.show();
+                } catch {}
+              }
+            });
+            win.loadFile(OVERLAY_HTML).catch((err) => {
+              log(`[mac-scroll] 选区覆盖窗加载失败（${formatDisplaySummary(d)}）：` + (err?.message || err));
+              const idx = selectOverlays.indexOf(entry);
+              if (idx >= 0) selectOverlays.splice(idx, 1);
+              if (alive(win)) { try { win.destroy(); } catch {} }
+              if (!finished && phase === 'select' && selectOverlays.length === 0) {
+                finishSession({ save: false, reason: 'overlay-load-failed' });
+              }
+            });
+          } catch (err) {
+            log(`[mac-scroll] 创建选区覆盖窗失败（${formatDisplaySummary(d)}）：` + (err?.message || err));
           }
-        });
-        overlayWin.loadFile(OVERLAY_HTML).catch((err) => {
-          log('[mac-scroll] 选区覆盖窗加载失败：' + (err?.message || err));
-          finishSession({ save: false, reason: 'overlay-load-failed' });
-        });
+        }
+
+        if (!selectOverlays.length) {
+          throw new Error('overlay-create-failed');
+        }
       } catch (error) {
         log('[mac-scroll] 创建选区覆盖窗失败：' + (error?.message || error));
         finishSession({ save: false, reason: String(error?.message || error) });
@@ -1124,6 +1232,9 @@ module.exports = {
   accessibilityDialogOptions,
   buildScreencaptureRegionArgs,
   cropBitmapRegion,
+  listDisplays,
+  formatDisplaySummary,
+  findCursorDisplayId,
   matchDisplaySource,
   createMacScrollCapture,
 };

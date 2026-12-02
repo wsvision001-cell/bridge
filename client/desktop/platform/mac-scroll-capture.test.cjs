@@ -721,3 +721,249 @@ test('互斥锁与菜单项英文检查：普通截图与滚动截图共用 capt
     assert.equal(dlg.buttons[1], 'Scroll Manually');
   });
 });
+
+// —— 多显示器滚动截图测试：异构缩放比、负坐标副屏、菜单栏偏移、选定后即关其余屏、全屏取消 ——
+
+test('matchDisplaySource：多屏带 display_id 时严格匹配对应屏，缺屏返回 null 绝不误用另一屏画面', () => {
+  const disp1 = { id: 101, bounds: { x: 0, y: 0, width: 1000, height: 800 }, scaleFactor: 2 };
+  const disp2 = { id: 202, bounds: { x: -1200, y: -900, width: 1200, height: 900 }, scaleFactor: 1 };
+  const src1 = { display_id: '101', thumbnail: makeFakeNativeImage(2000, 1600, Buffer.alloc(16)) };
+  const src2 = { display_id: '202', thumbnail: makeFakeNativeImage(1200, 900, Buffer.alloc(16)) };
+
+  assert.equal(scrollMod.matchDisplaySource([src1, src2], disp2, [disp1, disp2]), src2);
+  assert.equal(scrollMod.matchDisplaySource([src1], disp2, [disp1, disp2]), null, '缺副屏源时不能拿主屏画面顶替');
+  assert.equal(scrollMod.matchDisplaySource([src1], disp1, [disp1]), src1);
+});
+
+test('双屏滚动截图：主屏 2x + 负坐标副屏(x<0, y<0) 1x + 菜单栏偏移，在副屏拖选后即关主屏覆盖窗并基于副屏抓帧/注入/落控制条', async () => {
+  const disp1 = { id: 101, bounds: { x: 0, y: 0, width: 1000, height: 800 }, workArea: { x: 0, y: 25, width: 1000, height: 775 }, scaleFactor: 2 };
+  const disp2 = { id: 202, bounds: { x: -1200, y: -900, width: 1200, height: 900 }, workArea: { x: -1200, y: -875, width: 1200, height: 875 }, scaleFactor: 1 };
+
+  // 副屏滚动内容：宽 200、总高 350（视口 200，可滚 150px 到底），铺在副屏局部坐标 (100, 75)（对应覆盖窗 y=50 + 菜单栏 25pt）
+  const W = 200;
+  const VH = 200;
+  const MAX_SCROLL = 150;
+  const doc = makePatternBitmap(W, VH + MAX_SCROLL, 77);
+  let scrollY = 0;
+
+  const makeSecScreenFrame = () => {
+    const scr = Buffer.alloc(1200 * 900 * 4);
+    for (let y = 0; y < VH; y += 1) {
+      doc.copy(scr, ((75 + y) * 1200 + 100) * 4, (scrollY + y) * W * 4, (scrollY + y + 1) * W * 4);
+    }
+    return scr;
+  };
+  const primaryScr = Buffer.alloc(2000 * 1600 * 4, 0xaa);
+
+  const ipcHandlers = new Map();
+  const createdWindows = [];
+  const dcCalls = [];
+  const injectorOps = [];
+  const writtenImages = [];
+  const restoredCalls = [];
+  const logs = [];
+  let clock = 1000;
+
+  // Bridge 窗口位于主屏（选区在副屏，因此应被隐藏并在结束后恢复）
+  const bridgeWin = {
+    id: 'bridge-main',
+    visible: true,
+    isDestroyed: () => false,
+    isVisible: () => bridgeWin.visible,
+    isMinimized: () => false,
+    isFullScreen: () => false,
+    getBounds: () => ({ x: 50, y: 50, width: 800, height: 600 }),
+    hide() { this.visible = false; },
+  };
+
+  class FakeDualWin extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.opts = opts;
+      // 模拟副屏菜单栏使副屏选区覆盖窗下移 25pt（barWin 保留传入 bounds）
+      const isSecOverlay = opts.title === 'bridge-scroll-overlay' && opts.x === disp2.bounds.x && opts.y === disp2.bounds.y;
+      this.bounds = isSecOverlay
+        ? { x: -1200, y: -875, width: 1200, height: 875 }
+        : { x: opts.x, y: opts.y, width: opts.width, height: opts.height };
+      this.isSecOverlay = isSecOverlay;
+      this.destroyed = false;
+      this.shown = false;
+      this.shownInactive = false;
+      this.focused = false;
+      this.contentProtected = false;
+      this.ignoreMouse = null;
+      this.sentStates = [];
+      this.webContents = Object.assign(new EventEmitter(), {
+        send: (ch, payload) => { this.sentStates.push({ ch, payload }); },
+      });
+      createdWindows.push(this);
+    }
+    isDestroyed() { return this.destroyed; }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setContentProtection(v) { this.contentProtected = v; }
+    setBounds(b) { if (!this.isSecOverlay) this.bounds = { ...b }; }
+    getBounds() { return { ...this.bounds }; }
+    setIgnoreMouseEvents(v, o) { this.ignoreMouse = { v, o }; }
+    setFocusable() {}
+    show() { this.shown = true; }
+    showInactive() { this.shown = true; this.shownInactive = true; }
+    focus() { this.focused = true; }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      this.emit('closed');
+    }
+    loadFile() {
+      setImmediate(() => this.webContents.emit('did-finish-load'));
+      return Promise.resolve();
+    }
+  }
+
+  const ctrl = scrollMod.createMacScrollCapture({
+    BrowserWindow: FakeDualWin,
+    ipcMain: { on: (ch, fn) => ipcHandlers.set(ch, fn) },
+    clipboard: { writeImage: (img) => writtenImages.push(img) },
+    nativeImage: { createFromBitmap: (d, { width, height }) => makeFakeNativeImage(width, height, d) },
+    systemPreferences: { isTrustedAccessibilityClient: () => true },
+    getScreen: () => ({
+      getCursorScreenPoint: () => ({ x: 400, y: 300 }),
+      getAllDisplays: () => [disp1, disp2],
+      getDisplayNearestPoint: () => disp1,
+    }),
+    getDesktopCapturer: () => ({
+      async getSources(opts) {
+        dcCalls.push(opts);
+        return [
+          { display_id: '101', thumbnail: makeFakeNativeImage(2000, 1600, primaryScr) },
+          { display_id: '202', thumbnail: makeFakeNativeImage(1200, 900, makeSecScreenFrame()) },
+        ];
+      },
+    }),
+    createInjector: () => ({
+      moveCursor: async (pt) => { injectorOps.push({ op: 'move', ...pt }); return { ok: true }; },
+      scrollAt: async (req) => {
+        injectorOps.push({ op: 'scroll', ...req });
+        scrollY = Math.max(0, Math.min(MAX_SCROLL, scrollY - req.dy));
+        return { ok: true };
+      },
+      dispose: () => {},
+    }),
+    getHideOnCapture: () => true,
+    getWindows: () => [bridgeWin],
+    restoreWindows: (list, tw, focus) => {
+      for (const w of list) w.visible = true;
+      restoredCalls.push({ list: [...list], tw, focus });
+    },
+    deliverImage: async () => ({ ok: true, pasted: true }),
+    log: (line) => logs.push(line),
+    platform: 'darwin',
+    manualIntervalMs: 5000,
+    hideDelayMs: 0,
+    now: () => clock,
+    wait: async (ms) => { clock += ms; },
+  });
+
+  const p = ctrl.start({});
+  await new Promise((r) => setImmediate(r));
+
+  // 两块屏均建选区覆盖窗，主屏聚焦、副屏 showInactive
+  assert.equal(createdWindows.length, 2);
+  const [overlay1, overlay2] = createdWindows;
+  assert.equal(overlay1.contentProtected, true);
+  assert.equal(overlay2.contentProtected, true);
+  assert.equal(overlay1.focused, true);
+  assert.equal(overlay2.shownInactive, true);
+
+  // 在副屏（overlay2）拖选 { x: 100, y: 50, width: 200, height: 200 }（叠加 25pt 菜单栏偏移 → local y=75, global=(-1100,-825)）
+  ipcHandlers.get('mac-scroll:select')({ sender: overlay2.webContents }, { x: 100, y: 50, width: W, height: VH });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // 选定副屏后主屏覆盖窗立即关闭，副屏覆盖窗切为鼠标穿透，浮动控制条落在副屏负坐标 workArea 内
+  assert.equal(overlay1.destroyed, true, '选定副屏后其余屏覆盖窗必须立即关闭');
+  assert.equal(overlay2.destroyed, false);
+  assert.equal(overlay2.ignoreMouse.v, true);
+  assert.equal(bridgeWin.visible, false, '主屏上的 Bridge 窗应被隐藏');
+  const barWin = createdWindows[2];
+  assert.ok(barWin && barWin.opts.title === 'bridge-scroll-bar');
+  assert.ok(barWin.bounds.x >= disp2.workArea.x && barWin.bounds.x + barWin.bounds.width <= disp2.workArea.x + disp2.workArea.width);
+  assert.ok(barWin.bounds.y >= disp2.workArea.y && barWin.bounds.y + barWin.bounds.height <= disp2.workArea.y + disp2.workArea.height);
+  assert.deepEqual(dcCalls[0].thumbnailSize, { width: 1200, height: 900 }, '抓帧尺寸必须按副屏 1x 计算');
+
+  // 点自动滚动直到自然滚底完成
+  ipcHandlers.get('mac-scroll:action')({ sender: barWin.webContents }, 'auto');
+  const res = await p;
+
+  assert.equal(res.ok, true);
+  assert.equal(res.reason, 'bottom-reached');
+  assert.equal(res.scroll.width, W);
+  assert.equal(res.scroll.height, VH + MAX_SCROLL);
+  assert.equal(writtenImages.length, 1);
+  assert.deepEqual(writtenImages[0].getSize(), { width: W, height: VH + MAX_SCROLL });
+  // 滚轮注入落点必须在副屏负坐标选区中心 (-1100+100 = -1000, -825+100 = -725)
+  assert.deepEqual(injectorOps[0], { op: 'move', x: -1000, y: -725 });
+  assert.ok(injectorOps.some((op) => op.op === 'scroll' && op.x === -1000 && op.y === -725 && op.dy < 0));
+  assert.equal(overlay2.destroyed, true);
+  assert.equal(barWin.destroyed, true);
+  assert.equal(bridgeWin.visible, true);
+  assert.equal(restoredCalls.length, 1);
+  assert.equal(ctrl.isActive(), false);
+  assert.ok(logs.some((l) => l.includes('检测到 2 块显示器') && l.includes('id=101') && l.includes('id=202')));
+  assert.ok(logs.some((l) => l.includes('选中显示器') && l.includes('id=202') && l.includes('global=(-1100,-825,200x200)')));
+});
+
+test('双屏滚动截图选区阶段取消：两扇覆盖窗一起销毁、不写剪贴板且释放活动态', async () => {
+  const disp1 = { id: 101, bounds: { x: 0, y: 0, width: 1000, height: 800 }, workArea: { x: 0, y: 25, width: 1000, height: 775 }, scaleFactor: 2 };
+  const disp2 = { id: 202, bounds: { x: -1200, y: -900, width: 1200, height: 900 }, workArea: { x: -1200, y: -875, width: 1200, height: 875 }, scaleFactor: 1 };
+  const ipcHandlers = new Map();
+  const createdWindows = [];
+  const written = [];
+
+  class FakeWin extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.bounds = { x: opts.x, y: opts.y, width: opts.width, height: opts.height };
+      this.destroyed = false;
+      this.webContents = Object.assign(new EventEmitter(), { send() {} });
+      createdWindows.push(this);
+    }
+    isDestroyed() { return this.destroyed; }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setContentProtection() {}
+    setBounds(b) { this.bounds = { ...b }; }
+    getBounds() { return { ...this.bounds }; }
+    show() {}
+    showInactive() {}
+    focus() {}
+    destroy() { if (!this.destroyed) { this.destroyed = true; this.emit('closed'); } }
+    loadFile() { setImmediate(() => this.webContents.emit('did-finish-load')); return Promise.resolve(); }
+  }
+
+  const ctrl = scrollMod.createMacScrollCapture({
+    BrowserWindow: FakeWin,
+    ipcMain: { on: (ch, fn) => ipcHandlers.set(ch, fn) },
+    clipboard: { writeImage: (img) => written.push(img) },
+    getScreen: () => ({
+      getCursorScreenPoint: () => ({ x: 100, y: 100 }),
+      getAllDisplays: () => [disp1, disp2],
+      getDisplayNearestPoint: () => disp1,
+    }),
+    platform: 'darwin',
+  });
+
+  const p = ctrl.start({});
+  await new Promise((r) => setImmediate(r));
+  assert.equal(createdWindows.length, 2);
+
+  // 在副屏按 Esc 取消
+  ipcHandlers.get('mac-scroll:cancel')({ sender: createdWindows[1].webContents });
+  const res = await p;
+  assert.equal(res.ok, false);
+  assert.equal(res.cancelled, true);
+  assert.equal(written.length, 0);
+  assert.equal(createdWindows[0].destroyed, true);
+  assert.equal(createdWindows[1].destroyed, true);
+  assert.equal(ctrl.isActive(), false);
+});

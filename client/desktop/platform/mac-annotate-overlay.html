@@ -600,13 +600,14 @@
       }
     }
 
-    // 开始框选新区域
+    // 开始框选新区域（多屏时通知主进程切换活动屏并清空其它屏选区）
     phase = 'selecting';
     activeTool = null;
     annotations.length = 0;
     previewAnn = null;
     sel = { x: Math.round(x), y: Math.round(y), width: 0, height: 0 };
     dragOp = { kind: 'select', sx: x, sy: y };
+    api.activate?.();
     renderOverlay();
   });
 
@@ -799,6 +800,18 @@
   }
 
   api.onUndo?.(undoLast);
+
+  // 多显示器切到另一块屏开始框选时：清空本屏选区/标记/工具栏并保持压暗，随时可再次在本屏拖选切回
+  api.onDeactivate?.(() => {
+    phase = 'selecting';
+    sel = null;
+    activeTool = null;
+    annotations.length = 0;
+    previewAnn = null;
+    dragOp = null;
+    hint.style.display = 'none';
+    renderOverlay();
+  });
 
   api.onInit((payload) => {
     if (!payload || typeof payload !== 'object') return;

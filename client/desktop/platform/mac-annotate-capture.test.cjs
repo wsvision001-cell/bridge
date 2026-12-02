@@ -483,3 +483,359 @@ test('非 macOS 空操作、英文文案无中文、覆盖窗内联脚本语法�
   assert.ok(m && m[1].length > 500);
   assert.doesNotThrow(() => new vm.Script(m[1], { filename: 'mac-annotate-overlay.html' }));
 });
+
+// —— 5. 多显示器测试：异构缩放比、负坐标副屏、菜单栏偏移、切屏、全关与容错回退 ——
+
+function createMultiDisplayAnnotateHost({
+  displays,
+  cursorDisplayIndex = 0,
+  overlayBoundsById = {},
+  getSourcesImpl,
+} = {}) {
+  const ipcHandlers = new Map();
+  const ipcMain = { on: (ch, fn) => ipcHandlers.set(ch, fn) };
+  const overlayWins = [];
+  const dcCalls = [];
+
+  class FakeMultiOverlayWin extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.opts = opts;
+      const matchDisp = displays.find((d) => d.bounds.x === opts.x && d.bounds.y === opts.y);
+      this.displayId = matchDisp ? matchDisp.id : null;
+      const customBounds = this.displayId != null ? overlayBoundsById[this.displayId] : null;
+      this.bounds = customBounds ? { ...customBounds } : { x: opts.x, y: opts.y, width: opts.width, height: opts.height };
+      this.destroyed = false;
+      this.shown = false;
+      this.shownInactive = false;
+      this.focused = false;
+      this.contentProtected = false;
+      this.sent = [];
+      this.webContents = Object.assign(new EventEmitter(), {
+        send: (ch, payload) => { this.sent.push({ ch, payload }); },
+        focus: () => {},
+      });
+      overlayWins.push(this);
+    }
+    isDestroyed() { return this.destroyed; }
+    isFocused() { return this.focused; }
+    setAlwaysOnTop() {}
+    setVisibleOnAllWorkspaces() {}
+    setContentProtection(v) { this.contentProtected = v; }
+    setBounds(b) {
+      const customBounds = this.displayId != null ? overlayBoundsById[this.displayId] : null;
+      if (!customBounds) this.bounds = { ...b };
+    }
+    getBounds() { return { ...this.bounds }; }
+    show() { this.shown = true; }
+    showInactive() { this.shown = true; this.shownInactive = true; }
+    focus() { this.focused = true; }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      this.emit('closed');
+    }
+    loadFile() {
+      setImmediate(() => this.webContents.emit('did-finish-load'));
+      return Promise.resolve();
+    }
+  }
+
+  const cursorDisp = displays[cursorDisplayIndex] || displays[0];
+  const screen = {
+    getCursorScreenPoint: () => ({ x: cursorDisp.bounds.x + 100, y: cursorDisp.bounds.y + 100 }),
+    getAllDisplays: () => displays,
+    getDisplayNearestPoint: () => cursorDisp,
+  };
+
+  const desktopCapturer = {
+    async getSources(opts) {
+      dcCalls.push(opts);
+      return await getSourcesImpl(opts);
+    },
+  };
+
+  return {
+    ipcMain,
+    BrowserWindow: FakeMultiOverlayWin,
+    screen,
+    desktopCapturer,
+    overlayWins,
+    dcCalls,
+    emitReady: (win) => ipcHandlers.get('mac-annotate:ready')({ sender: win.webContents }),
+    emitActivate: (win) => ipcHandlers.get('mac-annotate:activate')({ sender: win.webContents }),
+    emitConfirm: (win, payload) => ipcHandlers.get('mac-annotate:confirm')({ sender: win.webContents }, payload),
+    emitCancel: (win) => ipcHandlers.get('mac-annotate:cancel')({ sender: win.webContents }),
+  };
+}
+
+test('双屏框选标记：主屏 2x + 负坐标副屏(x<0, y<0) 1x + 菜单栏偏移，切到副屏裁剪尺寸与像素精确对位', async () => {
+  const disp1 = { id: 1, bounds: { x: 0, y: 0, width: 1000, height: 800 }, scaleFactor: 2 };
+  const disp2 = { id: 2, bounds: { x: -1200, y: -900, width: 1200, height: 900 }, scaleFactor: 1 };
+
+  // 主屏 2000x1600 填纯蓝；副屏 1200x900 填纯绿，并在物理 (150, 125) 处放独特标识像素 [99, 88, 77, 255]
+  const bmp1 = makeSolidBg(2000, 1600, [220, 10, 10, 255]);
+  const bmp2 = makeSolidBg(1200, 900, [20, 210, 30, 255]);
+  const markerOff = (125 * 1200 + 150) * 4;
+  bmp2[markerOff] = 99;
+  bmp2[markerOff + 1] = 88;
+  bmp2[markerOff + 2] = 77;
+  bmp2[markerOff + 3] = 255;
+
+  const host = createMultiDisplayAnnotateHost({
+    displays: [disp1, disp2],
+    cursorDisplayIndex: 0,
+    // 副屏覆盖窗受菜单栏影响下移 25pt：overlay.y = -875 (display.y = -900)
+    overlayBoundsById: {
+      2: { x: -1200, y: -875, width: 1200, height: 875 },
+    },
+    getSourcesImpl: async (opts) => {
+      if (opts.thumbnailSize.width === 2000) {
+        return [{ display_id: '1', thumbnail: makeFakeNativeImage(2000, 1600, bmp1) }];
+      }
+      return [{ display_id: '2', thumbnail: makeFakeNativeImage(1200, 900, bmp2) }];
+    },
+  });
+
+  const targetWin = makeFakeBridgeWin({ id: 40 });
+  const sideWin = makeFakeBridgeWin({ id: 41 });
+  const written = [];
+  const logs = [];
+
+  const ctrl = shotMod.createMacScreenshot({
+    app: { focus() {} },
+    BrowserWindow: Object.assign(host.BrowserWindow, {
+      getAllWindows: () => [targetWin, sideWin],
+      getFocusedWindow: () => targetWin,
+    }),
+    ipcMain: host.ipcMain,
+    nativeImage: {
+      createFromBitmap: (data, { width, height }) => makeFakeNativeImage(width, height, data),
+    },
+    clipboard: {
+      writeImage: (img) => written.push(img),
+      readImage: () => written.at(-1) || makeFakeNativeImage(0, 0),
+    },
+    systemPreferences: { getMediaAccessStatus: () => 'granted' },
+    getScreen: () => host.screen,
+    getDesktopCapturer: () => host.desktopCapturer,
+    getWindows: () => [targetWin, sideWin],
+    getHideOnCapture: () => true,
+    spawn: () => { throw new Error('should not spawn screencapture'); },
+    log: (line) => logs.push(line),
+    platform: 'darwin',
+    hideDelayMs: 0,
+    pasteDelayMs: 0,
+  });
+
+  const p = ctrl.capture({ mode: 'region', sourceWin: targetWin });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // 两块屏分别按自身物理尺寸抓帧，并各建一扇 content-protected 覆盖窗
+  assert.equal(host.dcCalls.length, 2);
+  const sizes = host.dcCalls.map((c) => `${c.thumbnailSize.width}x${c.thumbnailSize.height}`).sort();
+  assert.deepEqual(sizes, ['1200x900', '2000x1600']);
+  assert.equal(host.overlayWins.length, 2);
+  const [win1, win2] = host.overlayWins;
+  assert.equal(win1.contentProtected, true);
+  assert.equal(win2.contentProtected, true);
+  assert.deepEqual(win1.bounds, { x: 0, y: 0, width: 1000, height: 800 });
+  assert.deepEqual(win2.bounds, { x: -1200, y: -875, width: 1200, height: 875 });
+
+  // 光标所在主屏聚焦显示，副屏以 showInactive 显示
+  host.emitReady(win1);
+  host.emitReady(win2);
+  assert.equal(win1.shown, true);
+  assert.equal(win1.focused, true);
+  assert.equal(win2.shown, true);
+  assert.equal(win2.shownInactive, true);
+
+  // 先在主屏拖选 → 副屏收到 deactivate；再切到副屏拖选 → 主屏收到 deactivate
+  host.emitActivate(win1);
+  assert.ok(win2.sent.some((m) => m.ch === 'mac-annotate:deactivate'));
+  host.emitActivate(win2);
+  assert.ok(win1.sent.some((m) => m.ch === 'mac-annotate:deactivate'));
+
+  // 即使 ⌘Z 落在非活动屏，也转发给当前活动屏（副屏）
+  let undoPrevented = false;
+  win1.webContents.emit('before-input-event', { preventDefault: () => { undoPrevented = true; } }, {
+    type: 'keyDown', key: 'z', meta: true, control: false, shift: false, alt: false,
+  });
+  assert.equal(undoPrevented, true);
+  assert.equal(win2.sent.at(-1).ch, 'mac-annotate:undo');
+
+  // 在副屏选区 { x: 150, y: 100, width: 300, height: 200 }（叠加 25pt 菜单栏偏移 → 物理起点 (150, 125)，尺寸 300x200 @ 1x）
+  host.emitConfirm(win2, {
+    rect: { x: 150, y: 100, width: 300, height: 200 },
+    annotations: [],
+  });
+  const res = await p;
+
+  assert.deepEqual(res, { ok: true, pasted: true, focusKind: 'composer' });
+  assert.equal(written.length, 1);
+  assert.deepEqual(written[0].getSize(), { width: 300, height: 200 }, '必须按副屏 1x 缩放比裁出 300x200');
+  assert.deepEqual(pixelAt(written[0].toBitmap(), 300, 0, 0), [99, 88, 77, 255], '裁剪原点必须精确命中副屏 +25pt 偏移像素');
+  assert.deepEqual(pixelAt(written[0].toBitmap(), 300, 10, 10), [20, 210, 30, 255], '内容必须来自副屏而非主屏');
+  assert.equal(win1.destroyed, true, '完成后主屏覆盖窗必须关闭');
+  assert.equal(win2.destroyed, true, '完成后副屏覆盖窗必须关闭');
+  assert.equal(targetWin.isVisible(), true);
+  assert.equal(sideWin.isVisible(), true);
+  assert.equal(ctrl.isCapturing(), false);
+  assert.ok(logs.some((l) => l.includes('检测到 2 块显示器') && l.includes('id=1') && l.includes('id=2')));
+  assert.ok(logs.some((l) => l.includes('框选完成') && l.includes('id=2') && l.includes('scale=1')));
+});
+
+test('双屏框选取消：两扇覆盖窗一起销毁、不写剪贴板、恢复隐藏 Bridge 窗口并释放锁', async () => {
+  const disp1 = { id: 1, bounds: { x: 0, y: 0, width: 1000, height: 800 }, scaleFactor: 2 };
+  const disp2 = { id: 2, bounds: { x: -1200, y: -900, width: 1200, height: 900 }, scaleFactor: 1 };
+  const bmp1 = makeSolidBg(2000, 1600);
+  const bmp2 = makeSolidBg(1200, 900);
+
+  const host = createMultiDisplayAnnotateHost({
+    displays: [disp1, disp2],
+    getSourcesImpl: async (opts) => (opts.thumbnailSize.width === 2000
+      ? [{ display_id: '1', thumbnail: makeFakeNativeImage(2000, 1600, bmp1) }]
+      : [{ display_id: '2', thumbnail: makeFakeNativeImage(1200, 900, bmp2) }]),
+  });
+
+  const targetWin = makeFakeBridgeWin({ id: 50 });
+  const sideWin = makeFakeBridgeWin({ id: 51 });
+  const written = [];
+
+  const ctrl = shotMod.createMacScreenshot({
+    app: { focus() {} },
+    BrowserWindow: Object.assign(host.BrowserWindow, {
+      getAllWindows: () => [targetWin, sideWin],
+      getFocusedWindow: () => targetWin,
+    }),
+    ipcMain: host.ipcMain,
+    nativeImage: { createFromBitmap: (d, { width, height }) => makeFakeNativeImage(width, height, d) },
+    clipboard: { writeImage: (img) => written.push(img), readImage: () => makeFakeNativeImage(0, 0) },
+    systemPreferences: { getMediaAccessStatus: () => 'granted' },
+    getScreen: () => host.screen,
+    getDesktopCapturer: () => host.desktopCapturer,
+    getWindows: () => [targetWin, sideWin],
+    getHideOnCapture: () => true,
+    platform: 'darwin',
+    hideDelayMs: 0,
+    pasteDelayMs: 0,
+  });
+
+  const p = ctrl.capture({ mode: 'region', sourceWin: targetWin });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(host.overlayWins.length, 2);
+  assert.equal(targetWin.isVisible(), false);
+  assert.equal(sideWin.isVisible(), false);
+
+  // 在副屏按 Esc/右键取消 → 两扇覆盖窗均关闭，隐藏的 Bridge 窗口全部恢复，capturing 锁释放
+  host.emitCancel(host.overlayWins[1]);
+  const res = await p;
+
+  assert.equal(res.ok, false);
+  assert.equal(res.cancelled, true);
+  assert.equal(written.length, 0);
+  assert.equal(host.overlayWins[0].destroyed, true);
+  assert.equal(host.overlayWins[1].destroyed, true);
+  assert.equal(targetWin.isVisible(), true);
+  assert.equal(sideWin.isVisible(), true);
+  assert.equal(ctrl.isCapturing(), false);
+});
+
+test('双屏抓帧容错：单屏失败跳过该屏仍可用另一屏；全部失败才回退 screencapture -i -c -x', async () => {
+  const disp1 = { id: 1, bounds: { x: 0, y: 0, width: 1000, height: 800 }, scaleFactor: 2 };
+  const disp2 = { id: 2, bounds: { x: -1200, y: -900, width: 1200, height: 900 }, scaleFactor: 1 };
+  const bmp2 = makeSolidBg(1200, 900, [50, 180, 90, 255]);
+
+  // 场景 A：主屏抓帧失败（空缩略图），副屏正常 → 只在副屏开 1 扇覆盖窗、记跳过日志、不走 screencapture
+  const logsA = [];
+  const writtenA = [];
+  let spawnCallsA = 0;
+  const hostA = createMultiDisplayAnnotateHost({
+    displays: [disp1, disp2],
+    cursorDisplayIndex: 0,
+    getSourcesImpl: async (opts) => (opts.thumbnailSize.width === 2000
+      ? [{ display_id: '1', thumbnail: makeFakeNativeImage(0, 0) }]
+      : [{ display_id: '2', thumbnail: makeFakeNativeImage(1200, 900, bmp2) }]),
+  });
+  const targetA = makeFakeBridgeWin({ id: 60 });
+  const ctrlA = shotMod.createMacScreenshot({
+    app: { focus() {} },
+    BrowserWindow: Object.assign(hostA.BrowserWindow, {
+      getAllWindows: () => [targetA],
+      getFocusedWindow: () => targetA,
+    }),
+    ipcMain: hostA.ipcMain,
+    nativeImage: { createFromBitmap: (d, { width, height }) => makeFakeNativeImage(width, height, d) },
+    clipboard: { writeImage: (img) => writtenA.push(img), readImage: () => makeFakeNativeImage(0, 0) },
+    systemPreferences: { getMediaAccessStatus: () => 'granted' },
+    getScreen: () => hostA.screen,
+    getDesktopCapturer: () => hostA.desktopCapturer,
+    spawn: () => { spawnCallsA += 1; throw new Error('should not fallback when one display succeeds'); },
+    log: (line) => logsA.push(line),
+    platform: 'darwin',
+    hideDelayMs: 0,
+    pasteDelayMs: 0,
+  });
+
+  const pA = ctrlA.capture({ mode: 'region', sourceWin: targetA });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hostA.overlayWins.length, 1, '失败屏不应建覆盖窗');
+  assert.equal(hostA.overlayWins[0].displayId, 2);
+  hostA.emitReady(hostA.overlayWins[0]);
+  assert.equal(hostA.overlayWins[0].focused, true, '光标屏失败时应自动聚焦剩余可用屏');
+  hostA.emitConfirm(hostA.overlayWins[0], { rect: { x: 100, y: 100, width: 240, height: 180 }, annotations: [] });
+  const resA = await pA;
+  assert.equal(resA.ok, true);
+  assert.equal(spawnCallsA, 0);
+  assert.deepEqual(writtenA[0].getSize(), { width: 240, height: 180 });
+  assert.ok(logsA.some((l) => l.includes('跳过显示器') && l.includes('id=1')));
+
+  // 场景 B：两屏全部失败 → 回退 /usr/sbin/screencapture -i -c -x
+  const logsB = [];
+  const spawnCallsB = [];
+  let clipImgB = makeFakeNativeImage(0, 0);
+  const hostB = createMultiDisplayAnnotateHost({
+    displays: [disp1, disp2],
+    getSourcesImpl: async () => { throw new Error('capture failed'); },
+  });
+  const targetB = makeFakeBridgeWin({ id: 61 });
+  const ctrlB = shotMod.createMacScreenshot({
+    app: { focus() {} },
+    BrowserWindow: Object.assign(hostB.BrowserWindow, {
+      getAllWindows: () => [targetB],
+      getFocusedWindow: () => targetB,
+    }),
+    ipcMain: hostB.ipcMain,
+    nativeImage: { createFromBitmap: (d, { width, height }) => makeFakeNativeImage(width, height, d) },
+    clipboard: { writeImage: (img) => { clipImgB = img; }, readImage: () => clipImgB },
+    systemPreferences: { getMediaAccessStatus: () => 'granted' },
+    getScreen: () => hostB.screen,
+    getDesktopCapturer: () => hostB.desktopCapturer,
+    spawn: (bin, args) => {
+      spawnCallsB.push({ bin, args });
+      const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter() });
+      setImmediate(() => {
+        clipImgB = makeFakeNativeImage(320, 240, Buffer.alloc(320 * 240 * 4), Buffer.from('dual-fallback'));
+        child.emit('close', 0, null);
+      });
+      return child;
+    },
+    log: (line) => logsB.push(line),
+    platform: 'darwin',
+    hideDelayMs: 0,
+    pasteDelayMs: 0,
+  });
+
+  const resB = await ctrlB.capture({ mode: 'region', sourceWin: targetB });
+  assert.equal(resB.ok, true);
+  assert.equal(resB.pasted, true);
+  assert.equal(hostB.overlayWins.length, 0);
+  assert.equal(spawnCallsB.length, 1);
+  assert.equal(spawnCallsB[0].bin, shotMod.SCREENCAPTURE_BIN);
+  assert.deepEqual(spawnCallsB[0].args, ['-i', '-c', '-x']);
+  assert.ok(logsB.some((l) => l.includes('全部显示器抓帧失败')));
+  assert.ok(logsB.some((l) => l.includes('回退 screencapture')));
+});

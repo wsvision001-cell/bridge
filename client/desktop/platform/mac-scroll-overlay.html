@@ -158,10 +158,16 @@
   }
 
   function normRect(x1, y1, x2, y2) {
-    const x = Math.round(Math.min(x1, x2));
-    const y = Math.round(Math.min(y1, y2));
-    const width = Math.round(Math.abs(x2 - x1));
-    const height = Math.round(Math.abs(y2 - y1));
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const ax = Math.max(0, Math.min(w, x1));
+    const ay = Math.max(0, Math.min(h, y1));
+    const bx = Math.max(0, Math.min(w, x2));
+    const by = Math.max(0, Math.min(h, y2));
+    const x = Math.round(Math.min(ax, bx));
+    const y = Math.round(Math.min(ay, by));
+    const width = Math.round(Math.abs(bx - ax));
+    const height = Math.round(Math.abs(by - ay));
     return { x, y, width, height };
   }
 
