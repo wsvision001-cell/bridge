@@ -136,6 +136,13 @@ function createMockScrollEnv({
   hideOnCapture = false,
   bridgeWindows = [],
   manualIntervalMs = 15,
+  grabFrame = null,
+  onScroll = null,
+  useFakeWait = false,
+  stablePollMs = 80,
+  stableMaxWaitMs = 1200,
+  maxRetryPerStep = 3,
+  maxAutoSteps = 120,
 } = {}) {
   const ipcHandlers = new Map();
   const ipcMain = {
@@ -193,6 +200,7 @@ function createMockScrollEnv({
   const dialogCalls = [];
   const openedUrls = [];
   const notices = [];
+  const logs = [];
   const writtenImages = [];
   const restoredCalls = [];
   const injectorOps = [];
@@ -230,7 +238,11 @@ function createMockScrollEnv({
     getDesktopCapturer: () => desktopCapturer,
     createInjector: () => ({
       moveCursor: async (pt) => { injectorOps.push({ op: 'move', ...pt }); return { ok: true }; },
-      scrollAt: async (req) => { injectorOps.push({ op: 'scroll', ...req }); return { ok: true }; },
+      scrollAt: async (req) => {
+        injectorOps.push({ op: 'scroll', ...req });
+        if (typeof onScroll === 'function') onScroll(req);
+        return { ok: true };
+      },
       dispose: () => { injectorDisposed += 1; },
       isRunning: () => injectorDisposed === 0,
     }),
@@ -239,15 +251,22 @@ function createMockScrollEnv({
     restoreWindows: (list, tw, focus) => restoredCalls.push({ list: [...list], tw, focus }),
     deliverImage: async (_tw, opts) => ({ ok: true, pasted: true, fallbackNotice: opts.fallbackNotice }),
     notify: (msg) => notices.push(msg),
+    log: (line) => logs.push(line),
     platform: 'darwin',
     manualIntervalMs,
-    autoSettleMs: 10,
+    stablePollMs,
+    stableMaxWaitMs,
+    maxRetryPerStep,
+    maxAutoSteps,
     hideDelayMs: 0,
     now: () => clock,
+    wait: useFakeWait ? async (ms) => { clock += ms; } : null,
+    grabFrame,
   });
 
   const emitSelect = (rect) => ipcHandlers.get('mac-scroll:select')({ sender: createdWindows[0].webContents }, rect);
   const emitBarAction = (act) => ipcHandlers.get('mac-scroll:action')({ sender: createdWindows[1].webContents }, act);
+  const emitCancel = () => ipcHandlers.get('mac-scroll:cancel')({ sender: createdWindows[0].webContents });
 
   return {
     ctrl,
@@ -256,14 +275,17 @@ function createMockScrollEnv({
     dialogCalls,
     openedUrls,
     notices,
+    logs,
     writtenImages,
     restoredCalls,
     injectorOps,
+    getClock: () => clock,
     getAccPromptCalls: () => accPromptCalls,
     getInjectorDisposed: () => injectorDisposed,
     setAccTrusted: (v) => { accTrusted = v; },
     emitSelect,
     emitBarAction,
+    emitCancel,
   };
 }
 
@@ -311,47 +333,274 @@ test('权限分支：无辅助功能权限时手动模式可用，点自动滚�
 });
 
 test('自动滚动到底自动完成：注入滚轮、连续 2 帧无变化自动结束、拼接正确且销毁子进程与窗口', async () => {
-  // 构造 1000x800 屏幕帧，选区 200x200 区域内向下滚动 2 步后到底（连续 2 帧静止）
-  const doc = makePatternBitmap(200, 600, 5);
-  const placeInScreen = (scrollY) => {
-    const scr = Buffer.alloc(1000 * 800 * 4);
-    for (let y = 0; y < 200; y += 1) {
-      doc.copy(scr, ((100 + y) * 1000 + 100) * 4, (scrollY + y) * 200 * 4, (scrollY + y + 1) * 200 * 4);
-    }
-    return { width: 1000, height: 800, data: scr };
-  };
+  // 模拟高度 410px 的可滚动文档（视口 200x200，可向下滚 210px 到底）
+  const W = 200;
+  const VH = 200;
+  const MAX_SCROLL = 210;
+  const doc = makePatternBitmap(W, VH + MAX_SCROLL, 5);
+  let scrollY = 0;
 
   const env = createMockScrollEnv({
     accessibilityTrusted: true,
-    manualIntervalMs: 500,
-    captureModeFrames: [
-      placeInScreen(0),
-      placeInScreen(100),
-      placeInScreen(210),
-      placeInScreen(210), // 静止第 1 帧
-      placeInScreen(210), // 静止第 2 帧 → 自动完成
-    ],
+    manualIntervalMs: 5000,
+    useFakeWait: true,
+    onScroll: ({ dy }) => {
+      // dy < 0 向下滚动，dy > 0 向上回滚
+      scrollY = Math.max(0, Math.min(MAX_SCROLL, scrollY - dy));
+    },
+    grabFrame: async () => ({
+      width: W,
+      height: VH,
+      data: Buffer.from(doc.subarray(scrollY * W * 4, (scrollY + VH) * W * 4)),
+    }),
   });
 
   const p = env.ctrl.start({});
   await new Promise((r) => setImmediate(r));
-  env.emitSelect({ x: 100, y: 100, width: 200, height: 200 });
-  await new Promise((r) => setTimeout(r, 30));
+  env.emitSelect({ x: 100, y: 100, width: W, height: VH });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
 
   env.emitBarAction('auto');
   const res = await p;
   assert.equal(res.ok, true);
   assert.equal(res.reason, 'bottom-reached');
-  assert.equal(res.scroll.width, 200);
-  assert.equal(res.scroll.height, 410);
+  assert.equal(res.scroll.width, W);
+  assert.equal(res.scroll.height, VH + MAX_SCROLL);
   assert.equal(env.writtenImages.length, 1);
-  assert.equal(env.writtenImages[0].getSize().height, 410);
+  assert.equal(env.writtenImages[0].getSize().height, VH + MAX_SCROLL);
   assert.equal(env.injectorOps[0].op, 'move');
   assert.deepEqual({ x: env.injectorOps[0].x, y: env.injectorOps[0].y }, { x: 200, y: 200 });
   assert.ok(env.injectorOps.some((op) => op.op === 'scroll' && op.dy < 0));
   assert.equal(env.getInjectorDisposed(), 1, '结束时必须退出常驻滚轮子进程');
   assert.equal(env.createdWindows[0].destroyed, true);
   assert.equal(env.createdWindows[1].destroyed, true);
+  assert.ok(env.logs.some((l) => l.includes('[mac-scroll] auto step=1')), '应记录自动滚动每步日志');
+  assert.ok(env.logs.some((l) => l.includes('[mac-scroll] 结束 reason=bottom-reached') && l.includes('size=200x410')));
+});
+
+test('等待画面稳定（waitForStableFrame）：惯性减速等至连续两帧一致，不稳时到 1200ms 上限返回，全程无真 sleep', async () => {
+  const W = 120;
+  const H = 100;
+  const doc = makePatternBitmap(W, 600, 17);
+  const frameAt = (y) => ({ width: W, height: H, data: Buffer.from(doc.subarray(y * W * 4, (y + H) * W * 4)) });
+
+  // 1. 惯性减速：前 3 次抓取仍在滑动（y=20, 45, 60），第 4 次与第 3 次一致（y=60）→ 320ms 停稳
+  const seq1 = [frameAt(20), frameAt(45), frameAt(60), frameAt(60)];
+  let i1 = 0;
+  let clk1 = 0;
+  const r1 = await scrollMod.waitForStableFrame({
+    grab: async () => seq1[Math.min(i1++, seq1.length - 1)],
+    waitFn: async (ms) => { clk1 += ms; },
+    nowFn: () => clk1,
+    pollMs: 80,
+    maxWaitMs: 1200,
+  });
+  assert.equal(r1.stable, true);
+  assert.equal(r1.polls, 4);
+  assert.equal(r1.elapsed, 320);
+
+  // 2. 画面持续变动不收敛：到达 1200ms 上限兜底返回最新帧
+  let y2 = 0;
+  let clk2 = 0;
+  const r2 = await scrollMod.waitForStableFrame({
+    grab: async () => { y2 += 15; return frameAt(y2); },
+    waitFn: async (ms) => { clk2 += ms; },
+    nowFn: () => clk2,
+    pollMs: 80,
+    maxWaitMs: 1200,
+  });
+  assert.equal(r2.stable, false);
+  assert.ok(r2.elapsed >= 1200);
+  assert.ok(r2.frame && r2.frame.height === H);
+});
+
+test('gain 自适应与闭环步长：高/低滚动增益下平滑收敛并夹在 [0.05, 5]', async () => {
+  // 纯函数校验
+  assert.equal(scrollMod.updateScrollGain(1.0, 200, 100), 1.5); // sample=2.0, alpha=0.5 → 1.5
+  assert.equal(scrollMod.updateScrollGain(5.0, 5000, 10), 5.0);  // 上限 5
+  assert.equal(scrollMod.updateScrollGain(0.05, 1, 10000), 0.05); // 下限 0.05
+  assert.equal(scrollMod.computeNextInjectDistance(70, 2.0), 35);
+
+  // 端到端：模拟真实位移 = 注入量 × 2.0（目标 35% = 70px → 初始注入 70 实际动 140 → gain 升至 1.5 → 下一步注入降至 47）
+  const W = 200;
+  const VH = 200;
+  const MAX_SCROLL = 360;
+  const doc = makePatternBitmap(W, VH + MAX_SCROLL, 23);
+  let scrollY = 0;
+  const downInjects = [];
+
+  const env = createMockScrollEnv({
+    accessibilityTrusted: true,
+    manualIntervalMs: 5000,
+    useFakeWait: true,
+    onScroll: ({ dy }) => {
+      if (dy < 0) downInjects.push(-dy);
+      scrollY = Math.max(0, Math.min(MAX_SCROLL, scrollY - Math.round(dy * 2.0)));
+    },
+    grabFrame: async () => ({
+      width: W,
+      height: VH,
+      data: Buffer.from(doc.subarray(scrollY * W * 4, (scrollY + VH) * W * 4)),
+    }),
+  });
+
+  const p = env.ctrl.start({});
+  await new Promise((r) => setImmediate(r));
+  env.emitSelect({ x: 100, y: 100, width: W, height: VH });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  env.emitBarAction('auto');
+  const res = await p;
+  assert.equal(res.ok, true);
+  assert.equal(res.reason, 'bottom-reached');
+  assert.equal(res.scroll.height, VH + MAX_SCROLL);
+  assert.equal(downInjects[0], 70);
+  assert.ok(downInjects[1] < downInjects[0], `gain 自适应应缩小第二步注入量，got ${JSON.stringify(downInjects)}`);
+  assert.ok(downInjects[2] <= downInjects[1], `gain 应持续收敛，got ${JSON.stringify(downInjects)}`);
+});
+
+test('过冲回滚减半重试：单步滚过头无重叠时反向回滚确认原位（不追加）、步长减半重试并成功拼接', async () => {
+  // 模拟 App 放大 4 倍：选区 200px，目标 70px，首步注入 -70 → 实际走 280px（>200 无重叠 → low-confidence）
+  // 反向注入 +70 → 回到 y=0（回滚确认帧不 append）→ 减半注入 -35 → 实际走 140px（有 60px 重叠 → appended）→ gain 上调后平稳滚完
+  const W = 200;
+  const VH = 200;
+  const MAX_SCROLL = 340;
+  const doc = makePatternBitmap(W, VH + MAX_SCROLL, 31);
+  let scrollY = 0;
+  const scrollHistory = [];
+
+  const env = createMockScrollEnv({
+    accessibilityTrusted: true,
+    manualIntervalMs: 5000,
+    useFakeWait: true,
+    onScroll: ({ dy }) => {
+      scrollHistory.push(dy);
+      scrollY = Math.max(0, Math.min(MAX_SCROLL, scrollY - dy * 4));
+    },
+    grabFrame: async () => ({
+      width: W,
+      height: VH,
+      data: Buffer.from(doc.subarray(scrollY * W * 4, (scrollY + VH) * W * 4)),
+    }),
+  });
+
+  const p = env.ctrl.start({});
+  await new Promise((r) => setImmediate(r));
+  env.emitSelect({ x: 100, y: 100, width: W, height: VH });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  env.emitBarAction('auto');
+  const res = await p;
+  assert.equal(res.ok, true);
+  assert.equal(res.reason, 'bottom-reached');
+  assert.equal(res.scroll.height, VH + MAX_SCROLL);
+  // 校验前三次滚动注入依次为：-70（过冲）→ +70（等量回滚）→ -35（减半重试）
+  assert.deepEqual(scrollHistory.slice(0, 3), [-70, 70, -35]);
+  assert.ok(env.logs.some((l) => l.includes('step=1') && l.includes('重试=1') && l.includes('状态=appended')));
+});
+
+test('1 帧兜底出图与取消不出图：重试 3 次仍过冲按 scene-changed 结束但仍粘贴首帧；用户取消绝不写剪贴板', async () => {
+  // 场景 1：放大 30 倍，即便减半 3 次（70→35→18→10，最小步也滚 300px > 200）依然接不上 → 3 次重试后 scene-changed，仍出 1 帧图
+  const W = 200;
+  const VH = 200;
+  const doc = makePatternBitmap(W, 2600, 41);
+  let scrollY = 0;
+  const scrollHistory = [];
+
+  const env1 = createMockScrollEnv({
+    accessibilityTrusted: true,
+    manualIntervalMs: 5000,
+    useFakeWait: true,
+    onScroll: ({ dy }) => {
+      scrollHistory.push(dy);
+      scrollY = Math.max(0, Math.min(2400, scrollY - dy * 30));
+    },
+    grabFrame: async () => ({
+      width: W,
+      height: VH,
+      data: Buffer.from(doc.subarray(scrollY * W * 4, (scrollY + VH) * W * 4)),
+    }),
+  });
+
+  const p1 = env1.ctrl.start({});
+  await new Promise((r) => setImmediate(r));
+  env1.emitSelect({ x: 100, y: 100, width: W, height: VH });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  env1.emitBarAction('auto');
+  const res1 = await p1;
+  assert.equal(res1.ok, true, '非取消结束且至少 1 帧时必须兜底出图');
+  assert.equal(res1.pasted, true);
+  assert.equal(res1.reason, 'scene-changed');
+  assert.equal(res1.scroll.frames, 1);
+  assert.equal(res1.scroll.height, VH);
+  assert.equal(env1.writtenImages.length, 1);
+  // 初次 -70 + 回滚 +70 + 重试1(-35,+35) + 重试2(-18,+18) + 重试3(-10) 共 7 次注入
+  assert.deepEqual(scrollHistory, [-70, 70, -35, 35, -18, 18, -10]);
+  assert.ok(env1.logs.some((l) => l.includes('reason=scene-changed') && l.includes('frames=1') && l.includes('save=true')));
+
+  // 场景 2：用户点「取消」→ 即使已有帧也绝不出图、不写剪贴板
+  const env2 = createMockScrollEnv({
+    accessibilityTrusted: true,
+    manualIntervalMs: 5000,
+    useFakeWait: true,
+    grabFrame: async () => ({
+      width: W,
+      height: VH,
+      data: Buffer.from(doc.subarray(0, VH * W * 4)),
+    }),
+  });
+  const p2 = env2.ctrl.start({});
+  await new Promise((r) => setImmediate(r));
+  env2.emitSelect({ x: 100, y: 100, width: W, height: VH });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  env2.emitBarAction('cancel');
+  const res2 = await p2;
+  assert.equal(res2.ok, false);
+  assert.equal(res2.cancelled, true);
+  assert.equal(env2.writtenImages.length, 0, '取消时绝不能写剪贴板');
+  assert.ok(env2.logs.some((l) => l.includes('reason=cancelled') && l.includes('save=false')));
+
+  // 场景 3：切页导致回滚后也回不到上一帧 → 立刻按 scene-changed 结束并兜底出首帧，不再无谓减半重试
+  const otherPage = makePatternBitmap(W, VH, 999);
+  for (let i = 0; i < otherPage.length; i += 4) {
+    otherPage[i] ^= 0xff;
+    otherPage[i + 1] ^= 0xff;
+    otherPage[i + 2] ^= 0xff;
+  }
+  let switched = false;
+  const switchScrolls = [];
+  const env3 = createMockScrollEnv({
+    accessibilityTrusted: true,
+    manualIntervalMs: 5000,
+    useFakeWait: true,
+    onScroll: ({ dy }) => {
+      switchScrolls.push(dy);
+      switched = true;
+    },
+    grabFrame: async () => ({
+      width: W,
+      height: VH,
+      data: switched ? Buffer.from(otherPage) : Buffer.from(doc.subarray(0, VH * W * 4)),
+    }),
+  });
+  const p3 = env3.ctrl.start({});
+  await new Promise((r) => setImmediate(r));
+  env3.emitSelect({ x: 100, y: 100, width: W, height: VH });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  env3.emitBarAction('auto');
+  const res3 = await p3;
+  assert.equal(res3.ok, true);
+  assert.equal(res3.reason, 'scene-changed');
+  assert.equal(res3.scroll.frames, 1);
+  assert.deepEqual(switchScrolls, [-70, 70], '回滚确认不匹配时应立即停止，不再继续减半重试');
+  assert.equal(env3.writtenImages.length, 1);
 });
 
 test('desktopCapturer 慢帧兜底切换到 screencapture -R 且不残留临时文件', async () => {

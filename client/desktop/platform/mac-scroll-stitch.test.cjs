@@ -262,6 +262,26 @@ test('高度上限与像素上限截断：触顶自动截断并标记 reachedLim
   assert.equal(s2.finalize().height, 260);
 });
 
+test('matchesLastFrame：只读校验与上一已接受帧一致，不追加不改动拼接状态', () => {
+  const W = 180;
+  const VH = 160;
+  const doc = makeSyntheticDocument(W, 400);
+  const s = stitch.createScrollStitcher();
+  const f0 = renderViewport(doc, 0, VH);
+  const f1 = renderViewport(doc, 80, VH);
+  s.addFrame(f0);
+  assert.equal(s.matchesLastFrame(f0), true);
+  assert.equal(s.matchesLastFrame(f1), false);
+  assert.equal(s.getState().frames, 1);
+  assert.equal(s.getState().height, VH);
+
+  s.addFrame(f1);
+  assert.equal(s.matchesLastFrame(f1), true);
+  assert.equal(s.matchesLastFrame(f0), false);
+  assert.equal(s.getState().frames, 2);
+  assert.equal(s.getState().height, VH + 80);
+});
+
 test('大尺寸 Retina 视口（coarseStep=4）下对锐利 1px 纹理的奇数位移依然精确命中', () => {
   const W = 400;
   const VH = 520; // > 400 → coarseStep = 4，依赖行哈希投票精确命中非 4 倍数位移

@@ -37,13 +37,86 @@ const MIN_SELECTION_SIZE = 80;
 const BAR_WIDTH = 420;
 const BAR_HEIGHT = 46;
 const DEFAULT_MANUAL_INTERVAL_MS = 150;
-const DEFAULT_AUTO_SETTLE_MS = 250;
+const DEFAULT_STABLE_POLL_MS = 80;
+const DEFAULT_STABLE_MAX_WAIT_MS = 1200;
+const DEFAULT_MAX_RETRY_PER_STEP = 3;
 const DEFAULT_HIDE_DELAY_MS = 180;
 const SLOW_FRAME_THRESHOLD_MS = 250;
 const SLOW_FRAME_STREAK_TO_FALLBACK = 2;
 const AUTO_STALE_LIMIT = 2;
-const AUTO_MISMATCH_LIMIT = 3;
 const MAX_AUTO_STEPS = 120;
+const GAIN_MIN = 0.05;
+const GAIN_MAX = 5;
+const GAIN_ALPHA = 0.5;
+const MIN_INJECT_PX = 10;
+
+/** 根据实测滚动增益（实际位移 / 注入量）平滑更新 gain，并夹在 [0.05, 5]。 */
+function updateScrollGain(prevGain, actual, injected, {
+  alpha = GAIN_ALPHA,
+  min = GAIN_MIN,
+  max = GAIN_MAX,
+} = {}) {
+  const base = Number.isFinite(prevGain) && prevGain > 0 ? Math.max(min, Math.min(max, prevGain)) : 1;
+  if (!(actual > 0) || !(injected > 0)) return base;
+  const sample = Math.max(min, Math.min(max, actual / injected));
+  const a = Math.max(0.05, Math.min(1, Number(alpha) || GAIN_ALPHA));
+  return Math.max(min, Math.min(max, base * (1 - a) + sample * a));
+}
+
+/** 按目标位移与当前增益计算下一步注入像素量（正数幅值，向下注入时取负）。 */
+function computeNextInjectDistance(targetDip, gain, {
+  minInject = MIN_INJECT_PX,
+  maxInject = 2400,
+} = {}) {
+  const g = Math.max(GAIN_MIN, Math.min(GAIN_MAX, Number(gain) || 1));
+  const raw = Math.round(Math.max(1, Number(targetDip) || 1) / g);
+  return Math.max(minInject, Math.min(maxInject, raw));
+}
+
+/**
+ * 注入滚轮后轮询等待画面停稳：每 ~80ms 抓一帧并用行签名比较，连续两帧一致即视为停稳，
+ * 最长等待 ~1200ms；若期间取消/暂停（shouldStop）立即返回 null。
+ */
+async function waitForStableFrame({
+  grab,
+  waitFn,
+  nowFn = () => Date.now(),
+  pollMs = DEFAULT_STABLE_POLL_MS,
+  maxWaitMs = DEFAULT_STABLE_MAX_WAIT_MS,
+  shouldStop = () => false,
+} = {}) {
+  const interval = Math.max(1, Number(pollMs) || DEFAULT_STABLE_POLL_MS);
+  const limit = Math.max(interval, Number(maxWaitMs) || DEFAULT_STABLE_MAX_WAIT_MS);
+  const startAt = nowFn();
+
+  await waitFn(interval);
+  if (shouldStop()) return null;
+  let prev = await grab();
+  if (!prev || shouldStop()) {
+    return prev ? { frame: prev, stable: false, polls: 1, elapsed: nowFn() - startAt } : null;
+  }
+  let prevSig = stitchMod.extractSignature(prev);
+  let polls = 1;
+
+  while (nowFn() - startAt < limit) {
+    await waitFn(interval);
+    if (shouldStop()) return null;
+    const curr = await grab();
+    if (!curr || shouldStop()) {
+      return shouldStop() ? null : { frame: prev, stable: false, polls, elapsed: nowFn() - startAt };
+    }
+    polls += 1;
+    const currSig = stitchMod.extractSignature(curr);
+    if (curr.width === prev.width && curr.height === prev.height
+      && stitchMod.frameMad(prevSig, currSig, 0, curr.height, 48) <= stitchMod.IDENTICAL_FRAME_MAD) {
+      return { frame: curr, stable: true, polls, elapsed: nowFn() - startAt };
+    }
+    prev = curr;
+    prevSig = currSig;
+  }
+
+  return { frame: prev, stable: false, polls, elapsed: nowFn() - startAt };
+}
 
 /**
  * 将覆盖窗本地 DIP 选区换算为显示器本地 DIP 与全局 DIP 坐标，裁剪在显示器范围内；小于 80×80 回 null。
@@ -242,12 +315,16 @@ function createMacScrollCapture({
   log = () => {},
   platform = process.platform,
   manualIntervalMs = DEFAULT_MANUAL_INTERVAL_MS,
-  autoSettleMs = DEFAULT_AUTO_SETTLE_MS,
+  stablePollMs = DEFAULT_STABLE_POLL_MS,
+  stableMaxWaitMs = DEFAULT_STABLE_MAX_WAIT_MS,
+  maxRetryPerStep = DEFAULT_MAX_RETRY_PER_STEP,
   hideDelayMs = DEFAULT_HIDE_DELAY_MS,
   slowThresholdMs = SLOW_FRAME_THRESHOLD_MS,
   maxAutoSteps = MAX_AUTO_STEPS,
   tmpDir = os.tmpdir(),
   now = () => Date.now(),
+  wait: waitOverride = null,
+  grabFrame: grabFrameOverride = null,
 } = {}) {
   if (!shell.isMac(platform)) return noopScrollCapture();
 
@@ -256,7 +333,8 @@ function createMacScrollCapture({
   let ipcRegistered = false;
 
   const alive = (w) => Boolean(w) && !(typeof w.isDestroyed === 'function' && w.isDestroyed());
-  const wait = (ms) => (ms > 0 ? new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); }) : Promise.resolve());
+  const defaultWait = (ms) => (ms > 0 ? new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); }) : Promise.resolve());
+  const wait = typeof waitOverride === 'function' ? waitOverride : defaultWait;
 
   function isAccessibilityTrusted() {
     if (!systemPreferences || typeof systemPreferences.isTrustedAccessibilityClient !== 'function') return true;
@@ -351,6 +429,8 @@ function createMacScrollCapture({
       let selectionLocal = null;
       let selectionOverlay = null;
       let selectionGlobal = null;
+      let viewportPxHeight = 0;
+      let totalAutoSteps = 0;
       let stitcher = null;
       let injector = null;
       let captureMode = 'desktopCapturer'; // 'desktopCapturer' | 'screencapture'
@@ -459,6 +539,9 @@ function createMacScrollCapture({
       }
 
       async function grabFrame() {
+        if (typeof grabFrameOverride === 'function') {
+          return await grabFrameOverride({ display, selectionLocal, selectionGlobal });
+        }
         const t0 = now();
         if (captureMode === 'desktopCapturer') {
           let frame = null;
@@ -523,7 +606,7 @@ function createMacScrollCapture({
               warnState = true;
               statusOverride = stopNotice;
               pushBarState();
-              await finishSession({ save: stitcher.getState().frames > 1, reason: 'horizontal' });
+              await finishSession({ save: true, reason: 'horizontal' });
               return;
             }
             if (step.status === 'scene-changed') {
@@ -531,7 +614,7 @@ function createMacScrollCapture({
               warnState = true;
               statusOverride = stopNotice;
               pushBarState();
-              await finishSession({ save: stitcher.getState().frames > 1, reason: 'scene-changed' });
+              await finishSession({ save: true, reason: 'scene-changed' });
               return;
             }
           } catch (error) {
@@ -557,9 +640,16 @@ function createMacScrollCapture({
           injector = createInjector({ spawn, platform, log });
         }
         const center = selectionCenterGlobal(selectionGlobal);
-        const stepDy = injectMod.computeAutoScrollDelta(selectionGlobal.height);
+        const targetDip = Math.abs(injectMod.computeAutoScrollDelta(selectionGlobal.height));
+        const frameScaleY = (selectionGlobal.height > 0 && viewportPxHeight > 0)
+          ? (viewportPxHeight / selectionGlobal.height)
+          : 1;
+        const maxInjectDip = Math.max(selectionGlobal.height * 4, 2400);
+        const maxRetries = Math.max(0, Math.floor(Number(maxRetryPerStep) ?? DEFAULT_MAX_RETRY_PER_STEP));
+        let gain = 1.0;
         let staleCount = 0;
-        let mismatchCount = 0;
+
+        const shouldStopAuto = () => finished || phase !== 'capturing' || !autoRunning || autoPaused;
 
         // 开始自动滚动时将指针轻移至选区中心（不点击），确保 WindowServer 将滚轮送到选区下方 App
         const moved = await injector.moveCursor(center);
@@ -567,77 +657,125 @@ function createMacScrollCapture({
           log('[mac-scroll] 移动指针失败：' + (moved.reason || 'unknown'));
         }
 
-        for (let stepIdx = 0; stepIdx < maxAutoSteps; stepIdx += 1) {
-          if (finished || phase !== 'capturing' || !autoRunning || autoPaused) break;
-          const sc = await injector.scrollAt({ x: center.x, y: center.y, dy: stepDy });
-          if (!sc.ok) {
-            log('[mac-scroll] 滚轮注入失败：' + (sc.reason || 'unknown'));
-            statusOverride = mt('自动滚动失败，请手动滚动');
-            warnState = true;
-            autoRunning = false;
-            pushOverlayState({ mode: 'capturing', rect: selectionOverlay || selectionLocal, autoScrolling: false });
-            pushBarState();
-            scheduleManualTick();
-            return;
-          }
-          await wait(autoSettleMs);
-          if (finished || phase !== 'capturing' || !autoRunning || autoPaused) break;
+        while (totalAutoSteps < maxAutoSteps) {
+          if (shouldStopAuto()) break;
+          totalAutoSteps += 1;
+          const stepNum = totalAutoSteps;
+          let injectMag = computeNextInjectDistance(targetDip, gain, { maxInject: maxInjectDip });
 
-          captureBusy = true;
-          let step = { status: 'empty' };
-          try {
-            const frame = await grabFrame();
-            if (finished || phase !== 'capturing' || !autoRunning || autoPaused) break;
-            step = processFrame(frame);
-          } finally {
-            captureBusy = false;
-          }
-          if (finished || phase !== 'capturing' || !autoRunning || autoPaused) break;
-
-          if (step.status === 'limit-reached') {
-            statusOverride = mt('已达长度上限');
-            warnState = true;
-            pushBarState();
-            await finishSession({ save: true, reason: 'limit-reached' });
-            return;
-          }
-          if (step.status === 'horizontal') {
-            stopNotice = mt('滚动截图仅支持竖直滚动，已停止');
-            warnState = true;
-            pushBarState();
-            await finishSession({ save: stitcher.getState().frames > 1, reason: 'horizontal' });
-            return;
-          }
-          if (step.status === 'scene-changed') {
-            stopNotice = mt('检测到画面变化，已停止滚动截图');
-            warnState = true;
-            pushBarState();
-            await finishSession({ save: stitcher.getState().frames > 1, reason: 'scene-changed' });
-            return;
-          }
-          if (step.status === 'appended') {
-            staleCount = 0;
-            mismatchCount = 0;
-            continue;
-          }
-          if (step.status === 'unchanged') {
-            staleCount += 1;
-            if (staleCount >= AUTO_STALE_LIMIT) {
-              // 连续 2 帧无新内容 → 认为已到底，自动结束等同于点「完成」
-              await finishSession({ save: true, reason: 'bottom-reached' });
+          for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+            if (shouldStopAuto()) break;
+            const sc = await injector.scrollAt({ x: center.x, y: center.y, dy: -injectMag });
+            if (!sc.ok) {
+              log('[mac-scroll] 滚轮注入失败：' + (sc.reason || 'unknown'));
+              statusOverride = mt('自动滚动失败，请手动滚动');
+              warnState = true;
+              autoRunning = false;
+              pushOverlayState({ mode: 'capturing', rect: selectionOverlay || selectionLocal, autoScrolling: false });
+              pushBarState();
+              scheduleManualTick();
               return;
             }
-            continue;
-          }
-          if (step.status === 'low-confidence' || step.status === 'reversed') {
-            mismatchCount += 1;
-            if (mismatchCount >= AUTO_MISMATCH_LIMIT) {
+            if (shouldStopAuto()) break;
+
+            // 等画面稳定后再把新帧交给 stitcher.addFrame
+            captureBusy = true;
+            let settled = null;
+            let step = { status: 'empty' };
+            try {
+              settled = await waitForStableFrame({
+                grab: grabFrame,
+                waitFn: wait,
+                nowFn: now,
+                pollMs: stablePollMs,
+                maxWaitMs: stableMaxWaitMs,
+                shouldStop: shouldStopAuto,
+              });
+              if (!settled || !settled.frame || shouldStopAuto()) break;
+              step = processFrame(settled.frame);
+            } finally {
+              captureBusy = false;
+            }
+            if (shouldStopAuto()) break;
+
+            const actualPx = step.rawDelta || step.delta || 0;
+            const actualDip = actualPx > 0 ? (actualPx / frameScaleY) : 0;
+            const retryTag = attempt > 0 ? ` 重试=${attempt}` : '';
+
+            if (step.status === 'appended' || step.status === 'limit-reached') {
+              if (actualDip > 0) gain = updateScrollGain(gain, actualDip, injectMag);
+              log(`[mac-scroll] auto step=${stepNum} 注入=${injectMag} 实际=${Math.round(actualDip)} gain=${gain.toFixed(2)} 状态=${step.status}${retryTag}`);
+              if (step.status === 'limit-reached') {
+                statusOverride = mt('已达长度上限');
+                warnState = true;
+                pushBarState();
+                await finishSession({ save: true, reason: 'limit-reached' });
+                return;
+              }
+              staleCount = 0;
+              break;
+            }
+
+            if (step.status === 'unchanged') {
+              log(`[mac-scroll] auto step=${stepNum} 注入=${injectMag} 实际=0 gain=${gain.toFixed(2)} 状态=unchanged${retryTag}`);
+              staleCount += 1;
+              if (staleCount >= AUTO_STALE_LIMIT) {
+                // 连续 2 帧无新内容 → 认为已到底，自动结束等同于点「完成」
+                await finishSession({ save: true, reason: 'bottom-reached' });
+                return;
+              }
+              break;
+            }
+
+            if (step.status === 'horizontal') {
+              log(`[mac-scroll] auto step=${stepNum} 注入=${injectMag} 实际=0 gain=${gain.toFixed(2)} 状态=horizontal${retryTag}`);
+              stopNotice = mt('滚动截图仅支持竖直滚动，已停止');
+              warnState = true;
+              pushBarState();
+              await finishSession({ save: true, reason: 'horizontal' });
+              return;
+            }
+
+            if (step.status === 'low-confidence' || step.status === 'reversed' || step.status === 'scene-changed') {
+              if (attempt < maxRetries) {
+                // 过冲接不上：反向注入同等量回滚，等稳定后只读确认回到上一帧，步长减半重试（回滚帧绝不 append）
+                const rb = await injector.scrollAt({ x: center.x, y: center.y, dy: injectMag });
+                if (shouldStopAuto()) break;
+                let back = null;
+                if (rb.ok) {
+                  captureBusy = true;
+                  try {
+                    back = await waitForStableFrame({
+                      grab: grabFrame,
+                      waitFn: wait,
+                      nowFn: now,
+                      pollMs: stablePollMs,
+                      maxWaitMs: stableMaxWaitMs,
+                      shouldStop: shouldStopAuto,
+                    });
+                  } finally {
+                    captureBusy = false;
+                  }
+                }
+                if (shouldStopAuto()) break;
+                const backMatched = Boolean(back && back.frame && stitcher && stitcher.matchesLastFrame(back.frame));
+                if (backMatched) {
+                  injectMag = Math.max(MIN_INJECT_PX, Math.round(injectMag / 2));
+                  continue;
+                }
+                log(`[mac-scroll] auto step=${stepNum} 注入=${injectMag} 实际=0 gain=${gain.toFixed(2)} 状态=scene-changed(回滚未还原)${retryTag}`);
+              } else {
+                log(`[mac-scroll] auto step=${stepNum} 注入=${injectMag} 实际=0 gain=${gain.toFixed(2)} 状态=scene-changed${retryTag}`);
+              }
               stopNotice = mt('检测到画面变化，已停止滚动截图');
               warnState = true;
               pushBarState();
-              await finishSession({ save: stitcher.getState().frames > 1, reason: 'scene-changed' });
+              await finishSession({ save: true, reason: 'scene-changed' });
               return;
             }
+
+            log(`[mac-scroll] auto step=${stepNum} 注入=${injectMag} 实际=0 gain=${gain.toFixed(2)} 状态=${step.status}${retryTag}`);
+            break;
           }
         }
 
@@ -696,6 +834,7 @@ function createMacScrollCapture({
             await finishSession({ save: false, reason: 'capture-failed' });
             return;
           }
+          viewportPxHeight = first.height;
           stitcher.addFrame(first);
         } finally {
           captureBusy = false;
@@ -805,16 +944,19 @@ function createMacScrollCapture({
         overlayWin = null;
       }
 
-      async function finishSession({ save = false, cancelled = false, reason = 'done' } = {}) {
+      async function finishSession({ save = true, cancelled = false, reason = 'done' } = {}) {
         if (finished) return;
         finished = true;
         phase = 'finishing';
         activeSession = null;
 
+        const stState = stitcher ? stitcher.getState() : { frames: 0, width: 0, height: 0 };
+        // 出图兜底：除用户取消外，只要 stitcher 至少有 1 帧就出图粘贴
+        const shouldSave = !cancelled && save !== false && stState.frames >= 1;
         let finalImage = null;
         let meta = null;
         try {
-          if (save && stitcher) {
+          if (shouldSave && stitcher) {
             const stitched = stitcher.finalize();
             if (stitched && stitched.width > 0 && stitched.height > 0 && stitched.data.length > 0 && nativeImage && typeof nativeImage.createFromBitmap === 'function') {
               finalImage = nativeImage.createFromBitmap(stitched.data, { width: stitched.width, height: stitched.height });
@@ -838,11 +980,16 @@ function createMacScrollCapture({
           cleanupResources();
         }
 
+        const willDeliver = Boolean(shouldSave && finalImage && !(typeof finalImage.isEmpty === 'function' && finalImage.isEmpty()));
+        const logFrames = meta ? meta.frames : stState.frames;
+        const logSize = meta ? `${meta.width}x${meta.height}` : '0x0';
+        log(`[mac-scroll] 结束 reason=${reason} steps=${totalAutoSteps} frames=${logFrames} size=${logSize} save=${willDeliver}`);
+
         if (stopNotice) {
           try { notify(stopNotice); } catch {}
         }
 
-        if (!save || !finalImage || (typeof finalImage.isEmpty === 'function' && finalImage.isEmpty())) {
+        if (!willDeliver) {
           if (hiddenWins.length) restoreWindows(hiddenWins, targetWin, false);
           if (cancelled) {
             resolve({ ok: false, cancelled: true, reason });
@@ -958,6 +1105,16 @@ module.exports = {
   PRELOAD_PATH,
   MIN_SELECTION_SIZE,
   SLOW_FRAME_THRESHOLD_MS,
+  DEFAULT_STABLE_POLL_MS,
+  DEFAULT_STABLE_MAX_WAIT_MS,
+  DEFAULT_MAX_RETRY_PER_STEP,
+  GAIN_MIN,
+  GAIN_MAX,
+  GAIN_ALPHA,
+  MIN_INJECT_PX,
+  updateScrollGain,
+  computeNextInjectDistance,
+  waitForStableFrame,
   localToGlobalDip,
   selectionToPhysicalCrop,
   selectionCenterGlobal,

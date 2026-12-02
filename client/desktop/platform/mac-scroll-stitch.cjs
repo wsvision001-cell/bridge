@@ -654,6 +654,19 @@ function createScrollStitcher({
     };
   }
 
+  /** 只读检查给定帧是否与上一已接受帧一致（用于过冲回滚确认，不追加、不改变内部状态）。 */
+  function matchesLastFrame(frame) {
+    if (!prevFrame || !prevSig || !frame || !frame.data) return false;
+    if (frame.width !== width || frame.height !== height) return false;
+    if (frame.data.length < width * height * 4) return false;
+    const sig = extractSignature(frame);
+    if (frameMad(prevSig, sig, 0, height, 48) <= IDENTICAL_FRAME_MAD) return true;
+    if (hasScrolled && (topBand > 0 || bottomBand > 0)) {
+      return frameMad(prevSig, sig, topBand, height - bottomBand, 48) <= IDENTICAL_FRAME_MAD;
+    }
+    return false;
+  }
+
   function dispose() {
     prevFrame = null;
     prevSig = null;
@@ -663,6 +676,7 @@ function createScrollStitcher({
 
   return {
     addFrame,
+    matchesLastFrame,
     finalize,
     dispose,
     getState: () => ({
@@ -681,6 +695,7 @@ module.exports = {
   DEFAULT_MAX_HEIGHT,
   DEFAULT_MAX_PIXELS,
   MIN_SCROLL_BAND_H,
+  IDENTICAL_FRAME_MAD,
   effectiveMaxHeight,
   extractSignature,
   rowMad,

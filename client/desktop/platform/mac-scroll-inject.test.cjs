@@ -5,16 +5,37 @@ const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const inject = require('./mac-scroll-inject.cjs');
 
-test('computeAutoScrollDelta 与 splitScrollDelta：单步 60%-70% 向下滚动且分段总和精确', () => {
+test('computeAutoScrollDelta 与 splitScrollDelta：默认 35% 向下滚动且分段总和精确', () => {
+  assert.equal(inject.DEFAULT_SCROLL_RATIO, 0.35);
   const dy = inject.computeAutoScrollDelta(600);
-  assert.ok(dy < 0, '向下滚动应为负值');
-  assert.ok(Math.abs(dy) >= 360 && Math.abs(dy) <= 420, `expected 60%-70% of 600, got ${dy}`);
+  assert.equal(dy, -210);
+  // ratio 夹在 [0.15, 0.75]
+  assert.equal(inject.computeAutoScrollDelta(600, 0.05), -90);
+  assert.equal(inject.computeAutoScrollDelta(600, 0.95), -450);
 
   const chunks = inject.splitScrollDelta(-390, 80);
   assert.ok(chunks.length >= 5);
   assert.ok(chunks.every((v) => v < 0 && Math.abs(v) <= 80));
   assert.equal(chunks.reduce((a, b) => a + b, 0), -390);
   assert.deepEqual(inject.splitScrollDelta(0), []);
+});
+
+test('JXA_WHEEL_WORKER_SCRIPT：设连续滚动/像素/定点字段，禁用行加速，且不引入 CFRelease/malloc/fgets', () => {
+  const s = inject.JXA_WHEEL_WORKER_SCRIPT;
+  assert.ok(s.includes('kCGScrollWheelEventIsContinuous = 88'));
+  assert.ok(s.includes('CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1)'));
+  assert.ok(s.includes('kCGScrollWheelEventDeltaAxis1 = 11'));
+  assert.ok(s.includes('CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis1, 0)'));
+  assert.ok(s.includes('kCGScrollWheelEventPointDeltaAxis1 = 96'));
+  assert.ok(s.includes('CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis1, dy)'));
+  assert.ok(s.includes('kCGScrollWheelEventFixedPtDeltaAxis1 = 93'));
+  assert.ok(s.includes('CGEventSetIntegerValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis1, dy * 65536)'));
+  // 保持 87b15b0 真机适配不变
+  assert.ok(s.includes('stdinHandle.availableData'));
+  assert.ok(s.includes('Number(chunk.length)'));
+  assert.ok(!s.includes('CFRelease'), '绝不能手动 CFRelease CGEvent');
+  assert.ok(!s.includes('$.malloc'), 'JXA 不提供 $.malloc');
+  assert.ok(!s.includes('$.fgets'), 'JXA 不应使用 $.fgets');
 });
 
 test('createScrollInjector：非 macOS 一律不拉起进程', async () => {

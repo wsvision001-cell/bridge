@@ -4,8 +4,9 @@
 //   · 零外部依赖、不需要 Xcode / Swift 编译器，打包后运行时即开即用；
 //   · 维护单个常驻 osascript 子进程，经 stdin/stdout JSON 行协议收发命令，避免每步冷启动 ObjC 桥（~100ms → <2ms）；
 //   · 使用定参 API CGEventCreateScrollWheelEvent2（避开 arm64 上变参 CGEventCreateScrollWheelEvent 的 ABI 隐患），
-//     以像素单位（kCGScrollEventUnitPixel = 1）+ CGEventSetIntegerValueField(kCGScrollWheelEventPointDeltaAxis1 = 96)
-//     分段发送平滑滚轮事件，并经 CGEventSetLocation 设定选区中心坐标，通过 CGEventPost(kCGHIDEventTap) 投递；
+//     每个事件均显式设置 kCGScrollWheelEventIsContinuous(88)=1、kCGScrollWheelEventDeltaAxis1(11)=0、
+//     kCGScrollWheelEventPointDeltaAxis1(96)=dy 与 kCGScrollWheelEventFixedPtDeltaAxis1(93)=dy*65536（16.16 定点），
+//     避免被 App 当成离散鼠标滚轮按行加速；经 CGEventSetLocation 设定选区中心坐标并通过 CGEventPost(kCGHIDEventTap) 投递；
 //   · 开始自动滚动时先将指针轻移一次到选区中心（不点击，不抢前台焦点），确保 macOS WindowServer 按悬停位置准确路由滚轮；
 //   · 非 macOS 一律空操作；dispose() 必退出子进程并用 SIGTERM 兜底。
 
@@ -13,16 +14,16 @@ const { spawn: nodeSpawn } = require('node:child_process');
 const shell = require('./mac-shell.cjs');
 
 const OSASCRIPT_BIN = '/usr/bin/osascript';
-const DEFAULT_SCROLL_RATIO = 0.65;
-const DEFAULT_MAX_STEP_PX = 80;
+const DEFAULT_SCROLL_RATIO = 0.35;
+const DEFAULT_MAX_STEP_PX = 40;
 const DEFAULT_STEP_INTERVAL_MS = 12;
 const DEFAULT_CMD_TIMEOUT_MS = 3000;
 
-/** 根据选区 DIP 高度计算单步自动滚动像素量（向下为负，约 60%-70%，留足重叠给拼接）。 */
+/** 根据选区 DIP 高度计算单步自动滚动像素量（向下为负，约 35%，留足重叠给拼接闭环控制）。 */
 function computeAutoScrollDelta(selectionHeightDip, ratio = DEFAULT_SCROLL_RATIO) {
   const h = Math.max(80, Number(selectionHeightDip) || 0);
-  const clampedRatio = Math.max(0.4, Math.min(0.75, Number(ratio) || DEFAULT_SCROLL_RATIO));
-  return -Math.max(40, Math.round(h * clampedRatio));
+  const clampedRatio = Math.max(0.15, Math.min(0.75, Number(ratio) || DEFAULT_SCROLL_RATIO));
+  return -Math.max(24, Math.round(h * clampedRatio));
 }
 
 /** 将较大的单步滚轮像素量拆成多段平滑微步（总和精确相等），避免部分 App 对单次超大 delta 截断或过猛惯性。 */
@@ -69,7 +70,9 @@ const JXA_WHEEL_WORKER_SCRIPT = [
   "var kCGEventMouseMoved = 5;",
   "var kCGEventScrollWheel = 22;",
   "var kCGScrollEventUnitPixel = 1;",
+  "var kCGScrollWheelEventDeltaAxis1 = 11;",
   "var kCGScrollWheelEventIsContinuous = 88;",
+  "var kCGScrollWheelEventFixedPtDeltaAxis1 = 93;",
   "var kCGScrollWheelEventPointDeltaAxis1 = 96;",
   "var nil = $();",
   "var stdoutHandle = $.NSFileHandle.fileHandleWithStandardOutput;",
@@ -93,14 +96,16 @@ const JXA_WHEEL_WORKER_SCRIPT = [
   "}",
   "function postPixelScroll(x, y, dy) {",
   "  var pt = makePt(x, y);",
-  "  var ev = $.CGEventCreateScrollWheelEvent2(nil, kCGScrollEventUnitPixel, 1, dy, 0, 0);",
+  "  var ev = $.CGEventCreateScrollWheelEvent2(nil, kCGScrollEventUnitPixel, 1, 0, 0, 0);",
   "  if (isNullRef(ev)) {",
   "    ev = $.CGEventCreate(nil);",
   "    if (isNullRef(ev)) throw new Error('CGEventCreateScrollWheelEvent2 failed');",
   "    $.CGEventSetType(ev, kCGEventScrollWheel);",
-  "    $.CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);",
   "  }",
+  "  $.CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);",
+  "  $.CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis1, 0);",
   "  $.CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis1, dy);",
+  "  $.CGEventSetIntegerValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis1, dy * 65536);",
   "  $.CGEventSetLocation(ev, pt);",
   "  $.CGEventPost(kCGHIDEventTap, ev);",
   "}",
