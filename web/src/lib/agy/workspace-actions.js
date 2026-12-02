@@ -261,10 +261,6 @@ export function scrollToAgyCard(entryType, targetId) {
 
 export async function uploadAgyFile(file) {
   if (!file) return;
-  if (file.size > 20 * 1024 * 1024) {
-    showToast(t('{name}：超过 20MB 上传上限', { name: file.name }), 'err');
-    return;
-  }
   const media = attLook({ name: file.name, mime: file.type }).media;
   const isImg = media === 'image' || String(file.type || '').startsWith('image/');
   // 视频也留一个本地地址：上传完之前附件条靠它定格第一帧，点击亦可直接播放预览

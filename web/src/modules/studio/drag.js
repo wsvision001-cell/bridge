@@ -133,8 +133,6 @@ export async function dropInto(page, role, payload) {
 export async function dropOsFile(page, role, file) {
   const { api } = await import('../../lib/api.js');
   const kind = roleAccepts(role);
-  const cap = kind === 'video' ? 100_000_000 : 20_000_000;
-  if (file.size > cap) { dropToast(kind === 'video' ? t('文件超过 100MB') : t('文件超过 20MB')); return false; }
   const live = addInput(page, { role, url: kind === 'image' ? URL.createObjectURL(file) : '', name: file.name, kind, pending: true });
   // 图片宽高（尺寸「原图」显示实际像素用）：本地解码，不等上传
   if (kind === 'image' && live.url) {
@@ -143,8 +141,8 @@ export async function dropOsFile(page, role, file) {
     img.src = live.url;
   }
   try {
-    const b64 = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1] || ''); r.onerror = rej; r.readAsDataURL(file); });
-    const r = await api.upload(file.name, b64);
+    // 分段直传（上限同 Claude 分页 2GB）；各模型自己的大小上限由服务端适配器校验并给出提示
+    const r = await api.uploadBlob(file.name, file, { timeout: 600000 });
     const d = studio.drafts[page];
     const cur = d.inputs.find((x) => x.id === live.id);
     if (cur) { cur.upload = uploadRel(r.path); cur.pending = false; }

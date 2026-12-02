@@ -57,7 +57,6 @@ export default {
   '深度多视角分析与严格验证': 'Deep multi-perspective planning and verification',
   '通过交互访谈对齐方案细节': 'Align on design decisions via interactive Q&A',
   '将当前经验沉淀为持久知识': 'Save key setup or lessons for future sessions',
-  '{name}：超过 20MB 上传上限': '{name}: exceeds 20 MB upload limit',
 
   // —— 原生语音输入 ——
   '长按录制原生语音': 'Hold to record native voice',
