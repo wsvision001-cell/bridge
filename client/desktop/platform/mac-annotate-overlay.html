@@ -1,0 +1,831 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>bridge-annotate-overlay</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    user-select: none;
+    -webkit-user-select: none;
+    font: 12px/1.3 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif;
+  }
+  canvas {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  #bgCanvas { pointer-events: none; }
+  #drawCanvas { cursor: crosshair; }
+
+  #hint {
+    position: fixed;
+    top: 28px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: rgba(24, 24, 26, 0.88);
+    color: #f4f4f5;
+    font-size: 13px;
+    font-weight: 500;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 8px 24px rgba(0, 0, 0, 0.36);
+    pointer-events: none;
+    white-space: nowrap;
+  }
+
+  #dimBadge {
+    position: fixed;
+    display: none;
+    padding: 3px 8px;
+    border-radius: 5px;
+    background: rgba(24, 24, 26, 0.9);
+    color: #f4f4f5;
+    font-size: 11px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 4px 12px rgba(0, 0, 0, 0.34);
+    pointer-events: none;
+    white-space: nowrap;
+  }
+
+  /* 微信风格深色圆角工具栏 */
+  #toolbar {
+    position: fixed;
+    display: none;
+    align-items: center;
+    gap: 3px;
+    height: 40px;
+    padding: 0 7px;
+    border-radius: 9px;
+    background: rgba(28, 28, 30, 0.95);
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12), 0 10px 28px rgba(0, 0, 0, 0.44);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    z-index: 10;
+  }
+  .tb-btn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
+    background: transparent;
+    color: #e4e4e7;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+  }
+  .tb-btn:hover { background: rgba(255, 255, 255, 0.12); color: #ffffff; }
+  .tb-btn:active { background: rgba(255, 255, 255, 0.2); }
+  .tb-btn.active {
+    background: rgba(7, 193, 96, 0.22);
+    color: #4ade80;
+    box-shadow: inset 0 0 0 1px rgba(74, 222, 128, 0.45);
+  }
+  .tb-btn.disabled {
+    opacity: 0.34;
+    pointer-events: none;
+  }
+  .tb-btn.cancel { color: #f87171; }
+  .tb-btn.cancel:hover { background: rgba(248, 113, 113, 0.18); color: #fca5a5; }
+  .tb-btn.done { color: #22c55e; }
+  .tb-btn.done:hover { background: rgba(34, 197, 94, 0.2); color: #4ade80; }
+  .tb-btn svg { width: 17px; height: 17px; display: block; }
+
+  .tb-sep {
+    width: 1px;
+    height: 18px;
+    margin: 0 4px;
+    background: rgba(255, 255, 255, 0.14);
+    flex: none;
+  }
+
+  .colors {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 4px;
+  }
+  .swatch {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    cursor: pointer;
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+    transition: transform 0.1s ease, box-shadow 0.12s ease;
+  }
+  .swatch:hover { transform: scale(1.15); }
+  .swatch.active {
+    transform: scale(1.15);
+    box-shadow: 0 0 0 2px #1c1c1e, 0 0 0 3.5px #ffffff;
+  }
+</style>
+</head>
+<body>
+  <canvas id="bgCanvas"></canvas>
+  <canvas id="drawCanvas"></canvas>
+  <div id="dimBadge"></div>
+  <div id="hint"></div>
+  <div id="toolbar" role="toolbar">
+    <button id="btnRect" class="tb-btn" type="button" data-tool="rect">
+      <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2.5" y="3.5" width="13" height="11" rx="1.5"/>
+      </svg>
+    </button>
+    <button id="btnArrow" class="tb-btn" type="button" data-tool="arrow">
+      <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3.5 14.5L14 4"/>
+        <path d="M7.5 4H14V10.5"/>
+      </svg>
+    </button>
+    <button id="btnNumber" class="tb-btn" type="button" data-tool="number">
+      <svg viewBox="0 0 18 18" aria-hidden="true">
+        <circle cx="9" cy="9" r="7" fill="currentColor" opacity="0.22" stroke="currentColor" stroke-width="1.5"/>
+        <text x="9" y="12.5" text-anchor="middle" font-size="10" font-weight="700" fill="currentColor" font-family="-apple-system, BlinkMacSystemFont, sans-serif">1</text>
+      </svg>
+    </button>
+    <span class="tb-sep"></span>
+    <div id="colors" class="colors"></div>
+    <span class="tb-sep"></span>
+    <button id="btnUndo" class="tb-btn disabled" type="button">
+      <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5.5 6.5L2.5 9.5L5.5 12.5"/>
+        <path d="M3 9.5H11C13.5 9.5 15 11 15 13C15 14 14.5 14.8 13.8 15.2"/>
+      </svg>
+    </button>
+    <span class="tb-sep"></span>
+    <button id="btnCancel" class="tb-btn cancel" type="button">
+      <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+        <path d="M4.5 4.5L13.5 13.5M13.5 4.5L4.5 13.5"/>
+      </svg>
+    </button>
+    <button id="btnDone" class="tb-btn done" type="button">
+      <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3.5 9.5L7.5 13.5L14.8 5"/>
+      </svg>
+    </button>
+  </div>
+<script>
+(() => {
+  const api = window.BridgeAnnotateCapture;
+  if (!api) return;
+
+  const bgCanvas = document.getElementById('bgCanvas');
+  const drawCanvas = document.getElementById('drawCanvas');
+  const bgCtx = bgCanvas.getContext('2d');
+  const ctx = drawCanvas.getContext('2d');
+  const dimBadge = document.getElementById('dimBadge');
+  const hint = document.getElementById('hint');
+  const toolbar = document.getElementById('toolbar');
+  const colorsEl = document.getElementById('colors');
+  const btnRect = document.getElementById('btnRect');
+  const btnArrow = document.getElementById('btnArrow');
+  const btnNumber = document.getElementById('btnNumber');
+  const btnUndo = document.getElementById('btnUndo');
+  const btnCancel = document.getElementById('btnCancel');
+  const btnDone = document.getElementById('btnDone');
+
+  const HANDLE_RADIUS = 4;
+  const HANDLE_HIT = 8;
+  const STROKE_DIP = 3;
+  const NUMBER_RADIUS_DIP = 13;
+
+  let cfg = {
+    displayBounds: { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
+    overlayBounds: { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight },
+    scaleFactor: window.devicePixelRatio || 1,
+    imageWidth: Math.round(window.innerWidth * (window.devicePixelRatio || 1)),
+    imageHeight: Math.round(window.innerHeight * (window.devicePixelRatio || 1)),
+    minSize: 10,
+    colors: [
+      { id: 'red', hex: '#ef4444', textHex: '#ffffff' },
+      { id: 'yellow', hex: '#facc15', textHex: '#111827' },
+      { id: 'green', hex: '#22c55e', textHex: '#ffffff' },
+      { id: 'blue', hex: '#3b82f6', textHex: '#ffffff' },
+      { id: 'white', hex: '#ffffff', textHex: '#111827' },
+    ],
+    labels: {},
+  };
+
+  let frozenImg = null;
+  let phase = 'selecting'; // 'selecting' | 'ready'
+  let sel = null;          // { x, y, width, height } 覆盖窗本地 DIP
+  let activeTool = null;   // null | 'rect' | 'arrow' | 'number'
+  let activeColor = '#ef4444';
+  const annotations = [];
+  let previewAnn = null;
+  let dragOp = null;       // { kind: 'select'|'move'|'resize'|'rect'|'arrow', ... }
+  let committed = false;
+
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const scaleX = () => cfg.imageWidth / Math.max(1, cfg.displayBounds.width);
+  const scaleY = () => cfg.imageHeight / Math.max(1, cfg.displayBounds.height);
+  const offX = () => (cfg.overlayBounds.x || 0) - (cfg.displayBounds.x || 0);
+  const offY = () => (cfg.overlayBounds.y || 0) - (cfg.displayBounds.y || 0);
+
+  function colorTextHex(hex) {
+    const hit = (cfg.colors || []).find((c) => c.hex.toLowerCase() === String(hex || '').toLowerCase());
+    return hit ? hit.textHex : '#ffffff';
+  }
+
+  function nextNumber() {
+    let maxN = 0;
+    for (const a of annotations) {
+      if (a.type === 'number' && a.num > maxN) maxN = a.num;
+    }
+    return maxN + 1;
+  }
+
+  function sizeCanvases() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const dpr = window.devicePixelRatio || cfg.scaleFactor || 1;
+    for (const c of [bgCanvas, drawCanvas]) {
+      const pw = Math.max(1, Math.round(w * dpr));
+      const ph = Math.max(1, Math.round(h * dpr));
+      if (c.width !== pw || c.height !== ph) {
+        c.width = pw;
+        c.height = ph;
+      }
+    }
+    drawFrozenBg();
+    renderOverlay();
+  }
+
+  function drawFrozenBg() {
+    bgCtx.setTransform(1, 0, 0, 1, 0, 0);
+    bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+    if (!frozenImg) return;
+    const sx = scaleX();
+    const sy = scaleY();
+    const srcX = Math.max(0, offX() * sx);
+    const srcY = Math.max(0, offY() * sy);
+    const srcW = Math.min(frozenImg.naturalWidth - srcX, window.innerWidth * sx);
+    const srcH = Math.min(frozenImg.naturalHeight - srcY, window.innerHeight * sy);
+    if (srcW > 0 && srcH > 0) {
+      bgCtx.drawImage(frozenImg, srcX, srcY, srcW, srcH, 0, 0, bgCanvas.width, bgCanvas.height);
+    }
+  }
+
+  function renderAnnotation(targetCtx, ann) {
+    if (!ann) return;
+    targetCtx.save();
+    const color = ann.color || '#ef4444';
+    if (ann.type === 'rect') {
+      targetCtx.strokeStyle = color;
+      targetCtx.lineWidth = STROKE_DIP;
+      targetCtx.lineJoin = 'round';
+      targetCtx.strokeRect(ann.x, ann.y, ann.width, ann.height);
+    } else if (ann.type === 'arrow') {
+      const dx = ann.x2 - ann.x1;
+      const dy = ann.y2 - ann.y1;
+      const len = Math.hypot(dx, dy);
+      if (len >= 2) {
+        const angle = Math.atan2(dy, dx);
+        const headLen = Math.min(18, Math.max(12, len * 0.28));
+        const headW = headLen * 0.58;
+        const shaftEndX = ann.x2 - Math.cos(angle) * (headLen * 0.72);
+        const shaftEndY = ann.y2 - Math.sin(angle) * (headLen * 0.72);
+        targetCtx.strokeStyle = color;
+        targetCtx.fillStyle = color;
+        targetCtx.lineWidth = STROKE_DIP;
+        targetCtx.lineCap = 'round';
+        targetCtx.beginPath();
+        targetCtx.moveTo(ann.x1, ann.y1);
+        targetCtx.lineTo(shaftEndX, shaftEndY);
+        targetCtx.stroke();
+
+        const baseX = ann.x2 - Math.cos(angle) * headLen;
+        const baseY = ann.y2 - Math.sin(angle) * headLen;
+        const perpX = -Math.sin(angle) * headW;
+        const perpY = Math.cos(angle) * headW;
+        targetCtx.beginPath();
+        targetCtx.moveTo(ann.x2, ann.y2);
+        targetCtx.lineTo(baseX + perpX, baseY + perpY);
+        targetCtx.lineTo(baseX - perpX, baseY - perpY);
+        targetCtx.closePath();
+        targetCtx.fill();
+      }
+    } else if (ann.type === 'number') {
+      const r = NUMBER_RADIUS_DIP;
+      targetCtx.fillStyle = color;
+      targetCtx.beginPath();
+      targetCtx.arc(ann.x, ann.y, r, 0, Math.PI * 2);
+      targetCtx.fill();
+      targetCtx.strokeStyle = 'rgba(0, 0, 0, 0.25)';
+      targetCtx.lineWidth = 1;
+      targetCtx.stroke();
+
+      const label = String(ann.num || 1);
+      const fontSize = label.length >= 2 ? 12 : 14;
+      targetCtx.fillStyle = colorTextHex(color);
+      targetCtx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif`;
+      targetCtx.textAlign = 'center';
+      targetCtx.textBaseline = 'middle';
+      targetCtx.fillText(label, ann.x, ann.y + 0.5);
+    }
+    targetCtx.restore();
+  }
+
+  function handlePoints(r) {
+    const x1 = r.x;
+    const xm = r.x + r.width / 2;
+    const x2 = r.x + r.width;
+    const y1 = r.y;
+    const ym = r.y + r.height / 2;
+    const y2 = r.y + r.height;
+    return [
+      { id: 'nw', x: x1, y: y1, cursor: 'nwse-resize' },
+      { id: 'n', x: xm, y: y1, cursor: 'ns-resize' },
+      { id: 'ne', x: x2, y: y1, cursor: 'nesw-resize' },
+      { id: 'e', x: x2, y: ym, cursor: 'ew-resize' },
+      { id: 'se', x: x2, y: y2, cursor: 'nwse-resize' },
+      { id: 's', x: xm, y: y2, cursor: 'ns-resize' },
+      { id: 'sw', x: x1, y: y2, cursor: 'nesw-resize' },
+      { id: 'w', x: x1, y: ym, cursor: 'ew-resize' },
+    ];
+  }
+
+  function hitHandle(px, py) {
+    if (!sel || phase !== 'ready' || activeTool !== null) return null;
+    for (const h of handlePoints(sel)) {
+      if (Math.abs(px - h.x) <= HANDLE_HIT && Math.abs(py - h.y) <= HANDLE_HIT) return h;
+    }
+    return null;
+  }
+
+  function inSel(px, py) {
+    return Boolean(sel && px >= sel.x && px <= sel.x + sel.width && py >= sel.y && py <= sel.y + sel.height);
+  }
+
+  function positionToolbar() {
+    if (!sel || phase !== 'ready' || (dragOp && (dragOp.kind === 'select' || dragOp.kind === 'move' || dragOp.kind === 'resize'))) {
+      toolbar.style.display = 'none';
+      return 'hidden';
+    }
+    toolbar.style.display = 'flex';
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pad = 8;
+    const gap = 8;
+    const tw = toolbar.offsetWidth || 340;
+    const th = toolbar.offsetHeight || 40;
+    const x = Math.round(clamp(sel.x + sel.width - tw, pad, Math.max(pad, vw - tw - pad)));
+    let y;
+    let placement;
+    if (sel.y + sel.height + gap + th <= vh - pad) {
+      y = Math.round(sel.y + sel.height + gap);
+      placement = 'below';
+    } else if (sel.y - gap - th >= pad) {
+      y = Math.round(sel.y - gap - th);
+      placement = 'above';
+    } else {
+      y = Math.round(clamp(sel.y + sel.height - th - gap, pad, Math.max(pad, vh - th - pad)));
+      placement = 'inside';
+    }
+    toolbar.style.left = x + 'px';
+    toolbar.style.top = y + 'px';
+    return placement;
+  }
+
+  function updateToolbarButtons() {
+    btnRect.classList.toggle('active', activeTool === 'rect');
+    btnArrow.classList.toggle('active', activeTool === 'arrow');
+    btnNumber.classList.toggle('active', activeTool === 'number');
+    btnUndo.classList.toggle('disabled', annotations.length === 0);
+    for (const el of colorsEl.querySelectorAll('.swatch')) {
+      el.classList.toggle('active', el.dataset.hex === activeColor);
+    }
+  }
+
+  function renderOverlay() {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const dpr = window.devicePixelRatio || cfg.scaleFactor || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    // 选区外压暗（evenodd 镂空，选区内 100% 原始亮度无偏色）
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+    ctx.beginPath();
+    ctx.rect(0, 0, w, h);
+    if (sel && sel.width > 0 && sel.height > 0) {
+      ctx.rect(sel.x, sel.y, sel.width, sel.height);
+    }
+    ctx.fill('evenodd');
+
+    if (sel && sel.width > 0 && sel.height > 0) {
+      // 在选区裁剪内绘制已提交及预览标记
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(sel.x, sel.y, sel.width, sel.height);
+      ctx.clip();
+      for (const a of annotations) renderAnnotation(ctx, a);
+      if (previewAnn) renderAnnotation(ctx, previewAnn);
+      ctx.restore();
+
+      // 选区边框
+      ctx.strokeStyle = '#07c160';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(sel.x + 0.5, sel.y + 0.5, Math.max(0, sel.width - 1), Math.max(0, sel.height - 1));
+
+      // 8 个控制点（未选中标记工具时高亮可调）
+      if (phase === 'ready' && activeTool === null) {
+        for (const pt of handlePoints(sel)) {
+          ctx.fillStyle = '#ffffff';
+          ctx.strokeStyle = '#07c160';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, HANDLE_RADIUS, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+    }
+
+    const tbPlacement = positionToolbar();
+    if (sel && sel.width > 0 && sel.height > 0) {
+      // 左上角物理像素尺寸（宽 × 高）；工具栏翻到上方时顺移到选区内左上角避让
+      const physW = Math.max(1, Math.round(sel.width * scaleX()));
+      const physH = Math.max(1, Math.round(sel.height * scaleY()));
+      dimBadge.textContent = `${physW} × ${physH}`;
+      dimBadge.style.display = 'block';
+      const bx = Math.round(clamp(sel.x, 8, Math.max(8, w - 120)));
+      const by = (sel.y >= 30 && tbPlacement !== 'above') ? Math.round(sel.y - 26) : Math.round(sel.y + 8);
+      dimBadge.style.left = bx + 'px';
+      dimBadge.style.top = by + 'px';
+    } else {
+      dimBadge.style.display = 'none';
+    }
+
+    updateToolbarButtons();
+  }
+
+  function exportAndConfirm() {
+    if (committed || !sel || sel.width < cfg.minSize || sel.height < cfg.minSize) return;
+    committed = true;
+    let pngBase64 = '';
+    try {
+      if (frozenImg) {
+        const sx = scaleX();
+        const sy = scaleY();
+        const px = Math.max(0, Math.min(cfg.imageWidth - 1, Math.round((sel.x + offX()) * sx)));
+        const py = Math.max(0, Math.min(cfg.imageHeight - 1, Math.round((sel.y + offY()) * sy)));
+        const pw = Math.max(1, Math.min(cfg.imageWidth - px, Math.round(sel.width * sx)));
+        const ph = Math.max(1, Math.min(cfg.imageHeight - py, Math.round(sel.height * sy)));
+
+        const off = document.createElement('canvas');
+        off.width = pw;
+        off.height = ph;
+        const octx = off.getContext('2d');
+        octx.drawImage(frozenImg, px, py, pw, ph, 0, 0, pw, ph);
+        octx.save();
+        octx.scale(sx, sy);
+        octx.translate(-sel.x, -sel.y);
+        for (const a of annotations) renderAnnotation(octx, a);
+        octx.restore();
+        const dataUrl = off.toDataURL('image/png');
+        const prefix = 'data:image/png;base64,';
+        if (dataUrl.startsWith(prefix)) pngBase64 = dataUrl.slice(prefix.length);
+      }
+    } catch {
+      pngBase64 = '';
+    }
+    api.confirm({
+      rect: {
+        x: Math.round(sel.x),
+        y: Math.round(sel.y),
+        width: Math.round(sel.width),
+        height: Math.round(sel.height),
+      },
+      annotations: annotations.map((a) => ({ ...a })),
+      pngBase64,
+    });
+  }
+
+  function undoLast() {
+    if (!annotations.length) return;
+    annotations.pop();
+    renderOverlay();
+  }
+
+  function toggleTool(tool) {
+    activeTool = activeTool === tool ? null : tool;
+    renderOverlay();
+  }
+
+  // 工具栏事件（拦截冒泡，避免落到画布）
+  for (const evName of ['mousedown', 'mouseup', 'dblclick', 'click']) {
+    toolbar.addEventListener(evName, (e) => e.stopPropagation());
+  }
+  btnRect.addEventListener('click', () => toggleTool('rect'));
+  btnArrow.addEventListener('click', () => toggleTool('arrow'));
+  btnNumber.addEventListener('click', () => toggleTool('number'));
+  btnUndo.addEventListener('click', undoLast);
+  btnCancel.addEventListener('click', () => api.cancel());
+  btnDone.addEventListener('click', exportAndConfirm);
+
+  // 画布指针交互
+  drawCanvas.addEventListener('mousedown', (e) => {
+    if (e.button === 2) {
+      e.preventDefault();
+      api.cancel();
+      return;
+    }
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const x = e.clientX;
+    const y = e.clientY;
+    hint.style.display = 'none';
+
+    if (phase === 'ready' && sel) {
+      if (activeTool !== null) {
+        if (!inSel(x, y)) return;
+        if (activeTool === 'number') {
+          annotations.push({ type: 'number', x, y, color: activeColor, num: nextNumber() });
+          renderOverlay();
+          return;
+        }
+        if (activeTool === 'rect') {
+          dragOp = { kind: 'rect', sx: x, sy: y };
+          previewAnn = { type: 'rect', x, y, width: 0, height: 0, color: activeColor };
+          renderOverlay();
+          return;
+        }
+        if (activeTool === 'arrow') {
+          dragOp = { kind: 'arrow', sx: x, sy: y };
+          previewAnn = { type: 'arrow', x1: x, y1: y, x2: x, y2: y, color: activeColor };
+          renderOverlay();
+          return;
+        }
+      }
+
+      const handle = hitHandle(x, y);
+      if (handle) {
+        dragOp = {
+          kind: 'resize',
+          handle: handle.id,
+          orig: { ...sel },
+          sx: x,
+          sy: y,
+        };
+        renderOverlay();
+        return;
+      }
+      if (inSel(x, y)) {
+        dragOp = {
+          kind: 'move',
+          orig: { ...sel },
+          sx: x,
+          sy: y,
+        };
+        renderOverlay();
+        return;
+      }
+    }
+
+    // 开始框选新区域
+    phase = 'selecting';
+    activeTool = null;
+    annotations.length = 0;
+    previewAnn = null;
+    sel = { x: Math.round(x), y: Math.round(y), width: 0, height: 0 };
+    dragOp = { kind: 'select', sx: x, sy: y };
+    renderOverlay();
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    const x = e.clientX;
+    const y = e.clientY;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    if (!dragOp) {
+      if (phase === 'selecting') {
+        drawCanvas.style.cursor = 'crosshair';
+      } else if (activeTool !== null) {
+        drawCanvas.style.cursor = inSel(x, y) ? 'crosshair' : 'default';
+      } else {
+        const h = hitHandle(x, y);
+        if (h) drawCanvas.style.cursor = h.cursor;
+        else if (inSel(x, y)) drawCanvas.style.cursor = 'move';
+        else drawCanvas.style.cursor = 'crosshair';
+      }
+      return;
+    }
+
+    if (dragOp.kind === 'select') {
+      const cx = clamp(x, 0, vw);
+      const cy = clamp(y, 0, vh);
+      sel = {
+        x: Math.round(Math.min(dragOp.sx, cx)),
+        y: Math.round(Math.min(dragOp.sy, cy)),
+        width: Math.round(Math.abs(cx - dragOp.sx)),
+        height: Math.round(Math.abs(cy - dragOp.sy)),
+      };
+      renderOverlay();
+    } else if (dragOp.kind === 'move') {
+      const dx = x - dragOp.sx;
+      const dy = y - dragOp.sy;
+      const nx = Math.round(clamp(dragOp.orig.x + dx, 0, Math.max(0, vw - dragOp.orig.width)));
+      const ny = Math.round(clamp(dragOp.orig.y + dy, 0, Math.max(0, vh - dragOp.orig.height)));
+      sel = { x: nx, y: ny, width: dragOp.orig.width, height: dragOp.orig.height };
+      renderOverlay();
+    } else if (dragOp.kind === 'resize') {
+      const o = dragOp.orig;
+      let x1 = o.x;
+      let y1 = o.y;
+      let x2 = o.x + o.width;
+      let y2 = o.y + o.height;
+      const cx = clamp(x, 0, vw);
+      const cy = clamp(y, 0, vh);
+      if (dragOp.handle.includes('w')) x1 = cx;
+      if (dragOp.handle.includes('e')) x2 = cx;
+      if (dragOp.handle.includes('n')) y1 = cy;
+      if (dragOp.handle.includes('s')) y2 = cy;
+      const nx = Math.round(Math.min(x1, x2));
+      const ny = Math.round(Math.min(y1, y2));
+      const nw = Math.max(cfg.minSize, Math.round(Math.abs(x2 - x1)));
+      const nh = Math.max(cfg.minSize, Math.round(Math.abs(y2 - y1)));
+      sel = {
+        x: clamp(nx, 0, Math.max(0, vw - nw)),
+        y: clamp(ny, 0, Math.max(0, vh - nh)),
+        width: nw,
+        height: nh,
+      };
+      renderOverlay();
+    } else if (dragOp.kind === 'rect' && sel) {
+      const cx = clamp(x, sel.x, sel.x + sel.width);
+      const cy = clamp(y, sel.y, sel.y + sel.height);
+      previewAnn = {
+        type: 'rect',
+        x: Math.min(dragOp.sx, cx),
+        y: Math.min(dragOp.sy, cy),
+        width: Math.abs(cx - dragOp.sx),
+        height: Math.abs(cy - dragOp.sy),
+        color: activeColor,
+      };
+      renderOverlay();
+    } else if (dragOp.kind === 'arrow' && sel) {
+      const cx = clamp(x, sel.x, sel.x + sel.width);
+      const cy = clamp(y, sel.y, sel.y + sel.height);
+      previewAnn = {
+        type: 'arrow',
+        x1: dragOp.sx,
+        y1: dragOp.sy,
+        x2: cx,
+        y2: cy,
+        color: activeColor,
+      };
+      renderOverlay();
+    }
+  });
+
+  window.addEventListener('mouseup', (e) => {
+    if (!dragOp || e.button !== 0) return;
+    const op = dragOp;
+    dragOp = null;
+
+    if (op.kind === 'select') {
+      if (sel && sel.width >= cfg.minSize && sel.height >= cfg.minSize) {
+        phase = 'ready';
+      } else {
+        sel = null;
+        phase = 'selecting';
+        if (cfg.labels?.selectHint) hint.style.display = 'block';
+      }
+      renderOverlay();
+    } else if (op.kind === 'move' || op.kind === 'resize') {
+      renderOverlay();
+    } else if (op.kind === 'rect') {
+      if (previewAnn && (previewAnn.width >= 4 || previewAnn.height >= 4)) {
+        annotations.push(previewAnn);
+      }
+      previewAnn = null;
+      renderOverlay();
+    } else if (op.kind === 'arrow') {
+      if (previewAnn && Math.hypot(previewAnn.x2 - previewAnn.x1, previewAnn.y2 - previewAnn.y1) >= 8) {
+        annotations.push(previewAnn);
+      }
+      previewAnn = null;
+      renderOverlay();
+    }
+  });
+
+  drawCanvas.addEventListener('dblclick', (e) => {
+    if (phase === 'ready' && activeTool === null && inSel(e.clientX, e.clientY)) {
+      e.preventDefault();
+      exportAndConfirm();
+    }
+  });
+
+  window.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    api.cancel();
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      api.cancel();
+      return;
+    }
+    if ((e.key === 'Enter' || e.code === 'NumpadEnter') && phase === 'ready' && sel) {
+      e.preventDefault();
+      exportAndConfirm();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.key.toLowerCase() === 'z' || e.code === 'KeyZ')) {
+      e.preventDefault();
+      undoLast();
+    }
+  });
+
+  window.addEventListener('resize', sizeCanvases);
+
+  function buildSwatches() {
+    colorsEl.textContent = '';
+    const labels = cfg.labels?.colors || {};
+    for (const c of cfg.colors || []) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'swatch';
+      b.dataset.hex = c.hex;
+      b.style.background = c.hex;
+      const tip = String(labels[c.id] || c.id);
+      b.title = tip;
+      b.setAttribute('aria-label', tip);
+      b.addEventListener('click', () => {
+        activeColor = c.hex;
+        updateToolbarButtons();
+      });
+      colorsEl.appendChild(b);
+    }
+  }
+
+  function applyLabels() {
+    const l = cfg.labels || {};
+    hint.textContent = String(l.selectHint || '');
+    hint.style.display = l.selectHint ? 'block' : 'none';
+    const map = [
+      [btnRect, l.rect],
+      [btnArrow, l.arrow],
+      [btnNumber, l.number],
+      [btnUndo, l.undo],
+      [btnCancel, l.cancel],
+      [btnDone, l.done],
+    ];
+    for (const [el, text] of map) {
+      const s = String(text || '');
+      el.title = s;
+      el.setAttribute('aria-label', s);
+    }
+  }
+
+  api.onUndo?.(undoLast);
+
+  api.onInit((payload) => {
+    if (!payload || typeof payload !== 'object') return;
+    cfg = { ...cfg, ...payload };
+    activeColor = (cfg.colors && cfg.colors[0] && cfg.colors[0].hex) || '#ef4444';
+    buildSwatches();
+    applyLabels();
+
+    if (payload.pngDataUrl) {
+      const img = new Image();
+      img.onload = () => {
+        frozenImg = img;
+        sizeCanvases();
+        api.ready();
+      };
+      img.onerror = () => {
+        frozenImg = null;
+        sizeCanvases();
+        api.ready();
+      };
+      img.src = payload.pngDataUrl;
+    } else {
+      sizeCanvases();
+      api.ready();
+    }
+  });
+})();
+</script>
+</body>
+</html>

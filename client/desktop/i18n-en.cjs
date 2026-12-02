@@ -559,6 +559,18 @@ module.exports = Object.freeze({
   'mac-menu::滚动截图仅支持竖直滚动，已停止': 'Scroll capture supports vertical scrolling only and has stopped.',
   'mac-menu::检测到画面变化，已停止滚动截图': 'Screen content changed; scroll capture stopped.',
   'mac-menu::自动滚动失败，请手动滚动': 'Auto-scroll failed; scroll manually',
+  'mac-menu::拖选截图区域 · Esc 或右键取消': 'Drag to select area · Esc or right-click to cancel',
+  'mac-menu::矩形': 'Rectangle',
+  'mac-menu::箭头': 'Arrow',
+  'mac-menu::序号': 'Number',
+  'mac-menu::撤销（⌘Z）': 'Undo (⌘Z)',
+  'mac-menu::取消（Esc）': 'Cancel (Esc)',
+  'mac-menu::完成（Enter）': 'Done (Enter)',
+  'mac-menu::红色': 'Red',
+  'mac-menu::黄色': 'Yellow',
+  'mac-menu::绿色': 'Green',
+  'mac-menu::蓝色': 'Blue',
+  'mac-menu::白色': 'White',
 
   // —— macOS 自绘窗控的悬停提示（platform/window-chrome.cjs）——
   'window-controls::最小化': 'Minimize',

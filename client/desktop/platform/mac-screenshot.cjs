@@ -14,6 +14,7 @@ const { spawn: nodeSpawn } = require('node:child_process');
 const i18n = require('../i18n.cjs');
 const shell = require('./mac-shell.cjs');
 const scrollCaptureMod = require('./mac-scroll-capture.cjs');
+const annotateCaptureMod = require('./mac-annotate-capture.cjs');
 
 const MENU = 'mac-menu';
 const mt = (zh, p) => i18n.tc(MENU, zh, p);
@@ -375,6 +376,7 @@ function createMacScreenshot({
   getScreen = null,
   getDesktopCapturer = null,
   createScrollCapture = scrollCaptureMod.createMacScrollCapture,
+  createAnnotateCapture = annotateCaptureMod.createMacAnnotateCapture,
   spawn = nodeSpawn,
   getWindows = null,
   resolveWindow = null,
@@ -530,6 +532,24 @@ function createMacScreenshot({
     return { ok: true, pasted: false, reason: 'no-composer' };
   }
 
+  let annotateCapture = null;
+  function ensureAnnotateCapture() {
+    if (!annotateCapture && typeof createAnnotateCapture === 'function') {
+      annotateCapture = createAnnotateCapture({
+        app,
+        BrowserWindow,
+        ipcMain,
+        clipboard,
+        nativeImage,
+        getScreen,
+        getDesktopCapturer,
+        log,
+        platform,
+      });
+    }
+    return annotateCapture;
+  }
+
   async function capture({ mode = 'region', sourceWin = null } = {}) {
     if (capturing) return { ok: false, reason: 'busy' };
     capturing = true;
@@ -550,6 +570,31 @@ function createMacScreenshot({
           } catch {}
         }
         if (hiddenWins.length) await wait(hideDelayMs);
+      }
+
+      // 框选截图：优先走微信式冻结屏就地标记覆盖窗；desktopCapturer 不可用或失败时无缝回退 screencapture -i -c -x
+      if (mode === 'region') {
+        const ann = ensureAnnotateCapture();
+        if (ann && typeof ann.capture === 'function') {
+          if (typeof ann.canCapture === 'function' && !ann.canCapture()) {
+            log('[mac-screenshot] 框选标记回退 screencapture：desktopCapturer-unavailable');
+          } else {
+            const annRes = await ann.capture({ targetWin });
+            if (!annRes?.fallback) {
+              if (annRes?.cancelled) return { ok: false, cancelled: true, reason: 'cancelled' };
+              if (!annRes?.ok) {
+                log('[mac-screenshot] 框选标记截图失败：' + (annRes?.reason || 'unknown'));
+                try { notify(mt('截图失败，请重试')); } catch {}
+                return { ok: false, reason: annRes?.reason || 'failed' };
+              }
+              shouldFocusTarget = true;
+              restoreWindows(hiddenWins, targetWin, true);
+              hiddenWins.length = 0;
+              return await deliverToWindow(targetWin);
+            }
+            log('[mac-screenshot] 框选标记回退 screencapture：' + (annRes.reason || 'unknown'));
+          }
+        }
       }
 
       const before = clipboardImageSignature(clipboard);
