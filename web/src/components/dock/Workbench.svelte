@@ -55,7 +55,7 @@
     aside = 0, reserve = null, widthKey = '', filesFloat = 'touch',
     snap = false, theme = '', label = t('工作台'),
     band = null, panel = null, icon = null, empty = null,
-    popOut = null, onCardBack = null, keysOn = true, backLayer = pushBackLayer, onShown = null,
+    popOut = null, onCardBack = null, keysOn = true, pageActive = true, backLayer = pushBackLayer, onShown = null,
   } = $props();
 
   const st = $derived(host.state);
@@ -604,7 +604,7 @@
   {#if icon}{@render icon(x.key)}{:else}{@html x.icon || ''}{/if}
 {/snippet}
 
-{#snippet body(view)}
+{#snippet body(view, cardActive = true)}
   {@const x = toolOf(view)}
   {#if x?.own && panel}
     {@render panel(view)}
@@ -612,7 +612,7 @@
     <!-- 文件卡带着定位目标时照样能开，不要求这个对话已经绑了工作空间 -->
     {#if empty}{@render empty(view)}{:else}<div class="wb-wait">{t('工作空间加载中…')}</div>{/if}
   {:else}
-    <SharedPanel {host} {view} {wide} {snap} {theme} {files} onExitFiles={exitFiles} />
+    <SharedPanel {host} {view} {wide} {snap} {theme} {files} active={Boolean(pageActive && cardActive)} onExitFiles={exitFiles} />
   {/if}
 {/snippet}
 
@@ -681,7 +681,7 @@
           <button class="wb-cbtn" aria-label={maxed === c.v ? t('还原') : t('放大')} title={maxed === c.v ? t('还原') : t('放大铺满')} onclick={() => host.toggleMax(c.v)}>{@html dockIcon(maxed === c.v ? 'shrink' : 'expand')}</button>
           <button class="wb-cbtn" aria-label={c.tool?.closeLabel || t('关闭')} title={t('关闭')} onclick={() => host.closeView(c.v)}>{@html dockIcon('close')}</button>
         </header>
-        <div class="wb-card-body">{@render body(c.v)}</div>
+        <div class="wb-card-body">{@render body(c.v, Boolean(c.box))}</div>
         <span class="wb-ring" aria-hidden="true" use:ringRef={c.v}></span>
       </section>
     {/each}

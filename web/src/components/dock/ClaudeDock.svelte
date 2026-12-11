@@ -70,7 +70,7 @@
 
 <Workbench host={claudeHost} {tools} {wide} {overlay} {multi} {card} skin="claude" mobile="sheet" {snap}
   band={wide ? band : null} {panel} popOut={snap ? null : popOut} onCardBack={cardBack}
-  keysOn={ui.screen === 'claude'} {onShown} />
+  keysOn={ui.screen === 'claude'} pageActive={Boolean(card || snap || IS_SOLO) || ui.screen === 'claude'} {onShown} />
 
 <style>
   .gone { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 14px; padding: 0 24px; text-align: center; line-height: 1.7; }

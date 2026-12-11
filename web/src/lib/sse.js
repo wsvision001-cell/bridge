@@ -22,6 +22,7 @@
 import { authHeaders } from './api.js';
 import { apiUrl, noteNetFail } from './server.js';
 import { t } from './i18n.js';
+import { trackConn } from './connDebug.js';
 
 const DEFAULT_RECONNECT_TIMEOUT_MS = 5 * 60 * 1000;
 const isHeartbeat = (line) => line.charCodeAt(0) === 58; // ':'
@@ -312,9 +313,15 @@ export function startChat(params, handlers, opts) {
         }
       }
       if (!res.ok || !res.body) throw Object.assign(new Error('chat HTTP ' + res.status), { status: res.status });
+      const doneConn = trackConn(scope ? `${scope}:chat` : 'chat', sessionId || params.agent || '');
       w.touch();
-      const how = await pump(res, emit, ctrl.signal, w.touch);
-      w.release();
+      let how = 'ended';
+      try {
+        how = await pump(res, emit, ctrl.signal, w.touch);
+      } finally {
+        w.release();
+        doneConn(how);
+      }
       if (how === 'aborted') return;
       if (!done) await recover();            // clean end without `done` → recover
     } catch (e) {
@@ -420,9 +427,15 @@ export function startChat(params, handlers, opts) {
           // from the start (without the clear, text/tools would render twice).
           // 重新挂上的这条同样要看门：手机反复切后台时，卡住的往往正是 attach 流。
           const aw = watch(() => res.__attemptAbort?.());
+          const doneAtt = trackConn(scope ? `${scope}:attach` : 'attach', sessionId || '');
           aw.touch();
-          const how = await pump(res, emit, ctrl.signal, aw.touch);
-          aw.release();
+          let how = 'ended';
+          try {
+            how = await pump(res, emit, ctrl.signal, aw.touch);
+          } finally {
+            aw.release();
+            doneAtt(how);
+          }
           if (how === 'aborted' || done) return;
           continue; // dropped again mid-attach → re-probe and retry
         }
@@ -510,12 +523,18 @@ export async function resumeActive(handlers, opts) {
         if (clock) { clock.release(); clock = null; }
         // 重开会话/镜像挂上来的这条流同样看门：它恰恰是「切后台再回来」最常挂死的一条。
         const rw = watch(() => res.__attemptAbort?.());
+        const doneAtt = trackConn(scope ? `${scope}:attach` : 'attach', session || '');
         rw.touch();
-        const how = await pump(res, (ev) => {
-          if (ev.type !== 'attach') emit(ev);
-          else handlers.onEvent && handlers.onEvent(ev);
-        }, ctrl.signal, rw.touch);
-        rw.release();
+        let how = 'ended';
+        try {
+          how = await pump(res, (ev) => {
+            if (ev.type !== 'attach') emit(ev);
+            else handlers.onEvent && handlers.onEvent(ev);
+          }, ctrl.signal, rw.touch);
+        } finally {
+          rw.release();
+          doneAtt(how);
+        }
         if (how === 'aborted' || done) return;
 
         // A resumed mobile stream can drop again after the page has re-opened.
@@ -538,12 +557,17 @@ export async function resumeActive(handlers, opts) {
           // 已结束的缓冲重放：正常几十毫秒就完；同样看门，免得半开 socket 把
           // 「补全最后一段答案」这步永久挂住（表现同样是停在思考中）。
           const fw = watch(() => finalRes.__attemptAbort?.());
+          const doneFinal = trackConn(scope ? `${scope}:attach` : 'attach', session || '');
           fw.touch();
-          await pump(finalRes, (ev) => {
-            if (ev.type !== 'attach') emit(ev);
-            else handlers.onEvent && handlers.onEvent(ev);
-          }, ctrl.signal, fw.touch);
-          fw.release();
+          try {
+            await pump(finalRes, (ev) => {
+              if (ev.type !== 'attach') emit(ev);
+              else handlers.onEvent && handlers.onEvent(ev);
+            }, ctrl.signal, fw.touch);
+          } finally {
+            fw.release();
+            doneFinal('ended');
+          }
           return;
         }
       }

@@ -34,6 +34,8 @@
 // 工具行有结果【状态】事件（tool_done：成败/耗时）但没有结果正文——正文只在服务端 transcript。
 
 import { pump, watch, linkAbort } from '../sse.js';
+import { trackConn } from '../connDebug.js';
+import { openSharedAttach } from './attachShare.js';
 import { api, authHeaders } from '../api.js';
 import { apiUrl, noteNetFail } from '../server.js';
 import { session, settings, ui, status, compose, refusalBand, prefs, sessionWt, hostIsServer } from '../state.svelte.js';
@@ -288,7 +290,7 @@ function applyLiveEvent(my, ev) {
   }
 }
 
-// 起搏一条已打开的 SSE 响应：看门狗判半开（sse.js 全局巡检）就掐这条连接；
+// 起搏一条已打开的 SSE 响应（POST /api/chat）：看门狗判半开（sse.js 全局巡检）就掐这条连接；
 // 散场时若没见过终止事件 → 结局未知，唯一的出路是 requestSync（绝不静默收工）。
 function startPump(sid, res, ctrl) {
   killLive();
@@ -300,11 +302,16 @@ function startPump(sid, res, ctrl) {
   if (m0 && m0.role === 'assistant' && m0.status === 'streaming' && m0.wait === 'sending') m0.wait = 'starting';
   failingSince = 0;
   behindRuns = 0;
+  const doneConn = trackConn('chat', sid || 'new');
   const w = watch(() => { my.wdKilled = true; if (res.__attemptAbort) res.__attemptAbort(); else { try { ctrl.abort(); } catch {} } });
   w.touch();
   (async () => {
-    try { await pump(res, (ev) => applyLiveEvent(my, ev), ctrl.signal, w.touch); } catch { /* 网络断流 */ }
-    w.release();
+    let how = 'ended';
+    try { how = await pump(res, (ev) => applyLiveEvent(my, ev), ctrl.signal, w.touch); } catch { /* 网络断流 */ }
+    finally {
+      w.release();
+      doneConn(my.wdKilled ? 'watchdog' : how);
+    }
     flushText();
     if (live === my) live = null;
     if (my.terminal) return;                              // 正常终局：finishTurn 已在事件里做完
@@ -315,6 +322,33 @@ function startPump(sid, res, ctrl) {
       requestSync('stream-lost');
     }
   })();
+}
+
+// 起搏跨窗口共享的 /api/attach 会话流（领头直连 + 广播；跟随收广播，领头关窗自动接班）。
+function startSharedAttach(sid, opened, ctrl) {
+  killLive();
+  const my = { sessionId: sid || null, ctrl, terminal: false, wdKilled: false };
+  live = my;
+  lastLiveAt = Date.now();
+  chat.reconnecting = false;
+  const m0 = cur();
+  if (m0 && m0.role === 'assistant' && m0.status === 'streaming' && m0.wait === 'sending') m0.wait = 'starting';
+  failingSince = 0;
+  behindRuns = 0;
+  opened.start(
+    (ev) => applyLiveEvent(my, ev),
+    (info) => {
+      if (info?.wdKilled) my.wdKilled = true;
+      flushText();
+      if (live === my) live = null;
+      if (my.terminal || info?.terminal) return;
+      if (ctrl.signal.aborted && !my.wdKilled) return;
+      if (!my.sessionId || my.sessionId === session.id) {
+        if (unsettled()) chat.reconnecting = true;
+        requestSync('stream-lost');
+      }
+    },
+  );
 }
 
 async function openAttachFetch(sid, parentCtrl) {
@@ -340,21 +374,24 @@ async function openAttachFetch(sid, parentCtrl) {
 }
 
 // attach 一个会话（在跑的轮=挂直播；完成的轮=整轮重放到 done 后服务端自动收流）。
+// 同源多窗口看同一会话时经 attachShare（Web Locks + BroadcastChannel）合并为一条 /api/attach。
 // 返回 'attached' | 'empty'(204) | 'unreachable' | 'auth' | 'stale'。
 async function tryAttach(sid) {
   const ep = kernelEpoch;
   const ctrl = new AbortController();
-  let res;
-  try { res = await openAttachFetch(sid, ctrl); }
-  catch (e) {
-    if (ep !== kernelEpoch) return 'stale';
-    if (e && (e.status === 401 || e.status === 403)) return 'auth';
-    noteNetFail();
-    return 'unreachable';
-  }
+  const opened = await openSharedAttach(sid, ctrl, {
+    scope: 'claude',
+    openFetch: openAttachFetch,
+    pumpFn: pump,
+    watchFn: watch,
+    trackConn,
+  });
   if (ep !== kernelEpoch) { try { ctrl.abort(); } catch {} return 'stale'; }
-  if (!res) return 'empty';
-  startPump(sid, res, ctrl);
+  if (opened.status === 'aborted') return 'stale';
+  if (opened.status === 'auth') return 'auth';
+  if (opened.status === 'unreachable') { noteNetFail(); return 'unreachable'; }
+  if (opened.status === 'empty') return 'empty';
+  startSharedAttach(sid, opened, ctrl);
   return 'attached';
 }
 
@@ -548,6 +585,11 @@ async function doSync() {
       killLive();   // 静默过久=半开死流（看门狗漏网时的内核兜底）
     } else if (live) {
       killLive();   // 单流不变量的保险丝：直播挂在别的会话上不该发生
+    }
+    // 窗口处于后台且本地视图未处于流式态时，不为空闲窗口抢占 HTTP/1.1 连接；回到前台时 wake() 会立刻 requestSync 补连
+    if (typeof document !== 'undefined' && document.hidden && !unsettled()) {
+      chat.unverified = true;
+      return;
     }
     await openRun(run);
     return;

@@ -42,6 +42,7 @@ writeFileSync(join(dir, 'package.json'), '{"type":"module"}');
 writeFileSync(join(dir, 'api.js'), 'export const authHeaders = () => ({});');
 writeFileSync(join(dir, 'server.js'), 'export const apiUrl = (p) => p; export const noteNetFail = () => {};');
 writeFileSync(join(dir, 'i18n.js'), 'export const t = (s) => s;');
+writeFileSync(join(dir, 'connDebug.js'), 'export const trackConn = () => () => {};');
 writeFileSync(join(dir, 'sse.js'), readFileSync(join(here, 'sse.js'), 'utf8'));
 const { watch } = await import(pathToFileURL(join(dir, 'sse.js')).href);
 

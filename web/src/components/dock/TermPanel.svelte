@@ -38,6 +38,7 @@
   import { ui } from '../../lib/state.svelte.js';
   import { pointer } from '../../lib/layout.svelte.js';
   import { dock, readDockSse, hostOf, browserSessionOf } from '../../lib/dock.svelte.js';
+  import { createDockStreamGate, shouldHoldDockStream } from '../../lib/dock/streamGate.js';
   import { sharedTool, toolAllowed } from '../../lib/dock/tools.js';
   import { devices, loadDevices } from '../../lib/devices.svelte.js';
   import { openExternalUrl } from '../../lib/pluginUi.svelte.js';
@@ -49,7 +50,7 @@
   import { termTheme } from '../../lib/termTheme.js';
   import MorphMenu from '../ios27/MorphMenu.svelte';
   import { t, tr } from '../../lib/i18n.js';
-  let { dockState = dock } = $props();
+  let { dockState = dock, active = true } = $props();
 
   // 触屏上的菜单（终端开在哪 / 网址 / 历史）用 ios27 液态玻璃菜单（触屏浮层一律苹果材质；电脑端扁平）
   setContext('ios27', { get dark() { return ui.theme !== 'light'; } });
@@ -98,7 +99,7 @@
     const on = !!dev?.online;
     const was = devWasOnline;
     devWasOnline = on;
-    if (on && !was && target) untrack(() => { if (term && failMsg) connect(); });
+    if (on && !was && target) untrack(() => { if (term && failMsg && streamGate?.isConnected()) connect(); });
   });
 
   const ep = (k) => (target ? `/api/devices/term/${k}` : `/api/claude/term/${k}`);
@@ -111,7 +112,7 @@
     target = id;
     if (remember) ls.set(TARGET_KEY, id);
     if (sendTimer) { clearTimeout(sendTimer); sendTimer = 0; sendBuf = ''; }
-    if (term) { term.reset(); lastCR = { cols: 0, rows: 0 }; replaying = false; greeted = false; connect(); focusTermIfDesk(); }
+    if (term) { term.reset(); lastCR = { cols: 0, rows: 0 }; replaying = false; greeted = false; if (streamGate?.isConnected()) connect(); focusTermIfDesk(); }
   }
 
   // xterm 配色从 Claude 分页 CSS 变量现取（明暗切换时跟随）。从终端自己所在的元素取：
@@ -214,6 +215,27 @@
   let srvCR = null, replaying = false, helloFit = 0;
   // 流的心跳：服务端 10 秒一次 ping，收到任何字节都记一下（见下面「断流自愈」）
   let lastBeat = 0;
+  // 按需断连门控：仅面板展开且页面与 document 可见时连，隐藏/休眠超 10 秒断流释放连接槽，再可见时重连并靠服务端快照恢复屏幕
+  let docHidden = $state(typeof document !== 'undefined' ? !!document.hidden : false);
+  let streamGate = null;
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    const syncVis = () => { docHidden = !!document.hidden; };
+    syncVis();
+    document.addEventListener('visibilitychange', syncVis);
+    window.addEventListener('pageshow', syncVis);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVis);
+      window.removeEventListener('pageshow', syncVis);
+    };
+  });
+  function disconnectStream() {
+    clearTimeout(closeRetry);
+    clearTimeout(helloFit);
+    stop?.();
+    stop = null;
+    connecting = false;
+  }
   function connect() {
     clearTimeout(closeRetry);
     stop?.();
@@ -260,10 +282,10 @@
         failMsg = (body && body.error) ? tr(String(body.error)) : (status === 403 ? t('终端仅对完整权限用户开放') : t('连接失败'));
       },
       onClose: () => {
-        if (exited || mine !== target) return;
+        if (exited || mine !== target || !streamGate?.isConnected()) return;
         connecting = true;
         clearTimeout(closeRetry);
-        closeRetry = setTimeout(() => { if (term && mine === target) connect(); }, 1500);
+        closeRetry = setTimeout(() => { if (term && mine === target && streamGate?.isConnected()) connect(); }, 1500);
       },
     });
   }
@@ -276,7 +298,7 @@
   // 重连会重放服务端屏幕镜像的快照，画面原样接上。
   const STALL_MS = 25000;
   function revive(staleMs) {
-    if (!term || exited || failMsg || document.hidden) return;
+    if (!term || exited || failMsg || document.hidden || !streamGate?.isConnected()) return;
     if (Date.now() - lastBeat > staleMs) connect();
   }
   $effect(() => {
@@ -301,7 +323,7 @@
 
   async function restart() {
     await api.post(ep('kill'), who()).catch(() => {});
-    connect();
+    if (streamGate?.isConnected()) connect();
     focusTermIfDesk();
   }
 
@@ -783,19 +805,38 @@
       applyInputMode();
       try { fit.fit(); } catch { /* 量不到尺寸 */ }
       ready = true;
-      connect();
       ro = new ResizeObserver(() => refit());
       ro.observe(el);
     })();
     return () => {
       dead = true;
       ready = false;
-      clearTimeout(closeRetry); clearTimeout(resizeTimer); clearTimeout(helloFit); repStop();
-      stop?.(); stop = null;
+      streamGate?.dispose(); streamGate = null;
+      clearTimeout(resizeTimer); repStop();
+      disconnectStream();
       ro?.disconnect(); ro = null;
       if (sendTimer) { clearTimeout(sendTimer); flushSend(); }   // 卸载时还没发出去的按键补发，不丢
       term?.dispose(); term = null; fit = null; lock = null;
     };
+  });
+
+  // 按需建连 / 延迟断流：xterm 就绪且具备作用域后建立门控，仅在面板展开且可见时连流
+  $effect(() => {
+    if (!ready || !dockState.ws) return;
+    const g = createDockStreamGate({
+      onConnect: () => { if (term) connect(); },
+      onDisconnect: () => disconnectStream(),
+    });
+    streamGate = g;
+    untrack(() => g.setActive(shouldHoldDockStream({ expanded: active, pageActive: true, docHidden, hasScope: Boolean(ready && dockState.ws) })));
+    return () => {
+      if (streamGate === g) streamGate = null;
+      g.dispose();
+    };
+  });
+  $effect(() => {
+    const want = shouldHoldDockStream({ expanded: active, pageActive: true, docHidden, hasScope: Boolean(ready && dockState.ws) });
+    untrack(() => streamGate?.setActive(want));
   });
 
   // 明暗主题切换即时换 xterm 配色。等一帧再读 CSS 变量：主题属性挂到根元素上之前读到的还是旧配色。

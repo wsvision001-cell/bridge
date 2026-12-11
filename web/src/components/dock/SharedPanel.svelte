@@ -14,7 +14,7 @@
 
   // files = 外壳算好的文件卡挂载参数（{ key, ws, rel, open, home }；null = 此刻挂不了，见下面的说明文案）
   // theme = 宿主自有明暗档（''＝跟全站）；snap = 快照访客（只读浏览器、访客版文件页）
-  let { host, view, wide = false, snap = false, theme = '', files = null, onExitFiles = null } = $props();
+  let { host, view, wide = false, snap = false, theme = '', files = null, active = true, onExitFiles = null } = $props();
   const st = $derived(host.state);
   const rootName = $derived(files?.ws ? (files.ws.split(/[\\/]/).filter(Boolean).pop() || '') : '');
   // 文件页里开预览用哪个查看器实例：缺省实例（'dock'）由文件页自己按「是不是内嵌」推出来，不用传
@@ -48,8 +48,8 @@
 {:else}
   {#key st.ws}
     {#if view === 'review'}<ReviewPanel dockState={st} />
-    {:else if view === 'term'}<TermPanel dockState={st} />
-    {:else if view === 'browser'}{#key host.browserSession()}<BrowserPanel dockState={st} readonly={snap} />{/key}
+    {:else if view === 'term'}<TermPanel dockState={st} {active} />
+    {:else if view === 'browser'}{#key host.browserSession()}<BrowserPanel dockState={st} readonly={snap} {active} />{/key}
     {/if}
   {/key}
 {/if}

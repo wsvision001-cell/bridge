@@ -30,6 +30,7 @@
 import { authHeaders } from './api.js';
 import { apiUrl, noteNetFail } from './server.js';
 import { pump, watch, linkAbort } from './sse.js';
+import { trackConn } from './connDebug.js';
 
 const handlers = new Set();
 let ctrl = null;          // 当前这轮连接循环的 controller（busStop 掐它）
@@ -154,12 +155,18 @@ async function loop(signal) {
     }
     if (opened.unsupported) return;        // 服务端明说不支持：不重试
     attempt = 0;                           // 连上了 → 退避计数归零
+    const doneConn = trackConn('bus', '/api/stream');
     setConnected(true);
     const w = watch(() => opened.res.__attemptAbort?.());
     w.touch();
-    const how = await pump(opened.res, emitLive, signal, w.touch);
-    w.release();
-    setConnected(false);
+    let how = 'ended';
+    try {
+      how = await pump(opened.res, emitLive, signal, w.touch);
+    } finally {
+      w.release();
+      doneConn(how);
+      setConnected(false);
+    }
     if (how === 'aborted' || signal.aborted) return;
     if (!(await backoff(1, signal))) return;   // 服务端收了连接（重启/心跳超时）→ 重连
   }
