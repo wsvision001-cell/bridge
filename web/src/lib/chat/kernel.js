@@ -324,6 +324,9 @@ function startPump(sid, res, ctrl) {
   })();
 }
 
+// 跟随态若被看门狗判死（领头窗口被节流或挂死），短时跳过跨窗共享直连一次，避免再次挂回同一个卡死领头
+let attachShareBypass = { sid: '', until: 0 };
+
 // 起搏跨窗口共享的 /api/attach 会话流（领头直连 + 广播；跟随收广播，领头关窗自动接班）。
 function startSharedAttach(sid, opened, ctrl) {
   killLive();
@@ -338,7 +341,12 @@ function startSharedAttach(sid, opened, ctrl) {
   opened.start(
     (ev) => applyLiveEvent(my, ev),
     (info) => {
-      if (info?.wdKilled) my.wdKilled = true;
+      if (info?.wdKilled) {
+        my.wdKilled = true;
+        if (info.role === 'follower' && sid) {
+          attachShareBypass = { sid, until: Date.now() + 15_000 };
+        }
+      }
       flushText();
       if (live === my) live = null;
       if (my.terminal || info?.terminal) return;
@@ -379,12 +387,15 @@ async function openAttachFetch(sid, parentCtrl) {
 async function tryAttach(sid) {
   const ep = kernelEpoch;
   const ctrl = new AbortController();
+  const skipShare = Boolean(sid && attachShareBypass.sid === sid && Date.now() < attachShareBypass.until);
+  if (skipShare) attachShareBypass = { sid: '', until: 0 };
   const opened = await openSharedAttach(sid, ctrl, {
     scope: 'claude',
     openFetch: openAttachFetch,
     pumpFn: pump,
     watchFn: watch,
     trackConn,
+    skipShare,
   });
   if (ep !== kernelEpoch) { try { ctrl.abort(); } catch {} return 'stale'; }
   if (opened.status === 'aborted') return 'stale';

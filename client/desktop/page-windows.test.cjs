@@ -12,6 +12,7 @@ const {
   pageKeyForAgentFunc,
   pickBestPageRecord,
   createPageWindowManager,
+  syncMainBackgroundThrottling,
 } = require('./page-windows.cjs');
 
 test('normalizePageKey accepts builtins, aliases and valid plugin app keys', () => {
@@ -158,6 +159,7 @@ test('createPageWindowManager 自由窗口模式：加载根地址、不带 --br
   assert.equal(r1.free, true);
   const w1 = mgr.findById(r1.id);
   assert.ok(w1);
+  assert.equal(w1.opts.webPreferences.backgroundThrottling, false, '镜像/独立分页窗禁用后台节流以保障跨窗转发与刷新');
   assert.equal(w1.loadedUrl, 'https://bridge.example.invalid/');
   assert.ok(!w1.opts.webPreferences.additionalArguments.some((a) => a.startsWith('--bridge-page=')));
   assert.equal(w1.bounds.x, 116, '从主窗坐标错开 +36');
@@ -177,6 +179,13 @@ test('createPageWindowManager 自由窗口模式：加载根地址、不带 --br
   assert.equal(mgr.findById(r1.id), null);
   assert.equal(mainWin.isDestroyed(), false);
   assert.equal(mainWin.isVisible(), true);
+
+  // 有副窗存在时关闭主窗后台节流，副窗全部关闭后恢复节流
+  const throttleCalls = [];
+  mainWin.webContents.setBackgroundThrottling = (v) => throttleCalls.push(v);
+  assert.equal(syncMainBackgroundThrottling(mainWin, 1), true);
+  assert.equal(syncMainBackgroundThrottling(mainWin, 0), true);
+  assert.deepEqual(throttleCalls, [false, true]);
 });
 
 test('preload.cjs window:route-action：15s 内暂存并在首个 onRouteAction 订阅时重放，超时丢弃', (t) => {

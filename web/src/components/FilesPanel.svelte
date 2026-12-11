@@ -35,6 +35,7 @@
   import { drag, dragScrollGuard, dropZone } from '../lib/dragdrop.svelte.js';
   import { filterFilesByName, makeFileComparator, nextSort, normalizeFileQuery } from '../lib/files-business.js';
   import { fmtSize, kindOf } from '../lib/files/common.js';
+  import { shouldRefreshCloudFilesOnVisible } from '../lib/files/fsBroadcast.js';
   import { AiSend } from '../lib/files/aiSend.svelte.js';
   import { ROOT_LIST_KEY, forgetRoot, recallLocs, recallRoot, recallRootMeta, rememberLocs, rememberRoot, rememberRootMeta } from '../lib/files/lastSeen.js';
   import { G, fmtTime, locGlyph, locLabel, resolveStart, winAbs } from './files/panel/panelLook.js';
@@ -444,6 +445,7 @@
   const listKey = (p) => (isLocal ? 'local' : desktopNative ? 'dt:' + desktopLocationId : readonly ? 'share' : 'cloud') + '\x1f' + (cloudRoot || '') + '\x1f' + p;
   let shownKey = null;   // 当前 items 属于哪个 listKey（跨 ws/位置切换时避免误判「同目录」）
   let loadSeq = 0, loadCtrl = null;   // 竞态闸 + 在途请求中止柄（快速连点只认最后一次）
+  let lastCloudLoadAt = 0, lastCloudLoadFailed = false;
   async function load(p) {
     const my = ++loadSeq;
     if (pcLocal && pcHome) { showPcHome(); return; }   // 主页只列位置，没有目录可列
@@ -475,12 +477,14 @@
       if (listKey(r.path ?? p) === ROOT_LIST_KEY) rememberRoot(r.items || [], meta);
       if (my !== loadSeq) return;   // 已被更新的导航替代：结果只进缓存不上屏
       items = r.items || []; path = r.path || p; shownKey = listKey(path); loadErr = ''; listMeta = meta;
+      if (!desktopNative && !isLocal) { lastCloudLoadAt = Date.now(); lastCloudLoadFailed = false; }
       if (desktopNative) hydrateDesktopThumbs(items, desktopLocationId);
     }
     catch (e) {
       // 断网 / 超时不动快照；只有确定打不开了（没登录 / 没权限 / 不存在）才作废，下次冷开别再先画它
       if (key === ROOT_LIST_KEY && [401, 403, 404].includes(e?.status)) forgetRoot();
       if (my !== loadSeq) return;
+      if (!desktopNative && !isLocal) lastCloudLoadFailed = true;
       const why = e?.name === 'AbortError' ? t('加载超时')
         : tr(e.body?.error || '') || (e.status === 404 ? t('这个文件夹不存在（可能已被移走或删除）') : e.status === 403 ? t('没有权限打开这个文件夹') : '') || tr(e.message || '');
       loadErr = why || t('加载失败');
@@ -617,7 +621,18 @@
     const offFs = onAgentFs(() => { clearTimeout(timer); timer = setTimeout(() => load(path), 350); });
     // goto 的路径相对【身份文件根】：人在电脑位置里时先切回「工作空间」再去
     const offGoto = onAgentGoto((rootRel) => (atPcLoc ? selectCloudLoc('ws', rootRel) : load(rootRel)));
-    return () => { clearTimeout(timer); offFs(); offGoto(); };
+    const onVis = () => {
+      if (typeof document === 'undefined' || desktopNative || isLocal) return;
+      if (!shouldRefreshCloudFilesOnVisible({ hidden: document.hidden, loading, lastLoadedAt: lastCloudLoadAt, lastLoadFailed: lastCloudLoadFailed })) return;
+      load(path);
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
+    return () => {
+      clearTimeout(timer);
+      offFs();
+      offGoto();
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
+    };
   });
 
   // ui.filesPath：一次性初始路径（内嵌宿主开工作台「文件」时预置成工作空间目录；

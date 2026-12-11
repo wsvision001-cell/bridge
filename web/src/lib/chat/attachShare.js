@@ -75,8 +75,10 @@ export async function openSharedAttach(sid, parentCtrl, {
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = (id) => clearTimeout(id),
   handshakeTimeoutMs = 8_000,
+  silentLeaderTimeoutMs = 2_000,
   askRetryMs = 250,
   beatIntervalMs = 5_000,
+  skipShare = false,
 } = {}) {
   const signal = parentCtrl.signal;
   if (signal.aborted) return { status: 'aborted' };
@@ -87,8 +89,8 @@ export async function openSharedAttach(sid, parentCtrl, {
     return { status: 'unreachable', error: e };
   };
 
-  // 无 Web Locks / BroadcastChannel 或无 sid：退回直接拉 /api/attach，行为与改造前一致
-  if (!canShareAttach(sid, locks, createChannel)) {
+  async function openDirectAttach() {
+    if (signal.aborted) return { status: 'aborted' };
     let res;
     try { res = await openFetch(sid, parentCtrl); }
     catch (e) { return classifyError(e); }
@@ -119,10 +121,15 @@ export async function openSharedAttach(sid, parentCtrl, {
             w.release();
             doneConn(wdKilled ? 'watchdog' : how);
           }
-          onDone({ terminal: sawTerminal, wdKilled, aborted: signal.aborted });
+          onDone({ terminal: sawTerminal, wdKilled, aborted: signal.aborted, role: 'direct' });
         })();
       },
     };
+  }
+
+  // 无 Web Locks / BroadcastChannel、无 sid，或调用方因上一次跟随看门狗判死请求本次直连绕开卡死领头：直接拉 /api/attach
+  if (skipShare || !canShareAttach(sid, locks, createChannel)) {
+    return await openDirectAttach();
   }
 
   const key = `bridge-attach:${scope}:${sid}`;
@@ -204,7 +211,7 @@ export async function openSharedAttach(sid, parentCtrl, {
     try { activeFollowerWatch?.release?.(); } catch {}
     activeFollowerWatch = null;
     cleanupTransport();
-    activeOnDone?.({ terminal, wdKilled, aborted });
+    activeOnDone?.({ terminal, wdKilled, aborted, role: 'follower' });
   };
 
   function applyFollowerSnap(d) {
@@ -326,7 +333,7 @@ export async function openSharedAttach(sid, parentCtrl, {
         post({ __att: 'end', runId: leaderRunId, how: endHow, terminal: leaderTerminal });
         cleanupTransport();
       }
-      onDone({ terminal: leaderTerminal, wdKilled, aborted: signal.aborted });
+      onDone({ terminal: leaderTerminal, wdKilled, aborted: signal.aborted, role: 'leader' });
     })();
   }
 
@@ -379,15 +386,31 @@ export async function openSharedAttach(sid, parentCtrl, {
   return await new Promise((resolve) => {
     let settled = false;
     let askTimer = null;
+    let silentTimer = null;
     let timeoutTimer = null;
+    let sawLeaderAlive = false;
     let pendingSnap = null;
     let pendingEarly = [];
+    let pendingEnd = null;
+    let pendingFail = false;
     let started = false;
     let leaderRes = null;
 
     const clearHandshakeTimers = () => {
       if (askTimer) { clearTimer(askTimer); askTimer = null; }
+      if (silentTimer) { clearTimer(silentTimer); silentTimer = null; }
       if (timeoutTimer) { clearTimer(timeoutTimer); timeoutTimer = null; }
+    };
+
+    const fallbackToDirect = () => {
+      if (settled || role !== 'pending') return;
+      role = 'direct';
+      clearHandshakeTimers();
+      cleanupTransport();
+      signal.removeEventListener('abort', onPreStartAbort);
+      openDirectAttach().then((res) => {
+        if (!settled) { settled = true; resolve(res); }
+      });
     };
 
     const onPreStartAbort = () => {
@@ -415,14 +438,24 @@ export async function openSharedAttach(sid, parentCtrl, {
 
       if (role === 'leader') {
         if (d.__att === 'ask' && d.peerId && d.peerId !== peerId) {
-          if (!sendSnapTo(d.peerId)) waitingPeers.add(d.peerId);
+          if (!sendSnapTo(d.peerId)) {
+            waitingPeers.add(d.peerId);
+            // 告知跟随窗「领头活着、正在等首帧」，避免跟随窗误判领头卡死过早退回直连
+            post({ __att: 'wait', to: d.peerId });
+          }
         }
         return;
       }
 
       // 还在握手阶段（尚未晋升领头）
       if (!settled) {
+        if (d.__att === 'wait' && d.to === peerId) {
+          sawLeaderAlive = true;
+          if (silentTimer) { clearTimer(silentTimer); silentTimer = null; }
+          return;
+        }
         if (d.__att === 'snap' && d.to === peerId) {
+          sawLeaderAlive = true;
           role = 'follower';
           pendingSnap = d;
           settle({
@@ -444,12 +477,39 @@ export async function openSharedAttach(sid, parentCtrl, {
               });
               activeFollowerWatch.touch();
               applyFollowerSnap(pendingSnap);
+              if (pendingFail && !followerDone) {
+                finishFollower({ terminal: false, wdKilled: false, aborted: false });
+              } else if (pendingEnd && !followerDone) {
+                const endMsg = pendingEnd;
+                pendingEnd = null;
+                if (!endMsg.runId || !followerRunId || endMsg.runId === followerRunId) {
+                  if (endMsg.terminal || followerTerminal) {
+                    finishFollower({ terminal: true, wdKilled: false, aborted: false });
+                  } else {
+                    if (handoverAskTimer) clearTimer(handoverAskTimer);
+                    handoverAskTimer = setTimer(() => {
+                      handoverAskTimer = null;
+                      if (!closed && role === 'follower' && !followerDone) {
+                        followerSynced = false;
+                        post({ __att: 'ask', peerId });
+                      }
+                    }, askRetryMs);
+                  }
+                }
+              }
             },
           });
           return;
         }
         if (d.__att === 'ev' && d.ev) {
+          sawLeaderAlive = true;
+          if (silentTimer) { clearTimer(silentTimer); silentTimer = null; }
           pendingEarly.push({ runId: d.runId, seq: Number(d.seq) || 0, ev: d.ev });
+          return;
+        }
+        if (d.__att === 'beat') {
+          sawLeaderAlive = true;
+          if (silentTimer) { clearTimer(silentTimer); silentTimer = null; }
           return;
         }
         if (d.__att === 'fail' && d.reason) {
@@ -462,6 +522,14 @@ export async function openSharedAttach(sid, parentCtrl, {
 
       // 已进入跟随态
       if (role === 'follower') {
+        // openSharedAttach 已 resolve、调用方尚未进入 start() 的微任务空档内，把事件暂存进 pending 队列绝不丢帧
+        if (!started) {
+          if (d.__att === 'snap' && d.to === peerId) pendingSnap = d;
+          else if (d.__att === 'ev' && d.ev) pendingEarly.push({ runId: d.runId, seq: Number(d.seq) || 0, ev: d.ev });
+          else if (d.__att === 'end') pendingEnd = d;
+          else if (d.__att === 'fail') pendingFail = true;
+          return;
+        }
         if (d.__att === 'snap' && d.to === peerId) {
           applyFollowerSnap(d);
         } else if (d.__att === 'ev') {
@@ -489,18 +557,21 @@ export async function openSharedAttach(sid, parentCtrl, {
       }
     };
 
-    // 广播问一声：已有领头则直接回 snap 走跟随；没有则下面的 locks.request 立刻授予锁成领头
+    // 广播问一声：已有领头则直接回 snap/wait 走跟随；没有则下面的 locks.request 立刻授予锁成领头
     post({ __att: 'ask', peerId });
     askTimer = setTimer(() => {
       askTimer = null;
       if (!settled && role === 'pending' && !closed) post({ __att: 'ask', peerId });
     }, askRetryMs);
+    // 领头窗口若被后台节流/卡死而长期不回应任何消息：迅速退回直连 /api/attach，绝不把镜像窗拖死或误报 noteNetFail
+    const silentMs = Math.min(handshakeTimeoutMs, Math.max(50, Number(silentLeaderTimeoutMs) || 2_000));
+    silentTimer = setTimer(() => {
+      silentTimer = null;
+      if (!settled && role === 'pending' && !sawLeaderAlive) fallbackToDirect();
+    }, silentMs);
     timeoutTimer = setTimer(() => {
       timeoutTimer = null;
-      if (!settled && role === 'pending') {
-        cleanupTransport();
-        settle({ status: 'unreachable', error: new Error('attach share handshake timeout') });
-      }
+      if (!settled && role === 'pending') fallbackToDirect();
     }, handshakeTimeoutMs);
 
     locks.request(key, { signal: lockWait.signal }, () => new Promise((release) => {

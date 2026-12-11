@@ -12,6 +12,7 @@ import { hasNativeCompressWizard, nativeCompressWizard, nativeWorkspaceCopy, nat
 import { pcLocalMaterial, pcLocalText } from '../../../lib/pcLocal.js';
 import { compressDefaultName, formatShareExpiry, loadCompressFormats, runCompress, shareClipboardText, withMdExt } from '../../../lib/files-business.js';
 import { fmtSize, kindOf, mintShareLink } from '../../../lib/files/common.js';
+import { notifyCrossWindowFs } from '../../../lib/files/fsBroadcast.js';
 import { locLabel, winAbs } from './panelLook.js';
 
 export function createPanelOps(P) {
@@ -22,7 +23,7 @@ export function createPanelOps(P) {
     if (extracting) return;
     extracting = true;
     P.toast(t('解压中…'));
-    try { const r = await api.extractFile(P.itemRel(item), P.cloudRoot); P.toast(t('已解压到「{name}」', { name: r.name })); await P.load(P.path); }
+    try { const r = await api.extractFile(P.itemRel(item), P.cloudRoot); P.toast(t('已解压到「{name}」', { name: r.name })); if (!P.desktopNative) notifyCrossWindowFs({ rel: P.path, ws: P.cloudRoot, source: 'user' }); await P.load(P.path); }
     catch (e) { P.toast(t('解压失败：{reason}', { reason: tr(e.body?.error || e.message || '') })); }
     finally { extracting = false; }
   }
@@ -147,7 +148,7 @@ export function createPanelOps(P) {
       try { await nativeWorkspaceRename(P.itemRel(item), name, P.desktopLocationId); return true; }
       catch (e) { P.items = prev; P.toast(t('重命名失败：{reason}', { reason: tr(e.message || '') })); return false; }
     }
-    try { await api.renameFile(rel(item.name), name, P.cloudRoot); return true; }
+    try { await api.renameFile(rel(item.name), name, P.cloudRoot); notifyCrossWindowFs({ rel: rel(item.name), ws: P.cloudRoot, source: 'user' }); return true; }
     catch (e) { P.items = prev; P.toast(t('重命名失败：{reason}', { reason: tr(e.body?.error || '') })); return false; }
   }
   // 电脑位置（整机任意目录）里的删除＝送进电脑的回收站，可在电脑上还原（桌面版同款）；
@@ -174,10 +175,10 @@ export function createPanelOps(P) {
       catch (e) { P.items = prev; P.toast(t('删除失败：{reason}', { reason: tr(e.message || '') })); return false; }
     }
     if (P.atPcLoc) {
-      try { await api.trashFiles([P.itemRel(item)], P.cloudRoot); P.toast(t('已移到回收站')); return true; }
+      try { await api.trashFiles([P.itemRel(item)], P.cloudRoot); notifyCrossWindowFs({ rel: P.itemRel(item), ws: P.cloudRoot, source: 'user' }); P.toast(t('已移到回收站')); return true; }
       catch (e) { P.items = prev; P.toast(t('删除失败：{reason}', { reason: tr(e.body?.error || e.message || '') })); return false; }
     }
-    try { await api.deleteFile(rel(item.name), P.cloudRoot); return true; }
+    try { await api.deleteFile(rel(item.name), P.cloudRoot); notifyCrossWindowFs({ rel: rel(item.name), ws: P.cloudRoot, source: 'user' }); return true; }
     catch (e) { P.items = prev; P.toast(t('删除失败：{reason}', { reason: tr(e.body?.error || '') })); return false; }
   }
   async function multiDelete() {
@@ -198,6 +199,7 @@ export function createPanelOps(P) {
       } catch (e) { fail = names.length; why = e.body?.error || e.message || ''; }
       if (fail) { await P.load(P.path); P.toast(why ? t('{n} 项没能移到回收站：{reason}', { n: fail, reason: tr(why) }) : t('{n} 项没能移到回收站', { n: fail })); }
       else P.toast(t('已把 {n} 项移到回收站', { n: names.length }));
+      if (fail < names.length) notifyCrossWindowFs({ rel: P.path, ws: P.cloudRoot, source: 'user' });
       return;
     }
     for (const n of names) {
@@ -205,6 +207,7 @@ export function createPanelOps(P) {
       else if (P.desktopNative) { try { await nativeWorkspaceTrash(rel(n), P.desktopLocationId); } catch { fail++; } }
       else { try { await api.deleteFile(rel(n), P.cloudRoot); } catch { fail++; } }
     }
+    if (!P.isLocal && !P.desktopNative && fail < names.length) notifyCrossWindowFs({ rel: P.path, ws: P.cloudRoot, source: 'user' });
     if (fail) { await P.load(P.path); P.toast(t('{n} 项删除失败', { n: fail })); }   // 有失败才重拉准确状态
   }
   async function doMkdir() {
@@ -213,7 +216,7 @@ export function createPanelOps(P) {
     if (!name) return;
     try {
       if (P.desktopNative) await nativeWorkspaceMkdir(P.path, name, P.desktopLocationId);
-      else await api.mkdir(P.path, name, P.cloudRoot);
+      else { await api.mkdir(P.path, name, P.cloudRoot); notifyCrossWindowFs({ rel: P.path, ws: P.cloudRoot, source: 'user' }); }
       P.toast(t('已新建文件夹')); await P.load(P.path);
     }
     catch (e) { P.toast(t('新建失败：{reason}', { reason: tr(e.body?.error || '') })); }
@@ -228,7 +231,7 @@ export function createPanelOps(P) {
     const name = withMdExt(raw);
     try {
       if (P.desktopNative) await nativeWorkspaceCreateFile(P.path, name, '', P.desktopLocationId);
-      else await api.newFile(P.path, name, P.cloudRoot);
+      else { await api.newFile(P.path, name, P.cloudRoot); notifyCrossWindowFs({ rel: P.path, ws: P.cloudRoot, source: 'user' }); }
     } catch (e) {
       const why = e.body?.error || e.body || e.message || '';
       P.toast(why === 'exists' || e.status === 409 ? t('已有同名文件「{name}」', { name }) : t('新建失败：{reason}', { reason: tr(why) }));
@@ -364,6 +367,7 @@ export function createPanelOps(P) {
       catch (e) { err = e.body?.error || (typeof e.body === 'string' ? e.body : '') || err; }
     }
     if (P.selecting) P.exitSelect();
+    if (!P.desktopNative && okN > 0) notifyCrossWindowFs({ rel: dest, ws: destRoot ?? P.cloudRoot, source: 'user' });
     P.toast(okN ? (mode === 'move' ? t('已移动 {n} 项', { n: okN }) : t('已复制 {n} 项', { n: okN })) : (tr(err) || t('操作失败')));
     await P.load(P.path);
   }
@@ -393,6 +397,7 @@ export function createPanelOps(P) {
   }
   // 有文件传进了当前看着的目录 → 刷新列表（上传可能是在别的页面/别的目录时发起、现在才完成）
   $effect(() => onUploaded(({ ws: w, dirs }) => {
+    if (!P.isLocal && !P.desktopNative) notifyCrossWindowFs({ rel: (dirs && dirs[0]) || '', ws: w || '', source: 'user' });
     if (!P.isLocal && (w || '') === (P.cloudRoot || '') && dirs.includes(P.path)) P.load(P.path);
   }));
   async function pickDirectoryImport() {

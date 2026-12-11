@@ -10,6 +10,7 @@ import { hasNativeCompressWizard, hasNativeFileClipboard, nativeClipboardClearOw
 import { pcLocalMaterial, pcLocalText } from '../../../lib/pcLocal.js';
 import { isEn, t, tr } from '../../../lib/i18n.js';
 import { fmtSize, kindOf, mintShareLink, newShareDialog } from '../../../lib/files/common.js';
+import { notifyCrossWindowFs } from '../../../lib/files/fsBroadcast.js';
 import { baseName, foldAbs, joinPath } from './fdLook.js';
 
 export function createFdOps(P) {
@@ -171,7 +172,7 @@ export function createFdOps(P) {
     if (extracting) return;
     extracting = true;
     P.toast(t('解压中…'));
-    try { const r = await api.extractFile(it.rel, P.srvRoot); P.toast(t('已解压到「{name}」', { name: r.name })); await P.refresh(); }
+    try { const r = await api.extractFile(it.rel, P.srvRoot); P.toast(t('已解压到「{name}」', { name: r.name })); if (!P.nativeFs) notifyCrossWindowFs({ rel: P.path, ws: P.wsRoot, source: 'user' }); await P.refresh(); }
     catch (e) { P.toast(t('解压失败：{reason}', { reason: tr(e.body?.error || e.message || '') })); }
     finally { extracting = false; }
   }
@@ -228,6 +229,7 @@ export function createFdOps(P) {
       });
       if (P.zipDlg === d) P.zipDlg = null;
       P.toast(t('已压缩为「{name}」', { name: r.name }));
+      if (!P.nativeFs) notifyCrossWindowFs({ rel: dir, ws: P.wsRoot, source: 'user' });
       await P.refresh();
       if (P.path === dir && P.inBrowse) P.focusRel((dir ? dir + '/' : '') + r.name);
     } catch (e) {
@@ -274,7 +276,10 @@ export function createFdOps(P) {
     }
     P.busyLabel = '';
     P.sizesTouched([], [destDir]);
-    if (ok) P.toast(t('已上传 {n} 项', { n: ok }));
+    if (ok) {
+      P.toast(t('已上传 {n} 项', { n: ok }));
+      if (!P.nativeFs) notifyCrossWindowFs({ rel: destDir, ws: P.wsRoot, source: 'user' });
+    }
     await P.refresh();
   }
   async function addLocation() {

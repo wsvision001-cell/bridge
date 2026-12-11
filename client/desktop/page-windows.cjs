@@ -308,7 +308,9 @@ function createPageWindowManager({
           ...(isAttach() ? ['--bridge-attach'] : []),
           ...(wco ? ['--bridge-wco'] : []),
         ],
-        backgroundThrottling: true,
+        // 独立分页/镜像窗口与主窗口同源共享总线与会话流（Web Locks + BroadcastChannel）：
+        // 失焦或被遮挡时绝不能被 Chromium 节流，否则跨窗事件转发、直播泵与兜底轮询会一起停摆。
+        backgroundThrottling: false,
       },
     });
     pw.__hasWco = wco;
@@ -514,6 +516,20 @@ function createPageWindowManager({
   };
 }
 
+// 有副窗口（镜像/独立分页窗）存在时关闭主窗口后台节流：主窗口通常是同源总线/会话流的 Web Lock 领头，
+// 被副窗遮挡或隐藏时若被 Chromium 节流，会导致 BroadcastChannel 转发与 SSE 读泵卡死；副窗全关后再恢复节流省电。
+function syncMainBackgroundThrottling(mainWin, peerCount) {
+  if (!mainWin || mainWin.isDestroyed?.()) return false;
+  const wc = mainWin.webContents;
+  if (!wc || typeof wc.setBackgroundThrottling !== 'function') return false;
+  try {
+    wc.setBackgroundThrottling(!(Number(peerCount) > 0));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
   BUILTIN_PAGES,
   PAGE_ALIASES,
@@ -525,5 +541,6 @@ module.exports = {
   computePageBounds,
   pageKeyForAgentFunc,
   pickBestPageRecord,
+  syncMainBackgroundThrottling,
   createPageWindowManager,
 };

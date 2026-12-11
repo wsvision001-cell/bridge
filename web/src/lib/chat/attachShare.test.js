@@ -443,3 +443,119 @@ test('领头心跳转发保活跟随窗看门狗，避免工具静默期误杀�
   ctrlB.abort();
   await flush();
 });
+
+test('领头被后台节流/静默持锁不回 snap 时，跟随窗超 silentLeaderTimeoutMs 自动退回直连（不误报 unreachable）', async () => {
+  const locks = createFakeLocks();
+  const createChannel = createFakeBroadcastHub();
+
+  // 模拟一个持锁但完全不响应 BroadcastChannel 的僵死领头
+  let releaseStuck = null;
+  locks.request('bridge-attach:claude:s-stuck', {}, () => new Promise((r) => { releaseStuck = r; }));
+  await flush();
+  assert.equal(locks.isHeld('bridge-attach:claude:s-stuck'), true);
+
+  const directStream = createControllableStream();
+  let fetchCount = 0;
+  const ctrl = new AbortController();
+  const opened = await openSharedAttach('s-stuck', ctrl, {
+    locks,
+    createChannel,
+    silentLeaderTimeoutMs: 60,
+    handshakeTimeoutMs: 500,
+    askRetryMs: 25,
+    watchFn: () => ({ touch() {}, release() {} }),
+    openFetch: async () => { fetchCount += 1; return directStream.res; },
+    pumpFn: directStream.pump,
+  });
+
+  assert.equal(opened.status, 'attached');
+  assert.equal(opened.role, 'direct');
+  assert.equal(fetchCount, 1);
+
+  const view = createMiniRenderer();
+  opened.start(view.onEvent, () => {});
+  directStream.push({ type: 'attach', sessionId: 's-stuck', elapsedMs: 0 });
+  directStream.push({ type: 'text', text: '直连兜底成功' });
+  directStream.push({ type: 'done' });
+  directStream.end();
+  await flush();
+
+  assert.equal(view.state.text, '直连兜底成功');
+  releaseStuck?.();
+  await flush();
+});
+
+test('存活领头尚在等首帧时回 wait 信号，跟随窗耐心等待不拆出第二条连接；skipShare 可单次绕过共享', async () => {
+  const locks = createFakeLocks();
+  const createChannel = createFakeBroadcastHub();
+  const stream = createControllableStream();
+  let fetchCount = 0;
+  let resolveSlowFetch = null;
+
+  // 领头 A 抢到锁，但 /api/attach 响应头 120ms 后才返回（大于 silentLeaderTimeoutMs=60ms）
+  const ctrlA = new AbortController();
+  const openAPromise = openSharedAttach('s-slow', ctrlA, {
+    locks,
+    createChannel,
+    watchFn: () => ({ touch() {}, release() {} }),
+    openFetch: () => new Promise((resolve) => {
+      fetchCount += 1;
+      resolveSlowFetch = () => resolve(stream.res);
+    }),
+    pumpFn: stream.pump,
+  });
+  await flush();
+
+  // 跟随窗 B 在领头 A 尚未吐出首帧时加入；领头 A 回 wait，所以 B 不应过早退回直连
+  const ctrlB = new AbortController();
+  const openBPromise = openSharedAttach('s-slow', ctrlB, {
+    locks,
+    createChannel,
+    silentLeaderTimeoutMs: 60,
+    handshakeTimeoutMs: 2000,
+    askRetryMs: 20,
+    watchFn: () => ({ touch() {}, release() {} }),
+    openFetch: async () => { fetchCount += 1; return stream.res; },
+    pumpFn: stream.pump,
+  });
+
+  await new Promise((r) => setTimeout(r, 110));
+  assert.equal(fetchCount, 1, '收到领头 wait 后不应另起直连');
+
+  resolveSlowFetch();
+  const openA = await openAPromise;
+  const viewA = createMiniRenderer();
+  openA.start(viewA.onEvent, () => {});
+  stream.push({ type: 'attach', sessionId: 's-slow', elapsedMs: 100 });
+  stream.push({ type: 'text', text: '慢首帧到了' });
+
+  const openB = await openBPromise;
+  assert.equal(openB.status, 'attached');
+  assert.equal(openB.role, 'follower');
+  assert.equal(fetchCount, 1);
+
+  const viewB = createMiniRenderer();
+  openB.start(viewB.onEvent, () => {});
+  await flush();
+  assert.equal(viewB.state.text, '慢首帧到了');
+
+  // skipShare: true 允许单次绕过持锁领头直接拉流
+  const directStream = createControllableStream();
+  const ctrlC = new AbortController();
+  const openC = await openSharedAttach('s-slow', ctrlC, {
+    locks,
+    createChannel,
+    skipShare: true,
+    watchFn: () => ({ touch() {}, release() {} }),
+    openFetch: async () => { fetchCount += 1; return directStream.res; },
+    pumpFn: directStream.pump,
+  });
+  assert.equal(openC.status, 'attached');
+  assert.equal(openC.role, 'direct');
+  assert.equal(fetchCount, 2);
+
+  ctrlA.abort();
+  ctrlB.abort();
+  ctrlC.abort();
+  await flush();
+});

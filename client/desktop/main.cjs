@@ -15,7 +15,7 @@ const { getLru, setLru } = require('./bounded-map.cjs');
 const { appendRotatingLog } = require('./rotating-log.cjs');
 const { createCdpProxy } = require('./cdp-proxy.cjs');
 const { createTrayMenu, toNativeTemplate } = require('./tray-menu.cjs');
-const { createPageWindowManager, pageKeyForAgentFunc } = require('./page-windows.cjs');
+const { createPageWindowManager, pageKeyForAgentFunc, syncMainBackgroundThrottling } = require('./page-windows.cjs');
 // 界面语言（简体中文默认 / English）：t(中文原文) 按当前语言出文案。机制与本地页面怎么接见 i18n.cjs 顶部。
 const i18n = require('./i18n.cjs');
 const { t } = i18n;
@@ -6687,6 +6687,7 @@ function ensurePageWinMgr() {
       });
     },
     onChanged: (snapshot) => {
+      syncMainBackgroundThrottling(win, snapshot?.items?.length || 0);
       broadcast('window:pages-changed', snapshot);
       macWindows.onWindowsChanged();
     },
