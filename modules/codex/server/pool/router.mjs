@@ -1,9 +1,10 @@
 // 选号：新会话用哪个号（已有会话固定在它的号上，撞线换号见 migrate.mjs）。语义照 agy / Claude 号池：
 //   选号关（默认）：一律用当前号（= 单号行为）；成员用不了当前号时取第一个共享号。
 //   primary：按顺序第一个可用的；fill：当前号用到撞线，再往下顺延并把它设为当前号；smart：剩余额度最多的（同分按顺序）。
-// 可用 = 没停用、登录完成、不在冷却、身份够得着（成员只能用共享号）、模型在这个号的目录里（目录已知时）。
+// 可用 = 没停用、没冻结、登录完成、不在冷却、身份够得着（成员只能用共享号）、模型在这个号的目录里（目录已知时）。
+// 冻结的号连「选号关着就用当前号」那条也不走（当前号恒不冻结，见 accounts.mjs）；它够得着（reachable），只是不选。
 
-import { LOCAL_ID, listAccounts, activeAccountId, routerSettings, setActive } from './accounts.mjs';
+import { LOCAL_ID, listAccounts, activeAccountId, routerSettings, setActive, accountIsFrozen } from './accounts.mjs';
 import { homeOf, hasAuthFile } from './homes.mjs';
 import { cooling, headroom } from './limits.mjs';
 
@@ -26,7 +27,7 @@ export function reachable(ctx, accounts = listAccounts()) {
 /** 这个身份此刻能开新会话的号，按注册表顺序。 */
 export function eligible(ctx, { model = null, exclude = [] } = {}) {
   const skip = new Set(exclude);
-  return reachable(ctx).filter((a) => !skip.has(a.id) && loggedIn(a) && !cooling(a.id) && (!model || supportsModel(a.id, model)));
+  return reachable(ctx).filter((a) => !skip.has(a.id) && !accountIsFrozen(a) && loggedIn(a) && !cooling(a.id) && (!model || supportsModel(a.id, model)));
 }
 
 function score(a, order) {
@@ -51,7 +52,7 @@ export function pickAccount(ctx, { model = null, exclude = [] } = {}) {
   if (!reachable(ctx).length) return { accountId: null, reason: memberOf(ctx) ? 'none-shared' : 'none-available' };
   if (!r.enabled) {
     // 管理员：当前号只要没停用就用它（撞线也照用，报错由这一轮自己给出 = 单号行为）
-    if (!memberOf(ctx) && !exclude.includes(active) && reachable(ctx).some((a) => a.id === active)) return { accountId: active, reason: 'active' };
+    if (!memberOf(ctx) && !exclude.includes(active) && reachable(ctx).some((a) => a.id === active && !accountIsFrozen(a))) return { accountId: active, reason: 'active' };
     const own = list.find((a) => a.id === active) || list[0];
     return own ? { accountId: own.id, reason: 'active' } : { accountId: null, reason: 'none-available' };
   }

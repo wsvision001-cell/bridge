@@ -4,8 +4,10 @@
   import { api } from '../../lib/api.js';
   import { sa, loadAccounts, saToast, saConfirm } from '../../lib/serverAdmin.svelte.js';
   import { t, tr } from '../../lib/i18n.js';
-  import { ags, loadResets, resetsLeft, routeLogSub, routeLogTitle, routeStrategies } from '../../lib/agentSettings.svelte.js';
+  import { ags, loadResets, resetsLeft, routeLogSub, routeLogTitle, routeStrategies, visibleClaudeAccounts } from '../../lib/agentSettings.svelte.js';
   import ClaudeResets from '../ClaudeResets.svelte';   // 重置卡面板（与两套设置页共用）
+  import { frozenShort, isFrozenNow, thawText } from '../../lib/poolFreeze.svelte.js';
+  import { pushBackLayer } from '../../lib/nav.js';
 
   $effect(() => { sa.tick; loadAccounts(); });
 
@@ -47,9 +49,24 @@
     catch (e) { saToast(tr(e?.message) || t('失败'), true); }
     rtBusy = false;
   }
+  const accounts = $derived(visibleClaudeAccounts(sa.accounts, sa.localAuthed, usage));
   async function move(a, delta) {
-    try { const r = await api.post('/api/admin/claude-account/move', { id: a.id, delta }); if (r?.error) throw new Error(r.error); loadAccounts(); }
-    catch (e) { saToast(tr(e?.message) || t('失败'), true); }
+    if (!a?.id || !delta) return;
+    const vi = accounts.findIndex((x) => x.id === a.id);
+    const step = delta < 0 ? -1 : 1;
+    const vj = vi + step;
+    if (vi < 0 || vj < 0 || vj >= accounts.length) return;
+    const from = sa.accounts.findIndex((x) => x.id === a.id);
+    const to = sa.accounts.findIndex((x) => x.id === accounts[vj].id);
+    const steps = Math.abs(to - from);
+    if (!steps) return;
+    try {
+      for (let k = 0; k < steps; k++) {
+        const r = await api.post('/api/admin/claude-account/move', { id: a.id, delta: step });
+        if (r?.error) throw new Error(r.error);
+      }
+      loadAccounts();
+    } catch (e) { saToast(tr(e?.message) || t('失败'), true); }
   }
   const BLOCK_WHY = { five_hour: () => t('5 小时额度已满'), seven_day: () => t('本周额度已满'), seven_day_opus: () => t('Opus 周额度已满'), seven_day_sonnet: () => t('Sonnet 周额度已满'), seven_day_overage_included: () => t('Fable 周额度已满'), auth: () => t('token 失效'), primary_back: () => t('首选号额度已恢复'),
     // 会话中无缝换号：还没真用满、提前让位（account-router 的 near:<桶>）
@@ -59,6 +76,7 @@
   const labelById = (id, fallback) => { const a = sa.accounts.find((x) => x.id === id); return accLabel(a ? a.label : fallback); };
 
   let editModal = $state(null);   // { id?, label, token, isNew }
+  $effect(() => { if (editModal) return pushBackLayer(() => { editModal = null; }, { name: 'sa-account-modal' }); });
   let busy = $state(false);
 
   // 脚注整句一个键：键里用 **加粗**、`代码` 标出行内的 <b> / <code>，渲染时切段（中文 DOM 与原来一致）
@@ -70,6 +88,15 @@
     return !m ? l : m[1] ? t('账号 {n}', { n: m[1] }) : t('默认账号');
   };
 
+  // 冻结 / 解冻（控制台只给「冻上直到手动解冻」；要定时解冻去设置页的号池里选时长）
+  async function setFreeze(a, frozen) {
+    try {
+      const r = await api.post('/api/admin/claude-account/freeze', { id: a.id, frozen, forMs: 0 });
+      if (r?.error) throw new Error(r.error);
+      saToast(frozen ? t('已冻结 {name}', { name: accLabel(a.label) }) : t('已解冻 {name}', { name: accLabel(a.label) }));
+      loadAccounts(); loadRouter();
+    } catch (e) { saToast(tr(e?.message) || t('失败'), true); }
+  }
   async function activate(a) {
     try { const r = await api.post('/api/admin/claude-account/active', { id: a.id }); if (r?.error) throw new Error(r.error); saToast(t('已切换到 {name}', { name: accLabel(a.label) })); loadAccounts(); loadRouter(); }
     catch (e) { saToast(tr(e?.message) || t('切换失败'), true); }
@@ -105,36 +132,39 @@
     <button class="sa-btn sm" onclick={() => loadUsage(true)} disabled={usageBusy}>{usageBusy ? t('刷新中…') : t('刷新用量')}</button>
     <button class="sa-btn sm pri" onclick={openAdd}>{t('＋ 添加账号')}</button>
   </div>
-  {#if !sa.accounts.length}
+  {#if !accounts.length}
     <div class="sa-empty">{t('还没有账号')}</div>
   {:else}
     <div class="sa-rows">
-      {#each sa.accounts as a, ai (a.id)}
+      {#each accounts as a, ai (a.id)}
         {@const u = usage[a.id]}
+        {@const canDelete = a.hasToken ? sa.accounts.length > 1 : accounts.length > 1}
         <div class="sa-row acct">
           <span style="width:74px;flex:none">
-            {#if smart}{#if runningOn(a.id)}<span class="sa-badge green">{t('在跑 {n}', { n: runningOn(a.id) })}</span>{:else}<span class="sa-badge gray">{t('空闲')}</span>{/if}
+            {#if isFrozenNow(a)}<span class="sa-badge gray" title={frozenShort(a)}>{t('已冻结')}</span>
+            {:else if smart}{#if runningOn(a.id)}<span class="sa-badge green">{t('在跑 {n}', { n: runningOn(a.id) })}</span>{:else}<span class="sa-badge gray">{t('空闲')}</span>{/if}
             {:else if a.active}<span class="sa-badge green">{t('当前')}</span>{:else}<span class="sa-badge gray">{t('待用')}</span>{/if}
           </span>
           <span class="sa-row-tx">
             <span style="font-weight:650">{accLabel(a.label)}
-              {#if u?.plan === 'ultra'}<span class="sa-badge purple plan">Ultra</span>{:else if u?.plan === 'max5x'}<span class="sa-badge purple plan">Max 5x</span>{:else if u?.plan === 'max'}<span class="sa-badge purple plan">Max</span>{:else if u?.plan === 'pro'}<span class="sa-badge blue plan">Pro</span>{/if}
+              {#if u?.plan === 'ultra'}<span class="sa-badge purple plan">Ultra</span>{:else if u?.plan === 'max5x'}<span class="sa-badge purple plan">Max</span>{:else if u?.plan === 'max'}<span class="sa-badge purple plan">Max</span>{:else if u?.plan === 'pro'}<span class="sa-badge blue plan">Pro</span>{/if}
             </span>
-            <small class="sa-mono">{a.hasToken ? '…' + (a.tokenTail || '') : t('用本机登录态（~/.claude）')}</small>
+            <small class="sa-mono">{a.hasToken ? '…' + (a.tokenTail || '') : t('用本机登录态（~/.claude）')}{#if isFrozenNow(a)} · {thawText(a.frozenUntil)}{/if}</small>
           </span>
-          {#if rt?.settings?.enabled && sa.accounts.length > 1}
+          {#if rt?.settings?.enabled && accounts.length > 1}
             <span class="ord">
               <button class="sa-btn sm" disabled={ai === 0} onclick={() => move(a, -1)} aria-label={t('上移')}>↑</button>
-              <button class="sa-btn sm" disabled={ai === sa.accounts.length - 1} onclick={() => move(a, 1)} aria-label={t('下移')}>↓</button>
+              <button class="sa-btn sm" disabled={ai === accounts.length - 1} onclick={() => move(a, 1)} aria-label={t('下移')}>↓</button>
             </span>
           {/if}
-          {#if !a.active && !smart}<button class="sa-btn sm pri" onclick={() => activate(a)}>{t('切到此号')}</button>{/if}
+          {#if !a.active && !smart && !isFrozenNow(a)}<button class="sa-btn sm pri" onclick={() => activate(a)}>{t('切到此号')}</button>{/if}
+          {#if accounts.length > 1}<button class="sa-btn sm" onclick={() => setFreeze(a, !isFrozenNow(a))}>{isFrozenNow(a) ? t('解冻') : t('冻结')}</button>{/if}
           {#if ags.resetsOk}
             {@const n = resetsLeft(ags.resets[a.id])}
             <button class="sa-btn sm" class:on={resetsOpen === a.id} onclick={() => { resetsOpen = resetsOpen === a.id ? '' : a.id; }}>{n > 0 ? t('重置卡 {n}', { n }) : t('重置卡')}</button>
           {/if}
           <button class="sa-btn sm" onclick={() => openEdit(a)}>{t('编辑')}</button>
-          {#if sa.accounts.length > 1}
+          {#if canDelete}
             <button class="sa-btn sm dgr" onclick={() => del(a)}>{t('删除')}</button>
           {/if}
         </div>
@@ -179,7 +209,7 @@
     <div class="sa-row">
       <span class="sa-row-tx">
         <span>{t('额度用尽自动换号')}</span>
-        <small>{sa.accounts.length < 2 ? t('号池里至少要有两个账号才用得上') : rt?.settings?.enabled ? t('当前号某项额度用满（或 token 失效）时，自动换到号池里还有余量的账号') : t('已关闭：额度用满时照旧报错，由你手动切号')}</small>
+        <small>{accounts.length < 2 ? t('号池里至少要有两个账号才用得上') : rt?.settings?.enabled ? t('当前号某项额度用满（或 token 失效）时，自动换到号池里还有余量的账号') : t('已关闭：额度用满时照旧报错，由你手动切号')}</small>
       </span>
       <button class="sa-sw" class:on={rt?.settings?.enabled} disabled={!rt || rtBusy} onclick={() => setRouter({ enabled: !rt.settings.enabled })} role="switch" aria-checked={!!rt?.settings?.enabled} aria-label={t('额度用尽自动换号')}><span class="sa-sw-knob"></span></button>
     </div>

@@ -685,6 +685,8 @@ contextBridge.exposeInMainWorld('BridgeDesktop', Object.freeze({
     publicAccess: (payload) => ipcRenderer.invoke('server:public-access', payload || {}),
     // 「手机扫码连接」（S1-2）：{ op: 'new'|'wait'|'cancel'|'revoke', id?, status? } → 服务端 /api/pair/connect* 的回包（new 带二维码 SVG 与 8 位配对码）
     pair: (payload) => ipcRenderer.invoke('server:pair', payload || {}),
+    // 向导「分页」：装扩展、登各家账号。{ op, body } → 本机服务端白名单接口的回包（名单见 server-api.cjs；令牌留在主进程）
+    api: (payload) => ipcRenderer.invoke('server:api', payload || {}),
     // 完成页「进入 bridge」/ 编辑形态「取消」
     enter: () => ipcRenderer.invoke('server:enter'),
     // 打开「访问信息」小窗（'access'）或在主窗口里重新配置（'edit'）

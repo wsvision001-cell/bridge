@@ -124,6 +124,42 @@ test('候选与阶梯：订阅会话的 Claude 按订阅等效价、第三方 cl
   } finally { R._setRatingsForTests(null); }
 });
 
+test('ladderView（dispatch.get 的 ladder:true）：同一份阶梯的投影——每档首选 + 备选、Agent 工具四档、表外与未评分的写法与显示名都在', () => {
+  // 系统提示的调度段在有 bridge 工具时不再写数字与备选，靠这份取回；必须和 buildLadder 逐格一致
+  R._setRatingsForTests(RATINGS);
+  try {
+    const catalog = [
+      { name: 'gemini-argon', label: 'Gemini 4 Argon', provider: 'G', contextWindow: 200000, vision: false, efforts: ['medium', 'high'] },
+      { name: 'dsv4', label: 'DS', provider: 'D', efforts: ['off', 'on'] },
+      { name: 'mimo-v2.6-flash', label: 'MiMo', provider: '小米', efforts: [] },
+      { name: 'odd-4-7', label: 'Claude Opus 4.7', provider: 'X', efforts: [] },
+    ];
+    const L = R.buildLadder({ catalog, official: true, routed: true, plan: 'max20', strategy: D.sanitizeStrategy({ overrides: { light: { model: 'haiku', effort: 'medium' } } }) });
+    const V = R.ladderView(L);
+    assert.equal(V.generated, L.generated);
+    assert.deepEqual(V.tiers.map((t) => [t.key, t.auto, t.title, t.use, t.source]), L.tiers.map((t) => [t.key, 'auto:' + t.key, t.title, t.use, t.source]));
+    for (const [i, t] of V.tiers.entries()) {
+      const src = L.tiers[i];
+      assert.deepEqual([t.pick.write, t.pick.model, t.pick.label, t.pick.effort, t.pick.ii, t.pick.cost], [src.pick.write, src.pick.model, src.pick.label, src.pick.effort || '', src.pick.ii, src.pick.cost]);
+      assert.equal(t.alt ? t.alt.write : null, src.alt ? src.alt.write : null);
+    }
+    // 备选：第三方带上下文 / 看图限制，够不着这档的标 weaker
+    const top = V.tiers.find((t) => t.key === 'top');
+    assert.deepEqual([top.alt.write, top.alt.label, top.alt.ctx, top.alt.vision, top.alt.weaker], ['gemini-argon', 'Gemini 4 Argon', 200000, false, true]);
+    assert.equal(V.tiers.find((t) => t.key === 'light').alt.write, 'mimo-v2.6-flash');
+    assert.equal(V.tiers.find((t) => t.key === 'light').source, 'override');   // 用户指定照标
+    assert.equal('ctx' in top.pick, false);                                    // 订阅格不带上下文 / 看图
+    // Agent 工具四档（别名 + effort + 显示名）
+    assert.deepEqual(V.agentTool.map((t) => `${t.title} ${t.write}/${t.effort}`), L.agentTool.map((t) => `${t.title} ${t.pick.write}/${t.pick.effort || ''}`));
+    assert.ok(V.agentTool.every((t) => t.label && typeof t.ii === 'number'));
+    // 表外与未评分：写法 + 显示名
+    assert.ok(V.others.some((c) => c.write === 'dsv4' && c.label === 'DS'));
+    assert.deepEqual(V.unrated.map((m) => [m.write, m.label, m.provider]), [['odd-4-7', 'Claude Opus 4.7', 'X']]);
+    // 自定义 API 口径：Agent 工具那条路没有（只按档位设 effort）
+    assert.deepEqual(R.ladderView(R.buildLadder({ catalog, official: false })).agentTool, []);
+  } finally { R._setRatingsForTests(null); }
+});
+
 test('applyAutoTarget：订阅 Claude 改型号与档位；第三方写成 custom:<服务>:<型号>；没档位不动 output_config', () => {
   const body = { model: 'auto:hard', output_config: { effort: 'low', format: { type: 'json' } } };
   assert.deepEqual(R.applyAutoTarget(body, { kind: 'claude', model: 'claude-opus-5-5', effort: 'high' }),
@@ -320,6 +356,18 @@ test('同价规则：首选取更贴近判定线（智力分更低）的；备�
   assert.ok(S.every((t) => t.pick && t.pick.write === 'big' && t.short === true && t.floor === 99 && t.source === 'chart'));
   assert.equal(at(S, 'top').floorDefault, 58.5);
   assert.ok(R.ladderOf(list, { floors: { top: 'x', hard: NaN } }).every((t) => t.floor === t.floorDefault));   // 不合规的线 = 默认线
+});
+
+test('本机模型（basis local，成本 0，12-04）：云端够得着时不当首选、也不当备选；只有它够得着才轮到它', () => {
+  const c = (write, ii, cost, basis = 'api') => ({ write, model: write, label: write, effort: '', ii, cost, basis, channel: 'api', provider: 'X' });
+  const local = c('qwen-local', 50, 0, 'local');
+  const L = R.ladderOf([local, c('cloud-a', 52, 2), c('cloud-b', 45, 1)], { floors: { top: 51, hard: 48, normal: 40, light: 20 } });
+  assert.ok(L.every((t) => t.pick.write !== 'qwen-local'), '一张显卡：并行的子 agent 不能全挤过去');
+  assert.ok(L.every((t) => !t.alt || t.alt.write !== 'qwen-local'));
+  // 云端谁都够不着这一档、只有本机模型够得着：照样轮到它
+  const O = R.ladderOf([local, c('cloud-weak', 30, 1)], { floors: { top: 49, hard: 49, normal: 49, light: 20 } });
+  assert.equal(at(O, 'hard').pick.write, 'qwen-local');
+  assert.equal(at(O, 'light').pick.write, 'cloud-weak');
 });
 
 test('判定线：调了线首选跟着变（订阅会话的 Agent 工具那条路同样吃线）；够不着 → 取最强的、标 short', () => {
@@ -661,4 +709,19 @@ test('模型中心发布的服务：按它在模型中心里的真实地址认 p
     H._resetHubForTests();
     R._setRatingsForTests(null);
   }
+});
+
+test('本机模型（12-04）：目录里标了 local 的候选成本 0、basis local，不按地址认 plan', () => {
+  R._setRatingsForTests(RATINGS);
+  try {
+    const catalog = [
+      { name: 'gemini-argon', label: 'Gemini 4 Argon', provider: '本机模型', efforts: ['medium', 'high'], local: true, pid: 'p-0000000000' },
+      { name: 'dsv4', label: 'DS', provider: 'D', efforts: ['off', 'on'] },
+    ];
+    const { list } = R.candidates({ catalog, official: false });
+    const loc = list.filter((c) => c.write === 'gemini-argon');
+    assert.ok(loc.length > 0);
+    for (const c of loc) assert.deepEqual([c.cost, c.basis, 'vkey' in c], [0, 'local', false]);
+    assert.notEqual(list.find((c) => c.write === 'dsv4').basis, 'local');
+  } finally { R._setRatingsForTests(null); }
 });

@@ -110,19 +110,32 @@ export function createTasks() {
     return out;
   }
 
-  /** 同一个会话主线程现在绑在哪个号（子 agent、后台小请求优先跟它同号）。 */
-  function parentAcct(t) {
-    if (!t.agent && t.family !== 'haiku') return '';
+  /** 会话主线程现在绑在哪个号（不算子 agent 与 Haiku 后台小请求；内存里没有就看落盘的绑定）。'' = 不知道。 */
+  function mainAcct(sid) {
+    if (!sid) return '';
     let best = null;
     for (const x of tasks.values()) {
-      if (x.sid !== t.sid || x.agent || x.family === 'haiku' || !x.acct) continue;
+      if (x.sid !== sid || x.agent || x.family === 'haiku' || !x.acct) continue;
       if (!best || x.lastAt > best.lastAt) best = x;
     }
     if (best) return best.acct;
-    const s = sessions.get(t.sid);
+    const s = sessions.get(sid);
     if (!s) return '';
     const f = Object.entries(s.fam).find(([k]) => k !== 'haiku');
     return f ? f[1].acct || '' : '';
+  }
+  /** 这个会话某个家族的主线程绑在哪个号（只读，不建任务；内存没有就看落盘的绑定）。'' = 这个家族还没在这个会话里跑过。 */
+  function familyAcct(sid, fam) {
+    if (!sid || !fam) return '';
+    const t = tasks.get(taskKey(sid, '', fam));
+    if (t && t.acct) return t.acct;
+    const f = (sessions.get(sid) || { fam: {} }).fam[fam];
+    return (f && f.acct) || '';
+  }
+  /** 同一个会话主线程现在绑在哪个号（子 agent、后台小请求优先跟它同号）。 */
+  function parentAcct(t) {
+    if (!t.agent && t.family !== 'haiku') return '';
+    return mainAcct(t.sid);
   }
 
   function find(sid, fam) {
@@ -166,7 +179,7 @@ export function createTasks() {
   }
 
   return {
-    get, active, begin, end, addUsage, bind, stopBurst, estimate, remaining, rebuildCost, warm, others, parentAcct,
+    get, active, begin, end, addUsage, bind, stopBurst, estimate, remaining, rebuildCost, warm, others, parentAcct, mainAcct, familyAcct,
     find, forSession, setLabel, labelOf, demanded, gc, dump, load, all: () => [...tasks.values()],
   };
 }

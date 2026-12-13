@@ -61,6 +61,7 @@ test('updateHelloSnapshot：完整保留服务端 hello 字段并随增量事件
     claudeSettings: { fast: true },
     claudeModels: [{ id: 'm1' }],
     noticesV: 1,
+    collabV: 2,
     noticeAgents: ['claude', 'agy'],
     ext: [{ agent: 'agy', label: 'Antigravity', runs: [{ sessionId: 'a1' }] }],
     restart: null,
@@ -71,6 +72,7 @@ test('updateHelloSnapshot：完整保留服务端 hello 字段并随增量事件
   assert.deepEqual(snap.peerHolds, { s2: [{ uuid: 'u1' }] });
   assert.deepEqual(snap.claudeSettings, { fast: true });
   assert.equal(snap.noticesV, 1);
+  assert.equal(snap.collabV, 2);
 
   snap = updateHelloSnapshot(snap, { type: 'run.start', sessionId: 's3', userText: 'go', startedAt: 20, source: 'web' });
   assert.deepEqual(snap.runs.map((r) => r.sessionId), ['s1', 's3']);

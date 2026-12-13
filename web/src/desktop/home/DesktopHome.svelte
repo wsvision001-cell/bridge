@@ -9,7 +9,11 @@
   // 与手机端同源复刻，数据仍是 wp/fluxParams 单一真相。
   import { untrack } from 'svelte';
   import { ui, me, prefs, fluxParams, fluxProps } from '../../lib/state.svelte.js';
-  import { wp, wpDef, spatial, wpHasDepth, wpDepthUrl } from '../../lib/wallpaper.svelte.js';
+  import { wp, wpDef, spatial, wpHasDepth, wpDepthUrl, wpDualActive, spatialActive } from '../../lib/wallpaper.svelte.js';
+  import { createDusk, dualReady, dualParallax, wpThemeSource } from '../../lib/dualWallpaper.js';
+  import { sendTune, wpTunable } from '../../lib/wallpaperTune.svelte.js';
+  import { clockOn, applyClock } from '../../lib/wpClock.js';
+  import { skyAt } from '../../lib/dayClock.js';
   import SpatialLayer from '../../components/SpatialLayer.svelte';
   import { settingsNav } from '../settings/settingsNav.svelte.js';
   import GlassScene from '../glass/GlassScene.svelte';
@@ -22,12 +26,13 @@
   import { t } from '../../lib/i18n.js';
   // Claude 入口的小人（原版资源，web/src/visuals/）由 lib/homeLayout 的 builtinHomeIcon 给；其余入口图标是自有素材
   import { homeView, builtinHomeIcon } from '../../lib/homeLayout.svelte.js';   // Dock 入口 = 内置 + 插件应用，同手机主页
-  import { openPage } from '../../lib/pageMorph.js';
+  import { openPage, morphDusk } from '../../lib/pageMorph.js';
   import { openApp, appIconUrl } from '../../lib/pluginApps.svelte.js';
   import { uiIcon } from '../../lib/pluginUi.svelte.js';
   import HomeMoreSheet from '../../components/apps/HomeMoreSheet.svelte';
   import HomeEntryMenu, { homeEntryMenuItems } from '../../components/apps/HomeEntryMenu.svelte';
   import PluginHomeCards from '../../components/PluginHomeCards.svelte';
+  import CollabHome from '../../components/collab/CollabHome.svelte';   // 协作通览（没有协作空间、也没有会话在跑时不产生任何节点）
   import { initPageWindowsWatch, pageWindowCount } from '../../lib/windowPage.svelte.js';
 
   initPageWindowsWatch();
@@ -42,11 +47,49 @@
   const homeVisible = $derived(ui.screen === 'home' || ui.homeWarm || ui.claudeSliding || ui.studioSliding);
   const wantSlot = $derived(ui.glassMode === 'B' ? 'light' : 'dark');
   let renderedSlot = $state(ui.glassMode === 'B' ? 'light' : 'dark');
-  $effect(() => {
-    if (!homeVisible) return;
-    const s = wantSlot;
-    untrack(() => { if (renderedSlot !== s) renderedSlot = s; });
+  ui.homeSlot = renderedSlot;
+  const setSlot = (s) => { renderedSlot = s; ui.homeSlot = s; };
+  wpThemeSource(() => renderedSlot);   // 明暗通用的壁纸页挂上时来问：这一刻是明还是暗
+  // 明暗通用的壁纸（月桥）占着两个槽时，换明暗不换壁纸：先让它把黄昏 / 黎明演起来，天色过半的那一刻 Dock 的图标、玻璃才换过去
+  //（编排见 lib/dualWallpaper.js，和手机主页 Home.svelte 是同一套）。主页不在眼前时换的主题不演，露面时直接落到位。
+  const dusk = createDusk((s) => {
+    if (renderedSlot === s) return;
+    if (ui.morphing || ui.screen !== 'home') setSlot(s); else morphDusk(() => setSlot(s));
   });
+  // 跟着时间变化（lib/wpClock.js）：天色不演，直接摆在这会儿该在的地方，每 20 秒对一次；到点（天色过半）全局明暗跟着换，这里照旧在那一下换图标。
+  // 壁纸页没有 setSky 接口时 dusk.sky 返回 false，按平常换主题的路走：到点照常演一遍。
+  const clocked = $derived(clockOn());
+  let wasVisible = false, wasClocked = false;
+  $effect(() => {
+    if (!homeVisible) { wasVisible = false; return; }
+    const s = wantSlot, ck = clocked;
+    untrack(() => {
+      const fresh = !wasVisible; wasVisible = true;
+      const left = wasClocked && !ck; wasClocked = ck;   // 刚从「跟着时间」退出来：天色可能停在半路，得走到头
+      if (wpDualActive() && dualReady(wpEl)) {
+        const still = fresh || !ui.booted;
+        if (ck && dusk.sky(wpEl, skyAt(), s, { instant: still })) { if (still && renderedSlot !== s) setSlot(s); return; }
+        if (still) { dusk.snap(wpEl, s); if (renderedSlot !== s) setSlot(s); return; }
+        if (renderedSlot === s && !dusk.pending && !left) return;
+        if (dusk.go(wpEl, s)) return;
+      }
+      if (renderedSlot !== s) setSlot(s);
+    });
+  });
+  $effect(() => {
+    if (!clocked || !homeVisible) return;
+    const sync = () => {
+      if (document.hidden) return;
+      const was = ui.theme;
+      applyClock();
+      // 到点换了明暗的话，上面那个 effect 会跟着跑一遍，这里就不重复送了
+      if (ui.theme === was && wpDualActive() && dualReady(wpEl)) dusk.sky(wpEl, skyAt(), wantSlot);
+    };
+    const id = setInterval(sync, 20000);
+    document.addEventListener('visibilitychange', sync);
+    return () => { clearInterval(id); document.removeEventListener('visibilitychange', sync); };
+  });
+  $effect(() => () => dusk.stop());
 
   const view = $derived(homeView());
   const DOCK = $derived(view.shown);
@@ -67,7 +110,7 @@
   // —— 壁纸（三形态；数据同手机端）——
   const homeSlot = $derived(renderedSlot);
   const curWpId = $derived(wp[homeSlot]);
-  const curWp = $derived(wpDef(curWpId));
+  const curWp = $derived(wpDef(curWpId, homeSlot));
   const spatialOn = $derived(!curWp.dyn && spatial[homeSlot].on && wpHasDepth(curWpId));
   const glMode = $derived(!curWp.dyn && !spatialOn);   // 静态图 → GL 玻璃引擎
 
@@ -124,8 +167,11 @@
   }
   $effect(() => { homeVisible; throttleWallpaper(); });
   $effect(() => onFrameLevel((lv) => throttleWallpaper(lv)));
+  let wpLoads = $state(0);
   function onWpLoad() {
     hookFluxFrames();
+    dusk.bind(wpEl);   // 明暗通用的壁纸：接住「天色过半」；别的壁纸页没有这个回调，挂了也无害
+    wpLoads++;
     wpFps = Infinity;
     const retune = () => { tuneWallpaper(); throttleWallpaper(); };
     let tries = 0;
@@ -139,6 +185,14 @@
     }, 180);
   }
   $effect(() => { for (const k in fluxParams) fluxParams[k]; tuneWallpaper(); });
+  // 设置 › 外观 › 壁纸里调的「{名字}参数」（lib/wallpaperTune）：拖滑块时实时送进壁纸页；壁纸页刚挂上时它自己会来取，这里重挂后再补一次
+  $effect(() => { wpLoads; if (wpTunable(curWpId)) sendTune(wpEl, curWpId); });
+  // 月桥的视差（设置里的「空间壁纸」开关与幅度）：指针的偏移送进壁纸页；主页被盖住时停掉监听
+  $effect(() => {
+    wpLoads;
+    const on = !!curWp.native3d && homeVisible && spatialActive(homeSlot, curWpId);
+    return dualParallax(() => wpEl, on, spatial[homeSlot].amp);
+  });
   $effect(() => {
     const f = () => { if (!document.hidden) setTimeout(tuneWallpaper, 300); };
     document.addEventListener('visibilitychange', f);
@@ -182,11 +236,29 @@
       if (!c) return;
       c.addEventListener('webglcontextlost', onGpuLost);   // flux 走 WebGL 时也接自愈（iframe 随 gpuEpoch 重载）
       // 主页隐藏时不再把流光帧拷进 WebGPU Dock 玻璃，避免后台持续提交纹理复制与 2× 离屏渲染
-      w.__fluxFrame = () => { if (homeVisible && fgdLive && wpEl) fgdLive.onSourceDraw(c, wpEl.getBoundingClientRect()); };
+      w.__fluxFrame = () => {
+        if (!homeVisible || !wpEl || !(fgdLive || collabSubs.size)) return;
+        const box = wpEl.getBoundingClientRect();
+        fgdLive?.onSourceDraw(c, box);
+        for (const f of collabSubs) f(c, box);
+      };
     } catch {}
   }
-  // 换壁纸形态时 FigmaGlassDock 会重挂，接管状态先归零，等新实例画出第一帧再报 true
-  $effect(() => { glMode; spatialOn; curWp.dyn; gpuEpoch; portOn = false; });
+  // 协作通览的块（components/collab：玻璃归它自己的引擎画）从哪取壁纸——和 Dock 的 Figma 玻璃同一个来源：
+  // 流体壁纸每画完一帧分一份（上面的 __fluxFrame），视差壁纸每画完一帧分一份（SpatialLayer 的 ondraw），静态壁纸给地址
+  //（GlassScene 铺的是视口 cover 居中，引擎缺省就按视口算）。没有 WebGPU、GPU 起不来时不给：块退回磨砂。
+  const collabSubs = new Set();
+  function onSpatialDraw(c) { fgdLive?.onSourceDraw(c); for (const f of collabSubs) f(c); }
+  const collabBg = $derived(gpuDead || typeof navigator === 'undefined' || !navigator.gpu ? null
+    : curWp.dyn ? { kind: 'live', subscribe(fn) { collabSubs.add(fn); return () => collabSubs.delete(fn); } }
+    : spatialOn ? { kind: 'live', subscribe(fn) { collabSubs.add(fn); spatialLayer?.redraw(true); return () => collabSubs.delete(fn); }, request() { spatialLayer?.redraw(true); } }
+    : curWp.url ? { kind: 'image', url: curWp.url } : null);
+  // 换壁纸形态时 FigmaGlassDock 会重挂，接管状态先归零，等新实例画出第一帧再报 true。
+  // 只认「形态」这几个布尔量，不直接读 curWp.dyn：curWp 是每次现拼的对象，换主题槽、在两张动态壁纸之间换时它也会变，
+  // 可形态没变、Dock 玻璃没重挂，也就不会再报一次就绪——这里一清零，Dock 就停在备用的 DOM 玻璃上回不来了
+  // （12-03 实遇：明暗通用的壁纸换一次明暗就中；在设置里从月桥换到月尘同样）。
+  const wpDyn = $derived(!!curWp.dyn);
+  $effect(() => { glMode; spatialOn; wpDyn; gpuEpoch; portOn = false; });
   function panes() {
     if (!glMode || !dockRect || portOn) return [];
     return [{ ...GLASS.dock, radius: 30, x: dockRect.x, y: dockRect.y, w: dockRect.w, h: dockRect.h }];
@@ -253,7 +325,7 @@
 </script>
 
 <!-- entering：claude 入场期间桌面主页轻轻暗下去（面板从 Dock 升起时它还看得见） -->
-<div class="dh" class:dimbg={ui.settingsOpen} class:entering={ui.enterClaude} style:background={gpuDead ? deadBg : null}>
+<div class="dh" class:dimbg={ui.settingsOpen} class:entering={ui.enterClaude} style:background={gpuDead ? deadBg : curWp.dual ? curWp.css : null}>
   {#if gpuDead}
     <!-- GPU 起不来：不挂任何画布（死画布会盖成一片白），底图走 .dh 的 CSS 背景 -->
   {:else}
@@ -261,7 +333,7 @@
   {#if curWp.dyn}
     <!-- 开机入场时一开始就挂：门洞里看到的就是它，推镜也由它自己做（lib/boot/intro.js） -->
     {#if ui.booted || ui.bootStage === 'gate'}
-      <iframe class="wp" bind:this={wpEl} src={BASE + 'wallpaper/drift.html?v=7'} title={t('背景')} scrolling="no" tabindex="-1" onload={onWpLoad}></iframe>
+      <iframe class="wp" bind:this={wpEl} src={BASE + (curWp.page || 'wallpaper/drift.html?v=8')} title={t('背景')} scrolling="no" tabindex="-1" onload={onWpLoad}></iframe>
       {#if portWanted && dockRect}
         <!-- 流体壁纸：玻璃背景每帧从 iframe 里的 flux 画布同步拷取（flux 一直在画，不用向它要帧） -->
         <FigmaGlassDock bind:this={fgdLive} live rect={dockRect} edgeLines={figmaEdge} onready={(ok) => (portOn = ok)} onlost={onGpuLost} />
@@ -269,7 +341,7 @@
     {/if}
   {:else if spatialOn}
     <SpatialLayer bind:this={spatialLayer} imgUrl={curWp.url} depthUrl={wpDepthUrl(curWpId)} amp={spatial[homeSlot].amp}
-                  ondraw={(c) => fgdLive?.onSourceDraw(c)} onlost={onGpuLost} />
+                  ondraw={onSpatialDraw} onlost={onGpuLost} />
     {#if portWanted && dockRect}
       <!-- 视差壁纸：玻璃背景每帧从视差画布同步拷取，折射跟着视差走 -->
       <FigmaGlassDock bind:this={fgdLive} live rect={dockRect} edgeLines={figmaEdge} requestSource={() => spatialLayer?.redraw(true)}
@@ -343,6 +415,9 @@
 
   <!-- 插件的主页卡片：桌面上抬到 Dock 上方（Dock 底 22 + 高 68 + 悬停放大余量），别压住 Dock -->
   <PluginHomeCards bottom="112px" />
+
+  <!-- 协作通览：一个工作空间一列，底边在 Dock 上沿之上（Dock 底 22 + 高 68 + 间距 16）；有插件卡片那一排时它自己改贴在那一排上面 -->
+  <CollabHome dark={!lightIcons} wide bottom="106px" bg={collabBg} veil={{ from: 0.55, a: 0.34 }} />
 
   <div class="hint">Ctrl + K</div>
 

@@ -46,7 +46,7 @@ async function gotoScreen(screen) {
 
 // 红字报错提示的「问 Claude」（lib/toast.svelte.js）：开一个新的 Claude 对话，把报错和出错的界面填进输入框，
 // 不替用户发出去——用户补一句再发，Claude 按系统提示里「bridge 的 bug」那套诊断、确认后上报。
-const SCREEN_LABEL = { home: () => t('主页'), files: () => t('文件'), claude: () => 'Claude', studio: () => 'Media Studio', chatgpt: () => 'Codex', agy: () => 'Antigravity', harness: () => 'dimensio' };
+const SCREEN_LABEL = { home: () => t('主页'), files: () => t('文件'), claude: () => 'Claude Code', studio: () => 'Media Studio', chatgpt: () => 'Codex', agy: () => 'Antigravity', harness: () => 'dimensio' };
 export async function askClaudeAboutError(text) {
   if (!screenOn('claude')) return false;
   const where = ui.settingsOpen ? t('设置') : (SCREEN_LABEL[ui.screen]?.() || String(ui.screen || ''));
@@ -119,23 +119,12 @@ async function openSessionTarget(id) {
   return true;
 }
 // 会话消息通知（lib/notices.svelte.js）：点横幅 / 系统通知 → 打开那个会话；定时任务没有会话时打开定时任务页
-// agent：这个会话属于哪个分页（'' / 'claude' = Claude；'agy' = Antigravity，它的会话 id 是另一个命名空间）
-async function openAgySessionTarget(id) {
-  if (!screenOn('agy')) return notOpen();
-  await gotoScreen('agy');
-  const { openAgySession, agy } = await import('./agy/store.svelte.js');
-  if (agy.sessionId !== String(id)) await openAgySession(String(id));
-  return true;
+// agent：这个会话属于哪一家（'' / 'claude' = Claude；agy / codex / dimensio 的会话 id 各是各的命名空间）。
+// 四家统一走 lib/collab/open.js 的 openAgentSession：没开放就提示；先让那一页切到这条会话、再换页（转场里就是它）。
+export async function openSessionFromNotice(id, agent = '') {
+  const { openAgentSession } = await import('./collab/open.js');
+  return openAgentSession({ agent: agent || 'claude', sessionId: String(id) });
 }
-// Codex 的会话 id 是 Codex 自己的线程 id：交给 Codex 页的数据层打开（页面代码懒加载，Codex 没开就不去取）
-async function openCodexSessionTarget(id) {
-  if (!screenOn('chatgpt')) return notOpen();
-  await gotoScreen('chatgpt');
-  const { openThread, codex } = await import('./codex/store.svelte.js');
-  if (codex.sessionId !== String(id)) await openThread(String(id));
-  return true;
-}
-export const openSessionFromNotice = (id, agent = '') => (agent === 'agy' ? openAgySessionTarget(id) : agent === 'codex' ? openCodexSessionTarget(id) : openSessionTarget(id));
 export async function openRoutinesFromNotice() {
   if (!screenOn('claude')) return notOpen();
   await gotoScreen('claude');

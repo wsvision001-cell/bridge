@@ -55,6 +55,17 @@ export function busConnected() { return share ? share.isConnected() : connected;
 function currentHello() {
   return share ? share.getLastHello() : directHello;
 }
+// 快照会跟着后续事件原地续写，交给订阅者的必须是副本，否则订阅者改一下就污染了以后的补播
+function helloCopy() {
+  const snap = currentHello();
+  return snap ? updateHelloSnapshot(null, snap) : null;
+}
+/**
+ * 这一页最近一次认到的 hello（领头实例：自己那条连接的，跟着事件续写过；跟随实例：领头回放的那份）的副本。还没有回 null。
+ * 订阅晚于 hello 的模块（lib/collab/hub.svelte.js 的 initCollab）订阅之后拿它补认一次。
+ */
+export function busHello() { return helloCopy(); }
+
 function post(msg) { try { chan?.postMessage(msg); } catch { /* 通道已关 */ } }
 function setConnected(v) {
   connected = v;
@@ -64,15 +75,18 @@ function onChan(m) {
   share?.handleMessage(m && m.data);
 }
 
-export function busOn(fn) {
+/**
+ * 订阅总线事件。replay:false 给自己用 busHello() 同步补认的订阅者（collab/hub），免得同一份 hello 认两遍。
+ */
+export function busOn(fn, { replay = true } = {}) {
   handlers.add(fn);
-  // 晚挂载的页面（镜像窗口经 window:route-action 切进 Claude / Agy / Studio 等分页）挂载时，
-  // App.svelte 早已在启动阶段收到领头回放的 hello；按微任务补播一次最新 hello 快照，
-  // 让新订阅者立即对账会话列表状态点与内核 requestSync，不再依赖下一轮事件。
-  if (currentHello() && busConnected()) {
+  // 晚挂载的页面（镜像窗口经 window:route-action 切进 Claude / Agy / Studio 等分页）错过了启动时那份 hello：
+  // 微任务里补播一次最新快照，新订阅者立即对账会话列表状态点与内核 requestSync，不等下一轮事件。
+  if (replay && currentHello() && busConnected()) {
     queueMicrotask(() => {
-      const snap = currentHello();
-      if (!handlers.has(fn) || !snap || !busConnected()) return;
+      if (!handlers.has(fn) || !busConnected()) return;
+      const snap = helloCopy();
+      if (!snap) return;
       try { fn(snap); } catch { /* 一个订阅者出错不影响别人 */ }
     });
   }
@@ -188,7 +202,7 @@ export function busStart() {
   chan = new BroadcastChannel(CHAN);
   share = createBusShareController({ post, onEvent: emit });
   chan.onmessage = onChan;
-  share.startFollower();
+  share.startFollower();                   // 已有领头的话，它会回连接状态 + hello 快照
   if (typeof document !== 'undefined') {
     const onVis = () => { if (!document.hidden) share?.resyncOnVisible(); };
     document.addEventListener('visibilitychange', onVis);

@@ -20,7 +20,10 @@
     deleteAccount,
     moveAccount,
     useResetCredit,
+    setCodexFreeze,
   } from '../../../../lib/codex/settings.svelte.js';
+  import FreezeGroup from '../FreezeGroup.svelte';
+  import { isFrozenNow } from '../../../../lib/poolFreeze.svelte.js';
   import {
     accLabel,
     planLabel,
@@ -30,6 +33,7 @@
     usageRows,
     usageTone,
     resetText,
+    visibleCodexAccounts,
   } from '../../../../lib/codex/settings-logic.js';
 
   let { pid = '', push, pop, onModal } = $props();
@@ -42,7 +46,7 @@
   // 删号成功后到页面退场之间，号已经不在快照里了：用删之前那一份撑住，别闪出「不在号池里」
   let leaving = $state.raw(null);
   const acc = $derived((id ? accountById(id) : null) || leaving);
-  const accounts = $derived(cx.pool?.accounts || []);
+  const accounts = $derived(visibleCodexAccounts(cx.pool?.accounts));
   const idx = $derived(acc ? accounts.findIndex((a) => a.id === acc.id) : -1);
   const rows = $derived(acc ? usageRows(acc.limits) : []);
   const busyAcct = $derived(cx.busy.startsWith('acct:' + id + ':'));
@@ -169,6 +173,11 @@
   </div>
   {#if hostBad && acc.host?.lastError}<p class="gfoot err">{tr(acc.host.lastError)}</p>{/if}
 
+  <!-- 冻结：暂时歇着（停用是整个不用了，在下面「设置」里）；号池里不止一个号、这个号没停用才有意义 -->
+  {#if accounts.length > 1 && !acc.disabled}
+    <FreezeGroup {acc} onfreeze={(ms) => setCodexFreeze(acc.id, true, ms)} onthaw={() => setCodexFreeze(acc.id, false)} />
+  {/if}
+
   <!-- 设置 -->
   <h2 class="ghead">{t('设置')}</h2>
   <div class="ig">
@@ -197,7 +206,7 @@
 
   <!-- 操作 -->
   <div class="ig">
-    {#if !routerOn() && !isActive && !acc.disabled && acc.loggedIn}
+    {#if !routerOn() && !isActive && !acc.disabled && acc.loggedIn && !isFrozenNow(acc)}
       <button class="r" type="button" disabled={busyAcct} onclick={() => activateAccount(acc.id)}>
         <span class="r-main"><span class="r-tx accent">{t('切到此号')}</span></span>
       </button>

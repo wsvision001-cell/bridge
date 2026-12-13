@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   UPLOAD_CHUNK,
-  SMALL_UPLOAD_TIMEOUT_MS,
   isRetryableUploadError,
   computeChunkTimeoutMs,
   uploadBlobSequential,
@@ -17,9 +16,10 @@ function fakeBlob(size) {
   };
 }
 
-test('computeChunkTimeoutMs：默认小附件 30s 快速暴露超时，大文件或显式 timeout 保持原上限', () => {
-  assert.equal(computeChunkTimeoutMs(200 * 1024), SMALL_UPLOAD_TIMEOUT_MS);
-  assert.equal(computeChunkTimeoutMs(200 * 1024, { timeout: 600_000, explicitTimeout: true }), 600_000);
+test('computeChunkTimeoutMs：每段至少按 50KB/s 给足且不少于 120 秒，调用方给更长的就用更长的', () => {
+  assert.equal(computeChunkTimeoutMs(200 * 1024), 120_000 + Math.ceil((200 * 1024) / 50));
+  assert.equal(computeChunkTimeoutMs(4 * 1024 * 1024), 120_000 + Math.ceil((4 * 1024 * 1024) / 50), '弱网下的几 MB 附件不能 30 秒就判超时');
+  assert.equal(computeChunkTimeoutMs(200 * 1024, { timeout: 600_000 }), 600_000);
   assert.equal(computeChunkTimeoutMs(32 * 1024 * 1024), 120_000 + Math.ceil((32 * 1024 * 1024) / 50));
 });
 
@@ -63,9 +63,49 @@ test('uploadBlobSequential：单段超时后换新 id 串行重试成功，且�
   assert.equal(maxInflight, 1, '绝不增加并发');
   assert.equal(calls.length, 2);
   assert.notEqual(calls[0].id, calls[1].id, '重试必须换新 id，防止服务端 append 写重');
-  assert.equal(calls[0].timeoutMs, SMALL_UPLOAD_TIMEOUT_MS);
+  assert.equal(calls[0].timeoutMs, 120_000 + Math.ceil((512 * 1024) / 50));
   assert.deepEqual(sleeps, [600]);
   assert.equal(retryNotice, 1);
+});
+
+test('uploadBlobSequential：最后一段请求体已全部发出后超时 / 504 不重传（服务端可能已落盘），没发完或 502 照常重传', async () => {
+  const run = async (err, fullBody) => {
+    const ids = [];
+    let n = 0;
+    const p = uploadBlobSequential({
+      blob: fakeBlob(1024),
+      makeId: () => 'u-' + (++n),
+      sleep: async () => {},
+      sendPiece: async (req) => {
+        ids.push(req.id);
+        if (ids.length === 1) {
+          req.onChunkProgress(fullBody ? req.piece.size : req.piece.size / 2);
+          throw err();
+        }
+        return { path: '/uploads/a.png', name: 'a.png' };
+      },
+    });
+    return { p, ids };
+  };
+  const timeout = () => Object.assign(new Error('timeout'), { code: 'timeout' });
+  const gw504 = () => Object.assign(new Error('HTTP 504'), { status: 504 });
+  const gw502 = () => Object.assign(new Error('HTTP 502'), { status: 502 });
+
+  let r = await run(timeout, true);
+  await assert.rejects(r.p, /timeout/);
+  assert.deepEqual(r.ids, ['u-1']);
+
+  r = await run(gw504, true);
+  await assert.rejects(r.p, /HTTP 504/);
+  assert.deepEqual(r.ids, ['u-1']);
+
+  r = await run(timeout, false);
+  assert.equal((await r.p).name, 'a.png');
+  assert.deepEqual(r.ids, ['u-1', 'u-2']);
+
+  r = await run(gw502, true);
+  assert.equal((await r.p).name, 'a.png');
+  assert.deepEqual(r.ids, ['u-1', 'u-2']);
 });
 
 test('uploadBlobSequential：多分段第 2 段网络失败时换新 id 从第 0 字节重传（零损坏）；>128MB 中途失败不盲目整文件重传', async () => {

@@ -51,6 +51,13 @@ export function handleOf(target) {
   return w ? w.dataset.selHandle : null;
 }
 
+// 长按落定后手指还没抬起的那一段：柄只是画出来，不接触摸。它的触摸范围正好垫在手指下面，浏览器这时做的
+// 长按命中会落在柄上、把焦点从正文挪走（编辑器开着键盘时一长按就失焦）
+export function passHandles(H, on) {
+  H.s.el.classList.toggle('pass', on);
+  H.e.el.classList.toggle('pass', on);
+}
+
 export function grab(H, which, on) {
   H.s.el.classList.toggle('grab', on && which === 's');
   H.e.el.classList.toggle('grab', on && which === 'e');
@@ -86,8 +93,10 @@ export function hideHandles(H, reduce) {
   }
 }
 
-// 每帧：目标取墨此刻的两条边；返回 true = 还在动
-export function stepHandles(H, ink, dt, reduce) {
+// 每帧：目标取墨此刻的两条边；返回 true = 还在动。
+// lead = 手指正带着的那一头（拖柄、长按后接着拖）：直接骑在墨的边上——墨的边自己已经挂着一支很硬的弹簧（engine 的 handle），
+// 再叠一层柄就落在手指后面一截。另一头（换手、全选时被动挪的）照旧滑过去
+export function stepHandles(H, ink, dt, reduce, lead = null) {
   if (!ink || (!H.s.on && !H.e.on)) return false;
   const ed = ink.edges();
   if (!ed) return false;
@@ -95,12 +104,12 @@ export function stepHandles(H, ink, dt, reduce) {
   for (const h of [H.s, H.e]) {
     const t = ed[h.w];
     h.h = t.h;
-    if (!h.placed || reduce) { h.x = t.x; h.y = t.y; h.vx = h.vy = 0; h.placed = true; }
+    if (!h.placed || reduce || h.w === lead) { h.x = t.x; h.y = t.y; h.vx = h.vy = 0; h.placed = true; }
     else {
       for (let rem = dt; rem > 0; rem -= 4) {
         const s = Math.min(4, rem) / 1000;
-        [h.x, h.vx] = spring(h.x, h.vx, t.x, 55, 1, s);
-        [h.y, h.vy] = spring(h.y, h.vy, t.y, 55, 1, s);
+        [h.x, h.vx] = spring(h.x, h.vx, t.x, 62, 1, s);
+        [h.y, h.vy] = spring(h.y, h.vy, t.y, 62, 1, s);
       }
     }
     if (Math.abs(h.x - t.x) > 0.2 || Math.abs(h.y - t.y) > 0.2) act = true;

@@ -80,15 +80,24 @@ export function quotaRows(usage, now = Date.now()) {
   return rows;
 }
 
-/** 5 小时窗口还剩多少（账号菜单每行右边那个数）；不知道 = null。 */
-export function fiveHourLeft(view) {
+function windowLeft(view, match) {
   const buckets = Array.isArray(view?.buckets) ? view.buckets : [];
   const b = buckets.find((x) => x.id === 'codex') || buckets[0];
   if (!b) return null;
-  const w = (b.windows || []).find((x) => x.durationMins === 300) || (b.windows || []).find((x) => x.id === 'primary');
+  const w = match(b.windows || []);
   if (!w) return null;
   const left = w.remainingPercent != null ? w.remainingPercent : w.usedPercent != null ? 100 - w.usedPercent : null;
   return left == null ? null : Math.max(0, Math.min(100, Math.round(left)));
+}
+
+/** 5 小时窗口还剩多少（账号菜单每行右边那个数）；不知道 = null。 */
+export function fiveHourLeft(view) {
+  return windowLeft(view, (ws) => ws.find((x) => x.durationMins === 300) || ws.find((x) => x.id === 'primary'));
+}
+
+/** 每周窗口还剩多少（账号菜单每行右边那个数）；不知道 = null。 */
+export function weeklyLeft(view) {
+  return windowLeft(view, (ws) => ws.find((x) => x.durationMins === 10080) || ws.find((x) => x.id === 'secondary'));
 }
 
 /** 条目多到要出搜索框了没有。 */
@@ -135,7 +144,7 @@ export function accountsText(ids, accounts, labelOf = (a) => a.label || a.id) {
 // 按型号名认品牌（BrandLogo 的 logoKey）。服务没带标（自定义服务、转发站）时拿它补；认不出回空串。
 const MODEL_BRANDS = [
   [/\b(gpt|o\d|codex|openai)/i, 'openai'], [/claude|anthropic/i, 'claude-color'], [/gemini|gemma/i, 'gemini-color'],
-  [/deepseek/i, 'deepseek-color'], [/qwen|qwq/i, 'qwen-color'], [/kimi|moonshot/i, 'kimi-color'], [/glm|zhipu|chatglm/i, 'zhipu-color'],
+  [/deepseek/i, 'deepseek-color'], [/qwen|qwq/i, 'qwen-color'], [/kimi|moonshot|^k\d+(?:\.\d+)?(?:$|[\s-](?!think(?![a-z])))/i, 'kimi-color'], [/glm|zhipu|chatglm/i, 'zhipu-color'],
   [/grok|xai/i, 'grok'], [/mistral|magistral|codestral/i, 'mistral-color'], [/llama|muse/i, 'meta-color'], [/minimax|abab/i, 'minimax-color'],
   [/doubao|seed/i, 'doubao-color'], [/hunyuan|\bhy\d/i, 'hunyuan-color'], [/ernie|wenxin/i, 'wenxin-color'], [/mimo/i, 'xiaomimimo'],
   [/step-?\d|stepfun/i, 'stepfun-color'], [/nova/i, 'nova-color'], [/command-?r|cohere/i, 'cohere-color'],

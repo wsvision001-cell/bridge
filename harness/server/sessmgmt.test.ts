@@ -20,7 +20,7 @@ import { setAuxAdapterFactory, auxCandidates } from "./sessmgmt/aux-model.ts";
 import { archiveFilter, isArchived, setArchived, sweepInactive } from "./sessmgmt/archive.ts";
 import { filterSuggestion, suggestionOf } from "./sessmgmt/suggest.ts";
 import { parseTitle } from "./sessmgmt/titles.ts";
-import { getFlags, getQueue, flushSessMgmtStore, reloadSessMgmtStore } from "./sessmgmt/store.ts";
+import { getFlags, getQueue, patchFlags, flushSessMgmtStore, reloadSessMgmtStore } from "./sessmgmt/store.ts";
 import { notePresence, resetNotify } from "./sessmgmt/notify.ts";
 import { sessionsDir } from "./paths.ts";
 
@@ -92,7 +92,7 @@ test("会话管理的偏好项登记在注册表里（对齐 Claude 的同名设
 test("便宜模型：同一家里挑便宜档、失败再回会话自己的型号；没有便宜档的（本机、自定义）直接用会话的型号", () => {
   assert.deepEqual(auxCandidates({ provider: "anthropic", model: "claude-opus-5-5" }).map((c) => c.model), ["claude-haiku-5-5", "claude-opus-5-5"]);
   assert.deepEqual(auxCandidates({ provider: "openai", model: "deepseek-flash" }).map((c) => c.model), ["deepseek-flash"], "本来就是便宜档不重复");
-  assert.deepEqual(auxCandidates({ provider: "local", model: "qwen3.8-27b" }).map((c) => c.model), ["qwen3.8-27b"]);
+  assert.deepEqual(auxCandidates({ provider: "custom-10ca1e00", model: "qwen3.8-27b" }).map((c) => c.model), ["qwen3.8-27b"], "本机模型插件的卡");
 });
 
 test("稍后发送：只在运行中排得进；这一轮收尾后整队合并成一条作为下一轮发出；队列落盘、各设备收到 queue 事件", async (t) => {
@@ -174,6 +174,32 @@ test("AI 起标题：首轮正常做完后用旁路请求起短标题并广播�
   assert.equal(session.title, "我的 登录修复");
   assert.ok(!auxCalls.includes("title"), "改过名的不再请求标题");
   assert.equal((await post(`/api/sessions/${session.id}/rename`, { title: "   " })).status, 400);
+});
+
+test("AI 起标题 · 派活标题（前端第二批 S3）：标了 titleBy:\"family\" 的会话正常做完也不起标题，extras 里照实给出 family；用户改名照样变成 user", async (t) => {
+  auxCalls = [];
+  auxTitle = "对照会话的标题";
+  // 被别的会话派活开出来的会话：session-family.ts 开它时把标题定成派活标题、标 titleBy: family（从派活到标记那一段见
+  // session-family.test.ts；这里照它的做法直接标，看会话管理这一头认不认）
+  const session = attachSession(scripted(t).next(say("做完了")), tmp("dimensio-sm-family-title-"));
+  session.title = "核对英文词条";
+  patchFlags(session.id, { titleBy: "family" });
+  await send(session, "用户直接在这个成员会话里问一句");
+  // 对照：没标出处的普通会话照常起标题。它的标记落成 ai 的时候，上面那一轮的收尾早处理完了
+  const plain = attachSession(scripted(t).next(say("改好了")), tmp("dimensio-sm-family-plain-"));
+  await send(plain, "登录按钮在手机上点不动");
+  await until(() => getFlags(plain.id).titleBy === "ai", "对照会话的 AI 标题落定");
+  assert.equal(plain.title, "对照会话的标题");
+  assert.equal(auxCalls.filter((k) => k === "title").length, 1, "只替对照会话请求过一次标题");
+  assert.equal(session.title, "核对英文词条", "派活标题还在");
+  assert.deepEqual(getFlags(session.id), { titleBy: "family" }, "标记没动，连一次尝试都没记");
+  const extras = async () => (await (await fetch(`${base}/api/sessions/${session.id}/extras`)).json()) as any;
+  assert.equal((await extras()).titleBy, "family");
+  // 用户改名：照样变成 user
+  const r = await post(`/api/sessions/${session.id}/rename`, { title: "我改的名字" });
+  assert.deepEqual(r.body, { ok: true, title: "我改的名字" });
+  assert.equal(getFlags(session.id).titleBy, "user");
+  assert.equal((await extras()).titleBy, "user");
 });
 
 test("AI 标题：模型回的东西收拾干净；不像标题的不要", () => {
@@ -306,8 +332,8 @@ test("通知：新挂的卡 / 一轮做完时按偏好经 bridge 推送；有界
   const s = attachSession(adapter, tmp("dimensio-sm-notify-"));
   await send(s, "做件事");
   await until(() => got.length === 1, "一轮做完推了一条");
-  assert.equal(got[0].title, "dimensio · 完成");
-  assert.match(got[0].message, /这一轮跑完了/);
+  assert.equal(got[0].title, "dimensio · 已完成");
+  assert.match(got[0].message, /已完成/);
   assert.equal(got[0].auth, "Bearer FAKE-DUMMY-SECRET-0123456789");
   // 有界面可见：不推
   notePresence("dev-test-1", true, s.id);

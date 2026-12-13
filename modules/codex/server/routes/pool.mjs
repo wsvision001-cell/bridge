@@ -63,6 +63,18 @@ export function registerCodexPoolRoutes(router, { identify }) {
     replyJson(res, 200, { ok: true });
   });
 
+  // 冻结 / 解冻：{ id, frozen, forMs? }（forMs 0 = 直到手动解冻）。冻结的号不开新会话、选号不选它，钉在它上面的会话下一轮先迁走；
+  // 空闲的进程顺手停掉（本机账号不停：桌面版与预热都靠它），解冻后下次用到再起
+  router.on('POST', '/api/codex/pool/freeze', async (req, res) => {
+    const ctx = adminCtx(req, res); if (!ctx) return;
+    const body = await readJsonBody(req, res); if (!body) return;
+    if (typeof body.frozen !== 'boolean') { replyJson(res, 400, { error: '缺少 frozen' }); return; }
+    const r = accounts.setFreeze(String(body.id || ''), { frozen: body.frozen, forMs: Number(body.forMs) || 0 });
+    if (r.error) { replyJson(res, r.status || 400, { error: r.error }); return; }
+    if (body.frozen && r.account.id !== accounts.LOCAL_ID) dropHost(r.account.id).catch(() => {});
+    replyJson(res, 200, { ok: true, ...(r.switchedTo ? { switchedTo: r.switchedTo } : {}) });
+  });
+
   router.on('POST', '/api/codex/pool/move', async (req, res) => {
     const ctx = adminCtx(req, res); if (!ctx) return;
     const body = await readJsonBody(req, res); if (!body) return;

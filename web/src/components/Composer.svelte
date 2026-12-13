@@ -15,12 +15,14 @@
   import { menuIcon } from '../lib/menuIcons.svelte.js';
   import { IS_CSNAP } from '../lib/csnap.js';
   import { claudeDefaultModel, claudeEffortFallback } from '../lib/caps.js';
-  import { cp, customModelInfo, isCustomModel, ensureCustomModels, effortsFor, effortChoices, defaultEffortFor, effectiveEffort, modelSupportsFast } from '../lib/claudeProviders.svelte.js';   // 自定义 API 的模型（设置 › Claude › 模型服务）
+  import { cp, customModelInfo, isCustomModel, ensureCustomModels, effortsFor, effortChoices, defaultEffortFor, effectiveEffort, modelSpeeds } from '../lib/claudeProviders.svelte.js';   // 自定义 API 的模型（设置 › Claude › 模型服务）
   import { dropHasDirs, entriesFromDrop, walkEntries, itemsFromDirInput, groupByRoot, skipNote, pool } from '../lib/dirDrop.js';
   import { nativePathForFile } from '../lib/nativeDesktop.js';
   import { canRefDeviceFolder, localPathOf, deviceFolderAttachment, thisDeviceName } from '../lib/deviceRefs.js';
   import { filesFromInput, removeAttachment, uploadAttachment } from '../lib/attachments.js';
   import { untrack } from 'svelte';
+  import { effectiveTier, speedSvg, TIER_NAME } from '../lib/speedTier.js';   // 速度档（12-12）：芯片后面画生效档的图形
+  import { reduced } from '../lib/motion.js';
   import { draft, registerComposerReader } from '../lib/composerBridge.svelte.js';
   import { draftText, noteComposerText, startComposerDrafts, uploadThumbUrl } from '../lib/composerDrafts.svelte.js';
   import { t } from '../lib/i18n.js';
@@ -28,6 +30,8 @@
   import { rectOf, openChatItem } from '../lib/chatGallery.js';
   import { currentOutputStyle, outputStyleLabel } from '../lib/outputStyle.svelte.js';   // 输出风格芯片（占原「回复语气」芯片的位置）
   import { cs as claudeCs } from '../lib/claudeSettings.svelte.js';   // 设置 › Claude › 对话 › 输入建议（服务端为准）
+  import { chipMarquee } from '../lib/chipMarquee.js';   // 模型名挤不下时：右缘渐隐 + 循环滚动播放
+  import { pushBackLayer } from '../lib/nav.js';
 
   let { placeholder = 'Type / for skills' } = $props();
   let field = $state();
@@ -140,8 +144,23 @@
   const effortTitle = $derived(levelMismatch ? t('已选 {selected}，本会话实际生效 {active}', { selected: nameOf(effortList, effortChosen), active: effortName })
     : ultraMismatch ? (ultraChosen ? t('已勾选 Ultracode，但上一轮没有生效（动态工作流没开，或模型不支持）') : t('上一轮开着 Ultracode，已取消勾选，下一轮起生效'))
     : ultraOn ? effortName + ' · Ultracode' : '');
-  // fast mode 生效中（开关开 + 当前模型支持）→ 芯片显示「Opus 5 · Fast」（官方同款）
-  const fastOn = $derived(settings.fast && modelSupportsFast(settings.model || claudeDefaultModel(caps.data), caps.data));
+  // 速度档（12-12，样稿 speed-tier-demo 的 ClaudeStage）：芯片后面画当前模型上实际生效的档（闪电 / 双闪电；Standard 不画）。
+  // 想要的档在 settings.speed，型号没有这一档就往下就近，没有速度档就不画（服务端按同一判定发）
+  const speedOn = $derived(effectiveTier(settings.speed, modelSpeeds(curModel, caps.data)));
+  // 换档：新的一份从下面升上来、旧的往上退，只动 transform / opacity
+  function sufIn() {
+    if (reduced()) return { duration: 0 };
+    return { duration: 260, easing: (k) => 1 - Math.pow(1 - k, 3), css: (k) => `opacity:${k};transform:translateY(${(1 - k) * 7}px)` };
+  }
+  // 旧的那份退场时脱离布局、原地淡出：position 不能写进 css（那是关键帧，position 不动画、写了等于没写），退场一开始按它此刻的位置直接设上
+  function sufOut(node) {
+    const l = node.offsetLeft, top = node.offsetTop;
+    node.style.position = 'absolute';
+    node.style.left = l + 'px';
+    node.style.top = top + 'px';
+    if (reduced()) return { duration: 0 };
+    return { duration: 160, css: (k) => `opacity:${k};transform:translateY(${(k - 1) * 6}px)` };
+  }
 
   // —— 「/」命令菜单：输入框内容整体是 `/xxx`（单 token、无空白）时打开；空格/换行即关。
   // 数据来自 /api/commands（SDK supportedCommands + terminal_slash_commands 段已在数据层藏掉）。
@@ -149,6 +168,8 @@
   let slashIdx = $state(0);
   // 插件命令（ctx.ui.command）排前、按插件分组；内置命令跟后（SlashMenu 画组头）
   const slashItems = $derived(slashQ == null ? [] : [...(IS_CSNAP ? [] : filterPluginCommands(slashQ)), ...filterCommands(status.commands, slashQ)]);
+  const slashOn = $derived(slashQ != null && slashItems.length > 0);
+  $effect(() => { if (slashOn) return pushBackLayer(() => { slashQ = null; }, { name: 'slash-menu' }); });   // 系统返回先收命令菜单
 
   // —— 输入建议（官方 prompt suggestion）：上一轮定局后 CLI 预测的下一句（status.suggestions，总线推来）。
   // 输入框空着时替掉占位文字显示；Tab（手机点「填入」键帽）把它填进输入框，改不改都由人再按发送；
@@ -546,7 +567,7 @@
 <!-- 点空白聚焦只是指针便利，键盘本就能 Tab 进输入框 -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <!-- svelte-ignore a11y_click_events_have_key_events -->
-<div class="composer" class:drag-over={dragOver} ondragover={onDragOver} ondragleave={onDragLeave} ondrop={onDrop} onclick={onCardClick} role="group">
+<div class="composer" data-stage="composer" data-pet-ground="desk" data-pet-pref="3" data-pet-inset="14" class:drag-over={dragOver} ondragover={onDragOver} ondragleave={onDragLeave} ondrop={onDrop} onclick={onCardClick} role="group">
   {#if dragOver}
     <div class="drop-veil">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4M8 8l4-4 4 4"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
@@ -602,7 +623,7 @@
 
   {#if slashQ != null && slashItems.length}<SlashMenu items={slashItems} active={slashIdx} onPick={pickSlash} onHover={(i) => (slashIdx = i)} />{/if}
   <div class="field-wrap">
-    <div class="field" class:sugg={showSugg} bind:this={field} data-sel-composer contenteditable="true" data-ph={showSugg ? suggestion : placeholder} role="textbox" tabindex="0" aria-multiline="true" onkeydown={onKey} oninput={onInput} onpaste={onPaste} onfocus={prewarmNewChat} onblur={() => setTimeout(() => (slashQ = null), 120)}></div>
+    <div class="field" class:sugg={showSugg} bind:this={field} data-stage="composer.input" data-sel-composer contenteditable="true" data-ph={showSugg ? suggestion : placeholder} role="textbox" tabindex="0" aria-multiline="true" onkeydown={onKey} oninput={onInput} onpaste={onPaste} onfocus={prewarmNewChat} onblur={() => setTimeout(() => (slashQ = null), 120)}></div>
     {#if showSugg}
       <!-- mousedown 不抢焦点：桌面上点键帽等同按 Tab；手机没有 Tab 键，这是唯一入口 -->
       <button class="sg-key" type="button" tabindex="-1" title={t('填入建议（Tab）· Esc 收起')} aria-label={t('填入建议：{text}', { text: suggestion })} onmousedown={(e) => e.preventDefault()} onclick={acceptSuggestion}>{touchUI ? t('填入') : 'Tab'}</button>
@@ -612,7 +633,7 @@
   <div class="toolbar">
     <div class="left">
       <div class="plus-wrap">
-        <button class="tbtn plus" bind:this={plusBtn} aria-label={t('附件与功能')} onclick={toggleMenu}>
+        <button class="tbtn plus" data-stage="composer.attach" bind:this={plusBtn} aria-label={t('附件与功能')} onclick={toggleMenu}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
         </button>
         {#if menuOpen}<AddMenu dir={menuDir} onClose={() => (menuOpen = false)} onPickFiles={pickFiles} onPickPhotos={pickPhotos} onPickFolder={pickFolder} startView={menuStart}
@@ -631,11 +652,11 @@
       <!-- 一颗环 = 权限模式 + 用量：环色是当前档位（手动灰 / 接受编辑紫 / 计划青 / 自动橙 / 绕过权限红），填充是上下文占比，
            点开上半选模式、下半看用量（Ctrl+Shift+M）。快照访客固定手动，不给。放左侧空位：右侧只留「模型 / Effort / 发送」，
            窄屏（折叠屏分屏、小窗）不会被挤到把发送键顶出卡片 -->
-      {#if !IS_CSNAP}<QuotaRing />{/if}
+      {#if !IS_CSNAP}<QuotaRing model={curModel} custom={curCustom} />{/if}
     </div>
     <div class="right">
       <div class="model-wrap">
-        <button class="model" class:mismatch={modelMismatch} class:pending={customPending} title={modelTitle || (curCustom && customModelInfo(curModel)?.hidden ? t('此服务已在模型菜单中隐藏') : '')} bind:this={modelBtn} onclick={togglePicker}><span class="mtxt">{modelName}</span>{#if fastOn}<span class="model-fast">&nbsp;· Fast</span>{/if}</button>
+        <button class="model" class:mismatch={modelMismatch} class:pending={customPending} title={modelTitle || (curCustom && customModelInfo(curModel)?.hidden ? t('此服务已在模型菜单中隐藏') : '')} bind:this={modelBtn} data-stage="composer.model" onclick={togglePicker}><span class="mtxt" use:chipMarquee><span>{modelName}</span></span>{#key speedOn}{#if speedOn !== 'standard'}<span class="model-suf" role="img" aria-label={TIER_NAME[speedOn]} title={TIER_NAME[speedOn]} in:sufIn out:sufOut>{@html speedSvg(speedOn)}</span>{/if}{/key}</button>
         {#if pickerOpen}<ModelPicker onClose={() => (pickerOpen = false)} dir={pickerDir} />{/if}
       </div>
       {#if !effortHidden}
@@ -652,8 +673,8 @@
   </div>
 
   <input type="file" multiple hidden bind:this={fileInput} onchange={onFiles} />
-  <!-- 只收图片：安卓壳据此改开系统照片选择器（MainActivity.onShowFileChooser） -->
-  <input type="file" multiple hidden accept="image/*" bind:this={photoInput} onchange={onFiles} />
+  <!-- 只收图片和视频：安卓壳据此改开系统照片选择器（MainActivity.onShowFileChooser，两样都列） -->
+  <input type="file" multiple hidden accept="image/*,video/*" bind:this={photoInput} onchange={onFiles} />
   <!-- webkitdirectory：选文件夹（触屏没有文件夹拖拽，这是手机端唯一入口） -->
   <input type="file" hidden bind:this={dirInput} onchange={onDirInput} webkitdirectory="" directory="" />
 </div>
@@ -698,11 +719,14 @@
   .att-vid { position: relative; }
   .att-play { position: absolute; left: 50%; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; border-radius: 50%;
     background: rgba(0,0,0,.5); display: flex; align-items: center; justify-content: center; pointer-events: none; }
-  .att-play svg { width: 13px; height: 13px; fill: #fff; margin-left: 1px; }
+  .att-play svg { width: 13px; height: 13px; fill: #fff; }
   .att-view { display: block; padding: 0; border: 0; background: none; cursor: zoom-in; }
   .att-name { padding: 0 12px; font-size: 13px; color: var(--text); max-width: 170px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .att-open { align-self: stretch; border: 0; background: none; font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
-  .att-x { position: absolute; top: 0; right: 0; width: 17px; height: 17px; border-radius: 50%; background: rgba(0,0,0,.6); color: #fff; font-size: 13px; line-height: 1; display: flex; align-items: center; justify-content: center; }
+  .att-x { position: absolute; top: 0; right: 0; width: 17px; height: 17px; border-radius: 50%; background: rgba(0,0,0,.6); color: #fff; font-size: 13px; line-height: 1; display: flex; align-items: center; justify-content: center;
+    transition: background-color .12s ease; }
+  /* 叠在缩略图上的深色小圆点：--hover 那档浅色叠上去看不出，悬停改为加深 */
+  @media (hover: hover) { .att-x:hover { background: rgba(0,0,0,.82); } }
   /* 扩大触控命中区到 ~32px（视觉不变）——17px 的删除点手机上极难点中 */
   .att-x::before { content: ''; position: absolute; inset: -8px; }
   .att.pending { opacity: .55; }
@@ -713,9 +737,10 @@
   .att-ic svg { width: 100%; height: 100%; display: block; }
   .att-col { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
   .att.dir .att-name { padding: 0; }
-  .att-sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* 上传百分比逐帧在变：等宽数字免得副行左右抖 */
+  .att-sub { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
   .att-link { font: inherit; color: var(--text); padding: 0; background: none; border: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); }
-  .att-link:hover { text-decoration-color: currentColor; }
+  @media (hover: hover) { .att-link:hover { text-decoration-color: currentColor; } }
   .att-spin { position: absolute; left: 50%; top: 50%; width: 16px; height: 16px; margin: -8px 0 0 -8px; border-radius: 50%; border: 2px solid rgba(255,255,255,.35); border-top-color: #fff; animation: attspin .8s linear infinite; }
   @keyframes attspin { to { transform: rotate(360deg); } }
   .field { min-height: 30px; max-height: 40vh; overflow-y: auto; font-size: 16px; line-height: 1.4; color: var(--text); outline: none; padding: 2px 6px 12px; }
@@ -729,30 +754,39 @@
   @media (hover: hover) { .sg-key:hover { background: var(--hover); color: var(--text); } }
   /* 窄屏防「顶飞」：芯片是 white-space:nowrap 的文字，min-content 就是整串文字宽——
      不给 min-width:0 的话这一行的最小宽度会大于卡片，flex 溢出把发送键推到卡片外
-     （折叠屏分屏 / 小窗实测：Extra high + 额度环时必现）。这里让两枚芯片可收缩并省略号，
-     固定尺寸的 +、额度环、发送键一律 flex:none 保住不被压扁；
-     还窄就整组换行（flex-wrap）：宁可工具条排两行，也不把芯片压成「O…」。 */
-  .toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px; min-width: 0; }
+     （折叠屏分屏 / 小窗实测：Extra high + 额度环时必现）。
+     12-06 起工具条永远一行（不再 flex-wrap 换成两层）：挤不下时只让模型名收窄——右缘渐隐 + 自己循环滚动播放
+     （lib/chipMarquee.js，和侧栏会话标题同一种观感）；Effort、+、额度环、发送键一律 flex:none，Effort 永远显示全名。 */
+  .toolbar { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 6px 8px; min-width: 0; }
   .left, .right { display: flex; align-items: center; gap: 4px; min-width: 0; }
   .left { flex: none; }
   .right { flex: 1 1 auto; justify-content: flex-end; }
   .left :global(.qr-wrap) { flex: none; }
   .plus-wrap { position: relative; display: flex; flex: none; }
-  .tbtn { width: 38px; height: 38px; border-radius: 10px; display: flex; align-items: center; justify-content: center; color: var(--serif); }
+  .tbtn { width: 38px; height: 38px; border-radius: 10px; display: flex; align-items: center; justify-content: center; color: var(--serif);
+    transition: background-color .12s ease, color .12s ease; }
   .tbtn:active { background: var(--hover); }
+  @media (hover: hover) { .tbtn:not(:disabled):hover { background: var(--hover); color: var(--text); } }
   .tbtn.plus svg { width: 21px; height: 21px; }
   /* 激活态功能 chip 走黑白灰（claude 页配色铁律：彩色只留星芒）——深灰底 + 正文色图标 */
   .chip { width: 38px; height: 38px; border-radius: 10px; display: flex; align-items: center; justify-content: center; color: var(--text); background: var(--hover-strong, var(--hover)); }
   .chip svg { width: 20px; height: 20px; }
   .chip:active { filter: brightness(1.08); }
-  .model-wrap { position: relative; min-width: 0; }
-  /* 挤不下时先牺牲 Effort（次要信息），模型名尽量保住 */
-  .model-wrap.eff { flex-shrink: 3; }
+  /* 芯片本就垫着 --hover-strong，再叠 --hover 看不出差别：悬停沿用按下的提亮 */
+  @media (hover: hover) { .chip:hover { filter: brightness(1.08); } }
+  .model-wrap { position: relative; min-width: 3.5em; flex: 0 1 auto; }
+  .model-wrap.eff { flex: none; min-width: 0; }
   /* 官方两枚素文本芯片（Opus 5 / Extra）：无 chevron，hover/按下浮出底色 */
   .model { display: flex; align-items: center; padding: 7px 8px; border-radius: 8px; font-size: 14px; color: var(--text); white-space: nowrap; max-width: 100%; }
-  .mtxt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-  /* 实际生效 ≠ 所选（effort：Stop hook 回报的档；模型：安全栅门回退后的会话模型）：点线下划提示（title 有说明） */
-  .model.mismatch .mtxt { text-decoration: underline dotted; text-underline-offset: 3px; text-decoration-color: var(--muted); }
+  .model { min-width: 0; }
+  .mtxt { overflow: hidden; white-space: nowrap; min-width: 0; }
+  /* 速度档的图形后缀（14px、灰色，和模型名区分）；退场那份由 sufOut 设成绝对定位，按钮给它当参照 */
+  .model { position: relative; }
+  .model-suf { flex: none; display: inline-grid; width: 14px; height: 14px; margin-left: 6px; color: var(--muted); }
+  .model-suf :global(svg) { width: 14px; height: 14px; }
+  /* 实际生效 ≠ 所选（effort：Stop hook 回报的档；模型：安全栅门回退后的会话模型）：点线下划提示（title 有说明）。
+     模型名包在跑马灯里层 inline-block 中，下划线不会从外层传进去，所以写在里层 */
+  .model.mismatch .mtxt, .model.mismatch .mtxt > span { text-decoration: underline dotted; text-underline-offset: 3px; text-decoration-color: var(--muted); }
   .model.pending .mtxt { color: var(--muted); }   /* 自定义模型清单还没到：占位名先灰着 */
   /* Ultracode 开着：档名变紫（EffortPanel 同一组 --extended-purple 实测值，暗 #b796ff / 亮 #8e6bd9），不另写「Ultracode」 */
   .model.lvl.ultra { color: rgb(183, 150, 255); }
@@ -768,6 +802,4 @@
   .model:active { background: var(--hover); }
   @media (hover: hover) { .model:hover { background: var(--hover); } }
   .model.lvl { color: var(--muted); }
-  /* 「· Fast」后缀：官方为灰色（与模型名区分） */
-  .model-fast { color: var(--muted); }
 </style>

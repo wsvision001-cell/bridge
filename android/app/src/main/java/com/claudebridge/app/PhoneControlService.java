@@ -251,6 +251,14 @@ public class PhoneControlService extends Service {
                 if (!running) break;
                 long backoff = Math.min(500L * (++errCount), 5000L);   // 网络抖动/隧道重连：退避，别空转烧电
                 try { Thread.sleep(backoff); } catch (InterruptedException ie) { break; }
+                // 连着失败：页面可能已经把服务器地址换到另一条线路 / 新地址了（地址自愈、多线路切换都只改 SharedPreferences），
+                // 重读一次跟过去——以前地址只在循环开头读一遍，换线路后这里会一直打旧地址。
+                if (errCount >= 2) {
+                    String nb = sp.getString("bridge-server", "");
+                    String nt = sp.getString("bridge-token", null);
+                    if (nb != null && !nb.isEmpty()) base = nb.replaceAll("/+$", "");
+                    if (nt != null && !nt.isEmpty()) token = nt;
+                }
             }
         }
         stopControl();

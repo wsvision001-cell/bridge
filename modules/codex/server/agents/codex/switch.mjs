@@ -3,7 +3,7 @@
 import { setThreadAccount } from '../../ownership.mjs';
 import * as pool from '../../pool/index.mjs';
 import { isLimitError, markLimited, cooling } from '../../pool/limits.mjs';
-import { nextAccount } from '../../pool/router.mjs';
+import { nextAccount, pickAccount } from '../../pool/router.mjs';
 import { migrateThread } from '../../pool/migrate.mjs';
 
 export function limitHit(r) {
@@ -30,5 +30,22 @@ export async function switchAfterLimit(ctx, { route, threadId, histDir, model })
     return { route: next, limit: { ...limit, switched: true, to: toId } };
   } catch (e) {
     return { route: null, limit: { ...limit, reason: 'migrate-failed', error: String(e?.message || e).slice(0, 300) } };
+  }
+}
+
+/**
+ * 会话钉在冻结的号上：开跑前先把它迁到能接手的号。不看选号 / 无缝换号开没开——冻结是管理员明说「别用这个号」。
+ * @returns {Promise<string|null>} 接手的号；没有能接手的号、迁移失败回 null（随后 serverForTurn 照实报「冻结了」）
+ */
+export async function moveOffFrozen(ctx, { threadId, fromId, model }) {
+  const p = pickAccount(ctx, { model, exclude: [fromId] });
+  const toId = p.accountId;
+  if (!toId || toId === fromId) return null;
+  try {
+    await migrateThread({ threadId, fromId, toId, onCopied: () => setThreadAccount(ctx, threadId, toId) });
+    return toId;
+  } catch (e) {
+    console.warn('[codex] 会话从冻结的号迁走失败：', e?.message || e);
+    return null;
   }
 }

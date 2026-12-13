@@ -161,7 +161,13 @@ public class PluginPageActivity extends Activity {
         ws.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         ws.setSupportMultipleWindows(false);
         // 不调用 addJavascriptInterface：这个页面没有任何原生桥
-        web.setWebChromeClient(new WebChromeClient());
+        web.setWebChromeClient(new WebChromeClient() {
+            // 同 MainActivity：没写 poster 的 <video> 不画系统默认的灰底播放圈
+            @Override
+            public android.graphics.Bitmap getDefaultVideoPoster() {
+                return android.graphics.Bitmap.createBitmap(1, 1, android.graphics.Bitmap.Config.ARGB_8888);
+            }
+        });
         web.setWebViewClient(new WebViewClient() {
             // 同一台服务器的 /plugins/ 页面留在这里；别的地址（插件页面里的外链）交给系统浏览器
             @Override

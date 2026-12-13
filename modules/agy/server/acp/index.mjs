@@ -4,12 +4,16 @@ import path from 'node:path';
 import { DATA_ROOT } from '@bridge/core/runtime/paths.mjs';
 import { AcpClient } from './client.mjs';
 import { agySessionStore, agyDataDir, agyDesktopDataDir, AGY_DESKTOP_APP_DATA_DIR, defaultDaemonCwd } from './binary.mjs';
-import { isAgyTenant, tenantClient, peekTenantClient, tenantDataDir, shutdownTenants } from '../tenants.mjs';
+import { isAgyTenant, tenantClient, peekTenantClient, tenantDataDir, shutdownTenants, liveTenantClients } from '../tenants.mjs';
+import { setLocalSignedOut, onAccountsChanged, getAccountInternal } from '../pool/accounts.mjs';
+import { onSlotLoginReady } from '../pool/borrow-login.mjs';
+import { checkHostLogin, onHostLoginChanged, setHostLoginClientInfo } from '../pool/host-login.mjs';
 
 export { AcpClient } from './client.mjs';
 export { locateAgy, agyInstalled, agyCredentialsPresent, agyDataDir, agyDesktopDataDir, agySessionStore, killProcessTree } from './binary.mjs';
 
-let sharedClient = new AcpClient({ dataDir: agyDataDir() });
+// 主进程借着号池槽位号的登录时（本机没登录 agy，见 pool/borrow-login.mjs），号池的「默认账号」签出去的就是那个槽位号：退出路由
+let sharedClient = new AcpClient({ dataDir: agyDataDir(), onLoginSource: (src) => setLocalSignedOut(!!src) });
 
 export function getAcpClient() {
   return sharedClient;
@@ -119,6 +123,14 @@ export function requestIdleRestartAgy(opts) {
   return sharedClient.requestIdleRestart(opts);
 }
 
+// 换了新版 agy 程序（设置 › Antigravity › 运行组件的更新）：活着的进程（主进程、桌面版存储进程、成员各自的）都等空闲时重启到新程序，
+// 挂着的会话重新挂上。回还在等空闲的进程数。
+export function restartAllAgyWhenIdle() {
+  for (const c of liveClients()) c.requestIdleRestart({ remountIdle: true }).catch(() => {});
+  return pendingAgyRestarts();
+}
+export function pendingAgyRestarts() { return liveClients().filter((c) => c.pendingIdleRestart).length; }
+
 export function shutdownAgy() {
   sharedClient.shutdown();
   try { desktopClient?.shutdown(); } catch {}
@@ -128,6 +140,46 @@ export function shutdownAgy() {
 export function getAgyDaemonStatus() {
   return sharedClient.status();
 }
+
+// ── 号池变化时让进程换登录（pool/borrow-login.mjs）─────────────────────────────────
+// 槽位号登录完成：没登录、也没借着号的进程按新号重起（Muse 上加完号不用再手动重启 agy）。
+// 号被删：借着它的进程重起，换一个槽位号或撤掉借来的登录。都等进程空闲（不打断在跑的轮）。
+function liveClients() {
+  return [sharedClient, desktopClient, ...liveTenantClients()].filter((c) => c && (c.proc || c.starting));
+}
+onSlotLoginReady(() => {
+  for (const c of liveClients()) {
+    if (!c.loginSource && c.authState === 'logged_out') c.requestIdleRestart({ remountIdle: true }).catch(() => {});
+  }
+});
+onAccountsChanged((kind) => {
+  if (kind !== 'delete') return;
+  for (const c of liveClients()) {
+    if (c.loginSource && !getAccountInternal(c.loginSource.accountId)) c.requestIdleRestart({ remountIdle: true }).catch(() => {});
+  }
+});
+
+// ── 本机登录换人（桌面版 agy 换号，pool/host-login.mjs）────────────────────────────
+// 主进程和桌面版存储进程都读本机那份登录、都只在启动时读一次：换人后各自空闲时重启，挂着的会话重新挂上。
+// 成员进程各有各的 --gemini-dir，不受影响。
+// 测试把主客户端换成假 agent（command 已设）时不看本机真登录，免得去读开发机的系统凭据、重启假进程
+setHostLoginClientInfo(() => ({
+  startedAt: sharedClient.startedAt || 0,
+  borrowed: !!sharedClient.loginSource,
+  fake: !!sharedClient.command,
+}));
+onHostLoginChanged((ev) => {
+  for (const c of [sharedClient, desktopClient]) {
+    if (!c) continue;
+    c.lastTier = null;
+    if (ev.restart && (c.proc || c.starting)) c.requestIdleRestart({ remountIdle: true }).catch(() => {});
+  }
+});
+// 没人开设置页时也得发现：两分钟看一眼（Windows 上是一次 0.4 秒的 PowerShell）。进程没起就不看，起来时再说。
+const hostLoginTimer = setInterval(() => {
+  if (sharedClient.proc && !sharedClient.loginSource) checkHostLogin().catch(() => {});
+}, 120_000);
+hostLoginTimer.unref?.();
 
 process.once('exit', () => {
   try { sharedClient?.shutdown(); } catch {}

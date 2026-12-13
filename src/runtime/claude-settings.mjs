@@ -11,10 +11,9 @@ import path from 'node:path';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { readJson, writeJson } from '../jsonfile.mjs';
 import { CONFIG_PATH } from '../config/index.mjs';
-import { CLAUDE_MODELS } from '../config/capabilities.mjs';
 import {
   CLAUDE_SETTINGS, CLAUDE_SETTING_BY_KEY, claudeSettingDefaults, normalizeClaudeSetting,
-  PERMISSION_MODES, PERMISSION_MODES_SANDBOX, BUILTIN_OUTPUT_STYLES, unsupportedClaudeSettings,
+  PERMISSION_MODES, PERMISSION_MODES_SANDBOX, PERMISSION_MODES_MEMBER_AUTO, BUILTIN_OUTPUT_STYLES, unsupportedClaudeSettings,
 } from '../config/claude-settings.mjs';
 import { desktopSessionsDirs } from './desktop-lineage.mjs';
 
@@ -90,9 +89,14 @@ export function getClaudeSettings(ctx) {
 export const claudeSetting = (ctx, key) => getClaudeSettings(ctx)[key];
 
 /** 这个身份在会话里能选的权限模式（已按主机安全开关裁剪）。 */
+// 这个身份的档位上限（主机安全开关裁剪之前）：管理员五档；注册用户三档，主机开了「允许注册用户使用自动模式」再加自动；快照访客恒三档。
+function modeCeiling(ctx, v = getClaudeSettings(ctx)) {
+  if (isAdmin(ctx)) return PERMISSION_MODES;
+  return v.allowMemberAutoMode && !ctx?.snap ? PERMISSION_MODES_MEMBER_AUTO : PERMISSION_MODES_SANDBOX;
+}
 export function permissionModesFor(ctx) {
   const v = getClaudeSettings(ctx);
-  const base = isAdmin(ctx) ? PERMISSION_MODES : PERMISSION_MODES_SANDBOX;
+  const base = modeCeiling(ctx, v);
   return base.filter((m) => (m !== 'bypassPermissions' || v.allowBypass) && (m !== 'auto' || v.allowAutoMode));
 }
 /** 新会话的默认权限模式（夹紧到可选范围：不可选的 auto → acceptEdits，其余 → 第一个）。 */
@@ -169,10 +173,8 @@ export function setClaudeSettings(ctx, patch) {
     if (!s || s.scope === 'device') throw err(400, 'unknown setting: ' + k);
     if ((s.admin || s.scope === 'host') && !admin) throw err(403, 'admin only: ' + k);
     if (s.shell && !ctx.shell) throw err(403, 'not available: ' + k);
-    const dyn = s.options === 'dynamic' && k === 'outputStyle' ? outputStylesFor(ctx) : null;   // 讨论串模型走 valueRe + 上面的白名单
-    if (k === 'permissionMode' && v != null && !(admin ? PERMISSION_MODES : PERMISSION_MODES_SANDBOX).includes(String(v))) throw err(400, 'mode not available');
-    // 讨论串模型：Claude 模型按白名单；自定义模型只看格式（停用 / 删掉的到开讨论串时由 /api/chat 再收，收不下按默认模型）
-    if (k === 'projectThreadModel' && v != null && v !== 'inherit' && !String(v).startsWith('custom:') && !CLAUDE_MODELS.has(String(v))) throw err(400, 'not an allowed value');
+    const dyn = s.options === 'dynamic' && k === 'outputStyle' ? outputStylesFor(ctx) : null;
+    if (k === 'permissionMode' && v != null && !modeCeiling(ctx).includes(String(v))) throw err(400, 'mode not available');
     const n = normalizeClaudeSetting(k, v, { dynamicOptions: dyn });
     if (!n.ok) throw err(400, n.error);
     const target = s.scope === 'host' ? nextHost : nextUser;

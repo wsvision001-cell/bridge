@@ -2,6 +2,7 @@
   import { tick } from 'svelte';
   import { chat, answerQuestion, send, rewindToMessage, attImgFallback, openSession, retractSteer, forceSteer } from '../lib/chat.svelte.js';
   import { attVideoCover } from '../lib/chat/attachments.js';
+  import { queuedThumbSrc } from '../lib/mediaProbe.js';
   import { IS_CSNAP } from '../lib/csnap.js';
   import { session, settings, prefs, ui } from '../lib/state.svelte.js';
   import { switchPageTheme } from '../lib/homeTheme.js';
@@ -9,7 +10,12 @@
   import { renderMarkdown, renderStreamingMarkdown, streamBlocks } from '../lib/md.js';
   import { claudeFade } from '../lib/claudeFade.js';
   import { fmtElapsed, fmtTokens } from '../lib/format.js';
+  import { stageElapsed, stageFastForward } from '../lib/stage.js';
+  import { fmtTps } from '../lib/tokRate.js';
+  import TokRate from './claude/TokRate.svelte';
   import { fade } from 'svelte/transition';
+  import { unfold, fold, armToggle } from '../lib/transitions.js';
+  import { glyph } from '../lib/claudeIcons.js';
   import ClaudeLogo from './ClaudeLogo.svelte';
   import ClaudeWorkingMark from './ClaudeWorkingMark.svelte';
   import ClaudeSpriteMark from './ClaudeSpriteMark.svelte';
@@ -22,6 +28,7 @@
   import SessionMsgCard from './claude/SessionMsgCard.svelte';
   import PlanCard from './claude/PlanCard.svelte';   // 计划审批卡（ExitPlanMode，lib/permissions.svelte.js）
   import { hasSessionEnvelope, parseSessionText } from '../lib/sessionFamily.svelte.js';
+  import { stripBootNote } from '../lib/collab/envelope.js';   // 主页「＋新目标」开的规划者会话：首条消息末尾那句写给模型的话，气泡里不显示
   // 拉取请求：/create-pr 提示词与 Auto-fix 的 CI 事件在转录里的样子（pr.svelte.js）
   import PrMsgCard from './claude/PrMsgCard.svelte';
   import { prEnvelope } from '../lib/pr.svelte.js';
@@ -34,6 +41,7 @@
   import { dragOut, attDragSrc } from '../lib/dragOut.js';
   import { hasNativeSaveAs, interceptSave, saveToDisk } from '../lib/save.js';
   import { onMdClick } from '../lib/linkNav.js';
+  import { answerImages } from '../lib/chat/answerImages.js';   // 正文 ![](本机路径) 换成产物地址显示
   import { openDockFiles, openDock } from '../lib/dock.svelte.js';
   import { taskNoun } from '../lib/taskModel.js';
   import { t, tc, tr } from '../lib/i18n.js';
@@ -307,13 +315,15 @@
   function onAnswerClick(e, m) {
     const img = e.target?.closest?.('img');
     if (img && !img.closest('a[href]') && e.currentTarget.contains(img)) {
+      // 本机路径的图（answerImages 换成了产物缩略档）：按原路径当产物链接解析——对上附件卡就进会话画廊、看原图
+      if (img.dataset.lpath) { e.preventDefault(); resolveAnswerLink(m, img.dataset.lpath); return; }
       const raw = img.getAttribute('src') || '';
       const shown = img.complete && img.naturalWidth > 0;
       // 已经显示出来的图（外链 / data: / 同源地址）直接进查看器；没显示出来的路径式地址（相对路径、本机盘符路径）当产物链接解析
       if (shown && (/^(https?:|data:image\/|blob:)/i.test(raw) || raw.startsWith('/'))) {
         e.preventDefault();
         const imgs = [...e.currentTarget.querySelectorAll('img')]
-          .filter((x) => !x.closest('a[href]') && x.naturalWidth && /^(https?:|data:image\/|blob:|\/)/i.test(x.getAttribute('src') || ''));
+          .filter((x) => !x.closest('a[href]') && !x.dataset.lpath && x.naturalWidth && /^(https?:|data:image\/|blob:|\/)/i.test(x.getAttribute('src') || ''));
         const at = Math.max(0, imgs.indexOf(img));
         const items = imgs.map((x, j) => {
           const url = x.currentSrc || x.src;
@@ -371,9 +381,17 @@
   const vidKey = (a) => attKey(a) + '|' + (a.vurl || '');
   const vidSrc = (a) => { const c = attVideoCover(a, session.id); return c ? c[vidStage[vidKey(a)] || 0] || null : null; };
   const vidFail = (a) => { const k = vidKey(a); vidStage[k] = (vidStage[k] || 0) + 1; };
+
+  // 演出台：有快进的工作流时，状态行的用时按 50ms 刷新（平时它跟着 m.elapsed 一秒一跳；lib/stage.js）
+  let stageNow = $state(Date.now());
+  $effect(() => {
+    if (!stageFastForward()) return;
+    const id = setInterval(() => { stageNow = Date.now(); }, 50);
+    return () => clearInterval(id);
+  });
 </script>
 
-<div class="thread">
+<div class="thread" data-stage="thread" data-stage-key={session.id}>
   {#if winStart > 0}
     <button class="earlier" onclick={expandEarlier}>{t('查看更早的 {n} 条消息', { n: winStart })}</button>
   {/if}
@@ -382,7 +400,7 @@
     {@const skippable = wi < chat.messages.length - winStart - 2 && m.status !== 'streaming'}
     {@const unconfirmed = chat.unverified && i === chat.messages.length - 1 && m.status !== 'streaming'}
     {#if m.role === 'user'}
-      <div class="turn-user" use:skipWhen={skippable}>
+      <div class="turn-user" data-stage="msg.user" data-stage-key={m.uuid} use:skipWhen={skippable}>
         <div class="u-col">
           {#if m.attachments && m.attachments.length}
             {@const imgCount = m.attachments.filter((x) => (x.kind === 'image' && x.url) || vidSrc(x)).length}
@@ -403,7 +421,7 @@
                       <!-- svelte-ignore a11y_media_has_caption -->
                       <video src={vs.video} muted playsinline preload="metadata" tabindex="-1" onerror={() => vidFail(a)}></video>
                     {:else}
-                      <img src={vs.img} alt={a.name} loading="lazy" decoding="async" onerror={() => vidFail(a)} />
+                      <img use:queuedThumbSrc={vs.img} alt={a.name} loading="lazy" decoding="async" onerror={() => vidFail(a)} />
                     {/if}
                     <span class="u-play" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M9.2 6.6v10.8a.7.7 0 0 0 1.07.6l8.5-5.4a.7.7 0 0 0 0-1.2l-8.5-5.4a.7.7 0 0 0-1.07.6Z"/></svg></span>
                   </button>
@@ -451,12 +469,12 @@
             <!-- 另一个会话发来的话 / 父会话派的任务 / 子会话汇报（session-family）：画成卡片；用户自己打的字仍是气泡 -->
             {@const sp = parseSessionText(m.text)}
             {#each sp.parts as part, pi (pi)}<SessionMsgCard {part} />{/each}
-            {#if sp.rest}<div class="bubble sel-text">{sp.rest}</div>{/if}
-          {:else if m.text}<div class="bubble sel-text">{m.text}</div>{/if}
+            {#if sp.rest}<div class="bubble sel-text">{stripBootNote(sp.rest)}</div>{/if}
+          {:else if m.text}<div class="bubble sel-text">{stripBootNote(m.text)}</div>{/if}
           {#if (m.uuid || msgActs('user').length) && !IS_CSNAP}
             <div class="u-acts">
               {#if msgActs('user').length && (!m.__rw || !m.uuid)}
-                <button class="act rw-ico" aria-label={t('插件动作')} aria-haspopup="menu" title={t('插件动作')} onclick={(e) => openMsgMenu(e, 'user', m.text || '')}>
+                <button class="act rw-ico" aria-label={t('插件动作')} aria-haspopup="menu" title={t('插件动作')} onclick={(e) => openMsgMenu(e, 'user', stripBootNote(m.text || ''))}>
                   <svg viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="18.5" cy="12" r="1" fill="currentColor"/></svg>
                 </button>
               {/if}
@@ -481,10 +499,11 @@
     {:else}
       <div class="turn-assistant" use:skipWhen={skippable}>
         {#if m.thinking.trim()}
-          <button class="think {m.thinkingOpen ? 'open' : ''}" onclick={() => (m.thinkingOpen = !m.thinkingOpen)}>
-            <span class="lbl">{m.status === 'streaming' ? 'Thinking' : tc('claude', '想法')}</span><span class="chev ic">&#xe0e2;</span>
+          <button class="think {m.thinkingOpen ? 'open' : ''}" aria-expanded={!!m.thinkingOpen} onclick={() => { armToggle(); m.thinkingOpen = !m.thinkingOpen; }}>
+            <span class="lbl">{m.status === 'streaming' ? 'Thinking' : tc('claude', '想法')}</span><span class="chev ic" aria-hidden="true">{glyph('CaretRight')}</span>
           </button>
-          {#if m.thinkingOpen}<div class="think-body sel-text">{m.thinking}</div>{/if}
+          <!-- 按高度展开 / 收起：只在点了以后播（armToggle），下标复用换了消息、流式追加都一帧到位 -->
+          {#if m.thinkingOpen}<div class="think-body sel-text" in:unfold out:fold>{m.thinking}</div>{/if}
         {/if}
 
         {#each m.segments as seg}
@@ -492,7 +511,7 @@
             <!-- 吐字：claudeFade 先排版后显形（见 lib/claudeFade.js）；流式期间末块走 renderStreamingMarkdown
                  （mdStream.repairTail 修补写头：表头随首行一起出、数据行整行到齐、半截语法先扣住），收轮后按原文。 -->
             <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-            {#if seg.md.trim()}{@const live = m.status === 'streaming'}{@const blocks = streamBlocks(seg, seg.md)}<div class="answer sel-text" use:claudeFade={{ key: seg, live }} onclick={(e) => onAnswerClick(e, m)}>{#each blocks as blk, bi}{@html live && bi === blocks.length - 1 ? renderStreamingMarkdown(blk) : renderMarkdown(blk)}{/each}</div>{/if}
+            {#if seg.md.trim()}{@const live = m.status === 'streaming'}{@const blocks = streamBlocks(seg, seg.md)}<div class="answer sel-text" use:claudeFade={{ key: seg, live }} use:answerImages={() => m.attachments?.[0]?.sessionId || session.id || ''} onclick={(e) => onAnswerClick(e, m)}>{#each blocks as blk, bi}{@html live && bi === blocks.length - 1 ? renderStreamingMarkdown(blk) : renderMarkdown(blk)}{/each}</div>{/if}
           {:else if seg.kind === 'tools'}
             <!-- 工具调用分组：单个普通工具直接一行；多个/含 Agent·Workflow 折叠头 + 展开卡。
                  live 只在本轮流式中为真——组件据此决定流光/计时与「settled」汇总文案。 -->
@@ -558,11 +577,11 @@
             {#key seg.id}<WidgetFrame {seg} live={m.status === 'streaming'} />{/key}
           {:else if seg.kind === 'ask'}
             <!-- AskUserQuestion：未答=可交互选择；已答=只读块（高亮所选），常驻历史，重开也在 -->
-            <div class="qcard ask-seg" class:answered={seg.answered}>
+            <div class="qcard ask-seg" data-stage="card.ask" data-stage-key={seg.qid} class:answered={seg.answered}>
               {#each seg.items as it, qi}
                 {#if it.question}<div class="qhead"><div class="qtext sel-text">{tr(it.question)}</div></div>{/if}
                 {#each it.options as opt, oi}
-                  <button class="qopt {it.selected.includes(opt.label) ? 'sel' : ''}" disabled={seg.answered} onclick={() => toggleOpt(it, opt.label)}>
+                  <button data-stage="ask.option" data-stage-key={seg.items.length > 1 ? `${seg.qid}:${qi}.${oi}` : `${seg.qid}:${oi}`} class="qopt {it.selected.includes(opt.label) ? 'sel' : ''}" disabled={seg.answered} onclick={() => toggleOpt(it, opt.label)}>
                     <span class="qnum">{oi + 1}</span>
                     <span class="qlabel">{tr(opt.label)}{#if opt.description}<small class="qdesc">{tr(opt.description)}</small>{/if}</span>
                     {#if it.selected.includes(opt.label)}<span class="qcheck">✓</span>{/if}
@@ -579,7 +598,7 @@
                 {#if seg.submitError}<div class="qerror sel-text" role="status">{seg.submitError}</div>{/if}
                 <div class="qactions">
                   <button class="qskip" onclick={() => answerQuestion(seg, { cancelled: true })}>Skip</button>
-                  <button class="qsubmit" disabled={!answered(seg) || seg.submitting} onclick={() => answerQuestion(seg)}>{t('提交回答')}</button>
+                  <button class="qsubmit" data-stage="ask.submit" data-stage-key={seg.qid} disabled={!answered(seg) || seg.submitting} onclick={() => answerQuestion(seg)}>{t('提交回答')}</button>
                 </div>
               {:else if seg.cancelled}
                 <div class="qskipped">{t('已跳过')}</div>
@@ -628,8 +647,13 @@
           {/if}
         {/if}
 
-        {#if m.status !== 'streaming' && !unconfirmed}
-          <div class="actions" in:fade={{ duration: 220 }}>
+        <!-- 成员这一侧：由转来消息开头的一轮，结果交回去之后在回答下面出一行「已回报」（判断在 SessionMsgCard 里，不是就不画） -->
+        {#if m.status !== 'streaming'}<SessionMsgCard turns={chat.messages} at={i} />{/if}
+
+        <!-- 结局还没确认（unconfirmed）时这一排先占着位置、不显示也不可点：等确认了再冒出来的话，
+             正文会在打开会话后一两百毫秒突然长高一截，末尾的星芒被顶到输入区后面 -->
+        {#if m.status !== 'streaming'}
+          <div class="actions" class:hold={unconfirmed} inert={unconfirmed} in:fade={{ duration: 220 }}>
             {#if hasText(m)}
               <button class="act" aria-label={t('复制')} onclick={() => copyMsg(m)}>
                 {#if m.copied}
@@ -652,7 +676,7 @@
         {/if}
 
         {#if i === chat.messages.length - 1}
-          <div class="turn-foot">
+          <div class="turn-foot" data-stage="status">
             <span class="logo-fly" use:mountDrag={{ config: () => ({ kind: 'continue', sessionId: session.id, model: settings.model, effort: settings.effort }) }} in:fade|global={{ duration: 260 }}>{#if m.status === 'streaming' && prefs.claudeMark === 'sprite'}<button class="markbtn" type="button" aria-label={t('切换明暗主题')} onclick={(e) => switchPageTheme(e.currentTarget)}><ClaudeSpriteMark phase={spritePhase(m)} box={26} /></button>{:else if m.status === 'streaming' && prefs.claudeMark !== 'classic'}{@const ma = markActivity(m)}<button class="markbtn" type="button" aria-label={t('切换明暗主题')} onclick={(e) => switchPageTheme(e.currentTarget)}><ClaudeWorkingMark activity={ma.activity} state={ma.state} size={24} box={26} /></button>{:else}<ClaudeLogo anim={unconfirmed ? 'waiting' : starState(m)} size={26} interactive onpress={switchPageTheme} />{/if}</span>
             {#if unconfirmed}
               <!-- 缓冲态（unconfirmed）：最后一轮的结局还没经服务端确认（切会话 / 回前台后，摆的是缓存或
@@ -664,7 +688,9 @@
               <!-- 官方 desktop 同款状态语法：时长 · tokens · 状态文字。悬停（等后台任务）拼第三段
                    作挂起提示——与真结束（无状态行）一眼可分；这一段可点，直开右侧工作台「任务」
                    面板看逐条详情（命令行/耗时/输出）。 -->
-              <span class="meta">{chat.reconnecting ? t('重连中…') : fmtElapsed(m.elapsed) + ' · ' + fmtTokens(m.tokens) + ' tokens'}{#if m.hint && !chat.reconnecting}{' · '}<span class="hint" class:shimmer={m.hint.k !== 'thought'}>{hintText(m.hint)}</span>{/if}</span>
+              <!-- 运行速度（设置里开，lib/tokRate.js）：tokens 后面一段「86 tok/s」——正在出字时数字提亮、
+                   跑工具 / 等请求时整段退淡（还是上一条消息的速度）；悬停看本轮平均 -->
+              <span class="meta">{chat.reconnecting ? t('重连中…') : fmtElapsed(stageElapsed(m, stageNow)) + ' · ' + fmtTokens(m.tokens) + ' tokens'}{#if prefs.tokRate && m.rate && m.rate.tps > 0 && !chat.reconnecting}{' · '}<TokRate value={m.rate.tps} tone={m.rate.live ? 'live' : 'idle'} title={m.rate.avg > 0 ? t('输出速度 · 本轮平均 {n} tok/s', { n: fmtTps(m.rate.avg) }) : t('输出速度')} />{/if}{#if m.hint && !chat.reconnecting}{' · '}<span class="hint" class:shimmer={m.hint.k !== 'thought'}>{hintText(m.hint)}</span>{/if}</span>
               {#if m.bgHold && !chat.reconnecting}
                 <!-- 官方 /code 页同款：菊花右侧一颗蓝色任务芯片（「1 running task」），点开任务面板 -->
                 <button class="bgchip" title={t('查看后台任务详情')} onclick={() => openDock('tasks')}>{bgHoldText(m.bgHold)}</button>
@@ -685,8 +711,10 @@
   .thread { padding: calc(var(--sat) + 62px) 16px 24px; display: flex; flex-direction: column; max-width: 760px; margin: 0 auto; width: 100%; }
   /* 「查看更早」：居中细胶囊，原生 IM 的历史折叠惯例 */
   .earlier { align-self: center; margin: 2px 0 10px; padding: 7px 16px; border-radius: 15px;
-    background: var(--hover); color: var(--muted); font-size: 13px; }
+    background: var(--hover); color: var(--muted); font-size: 13px;
+    transition: background-color .12s ease, color .12s ease; }
   .earlier:active { background: var(--hover-strong); color: var(--text); }
+  @media (hover: hover) { .earlier:hover { background: var(--hover-strong); color: var(--text); } }
   .turn-user { display: flex; justify-content: flex-end; margin: 14px 0; }
   /* —— 屏幕外的轮次跳过渲染 ——
      长会话（点过「查看更早」后可能几百条）里每一轮都带 markdown、代码高亮、工具卡，
@@ -724,7 +752,7 @@
     box-shadow: inset 0 0 0 .5px rgba(255, 255, 255, .22), 0 2px 8px rgba(0, 0, 0, .18);
     transition: transform .18s cubic-bezier(.3, .7, .4, 1), background-color .18s;
   }
-  .u-play svg { width: 18px; height: 18px; fill: #fff; margin-left: 2px; }
+  .u-play svg { width: 18px; height: 18px; fill: #fff; }
   .u-img:not(.single) .u-play { width: 32px; height: 32px; margin: -16px 0 0 -16px; }
   .u-img:not(.single) .u-play svg { width: 15px; height: 15px; }
   @media (hover: hover) { .u-vid:hover .u-play { transform: scale(1.08); background: rgba(0, 0, 0, .56); } }
@@ -735,9 +763,14 @@
   .rw-ico svg { width: 15px; height: 15px; }
   .rw-ico:not(:disabled):active, .rw-ico:not(:disabled):hover { opacity: 1; }
   .rw-ask { font-size: 12px; color: var(--muted); }
-  .rw-btn { padding: 4px 11px; border-radius: 8px; font-size: 12px; background: var(--hover); color: var(--text); }
+  .rw-btn { padding: 4px 11px; border-radius: 8px; font-size: 12px; background: var(--hover); color: var(--text);
+    transition: background-color .12s ease, filter .12s ease; }
   .rw-btn.primary { background: var(--coral); color: #fff; }
   .rw-btn:active { filter: brightness(.92); }
+  @media (hover: hover) {
+    .rw-btn:not(.primary):not(:disabled):hover { background: var(--hover-strong); }
+    .rw-btn.primary:not(:disabled):hover { filter: brightness(1.08); }
+  }
   .rw-note { font-size: 12px; color: var(--muted); }
   .rw-note.err { color: #e5484d; }
   .u-file { display: flex; align-items: center; gap: 9px; max-width: min(260px, 72vw); padding: 10px 13px; border-radius: 13px; background: var(--card); border: 1px solid var(--divider); }
@@ -761,14 +794,16 @@
   .steer.virtual .steer-b { background: transparent; border: 1px dashed color-mix(in srgb, var(--muted) 55%, transparent); color: color-mix(in srgb, var(--text) 72%, transparent); }
   .steer.virtual .steer-atts { opacity: .6; }
   .steer-undo { font: inherit; font-size: 12px; color: var(--text); background: none; border: 0; padding: 2px 4px; margin: -2px -4px; border-radius: 6px; cursor: pointer; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--muted) 60%, transparent); text-underline-offset: 3px; }
-  .steer-undo:hover { background: color-mix(in srgb, var(--muted) 14%, transparent); }
+  @media (hover: hover) { .steer-undo:hover { background: color-mix(in srgb, var(--muted) 14%, transparent); } }
   .steer-undo:disabled { color: var(--muted); cursor: default; text-decoration: none; }
   .bubble { background: var(--userbubble); color: var(--text); border-radius: 14px; padding: 10px 15px; font-size: 15px; line-height: 1.5; max-width: 100%; word-break: break-word; white-space: pre-wrap; animation: popIn .28s cubic-bezier(.22,1,.36,1); }
   @keyframes popIn { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
   .turn-assistant { margin: 6px 0 22px; }
 
   .think { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 14px; margin-bottom: 10px; }
-  .think .chev { font-size: 10px; transition: transform .15s; }
+  /* 展开箭头：全页同一枚（CaretRight 14px / 字重 570，同工具行），收起朝右、展开转 90° 朝下 */
+  .think .chev { flex: none; width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center;
+    font-size: 14px; font-weight: 570; font-feature-settings: "liga" 0; transition: transform 200ms cubic-bezier(.165,.84,.44,1); }
   .think.open .chev { transform: rotate(90deg); }
   .think-body { margin: 0 0 14px 2px; padding: 8px 0 8px 14px; border-left: 2px solid var(--divider); color: var(--muted); font-size: 14px; line-height: 1.7; font-style: italic; white-space: pre-wrap; }
 
@@ -802,7 +837,8 @@
     --ac-btn-text: #0b0b0b; --ac-btn-bg: rgba(255, 255, 255, .1); --ac-btn-bg-hover: rgba(11, 11, 11, .05); --ac-btn-ring: rgba(11, 11, 11, .1);
   }
   .att-hit { position: absolute; inset: 0; cursor: pointer; border-radius: inherit; display: block; }
-  .att-hit:focus-visible { outline: none; box-shadow: inset 0 0 0 2px #2563b8; }
+  /* 焦点环用全站那条（app.css :focus-visible），只把它收进卡内——卡是 overflow:hidden，外扩的环会被裁掉 */
+  .att-hit:focus-visible { outline-offset: -2px; }
   .att-cell { display: flex; flex: 1; gap: 8px; min-width: 0; }
   .att-well { width: 68px; position: relative; flex: none; pointer-events: none; }
   .att-page {
@@ -848,9 +884,12 @@
   }
 
   /* 消息操作排（复制/重试）——尺寸与交互态照搬设计稿 .act 规格 */
-  .actions { display: flex; gap: 2px; margin-top: 10px; margin-left: -8px; }
-  .act { width: 34px; height: 34px; border-radius: 9px; display: flex; align-items: center; justify-content: center; color: var(--muted); }
+  .actions { display: flex; gap: 2px; margin-top: 10px; margin-left: -8px; transition: opacity .22s ease; }
+  .actions.hold { opacity: 0; }
+  .act { width: 34px; height: 34px; border-radius: 9px; display: flex; align-items: center; justify-content: center; color: var(--muted);
+    transition: background-color .12s ease, color .12s ease; }
   .act:active { background: var(--hover); color: var(--text); }
+  @media (hover: hover) { .act:not(:disabled):hover { background: var(--hover); color: var(--text); } }
   .act:disabled { opacity: .4; }
   .act svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 
@@ -887,12 +926,17 @@
   .answer :global(.c-wait) { opacity: 0; }
 
   .err-box { background: #2a1c14; border: 1px solid #5c3522; color: var(--err, #d98a6a); border-radius: 12px; padding: 10px 14px; font-size: 14px; }
+  /* 亮色：深棕底压在白纸面上很突兀，换同色相的浅底深字 */
+  :global(html[data-theme="light"]) .err-box { background: #fdf3ee; border-color: #f0cdbd; color: #a8432a; }
 
   .qcard { margin-top: 16px; border-radius: 16px; background: var(--q-card); box-shadow: var(--q-shadow); overflow: hidden; animation: popIn .3s cubic-bezier(.22,1,.36,1); }
   .qhead { padding: 14px 15px 10px; }
   .qtext { font-size: 15px; line-height: 1.5; color: var(--text); }
-  .qopt { width: 100%; display: flex; align-items: center; gap: 13px; min-height: 50px; padding: 0 15px; border-top: 1px solid var(--divider); text-align: left; }
+  .qopt { width: 100%; display: flex; align-items: center; gap: 13px; min-height: 50px; padding: 0 15px; border-top: 1px solid var(--divider); text-align: left;
+    transition: background-color .12s ease; }
   .qopt:active { background: var(--hover); }
+  /* 已选行自有底色、已回答的只读（disabled），悬停都不盖它们 */
+  @media (hover: hover) { .qopt:not(.sel):not(:disabled):hover { background: var(--hover); } }
   .qopt.sel { background: var(--q-rowsel); }
   .qnum { color: var(--muted); font-size: 15px; width: 14px; flex: none; }
   .qlabel { flex: 1; font-size: 15px; color: var(--serif); padding: 13px 0; }
@@ -905,9 +949,16 @@
   .qdiv { height: 6px; background: var(--divider); opacity: .4; }
   .qactions { display: flex; gap: 10px; justify-content: flex-end; padding: 12px 15px; border-top: 1px solid var(--divider); }
   .qerror { padding: 10px 15px; border-top: 1px solid var(--divider); color: var(--err, #d98a6a); background: rgba(217,138,106,.08); font-size: 13px; line-height: 1.35; }
-  .qskip { font-size: 14px; color: var(--text); border: 1px solid var(--q-skipborder); border-radius: 9px; padding: 8px 16px; }
-  .qsubmit { font-size: 14px; color: var(--bg); background: var(--text); border-radius: 9px; padding: 8px 16px; }
+  .qskip { font-size: 14px; color: var(--text); border: 1px solid var(--q-skipborder); border-radius: 9px; padding: 8px 16px;
+    transition: background-color .12s ease; }
+  .qsubmit { font-size: 14px; color: var(--bg); background: var(--text); border-radius: 9px; padding: 8px 16px;
+    transition: opacity .12s ease; }
   .qsubmit:disabled { opacity: .4; }
+  /* 提交钮是实心反色底，叠 --hover 看不出来，悬停改用略降不透明度 */
+  @media (hover: hover) {
+    .qskip:hover { background: var(--hover); }
+    .qsubmit:not(:disabled):hover { opacity: .86; }
+  }
   /* 已回答 ask 块：只读——未选项淡出、所选保留高亮；自定义答案与「已跳过」提示 */
   .ask-seg.answered .qopt { cursor: default; }
   .ask-seg.answered .qopt:disabled { opacity: 1; }
@@ -921,7 +972,7 @@
   /* 运行中的标记也能点着切明暗（以前只有静止的星标接了点击，跑着的时候点不动） */
   .markbtn { all: unset; display: inline-flex; cursor: pointer; border-radius: 6px; -webkit-tap-highlight-color: transparent; }
   .markbtn:focus-visible { outline: 2px solid var(--coral); outline-offset: 2px; }
-  .meta { color: var(--muted); font-size: 13px; }
+  .meta { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }   /* 计时 / tokens 每秒在变：等宽数字免得整行抖 */
   .meta.syncing { opacity: 0; animation: syncfade .25s ease-out .5s forwards; }
   @keyframes syncfade { to { opacity: 1; } }
   /* 状态文字的呼吸（官方 epitaxy-thinking-shimmer 原值：opacity 1→.75，2s ease-in-out，先静 3s 再起） */

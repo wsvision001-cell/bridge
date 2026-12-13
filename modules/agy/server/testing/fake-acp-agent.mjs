@@ -373,7 +373,11 @@ const pendingClientCalls = new Map();
 const pendingSubagentPerms = new Map(); // subId -> () => Promise<void>
 let clientReqSeq = 1;
 
+// 模拟真 agy 的 Orchestrator 系列：没有思考档位，配置项里不出 thought_level，硬设档位报错
+const NO_THOUGHT_MODELS = { 'gemini-pro-orchestrator-neon': 'Orchestrator (Neon)' };
+
 function thoughtOptionsFor(model) {
+  if (NO_THOUGHT_MODELS[model]) return [];
   if (model === 'gemini-4-hydrogen') {
     return [
       { value: 'low', name: 'Low' },
@@ -401,16 +405,17 @@ function buildConfigOptions(cfg) {
         { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
         { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
         { value: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
+        ...Object.entries(NO_THOUGHT_MODELS).map(([value, name]) => ({ value, name })),
       ],
     },
-    {
+    ...(thoughtOptionsFor(cfg.model).length ? [{
       id: 'thought_level',
       name: 'Thinking Level',
       category: 'thought_level',
       type: 'select',
       currentValue: cfg.thought_level,
       options: thoughtOptionsFor(cfg.model),
-    },
+    }] : []),
     {
       id: 'mode',
       name: 'Mode',
@@ -420,18 +425,26 @@ function buildConfigOptions(cfg) {
       options: [
         { value: 'default', name: 'Default' },
         { value: 'accept-edits', name: 'Accept edits' },
-        { value: 'auto', name: 'Auto' },
+        ...(autoModeOff() ? [] : [{ value: 'auto', name: 'Auto' }]),
         { value: 'plan', name: 'Plan' },
       ],
     },
   ];
 }
 
+// 模拟「这个号没开 auto 模式」（真 agy 的 auto 按账号灰度）：FAKE_ACP_NO_AUTO_FILE 指的文件存在时，
+// 模式列表里没有 auto、设 auto 报错；测试靠建 / 删这个文件模拟切号
+function autoModeOff() {
+  const f = process.env.FAKE_ACP_NO_AUTO_FILE;
+  try { return !!f && fs.existsSync(f); } catch { return false; }
+}
+const AUTO_OFF_ERROR = { code: -32602, message: 'Auto mode is not available: it needs the OS terminal sandbox and may not be rolled out to you yet' };
+
 function sessionResultPayload(sessionId, cfg) {
   return {
     sessionId,
     models: {
-      currentModelId: `${cfg.model}-${cfg.thought_level}`,
+      currentModelId: NO_THOUGHT_MODELS[cfg.model] ? cfg.model : `${cfg.model}-${cfg.thought_level}`,
       availableModels: [
         { modelId: 'gemini-4-carbon-medium', name: 'Gemini 4 Carbon (Medium)' },
         { modelId: 'gemini-4-hydrogen-xhigh', name: 'Gemini 4 Hydrogen (XHigh)' },
@@ -508,6 +521,16 @@ rl.on('line', async (line) => {
 
   const { id, method, params = {} } = msg;
   recordRpc(method, params);
+
+  // 模拟真 agy 的「静默登录」：设了 FAKE_ACP_LOGIN_DIR 时，那个目录里没有文件凭据、或进程不在文件凭据模式
+  //（真 agy 见 SSH_CONNECTION 才读文件；Windows 默认读钥匙串）就把会话类请求回 Authentication required
+  if (process.env.FAKE_ACP_LOGIN_DIR && /^session\//.test(String(method || ''))) {
+    const tokenFile = path.join(process.env.FAKE_ACP_LOGIN_DIR, 'antigravity-oauth-token');
+    if (!process.env.SSH_CONNECTION || !fs.existsSync(tokenFile)) {
+      send({ id, error: { code: -32000, message: 'Authentication required' } });
+      return;
+    }
+  }
 
   if (method === 'initialize') {
     const freshDisk = loadDiskState();
@@ -739,9 +762,13 @@ rl.on('line', async (line) => {
       live.cfg.model = value;
       const allowedThoughts = thoughtOptionsFor(value).map((o) => o.value);
       if (!allowedThoughts.includes(live.cfg.thought_level)) {
-        live.cfg.thought_level = 'medium';
+        live.cfg.thought_level = allowedThoughts.length ? 'medium' : '';
       }
     } else if (configId === 'thought_level') {
+      if (NO_THOUGHT_MODELS[live.cfg.model]) {
+        send({ id, error: { code: -32602, message: `Thinking level "${value}" is not offered for model "${NO_THOUGHT_MODELS[live.cfg.model]}"` } });
+        return;
+      }
       const allowed = thoughtOptionsFor(live.cfg.model).map((o) => o.value);
       if (!allowed.includes(value)) {
         send({ id, error: { code: -32602, message: `Unsupported thought_level ${value} for model ${live.cfg.model}` } });
@@ -749,6 +776,7 @@ rl.on('line', async (line) => {
       }
       live.cfg.thought_level = value;
     } else if (configId === 'mode') {
+      if (value === 'auto' && autoModeOff()) { send({ id, error: AUTO_OFF_ERROR }); return; }
       live.cfg.mode = value;
       sendUpdate(params.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: value });
     }
@@ -764,6 +792,7 @@ rl.on('line', async (line) => {
       send({ id, error: { code: -32602, message: 'Session not mounted' } });
       return;
     }
+    if (params.modeId === 'auto' && autoModeOff()) { send({ id, error: AUTO_OFF_ERROR }); return; }
     live.cfg.mode = params.modeId;
     send({ id, result: {} });
     sendUpdate(params.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: params.modeId });
@@ -1240,6 +1269,46 @@ export const EASE = {
       saved.history.push({ ...completedTool, sessionUpdate: 'tool_call' });
     }
 
+    // 写记忆文件（协作第 5 期 M3 / 端到端 M9）：[MEM_WRITE:<绝对路径>] 真把一篇带 frontmatter 的笔记写到盘上，
+    // 并发一个 kind:'edit'、带 diff、路径就是它的工具调用（tool_call → tool_call_update completed）。可选：
+    //   [MEM_CLAIM:<名字>]  frontmatter 里 metadata.last_edited_by 写成这个（缺省 agy；端到端写 claude 验 bridge 会改正）
+    //   [MEM_BODY:<一行正文>] 正文（缺省一句固定的）
+    // 可以写多个 [MEM_WRITE:…]（各一篇、各一个工具调用）。路径里不能有「]」。
+    const memWrites = [...promptText.matchAll(/\[MEM_WRITE:([^\]]+)\]/g)].map((m) => m[1].trim()).filter(Boolean);
+    if (memWrites.length) {
+      const claim = (/\[MEM_CLAIM:([^\]]+)\]/.exec(promptText)?.[1] || 'agy').trim();
+      const body = (/\[MEM_BODY:([^\]]+)\]/.exec(promptText)?.[1] || '假 agy 按剧本写下的一条记忆。').trim();
+      memWrites.forEach((target, i) => {
+        const name = path.basename(target).replace(/\.md$/i, '');
+        const text = `---
+name: ${name}
+description: 假 agy 写的测试笔记 ${name}
+metadata:
+  type: project
+  last_edited_by: ${claim}
+  modified: ${new Date().toISOString()}
+---
+
+${body}
+`;
+        let oldText = null;
+        try { oldText = fs.readFileSync(target, 'utf8'); } catch {}
+        try { fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, text); } catch {}
+        const callId = `call_mem_${i + 1}`;
+        sendUpdate(sid, {
+          sessionUpdate: 'tool_call', toolCallId: callId, name: 'write_to_file', kind: 'edit', status: 'in_progress',
+          title: `File ${target}`, locations: [{ path: target }], rawInput: { TargetFile: target },
+        });
+        const done = {
+          sessionUpdate: 'tool_call_update', toolCallId: callId, name: 'write_to_file', kind: 'edit', status: 'completed',
+          title: `File ${target}`, locations: [{ path: target }], rawInput: { TargetFile: target },
+          content: [{ type: 'diff', path: target, oldText, newText: text }],
+        };
+        sendUpdate(sid, done);
+        saved.history.push({ ...done, sessionUpdate: 'tool_call' });
+      });
+    }
+
     // 触发权限请求（使用字符串 ID）
     let permNote = '';
     if (promptText.includes('[PERM]')) {
@@ -1248,7 +1317,18 @@ export const EASE = {
         : 'echo ok';
       // [PERM_BRIDGE]：换成 bridge 自家工具的审批（mcp_bridge_call + chat.send 发给 Claude），验插件审批策略
       const bridgeArgs = { op: 'chat.send', args: { message: '帮我出 apk' } };
-      const toolCall = promptText.includes('[PERM_BRIDGE]') ? {
+      // [PERM_SESSIONS]：会话协作的开会话（mcp_bridge_sessions action:start），验协作空间的「先问我」
+      const sessArgs = { action: 'start', title: '派个活', prompt: 'p', background: 'b' };
+      const toolCall = promptText.includes('[PERM_SESSIONS]') ? {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'call_cmd_1',
+        name: 'mcp_bridge_sessions',
+        kind: 'other',
+        status: 'pending',
+        title: 'bridge / sessions',
+        args: sessArgs,
+        rawInput: sessArgs,
+      } : promptText.includes('[PERM_BRIDGE]') ? {
         sessionUpdate: 'tool_call',
         toolCallId: 'call_cmd_1',
         name: 'mcp_bridge_call',
@@ -1278,8 +1358,14 @@ export const EASE = {
         const permPromise = callClientWithStringId('perm', 'session/request_permission', {
           sessionId: sid,
           toolCall,
-          options: [
+          // [PERM_ONLY_ALWAYS]：允许项只有「始终允许」（验严格「先问我」时去掉它会不会让卡上一个允许项都不剩）
+          options: promptText.includes('[PERM_ONLY_ALWAYS]') ? [
+            { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+            { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+          ] : [
             { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+            // [PERM_ALWAYS]：再给一个「始终允许」（验协作空间严格「先问我」时把它去掉）
+            ...(promptText.includes('[PERM_ALWAYS]') ? [{ optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' }] : []),
             { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
           ],
         });

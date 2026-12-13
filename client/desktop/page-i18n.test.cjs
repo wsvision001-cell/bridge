@@ -24,6 +24,8 @@ const { EN } = load();
 function readPage(file) {
   const html = fs.readFileSync(path.join(__dirname, file), 'utf8');
   const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  // 页面自己的外置脚本（server-setup.html 的 wizard/*.js）一并扫：文案写在那里
+  for (const m of html.matchAll(/<script src="(wizard\/[\w-]+\.js)"><\/script>/g)) scripts.push(fs.readFileSync(path.join(__dirname, m[1]), 'utf8'));
   const markup = html
     .replace(/<script[\s\S]*?<\/script>/g, '')
     .replace(/<style[\s\S]*?<\/style>/g, '')

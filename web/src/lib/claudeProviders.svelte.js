@@ -58,6 +58,11 @@ export function loadProviders(force = false) {
     .finally(() => { loading = null; });
   return loading;
 }
+/** 这个模型够不着自动模式（自定义服务不是官方接口：安全检查只在官方接口上跑，服务端 runtime/auto-mode-reach.mjs）。 */
+export function autoModeBlocked(modelId) {
+  if (typeof modelId !== 'string' || !modelId.startsWith('custom:')) return false;
+  return !!cp.models.find((m) => m.id === modelId)?.noAuto;
+}
 /** 模型清单还没到（老服务端的 hello 不带 / 同源跟随页没拿到 hello）：补拉一次。 */
 export function ensureCustomModels() {
   if (cp.modelsReady || loading || !canUseCustomApi()) return;
@@ -160,6 +165,18 @@ export function agentModelMix(agents) {
 }
 /** 能不能开 fast mode：官方模型看 caps 支持表；自定义模型看服务端给的 fast（官方 api.anthropic.com + 支持的 Opus 才有）。 */
 export const modelSupportsFast = (id, capsData) => (isCustomModel(id) ? !!customModelInfo(id)?.fast : (capsData?.claude?.fast || []).includes(id));
+/**
+ * 这个模型能选的速度档（不含 Standard，交给 lib/speedTier.js 的 tiersOf / effectiveTier）：
+ * 自定义模型看服务端给的 speeds（模型中心的官方 OpenAI：['fast'] / ['fast','ultrafast']；官方 Anthropic 服务能开 fast 的：['fast']），
+ * 老服务端没给 speeds 时按 fast 当作只有 Fast；官方 Claude 模型在 caps.claude.fast 里的只有 Fast。
+ */
+export function modelSpeeds(id, capsData) {
+  if (isCustomModel(id)) {
+    const info = customModelInfo(id);
+    return Array.isArray(info?.speeds) ? info.speeds : info?.fast ? ['fast'] : [];
+  }
+  return (capsData?.claude?.fast || []).includes(id) ? ['fast'] : [];
+}
 
 // —— 推理强度：按模型 ——
 /** 该模型的档位表 [{id, name}]。自定义模型取它自己的；官方模型取 capabilities。 */

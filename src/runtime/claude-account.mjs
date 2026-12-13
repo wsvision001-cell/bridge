@@ -16,6 +16,9 @@
 //   login?：这个号的「完整登录」凭据（{ accessToken, refreshToken, expiresAt, scopes, email, orgUuid, … }，带 user:profile）。
 //   只给读账号级信息的功能用（重置卡，limit-resets.mjs）；跑对话仍用 token。换了 token 就清掉（可能已不是同一个订阅）。
 //   tokenFrom?：'env' = 从只经环境变量给的 CLAUDE_CODE_OAUTH_TOKEN 播种的号，令牌只在内存里，落盘留空（见 persist）。
+//   freeze?：{ at, until }——管理员把这个号冻结了（不接新请求、路由不选它，到点自动解冻；口径见 pool-freeze.mjs）。
+//   激活号恒不冻结：冻结激活号时当场把激活号换到第一个没冻结的号，切号、删号、启动时都守着这一条——
+//   不经路由的那几条路（路由关着、旁路请求）都直接用激活号，靠它保证冻结的号一个请求都不接。
 //   claudeActiveAccount: <id>
 // 迁移：若无 claudeAccounts 但有旧的 oauthToken，自动播种一个「默认账号」。
 
@@ -25,6 +28,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CONFIG_PATH, OAUTH, OAUTH_ENV_ONLY, API_KEY_FROM_CONFIG, API_KEY_SOURCE } from '../config/index.mjs';
 import { memberEngineBase } from './member-boundary.mjs';
+import { FREEZE_ERR, freezeView, isFrozen, makeFreeze, normFreeze } from './pool-freeze.mjs';
 
 let accounts = [];   // [{ id, label, token }]
 let activeId = '';
@@ -48,6 +52,7 @@ export const MANUAL_PLANS = ['pro', 'max5x', 'ultra'];
 const normPlan = (p) => { const v = String(p || '').trim().toLowerCase(); return MANUAL_PLANS.includes(v) ? v : ''; };
 
 function newId() { return 'a-' + randomBytes(4).toString('hex'); }
+function byId(id) { return accounts.find((a) => a.id === id) || null; }
 
 function init() {
   const raw = loadRaw();
@@ -57,9 +62,12 @@ function init() {
       // 认不出的字段原样留着、落盘时照写回去（开源路线 C14：新版本加的字段，装回旧版本也不丢）。
       // 其中 groups（[组 id]，缺省 = 所有人可用）是给将来「按组分配号」预留的，今天不参与选号（run-as.mjs accountGroups）。
       .map((a) => ({ ...a, id: String(a.id || newId()), label: String(a.label || ''), token: String(a.token || '') }))
-      .map((a) => (a.tokenFrom === 'env' && !a.token ? { ...a, token: OAUTH || '' } : a));
+      .map((a) => (a.tokenFrom === 'env' && !a.token ? { ...a, token: OAUTH || '' } : a))
+      .map((a) => { const f = normFreeze(a.freeze); const { freeze: _f, ...rest } = a; return f ? { ...rest, freeze: f } : rest; });
     activeId = (raw.claudeActiveAccount && accounts.some((a) => a.id === raw.claudeActiveAccount))
       ? raw.claudeActiveAccount : accounts[0].id;
+    // 激活号冻结着（手改了配置、旧版本留下的）：换到第一个没冻结的号
+    if (isFrozen(byId(activeId))) { const ok = accounts.find((a) => !isFrozen(a)); if (ok) activeId = ok.id; }
   } else {
     // 从旧的 config.oauthToken 播种一个默认账号（token 可能为空——那就代表「用 ~/.claude
     // 里已登录的凭证」，不注入覆盖，行为与迁移前完全一致）。
@@ -83,8 +91,13 @@ export function listAccounts() {
   return accounts.map((a) => ({
     id: a.id, label: a.label, active: a.id === activeId,
     hasToken: !!a.token, tokenTail: a.token ? a.token.slice(-6) : '', plan: normPlan(a.plan),
+    ...freezeView(a),
   }));
 }
+
+// 路由能选的号（没冻结的），列表顺序不变。号池路由（account-router.mjs）算候选只看它。
+export function routableAccounts() { return listAccounts().filter((a) => !a.frozen); }
+export function accountFrozen(id) { return isFrozen(byId(id)); }
 
 // 这个号的完整登录凭据（见文件头 login 字段）。服务端内部用，绝不回给前端。
 export function accountLogin(id) { const a = accounts.find((x) => x.id === id); return a && a.login && typeof a.login === 'object' ? { ...a.login } : null; }
@@ -107,8 +120,28 @@ export function accountIdForToken(tok) { const a = tok ? accounts.find((x) => x.
 
 export function setActive(id) {
   if (!accounts.some((a) => a.id === id)) return { error: '无此账号' };
+  if (isFrozen(byId(id))) return { error: FREEZE_ERR.frozenActive };
   activeId = id; persist();
   return { ok: true, active: activeId };
+}
+
+// 冻结 / 解冻。forMs：冻多久（0 = 直到手动解冻）。冻的正是激活号时，激活号换到列表里第一个没冻结的号（回 switchedTo）。
+// 不许把最后一个没冻结的号也冻上：激活号得有地方落。
+export function setFreeze(id, { frozen, forMs = 0 } = {}) {
+  const a = byId(id);
+  if (!a) return { error: '无此账号' };
+  if (!frozen) {
+    delete a.freeze;
+    persist();
+    return { ok: true, frozen: false };
+  }
+  const next = accounts.find((x) => x.id !== id && !isFrozen(x));
+  if (!next) return { error: FREEZE_ERR.lastOne };
+  a.freeze = makeFreeze(forMs);
+  let switchedTo = '';
+  if (activeId === id) { activeId = next.id; switchedTo = next.id; }
+  persist();
+  return { ok: true, frozen: true, until: a.freeze.until, ...(switchedTo ? { switchedTo, active: activeId } : {}) };
 }
 
 export function addAccount({ label, token, plan } = {}) {
@@ -155,9 +188,10 @@ export function deleteAccount(id) {
   const i = accounts.findIndex((a) => a.id === id);
   if (i < 0) return { error: '无此账号' };
   if (accounts.length <= 1) return { error: '至少保留一个账号' };
+  if (!accounts.some((a, j) => j !== i && !isFrozen(a))) return { error: FREEZE_ERR.deleteLeavesFrozen };
   const wasActive = activeId === id;
   accounts.splice(i, 1);
-  if (wasActive) activeId = accounts[0].id;
+  if (wasActive) activeId = (accounts.find((a) => !isFrozen(a)) || accounts[0]).id;
   persist();
   return { ok: true, active: activeId };
 }
@@ -167,6 +201,12 @@ export function deleteAccount(id) {
 function localLoginToken() {
   const dir = String(process.env.CLAUDE_CONFIG_DIR || '').trim() || path.join(os.homedir(), '.claude');
   try { return JSON.parse(readFileSync(path.join(dir, '.credentials.json'), 'utf8')).claudeAiOauth.accessToken || ''; } catch { return ''; }
+}
+
+/** 本机 ~/.claude 是否已登录。macOS 凭据在钥匙串里读不到，回 null 表示未知（前端据此不误隐藏）。 */
+export function localAuthed() {
+  if (process.platform === 'darwin') return null;
+  return !!localLoginToken();
 }
 
 // Claude 现在是不是走按量 API Key（给设置「订阅号池」页一句提示、报错卡片挑说法；来源见 config/index.mjs API_KEY_SOURCE）：
@@ -186,6 +226,13 @@ export function apiKeyMode() {
 // PYTHONIOENCODING：Windows 上 Python 往管道写默认走 GBK，Bash 工具按 UTF-8 读，中文全成乱码（11-07 调试反馈：pandas 中文列名）。
 // 只管 stdin/stdout/stderr，不碰 open() 的默认编码，读 GBK 文件的老脚本不受影响；PowerShell 工具这边控制台本来就是 UTF-8，照样正常。
 export const TOOL_DEFAULT_ENV = Object.freeze({ PYTHONIOENCODING: 'utf-8' });
+
+// 新版 CLI 的两处默认行为和 bridge 的用法相抵，起 CLI 时关掉（旧版不认这两个变量，带着无害）：
+//   · 续接「别的账号 / API Key 建的会话」时停下来问人（2.1.341 起放量）——号池按请求换号、官方与自定义 API 互切后续聊都会撞上；
+//   · 自动模式检查不了的动作让整轮以 is_error 抛错（2.1.337 起）——第三方模型上安全检查本来就不跑，bridge 已按轮退到接受编辑，
+//     这里保留「拒掉这一步、接着跑」的老行为。
+// 部署方在环境里显式设了的照旧生效（展开在前、会被 process.env 盖掉）。
+export const CLI_COMPAT_ENV = Object.freeze({ CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG: '1', CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: '1' });
 
 // 号池「会话中无缝换号」的上游代理（claude-upstream.mjs 启动时注册；不反向 import，免得成环）。
 let upstreamHook = null;

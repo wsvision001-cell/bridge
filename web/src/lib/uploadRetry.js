@@ -3,11 +3,11 @@
 //     绝不能用同一个 id 重发该段（否则易造成半段重复拼接、文件损坏）；
 //   · 正确做法是换新 id 从第 0 字节重传：≤32MB 单段文件（绝大多数截图/附件）无额外代价，
 //     32–128MB 中等文件可完整重传，>128MB 仅首段失败重传，避免盲目重传数百 MB；
-//   · 对 ≤4MB 且未显式指定超时的小文件将单次超时收敛到 30 秒，避免偶发队列/坏连接白转圈 2 分钟。
+//   · 每段超时至少按 50KB/s 给足且不少于 120 秒：手机弱网上行慢，再短会让本来传得完的附件反复超时；
+//   · 最后一段的请求体已经全部发出、却等来超时 / 408 / 504 时不重传：服务端多半已经落盘，
+//     换新 id 再传一遍只会在 uploads 里多出一份重复文件。
 
 export const UPLOAD_CHUNK = 32 * 1024 * 1024;   // 远低于 Cloudflare 隧道 100MB 单请求上限
-export const SMALL_UPLOAD_LIMIT = 4 * 1024 * 1024;
-export const SMALL_UPLOAD_TIMEOUT_MS = 30_000;
 export const RESTART_RETRY_MAX_BYTES = 128 * 1024 * 1024;
 export const DEFAULT_MAX_RETRIES = 2;
 
@@ -20,12 +20,17 @@ export function isRetryableUploadError(err) {
   return msg === 'timeout' || msg === 'network error';
 }
 
-export function computeChunkTimeoutMs(pieceSize, { timeout = 120_000, explicitTimeout = false } = {}) {
+// 408/504/超时分不清服务端有没有写完；网络错误、429、502、503 是请求没被处理
+export function isAmbiguousUploadError(err) {
+  if (!err) return false;
+  if (err.code === 'timeout' || String(err.message || '') === 'timeout') return true;
+  const st = Number(err.status);
+  return st === 408 || st === 504;
+}
+
+export function computeChunkTimeoutMs(pieceSize, { timeout = 120_000 } = {}) {
   const size = Math.max(0, Number(pieceSize) || 0);
   const base = Math.max(1000, Number(timeout) || 120_000);
-  if (!explicitTimeout && size <= SMALL_UPLOAD_LIMIT) {
-    return Math.min(base, SMALL_UPLOAD_TIMEOUT_MS);
-  }
   return Math.max(base, 120_000 + Math.ceil(size / 50));
 }
 
@@ -41,7 +46,6 @@ export async function uploadBlobSequential({
   sendPiece,
   onProgress = null,
   timeout = 120_000,
-  explicitTimeout = false,
   chunkSize = UPLOAD_CHUNK,
   maxRetries = DEFAULT_MAX_RETRIES,
   restartMaxBytes = RESTART_RETRY_MAX_BYTES,
@@ -57,12 +61,13 @@ export async function uploadBlobSequential({
     const id = makeId();
     let sent = 0;
     let result = null;
+    let lastBodySent = false;
     try {
       do {
         const piece = blob.size > chunkSize ? blob.slice(sent, sent + chunkSize) : blob;
         const last = sent + piece.size >= blob.size;
         const base = sent;
-        const timeoutMs = computeChunkTimeoutMs(piece.size, { timeout, explicitTimeout });
+        const timeoutMs = computeChunkTimeoutMs(piece.size, { timeout });
         result = await sendPiece({
           id,
           piece,
@@ -71,6 +76,7 @@ export async function uploadBlobSequential({
           total,
           timeoutMs,
           onChunkProgress: (loaded) => {
+            if (last && loaded >= piece.size) lastBodySent = true;
             if (onProgress) onProgress(Math.min(1, (base + loaded) / total));
           },
         });
@@ -81,7 +87,8 @@ export async function uploadBlobSequential({
       const retryable = isRetryableUploadError(err);
       if (retryable) onRetryableError?.(err);
       const canRestart = sent === 0 || blob.size <= restartMaxBytes;
-      if (!retryable || !canRestart || attempt >= retries) throw err;
+      const maybeLanded = lastBodySent && isAmbiguousUploadError(err);
+      if (!retryable || !canRestart || maybeLanded || attempt >= retries) throw err;
       const waitMs = Math.max(0, Number(retryDelayMs(attempt + 1)) || 0);
       if (waitMs > 0) await sleep(waitMs);
     }

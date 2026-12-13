@@ -12,7 +12,7 @@
   import { accLabel } from '../../lib/codex/settings-logic.js';
   import { turnSummary } from '../../lib/codex/turns.js';
   import { splitPath, bar5 } from '../../lib/codex/thread/diff.js';
-  import { fmtUntil, pickAccount, firstLine, isMultiline, fmtSize } from '../../lib/codex/thread/words.js';
+  import { fmtUntil, pickAccount, firstLine, isMultiline, fmtSize, inlinePaths, pathKey } from '../../lib/codex/thread/words.js';
   import { codexMdClick } from '../../lib/codex/thread/links.js';
   import { rise } from '../../lib/codex/thread/fx.js';
 
@@ -71,7 +71,9 @@
 
   /* ---------------- 做出来的文件 ---------------- */
 
-  const outs = $derived((turn.live ? [] : turn.attachments || []).filter((a) => a?.path).map((a) => {
+  // 正文里已经就地摆出来的（Codex 生的图等）不再在这里列第二遍
+  const inline = $derived(inlinePaths(turn.rows));
+  const outs = $derived((turn.live ? [] : turn.attachments || []).filter((a) => a?.path && !inline.has(pathKey(a.path))).map((a) => {
     const name = String(a.name || splitPath(a.path).name);
     const k = kindOf(name);
     return { ...a, name, kind: k === 'other' ? a.kind || 'other' : k };
@@ -88,7 +90,7 @@
   <div class="cx-planres sq" use:enter>
     <div class="pr-hd"><Icon name="plan" class="mi-ico" /><b>{t('计划')}</b></div>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="md pr-md" onclick={(e) => codexMdClick(e, sid)}>{@html turn.live ? renderStreamingMarkdown(turn.planText) : renderMarkdown(turn.planText)}</div>
+    <div class="md pr-md sel-text" onclick={(e) => codexMdClick(e, sid)}>{@html turn.live ? renderStreamingMarkdown(turn.planText) : renderMarkdown(turn.planText)}</div>
     {#if canRunPlan}
       <div class="pr-ft"><button class="tbtn pri" onclick={runPlan}>{t('是的，执行此计划')}</button></div>
     {/if}
@@ -99,7 +101,7 @@
   <div class="note sq" class:raw-open={rawOpen} use:enter>
     {#if limit}
       <span class="n-ico"><Icon name="pause" /></span>
-      <div class="n-txt">
+      <div class="n-txt sel-text">
         <b>{limit.reason === 'hub' ? t('模型中心的额度用完了') : t('这个号额度用完了')}</b>{#if fmtUntil(limit.until)}{t('，{time} 恢复', { time: fmtUntil(limit.until) })}{/if}
         <div class="n-sub">
           {#if opErr}{opErr}
@@ -116,10 +118,10 @@
         {#if canRetry}<button class="tbtn" onclick={retry}>{t('重试')}</button>{/if}
       </div>
     {:else}
-      {@const msg = tr(err.message || '') || t('这一轮没跑完')}
+      {@const msg = tr(err.message || '') || t('这一轮未完成')}
       <span class="n-ico"><Icon name="warn" /></span>
-      <div class="n-txt">
-        <b>{t('这一轮出错了')}</b>
+      <div class="n-txt sel-text">
+        <b>{t('这一轮失败')}</b>
         <div class="n-sub">{firstLine(msg)}</div>
         {#if isMultiline(msg)}<div class="raw">{msg}</div>{/if}
       </div>

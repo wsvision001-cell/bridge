@@ -32,7 +32,7 @@ const { registerModelHubRoutes } = await import('../../routes/model-hub.mjs');
 
 // 测试里出现过的全部 Key：任何返回值、视图、响应里都不许出现（坏 Key 只列换行 / 空白前的那段：JSON 里换行是 \n）
 const SECRETS = ['k-good', 'k-bad-777', 'k-empty', 'k-ant-x', 'k-ant-b', 'k-or-555', 'fal-key-123456', 'k-claude-123456', 'k-dim-123456', 'k-new-999',
-  'fal-key-ffff66', 'fal-badkey-77', 'k-nl-aaaa', 'k-sp-aaaa', 'k-zh-aaaa'];
+  'fal-key-ffff66', 'fal-badkey-77', 'k-nl-aaaa', 'k-sp-aaaa', 'k-zh-aaaa', 'k-cc-123456'];
 const noKey = (v, where) => { const t = JSON.stringify(v); for (const k of SECRETS) assert.ok(!t.includes(k), `${where} 里漏了 Key「${k}」`); };
 
 // —— 假上游 ——
@@ -60,6 +60,21 @@ const upstream = http.createServer((req, res) => {
     if (mod === 'image') return send(200, { data: [{ id: 'google/gemini-2.5-flash-image' }] });
     if (mod === 'audio') return send(200, { data: [{ id: 'openai/gpt-4o-mini-tts' }] });
     return send(500, {});
+  }
+  // 假 Command Code：/models 每条带 supported_endpoints；?view=client 是公开的 CLI 目录（模态、输出上限、档位）
+  if (u.pathname === '/provider/v1/models') {
+    if (u.searchParams.get('view') === 'client') return send(200, { data: [
+      { id: 'deepseek/deepseek-v4-flash', inputModalities: ['text'], maxOutputTokens: null, reasoningEfforts: ['off', 'high', 'max'] },
+      { id: 'acme/plain-1', inputModalities: ['text', 'image'], maxOutputTokens: 65536, reasoningEfforts: null },
+      { id: 'claude-x-9', inputModalities: ['text', 'image'], maxOutputTokens: null, reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+      { id: 'only-in-client:free', inputModalities: ['text'], reasoningEfforts: ['high'] },
+    ] });
+    if (bearer !== 'k-cc-123456' && xkey !== 'k-cc-123456') return send(401, {});
+    return send(200, { object: 'list', data: [
+      { id: 'claude-x-9', name: 'Claude X9', context_length: 1000000, supported_endpoints: ['/messages'] },
+      { id: 'deepseek/deepseek-v4-flash', name: 'DeepSeek V4 Flash', context_length: 1000000, supported_endpoints: ['/chat/completions', '/responses', '/messages'] },
+      { id: 'acme/plain-1', name: 'Plain', context_length: 262144, supported_endpoints: ['/chat/completions'] },
+    ] });
   }
   // 「探测能力」的假对话接口：probe-* 型号，像 DashScope 那样答（会自己想、输出上限不校验、能看图、乱填档位报出可选值）
   if (u.pathname === '/v1/chat/completions' && req.method === 'POST') {
@@ -147,7 +162,8 @@ const fakeBridge = {
   },
 };
 L._setStudioBridgeForTests(fakeBridge);
-D._setBrandOverrideForTests((u) => (String(u).includes('/or/') ? { key: 'openrouter', name: 'OpenRouter', logo: 'openrouter.svg', protocol: 'openai' } : undefined));
+D._setBrandOverrideForTests((u) => (String(u).includes('/or/') ? { key: 'openrouter', name: 'OpenRouter', logo: 'openrouter.svg', protocol: 'openai' }
+  : String(u).includes('/provider/') ? { key: 'commandcode', name: 'Command Code', logo: 'commandcode', protocol: 'openai' } : undefined));
 
 // —— HTTP 路由 ——
 const router = createRouter();
@@ -310,6 +326,29 @@ test('识别：OpenRouter 再按出图 / 出视频 / 出音频各拉一次补充
   assert.equal(by['openai/gpt-4o-mini-tts'].kind, 'voice');
   assert.ok(r.warnings.some((w) => /视频模型目录没拉到/.test(w)));
   assert.ok(hits.some((h) => h.path === '/or/api/v1/models' && h.search === '?output_modalities=image'));
+});
+
+test('识别：Command Code 按 supported_endpoints 只列这个接口调得通的型号，并从公开目录补识图 / 输出上限 / 档位', async () => {
+  const o = await R.detectHub({ draft: { baseUrl: UP + '/provider/v1', key: 'k-cc-123456', useProxy: false } });
+  noKey(o, '识别结果');
+  assert.equal(o.conn.kind, 'openai');
+  assert.equal(o.conn.brand.key, 'commandcode');
+  const by = Object.fromEntries(o.models.map((m) => [m.id, m]));
+  assert.deepEqual(Object.keys(by).sort(), ['acme/plain-1', 'deepseek/deepseek-v4-flash'], 'Claude 只走 /messages，OpenAI 接口下不列；只在公开目录里的不补进来');
+  assert.ok(o.warnings.some((w) => /1 个模型只走 Anthropic 接口/.test(w) && /Claude/.test(w)));
+  assert.deepEqual(by['deepseek/deepseek-v4-flash'].probe.effortIds, ['high', 'max']);
+  assert.equal(by['deepseek/deepseek-v4-flash'].probe.effortOff, true);
+  assert.equal(by['deepseek/deepseek-v4-flash'].vision, false);
+  assert.equal(by['acme/plain-1'].vision, true);
+  assert.equal(by['acme/plain-1'].maxOutput, 65536);
+  assert.equal(by['acme/plain-1'].probe, undefined);
+  assert.ok(hits.some((h) => h.path === '/provider/v1/models' && h.search === '?view=client'));
+
+  const a = await R.detectHub({ draft: { baseUrl: UP + '/provider/v1', key: 'k-cc-123456', kind: 'anthropic', useProxy: false } });
+  noKey(a, '识别结果');
+  assert.equal(a.conn.kind, 'anthropic');
+  assert.deepEqual(a.models.map((m) => m.id).sort(), ['claude-x-9', 'deepseek/deepseek-v4-flash']);
+  assert.ok(a.warnings.some((w) => /1 个模型只走 OpenAI 接口/.test(w)));
 });
 
 let X;   // 主测服务：OpenAI 兼容、k-good
@@ -493,7 +532,9 @@ test('assign：交叉校验（400 + 人话），一条不对整批不生效', ()
   bad([{ id: 'gpt-image-1', agents: ['claude'] }], /图像模型只能添加到 Media Studio/);
   bad([{ id: 'text-embedding-3-small', agents: ['dimensio'] }], /不能添加/);
   bad([{ id: 'suno-v4', agents: ['studio'] }], /做不了音乐/);
-  bad([{ id: 'gpt-x', agents: ['agy'] }], /不认识的去向/);
+  bad([{ id: 'gpt-x', agents: ['gemini'] }], /不认识的去向/);
+  // agy 的翻译复用 Claude 代理的服务规整：id 规则同 Claude
+  bad([{ id: 'bad?id', agents: ['agy'] }], /Antigravity 认不了/);
   bad([{ id: 'gpt-x', agents: 'claude' }], /去向要是数组/);
   bad([{ id: 'not-in-catalog', agents: ['dimensio'] }], /目录里没有/);
   bad({ id: 'gpt-x' }, /数组/);
@@ -730,6 +771,23 @@ test('老前端的 update（服务级 agents + 型号清单）：翻译成只动
   R.deleteHubV2(s0.id);
 });
 
+test('agy 去向：勾了才发布给 agy（不进老接口的默认去向）；总览的 agyHub 跟扩展注入的探针走', () => {
+  const before = R.getHubService(X.id).models.find((m) => m.id === 'gpt-x').agents;
+  assert.ok(!before.includes('agy'), '老数据、默认去向都不带 agy');
+  assert.ok(!pubOf(X.id, 'agy'), '没勾 agy 就不发布给它');
+  const r = R.assignHubModels(X.id, [{ id: 'gpt-x', agents: [...before, 'agy'] }]);
+  assert.deepEqual(r.service.models.find((m) => m.id === 'gpt-x').agents, [...before, 'agy']);
+  const pub = pubOf(X.id, 'agy');
+  assert.ok(pub && pub.models.some((m) => m.id === 'gpt-x'), '勾了 agy 就发布给它');
+  assert.ok(!pub.models.some((m) => m.id !== 'gpt-x' && !(m.agents || []).includes('agy')), '只给勾了 agy 的模型');
+  R.assignHubModels(X.id, [{ id: 'gpt-x', agents: before }]);
+  assert.ok(!pubOf(X.id, 'agy'));
+  O.setAgyHubProbe(() => true);
+  assert.equal(O.hubOverview().agyHub, true);
+  O.setAgyHubProbe(null);
+  assert.equal(O.hubOverview().agyHub, false);
+});
+
 test('Claude 至少要 4096 上下文：明确给 Claude 报 400；默认去向（老接口）静默只给 dimensio', () => {
   const c = C.readCatalog(X.id);
   C.writeCatalog(X.id, { ...c, models: [...c.models, { id: 'tiny-ctx', kind: 'text', contextWindow: 4095, source: 'manual' }] });
@@ -741,6 +799,8 @@ test('Claude 至少要 4096 上下文：明确给 Claude 报 400；默认去向�
   assert.ok(!pubOf(X.id, 'claude').models.some((m) => m.id === 'tiny-ctx'));
   // 已添加的按它自己记的上下文查
   assert.throws(() => R.assignHubModels(X.id, [{ id: 'tiny-ctx', agents: ['claude'] }]), ctxErr);
+  // agy 的翻译复用 Claude 的服务规整，门槛一样
+  assert.throws(() => R.assignHubModels(X.id, [{ id: 'tiny-ctx', agents: ['agy'] }]), (e) => e.status === 400 && /Antigravity 至少要 4096/.test(e.message));
   R.assignHubModels(X.id, [{ id: 'tiny-ctx', agents: [] }]);
   // 老接口：没带去向的默认两边，Claude 给不了的静默去掉；明确给了 claude 的报 400
   const old = R.createHubService({ name: '小窗口', kind: 'openai', baseUrl: UP + '/v1', useProxy: false, models: [{ id: 'small-a', contextWindow: 2048 }, { id: 'big-b', contextWindow: 8192 }], lines: [{ key: 'k-good' }] });
@@ -1041,6 +1101,22 @@ test('发布带上游主机：官方 Anthropic 开提示缓存；OpenRouter 的�
   const direct = R.createHubService({ name: 'DS 直连', kind: 'openai', baseUrl: 'https://api.deepseek.com', models: ['deepseek-flash'], lines: [{ key: 'k-good' }] });
   assert.deepEqual(pubOf(direct.id, 'dimensio').models[0].efforts[0].value, { thinking: { type: 'disabled' } });
 
+  // Command Code：OpenAI 接口统一 reasoning_effort，档位照它目录给的（probe），关 = off；目录没给档位的不发推理参数
+  const cc = R.createHubService({
+    name: 'Command Code', kind: 'openai', baseUrl: 'https://api.commandcode.ai/provider/v1',
+    models: [{ id: 'deepseek/deepseek-v4-flash', probe: { at: 1, effortIds: ['high', 'max'], effortOff: true } }, 'moonshotai/Kimi-K2.6'],
+    lines: [{ key: 'k-good' }],
+  });
+  const pc = pubOf(cc.id, 'dimensio');
+  assert.equal(pc.upstream, 'api.commandcode.ai');
+  const mc = (id) => pc.models.find((x) => x.id === id);
+  assert.deepEqual(mc('deepseek/deepseek-v4-flash').efforts.map((t) => [t.id, t.value]), [['off', 'off'], ['high', 'high'], ['max', 'max']]);
+  assert.equal(mc('deepseek/deepseek-v4-flash').effortField, 'reasoning_effort');
+  assert.ok(!mc('moonshotai/Kimi-K2.6').efforts?.length, '目录没给档位：不套 Kimi 直连的写法');
+  // 同一个地址走 Anthropic 接口的 Claude：照官方 Messages 的写法
+  const cca = R.createHubService({ name: 'Command Code Claude', kind: 'anthropic', baseUrl: 'https://api.commandcode.ai/provider/v1', models: ['claude-opus-5-5'], lines: [{ key: 'k-good' }] });
+  assert.equal(pubOf(cca.id, 'claude').models[0].thinking, 'adaptive');
+
   // 线路混挂（一条官方、一条中转）：认不出唯一上游，按第三方处理
   const mixed = R.createHubService({ name: '混挂', kind: 'anthropic', baseUrl: 'https://api.anthropic.com', models: ['claude-opus-5-5'], lines: [{ key: 'k-good' }, { key: 'k-good', baseUrl: 'https://relay.example.com' }] });
   const pm = pubOf(mixed.id, 'claude');
@@ -1171,4 +1247,36 @@ test('HTTP 收编：Claude / dimensio 的服务照抄、去向 = 两边能给的
   assert.deepEqual(s.j.service.agents, ['studio']);
   assert.equal((await api('POST', '/api/model-hub/adopt', { from: 'studio', id: 'p-eeee5555' })).status, 404);
   assert.equal((await api('POST', '/api/model-hub/adopt', { from: 'codex', id: 'x' })).status, 400);
+});
+
+test('官方 OpenAI：目录派生 Pro 型号（不落盘）、能勾给各家、规格 low 到 max；输出上限默认 max_completion_tokens；中转站不派生', () => {
+  const r = R.createHubFromDetect({
+    name: 'OpenAI 官方', baseUrl: 'https://api.openai.com/v1', kind: 'openai', key: 'k-good', useProxy: false,
+    catalog: [
+      { id: 'gpt-6.2-astra', kind: 'text', contextWindow: 1050000, maxOutput: 128000, vision: true },
+      { id: 'gpt-6-luna', kind: 'text' }, { id: 'gpt-5.5', kind: 'text' },
+      { id: 'gpt-6.2-astra-pro', kind: 'text', source: 'variant', variantOf: 'gpt-6.2-astra' },   // 前端带回来的派生条目：不收
+    ],
+    assign: [{ id: 'gpt-6.2-astra-pro', agents: ['claude', 'dimensio', 'codex'] }, { id: 'gpt-6-luna-pro', agents: ['dimensio'] }],
+  });
+  const sid = r.service.id;
+  const view = R.catalogView(sid).models;
+  assert.deepEqual(view.map((m) => [m.id, m.source]), [['gpt-6.2-astra', 'api'], ['gpt-6.2-astra-pro', 'variant'], ['gpt-6-luna', 'api'], ['gpt-6-luna-pro', 'variant'], ['gpt-5.5', 'api']]);
+  assert.equal(view[1].variantOf, 'gpt-6.2-astra');
+  const disk = JSON.parse(readFileSync(path.join(HUB, 'catalog', sid + '.json'), 'utf8'));
+  assert.deepEqual(disk.models.map((m) => m.id), ['gpt-6.2-astra', 'gpt-6-luna', 'gpt-5.5'], '派生条目不写进目录文件');
+  const pc = pubOf(sid, 'claude');
+  assert.equal(pc.compat.maxTokensField, 'max_completion_tokens');
+  const pro = pc.models.find((m) => m.id === 'gpt-6.2-astra-pro');
+  assert.equal(pro.contextWindow, 1050000, '能力照本体');
+  assert.deepEqual(pro.efforts.map((t) => t.id), ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.deepEqual(pubOf(sid, 'dimensio').models.find((m) => m.id === 'gpt-6-luna-pro').efforts.map((t) => t.id), ['low', 'medium', 'high', 'xhigh', 'max'], 'Luna 本体能关，Pro 不能');
+  // 手动再加一遍派生型号：不改成「上游真有」
+  R.catalogAddModel(sid, { id: 'gpt-6.2-astra-pro', kind: 'text' });
+  assert.equal(R.catalogView(sid).models.find((m) => m.id === 'gpt-6.2-astra-pro').source, 'variant');
+  // 换成中转站：不派生，-pro 当普通 ID
+  const relay = R.createHubFromDetect({ name: '中转', baseUrl: UP + '/v1', kind: 'openai', key: 'k-good', useProxy: false, catalog: [{ id: 'gpt-6.2-astra', kind: 'text' }], assign: [] });
+  assert.deepEqual(R.catalogView(relay.service.id).models.map((m) => m.id), ['gpt-6.2-astra']);
+  assert.equal(R.getHubService(relay.service.id).compatAuto.maxTokensField, 'max_tokens');
+  assert.equal(R.getHubService(sid).compatAuto.maxTokensField, 'max_completion_tokens');
 });

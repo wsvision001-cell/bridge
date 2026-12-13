@@ -21,6 +21,7 @@ import { tick } from 'svelte';
 import { ui, prefs, rootScreen } from './state.svelte.js';
 import { isPageWindow } from './windowPage.svelte.js';
 import { springCurve, NAV_SPRING, EASE, reduced, bezier } from './motion.js';
+import { nhIsActive, nhMorph } from './nativeHome.svelte.js';
 
 export const PAGE_NAME = 'bridge-page';
 const HERO_NAME = 'bridge-hero';
@@ -30,17 +31,44 @@ const HOME_PUSH = 1.08;      // 打开分页时主页朝入口推近的倍率（
 const ROOTS = {
   claude: '.claude-slide',
   studio: '.studio-slide',
-  chatgpt: '.chatgpt-page',
+  chatgpt: '.cx-host',       // Codex 原生页的根（components/codex/theme.css：position:fixed; inset:0）；旧 iframe 版的 .chatgpt-page 早已不在
   agy: '.agy-page',
   harness: '.hx-stage, .hxroot > .shell, .hx-placeholder',
   antigravity: '.hx-stage, .hxroot > .shell, .hx-placeholder',
   files: '.fd-root:not(.embedded), .ws-root:not(.embedded)',
 };
-// 入口：手机四宫格里是 [data-entry=<key>] .tile；桌面 Dock 按 aria-label 找图标
-const DOCK_LABEL = { claude: 'Claude', chatgpt: 'Codex', agy: 'Antigravity', harness: 'dimensio', studio: 'Media Studio' };
+// 入口：主页 Dock（桌面与手机 / 网页一样）是 [data-entry=<key>] .dico；桌面 Dock 再按 aria-label 兜底
+const DOCK_LABEL = { claude: 'Claude Code', chatgpt: 'Codex', agy: 'Antigravity', harness: 'dimensio', studio: 'Media Studio' };
 
 const html = () => document.documentElement;
 const vp = () => ({ W: innerWidth, H: innerHeight });
+
+// 转场变量（--vt-ox / --vt-oy / --vt-dur / --vt-ease / --vt-f）只给 ::view-transition-* 伪元素用（app.css 的 html[data-vt] 段）。
+// 以前写在 <html> 的内联样式上：自定义属性会被全文档继承，设一次、撤一次，页面里每个用了 var() 的元素都得整份重算——
+// 12-05 真机轨迹（折叠屏内屏）：一次 1.6–1.9 万个元素、70–120ms，开一页两次、收一页三次，全压在转场起步和落地那几帧。
+// 现在写进一张只有一条 html::view-transition { … } 的样式表：伪元素树从它往下继承（group → image-pair → old / new），
+// 页面里的元素一个都不用重算。
+const liveVars = new Map();
+let varSheet = null;
+function writeVars() {
+  if (!varSheet || !varSheet.isConnected) {
+    varSheet = document.createElement('style');
+    varSheet.id = 'bridge-vt-vars';
+    document.head.appendChild(varSheet);
+  }
+  const body = [...liveVars].map(([k, v]) => `${k}:${v}`).join(';');
+  const text = body ? `html::view-transition{${body}}` : '';
+  if (varSheet.textContent !== text) varSheet.textContent = text;
+}
+function setVars(obj) {
+  for (const [k, v] of Object.entries(obj)) liveVars.set(k, String(v));
+  writeVars();
+}
+function clearVars() {
+  if (!liveVars.size) return;
+  liveVars.clear();
+  writeVars();
+}
 let current = null;          // 正在跑的 ViewTransition
 let seq = 0;                 // 代次：新转场一起，旧转场的收尾回调全部作废
 let morphAt = 0;             // 当前转场发起时刻，供延后挂载重内容的分页扣除分块加载已耗时间
@@ -98,6 +126,27 @@ export function entryOf(key) {
   return null;
 }
 
+// —— 收回落点：这一页不是从 Dock 上的入口长出来的（主页通览里的一行，lib/collab/open.js），返回时收回到那里 ——
+// resolver() 在主页排好版之后才被调（那一行此刻可能已经换了位置），回 { el, rect?, radius, bump? } 或 null（回落到 Dock 上的入口）。
+// rect 缺省现量 el；bump = 落定时「接住」鼓多大（缺省 1.07，是给方块图标的；一整行那么宽的落点给小一点）。
+// 只认一次：收回一次、或这一页又从别处被打开（openPage / switchPage），登记即作废——所以要在调 openPage 之后登记。传 null 撤掉。
+const returns = new Map();   // key → resolver
+export function setReturnTo(key, resolver) {
+  if (typeof resolver === 'function') returns.set(key, resolver);
+  else returns.delete(key);
+}
+function returnOf(key) {
+  const fn = returns.get(key);
+  if (!fn) return null;
+  returns.delete(key);
+  try {
+    const r = fn();
+    if (!r) return null;
+    const rect = rectOf(r.rect || r.el);
+    return onScreen(rect) ? { el: r.el || null, rect, radius: r.radius ?? 16, bump: r.bump } : null;
+  } catch { return null; }
+}
+
 function clearNames() {
   for (const el of document.querySelectorAll('[style*="view-transition-name"]')) el.style.viewTransitionName = '';
 }
@@ -131,7 +180,7 @@ function anim(pseudo, frames, opts) {
 //   afterUpdate(ctx)：给【新画面】里的元素命名、量新几何（新快照拍下之前）
 //   play(ctx)：伪元素就绪后编排动画
 // 返回的 promise 在转场结束（或被跳过）时 resolve，任何失败路径都不 reject。
-function run(kind, { before, update, afterUpdate, play, vars = {}, spring = null }) {
+function run(kind, { before, update, afterUpdate, play, vars = {}, spring = null, gesture = false }) {
   const my = ++seq;
   if (current) { try { current.skipTransition(); } catch {} }
   dropAnims();
@@ -140,7 +189,8 @@ function run(kind, { before, update, afterUpdate, play, vars = {}, spring = null
   const sp = springCurve(spring || (kind === 'close' ? NAV_SPRING.close : NAV_SPRING.open));
   vars = { '--vt-dur': sp.duration + 'ms', '--vt-ease': sp.easing, ...vars };
   root.dataset.vt = kind;
-  for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v);
+  liveVars.clear();   // 上一段被打断时没走到 cleanup：它的变量不带进这一段
+  setVars(vars);
   ui.morphing = kind;
   morphAt = performance.now();
   const ctx = { W: innerWidth, H: innerHeight, spring: sp };
@@ -157,7 +207,19 @@ function run(kind, { before, update, afterUpdate, play, vars = {}, spring = null
     return Promise.resolve(update());
   }
   current = vt;
-  vt.ready.then(() => { if (my === seq) { try { play?.(ctx); } catch {} } }).catch(() => {});
+  vt.ready.then(() => {
+    if (my !== seq) return;
+    try { play?.(ctx); } catch {}
+    // 原生壁纸（lib/nativeHome）：快照里没有壁纸，主页那半的推近 / 压暗由原生用同一条弹簧同步做；原点取此刻的 --vt-ox / --vt-oy
+    if ((kind === 'open' || kind === 'close') && nhIsActive()) {
+      const px = (k) => parseFloat(liveVars.get(k)) || 0;
+      const args = [kind === 'close' && gesture ? 'reset' : kind, px('--vt-ox'), px('--vt-oy'), spring || (kind === 'close' ? NAV_SPRING.close : NAV_SPRING.open)];
+      // 等伪元素那一帧真画出去再让原生起步：新画面（分页）头一次栅格化慢时，ready 之后还要过几帧才有动画的第一帧
+      const first = liveAnims[0];
+      const go = () => { if (my === seq) nhMorph(...args); };
+      if (first?.ready) first.ready.then(() => requestAnimationFrame(go), go); else requestAnimationFrame(go);
+    }
+  }).catch(() => {});
   const done = vt.finished.catch(() => {}).then(() => cleanup(my, vars));
   // 保险：动画不落幕（事件丢失、伪元素没建起来）就强制收场——宁可没有动画，也不许把页面晾住
   const guard = setTimeout(() => { if (my === seq && current === vt) { try { vt.skipTransition(); } catch {} } }, 1800);
@@ -173,7 +235,8 @@ function cleanup(my, vars) {
   delete root.dataset.vt;
   delete root.dataset.vtPage;
   delete root.dataset.vtGoogle;
-  for (const k of Object.keys(vars)) root.style.removeProperty(k);
+  delete root.dataset.vtCodex;
+  clearVars();
   clearNames();
   ui.morphing = '';
   morphAt = 0;
@@ -185,6 +248,7 @@ function cleanup(my, vars) {
 export function openPage(key, { from = null, radius = null, hero = null, heroTo = null, onSwitch = null } = {}) {
   const doSwitch = () => { ui.screen = key; onSwitch?.(); };
   if (ui.screen === key) return Promise.resolve();
+  returns.delete(key);   // 重新打开 = 新的来处，上一次登记的收回落点作废
   if (!canMorph()) { doSwitch(); return Promise.resolve(); }
   const ent = from ? { rect: rectOf(from), radius: radius ?? 30 } : entryOf(key);
   const src = ent && onScreen(ent.rect) ? ent.rect : null;
@@ -255,7 +319,7 @@ export async function closePage(key = ui.screen, { fromRect = null, fromRadius =
   }
   const doSwitch = () => { ui.screen = 'home'; onSwitch?.(); };
   if (ui.screen === 'home') { onSwitch?.(); return; }
-  if (!canMorph()) { doSwitch(); return; }
+  if (!canMorph()) { returns.delete(key); doSwitch(); return; }
   await settleKeyboard(pageRoot(key));
   if (ui.screen === 'home') { onSwitch?.(); return; }
   await warmHome();
@@ -266,6 +330,7 @@ export async function closePage(key = ui.screen, { fromRect = null, fromRadius =
   const start = fromRect || rectOf(root) || { x: 0, y: 0, w: W, h: H };
   let tgt = null;
   return run('close', {
+    gesture: !!fromRect,
     vars: { '--vt-ox': W / 2 + 'px', '--vt-oy': H / 2 + 'px' },
     before: () => { if (root) root.style.viewTransitionName = PAGE_NAME; },
     update: async () => {
@@ -276,13 +341,10 @@ export async function closePage(key = ui.screen, { fromRect = null, fromRadius =
     },
     afterUpdate: (ctx) => {
       // 新画面（主页）已排好版：量入口方块的落点，主页「回到前面」的原点也放在它上面，
-      // 这样主页放大的全程入口都钉在原地，卡片落得准
-      const ent = entryOf(key);
-      tgt = ent ? { ...ent.rect, r: ent.radius, el: ent.el } : null;
-      if (tgt) {
-        html().style.setProperty('--vt-ox', tgt.x + tgt.w / 2 + 'px');
-        html().style.setProperty('--vt-oy', tgt.y + tgt.h / 2 + 'px');
-      }
+      // 这样主页放大的全程入口都钉在原地，卡片落得准。登记过收回落点（主页通览里的那一行）的先认它
+      const ent = returnOf(key) || entryOf(key);
+      tgt = ent ? { ...ent.rect, r: ent.radius, el: ent.el, bump: ent.bump || 1.07 } : null;
+      if (tgt) setVars({ '--vt-ox': tgt.x + tgt.w / 2 + 'px', '--vt-oy': tgt.y + tgt.h / 2 + 'px' });
       ctx.page = !!root;
       // 快照层在转场期间吃掉所有点击：记下主页各入口的落点，下面「落地前就点下一个」时用
       ctx.tiles = [...document.querySelectorAll('[data-entry]')]
@@ -310,7 +372,7 @@ export async function closePage(key = ui.screen, { fromRect = null, fromRadius =
         // 入口「接住」卡片：落到的那一刻轻轻鼓一下再回原样（真实主页 DOM 上做，透过化开的卡片看得见）
         try {
           tgt?.el?.animate([
-            { transform: 'scale(1)' }, { transform: 'scale(1.07)', offset: 0.35 }, { transform: 'scale(1)' },
+            { transform: 'scale(1)' }, { transform: `scale(${tgt.bump})`, offset: 0.35 }, { transform: 'scale(1)' },
           ], { duration: 420, delay: Math.round(d * 0.42), easing: EASE.std, fill: 'none' });
         } catch {}
       }
@@ -393,6 +455,7 @@ function tapThrough(tiles, d) {
 export function switchPage(key, { onSwitch = null } = {}) {
   const doSwitch = () => { ui.screen = key; onSwitch?.(); };
   if (ui.screen === key) return Promise.resolve();
+  returns.delete(key);   // 从别的分页直达：没有主页上的来处
   if (!canMorph()) { doSwitch(); return Promise.resolve(); }
   const { W, H } = vp();
   return run('switch', {
@@ -459,15 +522,17 @@ function bloom(items) {
 // style === 'google'：Material 3 Emphasized 曲线（0.2, 0, 0, 1）+ 640ms 干脆收尾 + 零页面缩放（文字零重影）
 // + 更收束的 S 形柔光波前，配合 app.css 里的标志 110ms 干净交叠，呈现原生 Google 系的丝滑亮度漫开质感。
 const PAGE_REVEAL = { dur: 900, ease: [0.3, 0.55, 0.18, 1] };
+const CODEX_REVEAL = { dur: 560, ease: [0.2, 0.65, 0.28, 1] };
 const GOOGLE_REVEAL = { dur: 640, ease: [0.2, 0, 0, 1] };
 export function morphPageTheme(originEl, apply, { toLight = true, style = 'default' } = {}) {
   if (!canMorph()) { apply(); return Promise.resolve(); }
   const google = style === 'google';
+  const codex = style === 'codex';
   const { W, H } = vp();
   const o = rectOf(originEl);
   const ox = o ? o.x + o.w / 2 : W / 2, oy = o ? o.y + o.h / 2 : H / 2;
   const far = Math.max(Math.hypot(ox, oy), Math.hypot(W - ox, oy), Math.hypot(ox, H - oy), Math.hypot(W - ox, H - oy));
-  const feather = google
+  const feather = codex ? Math.round(Math.min(54, Math.max(26, far * 0.07))) : google
     ? Math.round(Math.min(118, Math.max(56, far * 0.095)))
     : Math.round(Math.min(170, Math.max(96, far * 0.14)));
   const R = far + feather;
@@ -476,12 +541,14 @@ export function morphPageTheme(originEl, apply, { toLight = true, style = 'defau
   root.dataset.vtPage = '';
   if (google) root.dataset.vtGoogle = '';
   else delete root.dataset.vtGoogle;
+  if (codex) root.dataset.vtCodex = '';
+  else delete root.dataset.vtCodex;
   return run('theme', {
     vars: { '--vt-ox': ox + 'px', '--vt-oy': oy + 'px', '--vt-f': feather + 'px' },
     before: () => { if (mark) mark.style.viewTransitionName = 'bridge-theme-mark'; },
     update: apply,
     play: () => {
-      const cfg = google ? GOOGLE_REVEAL : PAGE_REVEAL;
+      const cfg = codex ? CODEX_REVEAL : google ? GOOGLE_REVEAL : PAGE_REVEAL;
       const D = cfg.dur;
       const easing = `cubic-bezier(${cfg.ease.join(',')})`;
       anim('new(root)', [{ '--vt-r': '0px' }, { '--vt-r': R + 'px' }], { duration: D, easing });
@@ -491,7 +558,7 @@ export function morphPageTheme(originEl, apply, { toLight = true, style = 'defau
           ? [{ filter: 'brightness(1)' }, { filter: 'brightness(1.06)' }]
           : [{ filter: 'brightness(1)' }, { filter: 'brightness(0.88)' }],
         { duration: D, easing });
-      } else {
+      } else if (!codex) {
         anim('new(root)', [{ transform: 'scale(1.01)' }, { transform: 'scale(1)' }], { duration: D + 200, easing: EASE.decel });
         anim('old(root)', toLight
           ? [{ transform: 'scale(1)' }, { transform: 'scale(1.01)' }]
@@ -502,7 +569,7 @@ export function morphPageTheme(originEl, apply, { toLight = true, style = 'defau
   });
 }
 
-const homeIcons = () => [...document.querySelectorAll('.grid .entry .ico, .ditem .dico')]
+const homeIcons = () => [...document.querySelectorAll('.ditem .dico')]
   .map((el) => ({ el, r: rectOf(el) })).filter((o) => o.r && onScreen(o.r));
 
 // —— 切换服务器：整个画面收进中央方块 ——
@@ -541,6 +608,17 @@ export function serverCollapse({ apply }) {
       // 封面本身（新画面）从微微后退处落定，光晕与名字跟着浮上来
       anim('new(root)', [{ transform: 'scale(1.05)' }, { transform: 'scale(1)' }], { duration: d, easing: EASE.decel });
     },
+  });
+}
+
+// —— 明暗通用壁纸的换场（月桥，lib/dualWallpaper.js）——
+// 壁纸自己在演黄昏 / 黎明（约 3 秒）；天色过半的那一刻主页的图标、标题、玻璃换成另一套。这里只管那一下：
+// 新画面在旧快照上淡入 ~380ms。新画面是活的，壁纸在里面照常往下演；旧快照里那一帧壁纸随之淡掉，天色变得慢，看不出叠影。
+export function morphDusk(apply) {
+  if (!canMorph()) { apply(); return Promise.resolve(); }
+  return run('dusk', {
+    update: apply,
+    play: () => { anim('new(root)', [{ opacity: 0 }, { opacity: 1 }], { duration: 380, easing: EASE.fade }); },
   });
 }
 

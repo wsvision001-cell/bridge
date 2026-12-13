@@ -9,16 +9,22 @@
   import { codexArtifactUrl } from '../../lib/preview.svelte.js';
   import { codexMdClick, openCodexFile } from '../../lib/codex/thread/links.js';
   import { openCodexDock } from '../../lib/dock.svelte.js';
-  import { codex, openThread, findModel } from '../../lib/codex/store.svelte.js';
+  import { codex, openThread, findModel, refreshSessions } from '../../lib/codex/store.svelte.js';
   import { accLabel } from '../../lib/codex/settings-logic.js';
   import { rolled, roll, anim, EASE, reduced } from '../../lib/codex/motion.js';
   import { diffLines } from '../../lib/codex/thread/diff.js';
   import {
     fmtSecs, exploreText, approvalTag, outLines, toolView, mediaKindOf, isWidgetRow, agentVerb, reviewOf,
-    firstLine, isMultiline, fillParts,
+    firstLine, isMultiline, fillParts, sessionTargetOf,
   } from '../../lib/codex/thread/words.js';
   import { streamFade } from '../../lib/codex/thread/streamFade.js';
   import { grow, sweep, settleLine } from '../../lib/codex/thread/fx.js';
+  import { copyText as copyToClipboard } from '../../lib/clipboard.js';
+  import { ui } from '../../lib/state.svelte.js';
+  import { openAgentSession } from '../../lib/collab/open.js';
+  import { familyLinks } from '../../lib/collabFamily.svelte.js';
+  import { relayHeadParts } from '../../lib/collabRelayText.js';
+  import RelayCard from '../collab/inpage/RelayCard.svelte';
 
   let { row, turn, sid = '', fresh = false } = $props();
 
@@ -34,6 +40,17 @@
   $effect(() => { if (open) everOpen = true; });
   const baseName = (p) => String(p || '').split(/[\\/]/).filter(Boolean).pop() || String(p || '');
 
+  // 思考摘要的小标题：最后一个「**…**」；没有就取最后一段的第一行
+  function thinkHead(text) {
+    const s = String(text || '');
+    const heads = [...s.matchAll(/\*\*([^*\n]+)\*\*/g)];
+    if (heads.length) return heads[heads.length - 1][1].trim();
+    const paras = s.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+    return firstLine(paras[paras.length - 1] || '', 100);
+  }
+  // 除了小标题还有没有正文（有才让展开）
+  const thinkBody = (text, head) => String(text || '').replace(/\*\*[^*\n]+\*\*/g, '').replace(head, '').trim().length > 0;
+
   /* ---------------- 每种的样子 ---------------- */
 
   const view = $derived.by(() => {
@@ -43,7 +60,7 @@
         return { ico: 'file', verb: st === 'run' ? t('正在查看') : t('查看了'), obj: exploreText(r.items), roll: true, more: r.items.length > 0 };
       case 'cmd': {
         const tag = r.status === 'deny' ? t('你拒绝了') : approvalTag(r.approval);
-        const verb = r.status === 'run' ? t('正在运行') : r.status === 'wait' ? t('等你批准') : r.status === 'deny' ? t('没有运行') : t('运行了命令');
+        const verb = r.status === 'run' ? t('正在运行') : r.status === 'wait' ? t('待批准') : r.status === 'deny' ? t('没有运行') : t('运行了命令');
         return { ico: r.status === 'wait' || r.status === 'deny' ? 'shield' : 'term', verb, obj: r.cmd, mono: true, tag, more: r.status !== 'wait' && r.status !== 'deny' };
       }
       case 'edit': {
@@ -67,9 +84,16 @@
       case 'agent':
         return { ico: 'codex', verb: agentVerb(r.tool), obj: firstLine(r.prompt, 120), more: !!(r.prompt || r.threads?.length) };
       case 'image':
+        if (r.gen && !r.path) return { ico: 'image', verb: st === 'run' && turn.live ? t('正在生成图片') : t('图片没生成出来') };
         return { ico: 'image', verb: r.gen ? t('生成了一张图') : t('看了一张图'), obj: baseName(r.path), mono: true, title: r.path, more: !r.gen && !!r.path };
       case 'review':
         return { ico: 'eye', verb: r.phase === 'exit' ? t('审查完了') : t('开始审查'), obj: firstLine(r.text, 100), more: isMultiline(r.text, 100) };
+      case 'think': {
+        // 正在写的那一行：动词扫光，宾语是最新一段的小标题（Codex 的摘要习惯「**标题**」打头）
+        const live = turn.live && turn.rows[turn.rows.length - 1] === r && turn.status !== 'write';
+        const head = thinkHead(r.text);
+        return { ico: 'eye', verb: live ? t('正在思考') : t('思考了'), obj: head, shimmer: live, more: thinkBody(r.text, head) };
+      }
       default:
         return null;
     }
@@ -121,13 +145,19 @@
     return { update(v) { roll(node, v); } };
   }
 
-  // 跑着的命令自己展开，跑完过一会儿自己收起（成功快一点、失败多留一会儿）；你点过就听你的
+  // 跑得久的命令（过了 0.8 秒还在跑）自己展开给你看输出，跑完过一会儿自己收起（成功快一点、失败多留一会儿）；
+  // 一下就跑完的不弹开——不然每条快命令都是「弹开、0.7 秒后收起」一跳。你点过就听你的
+  let auto = false;
   $effect(() => {
     if (row.kind !== 'cmd' || touched) return;
     const s = row.status;
-    if (s === 'run' && turn.live) { open = true; return; }
-    if (open && (s === 'ok' || s === 'fail')) {
-      const id = setTimeout(() => { if (!touched) open = false; }, s === 'ok' ? 700 : 1100);
+    if (s === 'run' && turn.live) {
+      if (open) return;
+      const id = setTimeout(() => { if (!touched && row.status === 'run') { auto = true; open = true; } }, 800);
+      return () => clearTimeout(id);
+    }
+    if (open && auto && (s === 'ok' || s === 'fail')) {
+      const id = setTimeout(() => { if (!touched) { auto = false; open = false; } }, s === 'ok' ? 900 : 1600);
       return () => clearTimeout(id);
     }
   });
@@ -157,7 +187,7 @@
 
   let copied = $state(false);
   async function copyOut() {
-    try { await navigator.clipboard.writeText(String(row.out || '')); copied = true; setTimeout(() => { copied = false; }, 900); } catch {}
+    if (await copyToClipboard(String(row.out || ''))) { copied = true; setTimeout(() => { copied = false; }, 900); }
   }
 
   const termState = $derived(
@@ -185,6 +215,22 @@
   const mdLink = (e) => codexMdClick(e, sid);
 
   const sessionOf = (id) => codex.sessions.find((s) => s.id === id) || null;
+
+  /* ---------------- 会话协作 ---------------- */
+
+  // 转来的消息、回报、回执（row.relay）：四个分页同一张往来卡（components/collab/inpage/RelayCard，条目是 turns.js 的 relayRow 换算好的
+  // row.items），正文走这一页的 Markdown。卡上点了本页的线程照常打开（还没进列表的也打得开，顺手刷新列表），别家的由卡自己跳过去。
+  // 拉取请求的检查结果不是往来卡（items 为空）：照原来的框画。
+  const dark = $derived(ui.theme !== 'light');
+  function openOwn(id) {
+    if (!id) return;
+    codex.drawer = false;
+    openThread(id);
+    if (!codex.sessions.some((s) => s.id === id)) refreshSessions();
+  }
+  // 会话协作工具那一行联系的会话：认得出就可点
+  const target = $derived(sessionTargetOf(row, { sid, links: familyLinks('codex') }));
+  const openSession = (to) => { if (to?.agent && to.sessionId) openAgentSession({ agent: to.agent, sessionId: to.sessionId }); };
 </script>
 
 {#snippet okMark()}<span class="res ok"><svg viewBox="0 0 14 14"><path d="M3 7.4l2.6 2.5L11 4.4" /></svg></span>{/snippet}
@@ -195,18 +241,32 @@
 {#if row.kind === 'say'}
   <div class="row" use:enter>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="note-p md" use:streamFade={{ live: turn.live }} onclick={mdLink}>{@html turn.live ? renderStreamingMarkdown(row.text) : renderMarkdown(row.text)}</div>
+    <div class="note-p md sel-text" use:streamFade={{ live: turn.live }} onclick={mdLink}>{@html turn.live ? renderStreamingMarkdown(row.text) : renderMarkdown(row.text)}</div>
   </div>
 {:else if row.kind === 'steer'}
-  {#if row.relay}
+  {#if row.relay && row.items?.length}
+    <div class="row relay-cards sel-text" use:enter>
+      {#each row.items as item, i (i)}
+        <RelayCard {item} agent="codex" sessionId={sid} {dark} md={renderMarkdown} onopen={openOwn} />
+      {/each}
+    </div>
+  {:else if row.relay}
+    {@const head = relayHeadParts({ kind: row.rk, from: null }, t('转来'))}
+    <!-- 拉取请求的检查结果：原来的框，结构、文字、样式都不动 -->
     <div class="row" use:enter>
-      <div class="relay sq"><div class="hd"><Icon name="msg" class="mi-ico" /><span>{t('来自会话')}</span></div><p>{row.text}</p></div>
+      <div class="relay sq">
+        <div class="hd">
+          <Icon name="msg" class="mi-ico" />
+          <span class="rl-h" title={head.full}><span class="rl-lead">{head.lead}</span>{#if head.title}<span class="rl-ti">{head.title}</span>{/if}</span>
+        </div>
+        {#if row.text}<p class="sel-text">{row.text}</p>{/if}
+      </div>
     </div>
   {:else}
     <div class="row steer-row" use:enter>
       <div class="steer-in">
-        <div class="msg-steer sq" class:pending={row.pending} class:failed={!!row.failed} title={row.pending ? t('正在插进去…') : t('跑着的时候插的话，Codex 下一步就会读到')}>{row.text}</div>
-        {#if row.failed}<div class="steer-fail">{t('没插进去')} · {row.failed}</div>{/if}
+        <div class="msg-steer sq sel-text" class:pending={row.pending} class:failed={!!row.failed} title={row.pending ? t('正在插进去…') : t('跑着的时候插的话，Codex 下一步就会读到')}>{row.text}</div>
+        {#if row.failed}<div class="steer-fail sel-text">{t('没插进去')} · {row.failed}</div>{/if}
       </div>
     </div>
   {/if}
@@ -227,7 +287,7 @@
     <div class="row nrow" use:enter>
       <div class="note sq" class:raw-open={rawOpen}>
         <span class="n-ico"><Icon name="warn" /></span>
-        <div class="n-txt"><b>{t('Codex 警告')}</b> {firstLine(msg)}{#if isMultiline(msg)}<div class="raw">{msg}</div>{/if}</div>
+        <div class="n-txt sel-text"><b>{t('Codex 警告')}</b> {firstLine(msg)}{#if isMultiline(msg)}<div class="raw">{msg}</div>{/if}</div>
         {#if isMultiline(msg)}<div class="n-act"><button class="tbtn" onclick={() => { rawOpen = !rawOpen; }}>{rawOpen ? t('收起') : t('展开')}</button></div>{/if}
       </div>
     </div>
@@ -235,7 +295,7 @@
     <div class="row" use:enter>
       <div class="row-line">
         <span class="row-ico"><Icon name="swap" /></span>
-        <span class="row-txt"><span class="v">{row.data?.reason === 'rate-limit' || !row.data?.reason ? t('额度用完，已换到 {to} 接着跑', { to: switchTo }) : t('已换到 {to} 接着跑', { to: switchTo })}</span></span>
+        <span class="row-txt"><span class="v">{row.data?.reason === 'rate-limit' || !row.data?.reason ? t('额度用完，已换到 {to} 接着跑', { to: switchTo }) : row.data?.reason === 'frozen' ? t('原来的号冻结了，已换到 {to} 接着跑', { to: switchTo }) : t('已换到 {to} 接着跑', { to: switchTo })}</span></span>
       </div>
     </div>
   {:else if row.code === 'answered'}
@@ -260,7 +320,7 @@
         <span class="row-meta">{#if reviewNote.running}{@render spin()}{/if}</span>
         {#if reviewNote.reason?.length > 60}<Icon name="chev" class="row-chev" />{/if}
       </div>
-      {#if reviewNote.reason?.length > 60}<div class="row-more"><div><div class="inner"><p class="plain">{reviewNote.reason}</p></div></div></div>{/if}
+      {#if reviewNote.reason?.length > 60}<div class="row-more"><div><div class="inner"><p class="plain sel-text">{reviewNote.reason}</p></div></div></div>{/if}
     </div>
   {/if}
 {:else if view}
@@ -269,7 +329,7 @@
     <div class="row-line" bind:this={lineEl} onclick={toggle} onkeydown={onKey} role={view.more ? 'button' : undefined} tabindex={view.more ? 0 : undefined} aria-expanded={view.more ? open : undefined}>
       <span class="row-ico" class:sonar={st === 'wait'}><Icon name={view.ico} /></span>
       <span class="row-txt" title={view.title || undefined}>
-        <span class="v" bind:this={verbEl}>{view.verb}</span>
+        <span class="v" class:shimmer={view.shimmer} bind:this={verbEl}>{view.verb}</span>
         {#if view.pre}<span class="dim">{view.pre}</span>{/if}
         {#if view.roll}<span class="o roll" use:rolled={view.obj}></span>{:else if view.obj}<span class="o" class:mono={view.mono}>{view.obj}</span>{/if}
         {#if view.post}<span class="dim">{view.post}</span>{/if}
@@ -300,9 +360,10 @@
           {:else if st === 'stop'}{@render stopped()}
           {:else}
             {#if view.link}<button class="lnk" onclick={() => openCodexDock(view.link.view)}>{view.link.label}</button>{/if}
+            {#if target}<button class="lnk" onclick={() => openSession(target)}>{t('打开会话')}</button>{/if}
             {#if row.kind === 'tool' && secs}<span>{secs}</span>{/if}
           {/if}
-        {:else if row.kind === 'image' && st === 'run'}{@render spin()}
+        {:else if row.kind === 'image' && st === 'run' && turn.live}{@render spin()}
         {/if}
       </span>
       {#if view.more}<Icon name="chev" class="row-chev" />{/if}
@@ -322,7 +383,7 @@
           {:else if row.kind === 'cmd'}
             {#if everOpen}
               <div class="term sq" style:--fade-top={fadeTop ? 1 : 0}>
-                <div class="scr" bind:this={scr} onscroll={onScr}>
+                <div class="scr sel-text" bind:this={scr} onscroll={onScr}>
                   <div class="ln cmd">$ {row.cmd}</div>
                   {#if out.cut}<div class="ln dim">{t('（前面还有 {n} 行）', { n: out.cut })}</div>{/if}
                   {#each out.lines as ln, i (i)}<div class="ln">{ln}</div>{/each}
@@ -341,7 +402,7 @@
                 {@const dl = diffLines(f.diff, f.type)}
                 <div class="diff sq">
                   <div class="hd"><Icon name="file" class="mi-ico" /><b class="mono dpath" title={f.path}>{f.path}</b><span class="grow"></span><span class="a">+{f.a}</span><span class="d">−{f.d}</span></div>
-                  <div class="dbody"><div class="dl">
+                  <div class="dbody sel-text"><div class="dl">
                     {#each dl.lines as l}
                       <div class="l" class:add={l.s === '+'} class:del={l.s === '-'} class:hunk={l.s === '@'}><span class="n">{l.n ?? ''}</span><span class="s">{l.s === '+' ? '+' : l.s === '-' ? '−' : ''}</span><span class="t">{l.s === '@' ? '⋯' : l.t}</span></div>
                     {/each}
@@ -352,7 +413,7 @@
             </div>
           {:else if row.kind === 'agent'}
             <div class="sub-log">
-              {#if row.prompt}<div class="ln plain">{row.prompt}</div>{/if}
+              {#if row.prompt}<div class="ln plain sel-text">{row.prompt}</div>{/if}
               {#each row.threads || [] as tid}
                 {#if sessionOf(tid)}<button class="lnk sub-open" onclick={() => openThread(tid)}>{t('打开它的线程')} ›</button>{/if}
               {/each}
@@ -360,9 +421,11 @@
           {:else if row.kind === 'image'}
             <button class="thumb sq" onclick={() => openFile(row.path)} title={row.path}><img src={codexArtifactUrl(sid, row.path, { name: baseName(row.path) })} alt="" loading="lazy" /></button>
           {:else if row.kind === 'review'}
-            <p class="plain">{row.text}</p>
+            <p class="plain sel-text">{row.text}</p>
+          {:else if row.kind === 'think'}
+            <div class="think-md sel-text">{@html renderMarkdown(row.text)}</div>
           {:else if view.out}
-            <pre class="tool-out">{view.out}</pre>
+            <pre class="tool-out sel-text">{view.out}</pre>
           {/if}
         {/if}
       </div></div></div>
@@ -397,6 +460,12 @@
   .msg-steer.pending { opacity: .55; }
   .msg-steer.failed { opacity: .6; }
   .steer-fail { color: var(--fg3); font-size: 12px; }
+  /* 往来卡：一个条目一张，卡与卡之间留一道缝；离上一条记录的距离同原来那个框 */
+  .relay-cards { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; }
+  /* 拉取请求的检查结果（原来的框，样式照旧）：抬头一句可截 */
+  .relay .rl-h { flex: 0 1 auto; min-width: 0; display: flex; align-items: baseline; }
+  .relay .rl-lead { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .relay .rl-ti { flex: 0 1 auto; min-width: 3.2em; margin-left: .3em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .files .fl { color: inherit; font: inherit; border-radius: 4px; }
   .files .fl:hover { color: var(--fg); text-decoration: underline; text-underline-offset: 3px; }
@@ -407,10 +476,18 @@
   .dbody { overflow: auto; max-height: 360px; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--fill4) transparent; }
   .dl { display: grid; min-width: 100%; width: max-content; }
   .diff .l.hunk { color: var(--fg4); background: var(--fill1); }
+  .diff .l .n, .diff .l .s { -webkit-user-select: none; user-select: none; }
   .dmore { padding: 4px 12px 6px; color: var(--fg3); font: 12px/1.5 var(--font); border-top: 1px solid var(--line1); }
 
   .sub-log .plain { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg2); }
   .sub-open { align-self: flex-start; margin-top: 2px; }
+
+  /* 思考摘要：小一号、淡一档；粗体小标题单独成行 */
+  .think-md { color: var(--fg3); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+  .think-md :global(p) { margin: 0 0 6px; }
+  .think-md :global(p:last-child) { margin-bottom: 0; }
+  .think-md :global(strong) { font-weight: 500; color: var(--fg2); }
+  .think-md :global(code) { font: .9em var(--mono); }
 
   .plain { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg3); font-size: 12.5px; line-height: 1.6; }
   .tool-out { margin: 0; max-height: 240px; overflow: auto; padding: 8px 10px; border-radius: 10px; background: var(--fill2); color: var(--fg2); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-width: thin; }

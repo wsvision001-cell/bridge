@@ -50,6 +50,7 @@
   import { termTheme } from '../../lib/termTheme.js';
   import MorphMenu from '../ios27/MorphMenu.svelte';
   import { t, tr } from '../../lib/i18n.js';
+  import { pushBackLayer } from '../../lib/nav.js';
   let { dockState = dock, active = true } = $props();
 
   // 触屏上的菜单（终端开在哪 / 网址 / 历史）用 ios27 液态玻璃菜单（触屏浮层一律苹果材质；电脑端扁平）
@@ -236,9 +237,43 @@
     stop = null;
     connecting = false;
   }
+
+  // —— 往上翻着历史时，TUI 整屏重画不许把视口甩回最顶 ——
+  // Ink 写的 TUI（Command Code 等）在 Windows 上只要界面高度 ≥ 终端行数，每一帧都发「清屏 + 清滚回(ESC[3J) + 把全部历史重印一遍」
+  // （ink/build/ink.js 的 shouldClearTerminalForFrame；ConPTY 把 ESC[3J 原样透传）。手机上键盘一弹终端只剩七八行，就天天落进这条路。
+  // xterm 处理 ESC[3J 时把滚回整段删掉、视口夹到第 0 行；用户在往上翻（isUserScrolling）时视口不跟输出走，于是停在重印出来的
+  // 第一行——每一帧都把人甩回顶部。这里在「翻着历史 + 收到 ESC[3J」时记下视口离底部几行，之后每段输出写完都按这个距离放回去；
+  // 用户自己又滚了就改记新距离，滚回底部或 1.2 秒没再整屏重画就撒手（普通输出照 xterm 原样：翻着历史时画面不动）。
+  let hold = null;   // { fromBottom, set, until, queued }
+  function writeOut(d) {
+    const b = term.buffer.active;
+    const now = performance.now();
+    if (hold && (b.type !== 'normal' || now > hold.until)) hold = null;
+    // 上次放好之后视口变了 = 用户自己滚过（还有没解析完的段时不判：那时的视口是重印到一半的中间态）
+    if (hold && !hold.queued && b.viewportY !== hold.set) {
+      if (b.viewportY >= b.baseY) hold = null;       // 滚回底部了：交还 xterm 跟着输出走
+      else hold.fromBottom = b.baseY - b.viewportY;
+    }
+    const clears = d.includes('\x1b[3J');
+    if (!hold && clears && b.type === 'normal' && b.viewportY < b.baseY) hold = { fromBottom: b.baseY - b.viewportY, set: -1, until: 0, queued: 0 };
+    if (!hold) { term.write(d); return; }
+    if (clears) hold.until = now + 1200;
+    const h = hold;
+    h.queued++;
+    term.write(d, () => {
+      h.queued--;
+      if (!term || hold !== h) return;
+      const nb = term.buffer.active;
+      const want = Math.max(0, nb.baseY - h.fromBottom);
+      if (nb.viewportY !== want) term.scrollToLine(want);
+      h.set = term.buffer.active.viewportY;
+    });
+  }
+
   function connect() {
     clearTimeout(closeRetry);
     stop?.();
+    hold = null;
     lastBeat = Date.now();
     connecting = true; exited = false; failMsg = ''; offline = false; replaying = false;
     const mine = target;
@@ -270,7 +305,7 @@
           term.scrollToBottom();
         });
       }
-      else if (ev.type === 'data') term.write(ev.d || '');
+      else if (ev.type === 'data') writeOut(ev.d || '');
       else if (ev.type === 'size') { if (ev.lock) adoptLock(ev.lock); else dropLock(); }
       else if (ev.type === 'offline') offline = true;
       else if (ev.type === 'online') offline = false;
@@ -600,6 +635,7 @@
 
   // —— 选择文本（触屏）：把缓冲区当纯文本铺出来，用系统自己的长按选择 / 复制 ——
   let selText = $state(null);
+  $effect(() => { if (selText != null) return pushBackLayer(() => { selText = null; }, { name: 'term-select' }); });   // 系统返回 = 「完成」
   let selFrac = 1;
   let selScroll = $state(), selPre = $state();
   function openSel() {
@@ -747,6 +783,37 @@
     if (up !== scrolledUp) scrolledUp = up;
   }
 
+  // —— 输入法组字不许把终端往左顶 ——
+  // xterm 组字时把隐藏输入框挪到光标处、宽度撑成拼音串那么宽。光标停在最右几列时（Claude Code / Command Code 这类
+  // TUI 常把真光标停在行尾），输入框伸出屏幕右边，浏览器为了让插入点可见，会把最近的可滚动祖先（.tm-screen，
+  // overflow:hidden 照样能被这样滚）横着滚过去——整屏左移、左边几列被切掉，组字结束也不滚回来。
+  // 两道：① 组字框和输入框往左收，整串贴在屏幕右沿以内（拼音也看得全）；② 万一还是被滚了，立刻滚回 0。
+  let imeGuard = null;
+  function guardImeShift(el, xt) {
+    const screenEl = el.parentElement;
+    const pinned = [screenEl, el, xt.element].filter(Boolean);
+    const unscroll = (e) => { const n = e.currentTarget; if (n.scrollLeft || n.scrollTop) { n.scrollLeft = 0; n.scrollTop = 0; } };
+    for (const n of pinned) n.addEventListener('scroll', unscroll, { passive: true });
+    const view = xt.element?.querySelector('.composition-view');
+    const ta = xt.textarea;
+    let mo = null;
+    if (view && ta) {
+      const clamp = () => {
+        if (!view.classList.contains('active')) return;
+        const scr = xt.element.querySelector('.xterm-screen');
+        const max = (scr?.clientWidth || 0) - view.offsetWidth;
+        const left = parseFloat(view.style.left) || 0;
+        if (max >= 0 ? left <= max : left <= 0) return;
+        const v = Math.max(0, max) + 'px';
+        view.style.left = v;
+        ta.style.left = v;
+      };
+      mo = new MutationObserver(clamp);
+      mo.observe(view, { attributes: true, attributeFilter: ['style', 'class'], childList: true, characterData: true, subtree: true });
+    }
+    return () => { for (const n of pinned) n.removeEventListener('scroll', unscroll); mo?.disconnect(); };
+  }
+
   // —— 建终端 ——
   $effect(() => {
     if (!holder || !dockState.ws) return;
@@ -803,6 +870,7 @@
         if (coarse && direct && performance.now() - keyDownAt < 400) requestAnimationFrame(() => term?.focus());
       });
       applyInputMode();
+      imeGuard = guardImeShift(el, term);
       try { fit.fit(); } catch { /* 量不到尺寸 */ }
       ready = true;
       ro = new ResizeObserver(() => refit());
@@ -815,12 +883,13 @@
       clearTimeout(resizeTimer); repStop();
       disconnectStream();
       ro?.disconnect(); ro = null;
+      imeGuard?.(); imeGuard = null;
       if (sendTimer) { clearTimeout(sendTimer); flushSend(); }   // 卸载时还没发出去的按键补发，不丢
       term?.dispose(); term = null; fit = null; lock = null;
     };
   });
 
-  // 按需建连 / 延迟断流：xterm 就绪且具备作用域后建立门控，仅在面板展开且可见时连流
+  // xterm 就绪且有作用域后才建门控：只在面板展开且可见时连流
   $effect(() => {
     if (!ready || !dockState.ws) return;
     const g = createDockStreamGate({
@@ -1077,7 +1146,9 @@
   .tm { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; padding: 6px 6px 0; background: var(--bg); }
   .tm-screen { flex: 1; min-height: 0; position: relative; border-radius: 10px; overflow: hidden; background: var(--bg); contain: strict; }
   /* 内边距用 inset 给：全站 border-box 下 FitAddon 量的是父元素的 border-box 高度，padding 会让最后一行被裁掉半截 */
-  .tm-body { position: absolute; inset: 6px 2px 2px 8px; }
+  /* isolation：xterm 的隐藏输入框所在的 .xterm-helpers 自带 z-index:5，不圈住就压在手势层（z-index:2）上面——
+     手指正好落在光标那一格（TUI 的输入行常在屏幕底部，往上划正是从那儿起手）会直接按进输入框，弹出键盘、这一划也不滚 */
+  .tm-body { position: absolute; inset: 6px 2px 2px 8px; isolation: isolate; }
   /* 鼠标设备：终端屏向右伸到卡片内沿、视口贴右边，滚动条就贴着卡片边，不再隔着 .tm 的 6px 内边距 + 2px 内缩 */
   @media (pointer: fine) {
     .tm-screen { margin-right: -6px; border-radius: 10px 0 0 10px; }

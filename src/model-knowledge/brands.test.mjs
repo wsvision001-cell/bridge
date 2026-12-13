@@ -40,6 +40,8 @@ const VENDOR_CASES = [
   ['gemma-3-27b-it', 'google'], ['imagen-4.0-generate-001', 'google'], ['veo-3.0-generate-001', 'google'], ['lyria-002', 'google'], ['nano-banana', 'google'],
   ['qwen-vl-max', 'qwen'], ['qwq-plus', 'qwen'], ['wanx2.1-t2i-turbo', 'alibaba'], ['wan2.2-t2v-plus', 'alibaba'], ['cosyvoice-v2', 'alibaba'],
   ['paraformer-v2', 'alibaba'], ['glm-4.6v', 'zhipu'], ['cogview-4', 'zhipu'], ['kimi-k2-0905-preview', 'moonshot'], ['moonshot-v1-8k', 'moonshot'],
+  ['k3', 'moonshot'], ['k3-256k', 'moonshot'], ['k3.1-pro', 'moonshot'], ['k3.1-pro-highspeed', 'moonshot'], ['kimi-for-coding-highspeed', 'moonshot'],
+  ['k2-think', ''], ['kat-coder-pro', 'kwaipilot'],
   ['MiniMax-M2', 'minimax'], ['abab6.5s-chat', 'minimax'], ['speech-02-hd', 'minimax'], ['speech-2.6-hd', 'minimax'], ['image-01', 'minimax'],
   ['video-01', 'minimax'], ['T2V-01', 'minimax'], ['music-1.5', 'minimax'], ['hailuo-02', 'minimax'], ['speech-1.6', 'fishaudio'],
   ['doubao-seed-1-6-250615', 'bytedance'], ['doubao-seedream-4-0-250828', 'bytedance'], ['seed-oss-36b', 'bytedance'], ['seedance-1-pro', 'bytedance'],
@@ -53,10 +55,10 @@ const VENDOR_CASES = [
   ['vidu-q1', 'vidu'], ['ltx-video', 'lightricks'], ['suno-v4.5', 'suno'], ['eleven_multilingual_v2', 'elevenlabs'], ['scribe_v1', 'elevenlabs'],
   ['bge-m3', 'baai'], ['jina-embeddings-v3', 'jina'], ['rwkv-6', 'rwkv'], ['olmo-2-32b', 'ai2'], ['falcon-180b', 'tii'], ['exaone-3.5', 'lg'],
   ['longcat-flash-chat', 'meituan'], ['ring-1t', 'antgroup'], ['skywork-o1', 'skywork'], ['pangu-pro-moe', 'huawei'], ['palmyra-x5', 'writer'],
-  ['dolphin-mixtral-8x22b', 'cognitivecomputations'], ['moondream2', 'moondream'], ['inkling', 'thinkingmachines'], ['nomic-embed-text', 'nomic'],
+  ['dolphin-mixtral-8x22b', 'cognitivecomputations'], ['moondream2', 'moondream'], ['inkling', 'thinkingmachines'], ['~recursive/flint-latest:free', 'recursive'], ['flint-v1.1', 'recursive'], ['kt/midm-k-3.0-pro', 'kt'], ['prism-ml/ternary-bonsai-2-9b', 'prismml'], ['~unbiased/pareto-latest', 'unbiased'], ['nomic-embed-text', 'nomic'],
   ['mxbai-embed-large', 'mixedbread'], ['palm-2', 'google'], ['gpt-j-6b', 'eleutherai'],
   // 认不出 / 明确不是
-  ['gpt-sovits-v2', ''], ['my-finetune-7b', ''], ['', ''], ['   ', ''], [null, ''], [undefined, ''], ['scaledown/summarize', ''],
+  ['gpt-sovits-v2', ''], ['my-finetune-7b', ''], ['', ''], ['   ', ''], [null, ''], [undefined, ''], ['someorg/summarize', ''], ['scaledown/summarize', 'scaledown'],
 ];
 
 test('型号 → 模型厂：前缀 / 后缀剥干净、别名表、转传层跳过、开头锚定', () => {
@@ -115,6 +117,7 @@ const PROVIDER_CASES = [
   ['https://api.minimax.io/v1', 'minimax', 'openai'], ['https://token-plan-cn.xiaomimimo.com/anthropic', 'mimo', 'anthropic'],
   ['https://api.x.ai/v1', 'xai', 'openai'], ['https://api.mistral.ai/v1', 'mistral', 'openai'], ['https://api.groq.com/openai/v1', 'groq', 'openai'],
   ['https://api.together.xyz/v1', 'together', 'openai'], ['https://api.z.ai/api/anthropic', 'zai', 'anthropic'],
+  ['https://api.commandcode.ai/provider/v1', 'commandcode', 'openai'], ['commandcode.ai', 'commandcode', 'openai'],
   ['https://models.inference.ai.azure.com', 'github', 'openai'], ['https://myres.openai.azure.com/openai/deployments/x', 'azure', 'openai'],
   ['https://bedrock-runtime.us-east-1.amazonaws.com', 'bedrock', undefined], ['https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1', 'bedrock', 'openai'],
   ['https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1', 'vertex', undefined],
@@ -149,7 +152,7 @@ test('服务地址 → 提供商与协议提示', () => {
 test('快捷选择：顺序固定，baseUrl / protocol 与 providerOf 自洽', () => {
   assert.deepEqual(FEATURED_PROVIDERS.map((p) => p.name), [
     'OpenRouter', 'OpenAI', 'Anthropic', 'Gemini', 'DeepSeek', '硅基流动', '阿里云百炼', '智谱 GLM',
-    'Kimi Code', 'Kimi', '火山方舟', 'MiniMax', '小米 MiMo', 'xAI', 'Mistral', 'Groq', 'Together AI',
+    'Kimi Code', 'Kimi', '火山方舟', 'MiniMax', '小米 MiMo', 'xAI', 'Mistral', 'Groq', 'Together AI', 'Command Code',
   ]);
   for (const p of FEATURED_PROVIDERS) {
     assert.ok(p.baseUrl && p.protocol, `${p.key} 缺地址或协议`);

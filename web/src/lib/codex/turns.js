@@ -11,11 +11,17 @@
 //   mcp      MCP 工具：{ server, tool, status, err }
 //   agent    派出子智能体：{ tool, prompt, status, threads }
 //   say      进度说明（commentary）：{ text }
-//   steer    你插的话：{ text }
+//   think    思考摘要：{ text, part }（一个 reasoning 条目一行，排在它发生的位置；part = 正在写第几段）
+//   steer    你插的话：{ text }；会话协作转来的消息也是这一种，多带 relay:true（见下面 relayRow）
 //   compact  已压缩上下文
 //   image    看了 / 生成了一张图：{ path, gen }
 //   review   审查模式进出：{ phase, text }
 //   note     提醒：{ tone:'info'|'warn'|'err', code, data }（换模型、警告、换号、额度、自动审查）
+
+import { stripRelay } from '../collab/envelope.js';
+import { relayView, fromOf } from '../collabRelay.js';
+import { relayItems, reportsForTurns, sentItem } from '../collab/relayCore.js';
+import { voiceMsOfName } from './voice/level.js';
 
 let seq = 0;
 const key = () => 'k' + (++seq).toString(36) + Math.random().toString(36).slice(2, 6);
@@ -229,7 +235,7 @@ export function applyTool(turn, tool) {
     case 'image_view':
       return upsert(turn, { kind: 'image', id: tool.id, path: tool.path || '', gen: false });
     case 'image_generation':
-      return upsert(turn, { kind: 'image', id: tool.id, path: tool.path || tool.savedPath || '', gen: true, status: cmdStatus(tool.status) });
+      return upsert(turn, { kind: 'image', id: tool.id, path: tool.path || tool.savedPath || '', gen: true, status: cmdStatus(tool.status), failure: tool.failure || null });
     case 'review':
       return upsert(turn, { kind: 'review', id: tool.id, phase: tool.phase || 'enter', text: tool.review || '' });
     case 'compaction':
@@ -256,6 +262,28 @@ export function applyCommentary(turn, itemId, text) {
 function note(turn, code, data = {}, tone = 'info') {
   const row = { kind: 'note', id: 'n:' + code + ':' + turn.rows.length, code, tone, data };
   turn.rows.push(row);
+  return row;
+}
+
+/**
+ * 思考摘要：按 reasoning 条目归成一行「think」，排在它发生的位置（以前全堆在记录顶上一行，记录一长就滚出屏幕，
+ * 看着像过程断了）。一个条目可能有几段摘要（summaryIndex），段与段之间空一行。
+ */
+export function applyReasoning(turn, itemId, text, part = 0) {
+  if (!text) return null;
+  turn.thinking += text;
+  const id = 'think:' + (itemId || 'r');
+  let row = turn.rows.find((r) => r.id === id);
+  if (!row) {
+    const prev = lastRow(turn);
+    if (prev?.kind === 'explore') prev.closed = true;
+    row = { kind: 'think', id, text: '', part };
+    turn.rows.push(row);
+  } else if (part !== row.part) {
+    row.text += '\n\n';
+    row.part = part;
+  }
+  row.text += text;
   return row;
 }
 
@@ -288,7 +316,7 @@ export function applyEvent(turn, ev) {
       return out;
     case 'reasoning':
     case 'thinking':
-      turn.thinking += ev.text || '';
+      out.row = applyReasoning(turn, ev.itemId, ev.text || '', ev.summaryIndex ?? 0);
       out.haptic = 'tick:reasoning:' + (ev.itemId || '') + ':' + (ev.summaryIndex ?? 0);
       return out;
     case 'tool': {
@@ -329,7 +357,8 @@ export function applyEvent(turn, ev) {
       out.row = note(turn, 'review', { phase: ev.phase || '', review: ev.review || null });
       return out;
     case 'relay':
-      out.row = upsert(turn, { kind: 'steer', id: 'relay:' + turn.rows.length, text: ev.text || '', relay: true });
+      // 会话协作在这一轮跑着时插进来的消息：服务端带结构化来源 source（谁发来的），正文从信封里取
+      out.row = upsert(turn, relayRow('relay:' + turn.rows.length, ev.text || '', ev.source));
       return out;
     case 'perm_request':
     case 'question':
@@ -446,6 +475,85 @@ export function turnSummary(turn) {
 
 const itemStatus = (s) => (s === 'inProgress' ? 'inProgress' : s);
 
+/* ---------------- 会话协作转来的消息 ---------------- */
+
+const RELAY_KIND = { brief: 'message', message: 'message', report: 'report', receipt: 'receipt' };
+
+/**
+ * 往来卡的条目（共用组件 components/collab/inpage/RelayCard.svelte 认的那种，换算在 lib/collab/relayCore.js 的 relayItems）。
+ * 拉取请求的检查结果不是往来卡（回 []，LogRow 照原来的框画）。
+ * 拆不出信封时的回退都在共用层：总线 codex.run 带来的 userText 是摘过的正文、不带转发前缀，按服务端给的结构化来源 source 拼一张；
+ * 带前缀、认不出来源的转来文字是一张来源不明的转来卡（卡头只写「转来」）。
+ */
+function cardItems(text, source) {
+  const r = relayItems(text, { host: 'codex', source: source && typeof source === 'object' ? source : null });
+  return r.ci ? [] : r.items;
+}
+
+/**
+ * 转来的消息 → 工作记录里的一行 { kind:'steer', relay:true, id, text, from, rk, notes, items, head? }。
+ *   items  往来卡的条目（LogRow 一个条目画一张 RelayCard：转来 / 回报 / 回执）；拉取请求的检查结果为 []，照原来的框画
+ *   text   来源认得出时是正文（消息正文 / 各条回报的正文），认不出时是去掉转发前缀的原文（检查结果的框、回退用）
+ *   from   { agent, sessionId, title, name } | null（信封里 agent 为 '' 的已换成 codex）
+ *   rk     message | report | receipt | ci | other；notes = 回报 / 回执逐条
+ * 实时（relay 事件）、历史（以转发前缀开头的用户条目）、无头轮的开头（liveHead）都经这里，三处长得一样。
+ */
+export function relayRow(id, text, source = null) {
+  const v = relayView(text, { source, host: 'codex' });
+  const from = v?.from?.agent ? v.from : null;
+  const shown = v ? (from ? v.text || v.body : v.body) : String(text || '');
+  return {
+    kind: 'steer', id, relay: true,
+    text: shown,
+    from, rk: v ? v.kind : 'other', notes: from && v ? v.notes : [],
+    items: cardItems(text, source),
+  };
+}
+
+/**
+ * 成员这一侧的「已回报」：以转来卡开头的各轮（turn.relay 里的转来条目，一轮开头有几张就各算一项），这一轮的结果交给了谁。
+ *   turns  这条线程的全部轮（照先后）；calls = 这条线程的调用台账（lib/collab/calls.svelte.js 的 callsOf('codex', 线程 id)）
+ * → Map<轮的 key, [已回报那一行的条目]>（relayCore 的 sentItem，RelayCard 的 k: 'sent'）；没交回去、没有台账的轮不在里面。
+ */
+export function sentByTurn(turns = [], calls = []) {
+  const heads = [];
+  for (const turn of turns || []) {
+    for (const it of turn?.relay?.items || []) if (it && it.k === 'in' && it.from) heads.push({ key: turn.key, from: it.from, call: it.call || '' });
+  }
+  const out = new Map();
+  if (!heads.length) return out;
+  const res = reportsForTurns(heads.map((h) => ({ from: h.from, ...(h.call ? { call: h.call } : {}) })), calls);
+  heads.forEach((h, i) => {
+    const item = sentItem(res[i]);
+    if (!item) return;
+    if (!out.has(h.key)) out.set(h.key, []);
+    out.get(h.key).push(item);
+  });
+  return out;
+}
+
+/** 这条用户条目是不是 bridge 转来的（开头是转发前缀）。 */
+export const isRelayed = (text) => stripRelay(text).relayed;
+
+/**
+ * 无头开的轮（别处发起、这一页挂上去看直播）开头那句 → { text: 用户气泡里的字, relay: 开头那一行 | null }。
+ *   userText     总线 codex.run 的 userText（转来的轮已是正文摘要），或 /api/codex/active 的原文（带前缀与信封）
+ *   relaySource  总线 codex.run 带的结构化来源（只有转来的轮有）
+ * 转来的轮没有用户气泡，开头就是「来自 …」那一行；认不出来源时那一行写「来自其他会话的消息」。历史载入后换成完整的。
+ */
+export function liveHead(userText = '', relaySource = null) {
+  const s = String(userText || '');
+  if (relaySource && typeof relaySource === 'object') {
+    const from = fromOf(relaySource, 'codex');
+    const row = isRelayed(s) ? relayRow('relay:head', s, relaySource) : null;
+    const body = row ? row.text : s;
+    const items = row ? row.items : cardItems(s, relaySource);
+    return { text: '', relay: { kind: 'steer', id: 'relay:head', relay: true, head: true, text: body, from: from?.agent ? from : null, rk: RELAY_KIND[relaySource.kind] || 'other', notes: [], items } };
+  }
+  if (!isRelayed(s)) return { text: s, relay: null };
+  return { text: '', relay: { ...relayRow('relay:head', s), head: true } };
+}
+
 /** 原始 ThreadItem（thread/turns 的 itemsView:full）→ 和实时事件同形的 tool 描述。 */
 export function toolFromItem(item) {
   switch (item?.type) {
@@ -464,7 +572,7 @@ export function toolFromItem(item) {
     case 'imageView':
       return { kind: 'image_view', id: item.id, path: item.path };
     case 'imageGeneration':
-      return { kind: 'image_generation', id: item.id, status: item.status, path: item.savedPath || item.path || '' };
+      return { kind: 'image_generation', id: item.id, status: item.status, path: item.savedPath || item.path || '', failure: item.failure || null };
     case 'enteredReviewMode':
       return { kind: 'review', id: item.id, phase: 'enter', review: item.review };
     case 'exitedReviewMode':
@@ -479,6 +587,9 @@ export function toolFromItem(item) {
 const userText = (item) => (Array.isArray(item?.content) ? item.content.filter((c) => c?.type === 'text').map((c) => c.text || '').join('\n') : '');
 const userImages = (item) => (Array.isArray(item?.content) ? item.content.filter((c) => c?.type === 'localImage' && c.path).map((c) => ({ path: c.path, name: baseName(c.path), kind: 'image' })) : []);
 
+// 语音：侧车里记着时长和波形（mergeHistory 会换上去）；这里只有路径，时长从文件名里取
+const userAudios = (item) => (Array.isArray(item?.content) ? item.content.filter((c) => c?.type === 'localAudio' && c.path).map((c) => ({ path: c.path, name: baseName(c.path), kind: 'voice', ms: voiceMsOfName(c.path) || 0 })) : []);
+
 /** 一条 Codex 真实历史的轮（Turn）→ 视图模型的一轮。 */
 export function turnFromHistory(t) {
   const turn = newTurn({ id: t.id || null });
@@ -490,7 +601,14 @@ export function turnFromHistory(t) {
   for (const item of Array.isArray(t.items) ? t.items : []) {
     if (item.type === 'userMessage') {
       const txt = userText(item);
-      if (!sawUser) { turn.user = { text: txt, attachments: userImages(item) }; sawUser = true; }
+      // 会话协作转来的（开头是转发前缀）：不是你的话。首条 = 这一轮是它开的，没有用户气泡，开头就是「来自 …」那一行；
+      // 后续 = 跑着时插进来的，和实时的 relay 行一样（不画成「你插的话」）
+      if (isRelayed(txt)) {
+        if (!sawUser) { turn.user = { text: '', attachments: [] }; turn.relay = { ...relayRow(item.id, txt), head: true }; turn.userRaw = txt; sawUser = true; }
+        else turn.rows.push(relayRow(item.id, txt));
+        continue;
+      }
+      if (!sawUser) { turn.user = { text: txt, attachments: [...userImages(item), ...userAudios(item)] }; sawUser = true; }
       else if (txt) turn.rows.push({ kind: 'steer', id: item.id, text: txt });
       continue;
     }
@@ -500,8 +618,7 @@ export function turnFromHistory(t) {
       continue;
     }
     if (item.type === 'reasoning') {
-      const s = (item.summary || []).join('\n\n');
-      if (s) turn.thinking += (turn.thinking ? '\n\n' : '') + s;
+      (item.summary || []).forEach((part, i) => applyReasoning(turn, item.id, String(part || ''), i));
       continue;
     }
     if (item.type === 'plan') { turn.planText = item.text || ''; continue; }
@@ -535,7 +652,9 @@ export function mergeHistory(rawTurns, messages) {
   }
   if (!Array.isArray(rawTurns) || !rawTurns.length) {
     return side.map((s) => {
-      const turn = newTurn({ text: s.text, attachments: s.attachments });
+      const head = liveHead(s.text);
+      const turn = newTurn({ text: head.text, attachments: s.attachments });
+      if (head.relay) turn.relay = head.relay;
       turn.answer = s.reply;
       turn.attachments = s.produced;
       return turn;
@@ -547,7 +666,9 @@ export function mergeHistory(rawTurns, messages) {
     if (turn.adopted) continue;
     // 往后找一条原话对得上的侧车记录（侧车里可能有 Codex 历史里已被回退掉的轮）
     let k = j;
-    while (k < side.length && norm(side[k].text) !== norm(turn.user.text)) k++;
+    // 转来的轮没有用户气泡（turn.user.text 为空），拿原文对（侧车里记的也是带前缀的原文）
+    const said = turn.userRaw || turn.user.text;
+    while (k < side.length && norm(side[k].text) !== norm(said)) k++;
     if (k >= side.length) continue;
     const s = side[k];
     j = k + 1;

@@ -16,6 +16,7 @@
     loadAgyPoolUsage,
     activateAgyAccount,
     moveAgyAccount,
+    setAgyFreeze,
     addAgyAccountManual,
     updateAgyAccount,
     deleteAgyAccount,
@@ -24,6 +25,7 @@
     finishAgyOAuth,
     cancelAgyOAuth,
     accLabel,
+    visibleAgyAccounts,
     agyPlanPill,
     planChoices,
     agyUsageTone,
@@ -32,6 +34,10 @@
     runningOn,
     acctById,
   } from '../../../../lib/agy/pool.svelte.js';
+
+  import FreezeGroup from '../FreezeGroup.svelte';
+  import { frozenShort, isFrozenNow } from '../../../../lib/poolFreeze.svelte.js';
+  import { copyText as copyToClipboard } from '../../../../lib/clipboard.js';
 
   let { pid = '', push, pop } = $props();
 
@@ -132,11 +138,10 @@
 
   async function copyOAuthUrl() {
     if (!oauthUrl) return;
-    try {
-      await navigator.clipboard.writeText(oauthUrl);
+    if (await copyToClipboard(oauthUrl)) {
       copiedUrl = true;
       setTimeout(() => { copiedUrl = false; }, 1800);
-    } catch {}
+    }
   }
 
   async function submitOAuthFinish() {
@@ -242,14 +247,16 @@
 
 {#if isDetail && account}
   {@const u = agyPool.usage[account.id]}
-  {@const idx = agyPool.accounts.findIndex((x) => x.id === account.id)}
+  {@const accounts = visibleAgyAccounts(agyPool.accounts, agyPool.localAuthed, agyPool.usage)}
+  {@const idx = accounts.findIndex((x) => x.id === account.id)}
+  {@const canDelete = account.source !== 'local' ? agyPool.accounts.length > 1 : accounts.length > 1}
   {@const planTag = agyPlanPill(u?.plan || account.effectivePlan)}
   {@const hasAnyBucket = !!(u && (u.gemini_5h || u.gemini_weekly || u.tp_5h || u.tp_weekly))}
   <div class="hero">
     <span class="av big" aria-hidden="true">{(accLabel(account.label) || '?').trim().charAt(0).toUpperCase()}</span>
     <div class="hero-name">{accLabel(account.label)}</div>
     <div class="hero-sub">
-      {smartRouting()
+      {isFrozenNow(account) ? frozenShort(account) : smartRouting()
         ? (runningOn(account.id) ? t('在跑 {n} 个任务', { n: runningOn(account.id) }) : t('空闲'))
         : account.active ? t('当前在用') : t('待用')}{planTag ? ' · ' + planTag : ''}{account.source === 'local' ? ' · ' + t('本机') : ''}
     </div>
@@ -280,8 +287,12 @@
     {/if}
   </div>
 
+  {#if accounts.length > 1}
+    <FreezeGroup acc={account} onfreeze={(ms) => setAgyFreeze(account, true, ms)} onthaw={() => setAgyFreeze(account, false)} />
+  {/if}
+
   <div class="ig">
-    {#if !account.active && !smartRouting()}
+    {#if !account.active && !smartRouting() && !isFrozenNow(account)}
       <button class="r" type="button" onclick={() => activateAgyAccount(account)}>
         <span class="r-main"><span class="r-tx accent">{t('切到此号')}</span></span>
       </button>
@@ -289,14 +300,14 @@
     <button class="r" type="button" onclick={() => push?.('agy:acct-edit:' + account.id, t('编辑账号'))}>
       <span class="r-main"><span class="r-tx">{t('编辑账号')}</span>{@render chev()}</span>
     </button>
-    {#if agyPool.accounts.length > 1}
+    {#if accounts.length > 1 && idx >= 0}
       <div class="r">
         <span class="r-main">
           <span class="r-tx">{t('顺序')}</span>
-          <span class="r-d num">{idx + 1} / {agyPool.accounts.length}</span>
+          <span class="r-d num">{idx + 1} / {accounts.length}</span>
           <span class="steps">
             <button type="button" disabled={idx <= 0} onclick={() => moveAgyAccount(account, -1)} aria-label={t('上移')}>{@html svgOf('up', 1.8)}</button>
-            <button type="button" disabled={idx >= agyPool.accounts.length - 1} onclick={() => moveAgyAccount(account, 1)} aria-label={t('下移')}>{@html svgOf('down', 1.8)}</button>
+            <button type="button" disabled={idx >= accounts.length - 1} onclick={() => moveAgyAccount(account, 1)} aria-label={t('下移')}>{@html svgOf('down', 1.8)}</button>
           </span>
         </span>
       </div>
@@ -305,14 +316,14 @@
 
   {#if agyPool.err}<p class="gfoot err">{agyPool.err}</p>{/if}
 
-  {#if agyPool.accounts.length > 1 || (account.source === 'local' && agyPool.localAuthed)}
+  {#if canDelete || (account.source === 'local' && agyPool.localAuthed)}
     <div class="ig">
       {#if account.source === 'local' && agyPool.localAuthed}
         <button class="r" type="button" onclick={askLogoutLocal}>
           <span class="r-main center"><span class="r-tx red">{t('退出本机登录')}</span></span>
         </button>
       {/if}
-      {#if agyPool.accounts.length > 1}
+      {#if canDelete}
         <button class="r" type="button" onclick={() => askDelete(account)}>
           <span class="r-main center"><span class="r-tx red">{t('删除账号')}</span></span>
         </button>
@@ -396,11 +407,6 @@
         </button>
       {/if}
     </div>
-    <p class="gfoot">
-      {agyPool.authMode === 'cli'
-        ? t('通过本机 agy 在独立目录完成 Google 授权，不覆盖系统钥匙串里的默认登录。')
-        : t('授权后仅把刷新令牌保存在 Bridge 本地号池中，不覆盖本机 Antigravity 客户端登录。')}
-    </p>
   {/if}
 
   {#if agyPool.manualTokenSupported}

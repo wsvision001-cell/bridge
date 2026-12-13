@@ -14,6 +14,8 @@
          本包自签侧载、不上 Google Play，没有 specialUse 的审核约束。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- 原生视频播放器（vp/）：播放中锁屏 / 回桌面照样出声，通知栏与锁屏有媒体卡（mediaPlayback 类型前台服务） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <!-- 上传/下载传输期间持部分唤醒锁：锁屏后 CPU 不睡，传输不停（屏幕照样灭；传完即放）。普通权限自动授予。 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- 新版 apk 自动静默下载（DownloadManager 无通知模式，普通权限自动授予） -->
@@ -178,6 +180,15 @@
                 android:name="android.view.im"
                 android:resource="@xml/ime_config" />
         </service>
+
+        <!-- 原生视频播放器的前台服务（锁屏 / 回桌面时照样出声）与媒体卡、画中画按钮的回调。只在播放器开着时存在。 -->
+        <service
+            android:name=".vp.VpService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+        <receiver
+            android:name=".vp.VpActionReceiver"
+            android:exported="false" />
 
         <!-- 「打开方式」用：把 cache/openwith/ 的文件以 content:// 临时授权给其他 app 打开。
              authority 跟着包名走（官方包 = com.claudebridge.app.files）：带包名后缀的自编译包与官方包能同机共存，见 app/build.gradle -->

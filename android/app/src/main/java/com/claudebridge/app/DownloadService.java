@@ -93,6 +93,7 @@ public class DownloadService extends Service {
         volatile String mime = "application/octet-stream";
         volatile Uri uri;      // Android 10+：MediaStore Downloads 条目
         volatile File file;    // 更老的系统：落盘文件
+        volatile String wantName;   // 想要的文件名（同名占着时系统先给新文件起「名 (1)」，下完再换回来）
         volatile boolean cancel = false;
         volatile HttpURLConnection conn;
         volatile Future<?> future;
@@ -541,11 +542,14 @@ public class DownloadService extends Service {
         // text/plain 发 → 存成 a.html.txt）；认不出的扩展名给 octet-stream，原名照留。
         String mime = mimeFromName(name);
         t.mime = mime;
+        t.wantName = name;
         if (Build.VERSION.SDK_INT >= 29) {
             ContentValues cv = new ContentValues();
             cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
             cv.put(MediaStore.MediaColumns.MIME_TYPE, mime);
             cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/");
+            String src = t.urls.length > 0 ? sourceKey(t.urls[0]) : null;
+            if (src != null) cv.put(MediaStore.DownloadColumns.DOWNLOAD_URI, src);   // 记下来源：再下同一份时据此替换旧版
             cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
             Uri uri = ctx.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
             if (uri == null) throw new IOException("insert failed");
@@ -567,17 +571,79 @@ public class DownloadService extends Service {
         }
     }
 
-    /** 下完：MediaStore 条目转正（别的 app 才看得见）；老系统让媒体库扫一下。 */
+    /** 下完：MediaStore 条目转正（别的 app 才看得见）；老系统让媒体库扫一下。
+     *  同一份文件再下一次（更新后重下）要【替换】手机上的旧版：以前系统把新的存成「名 (1)」，原名那份还是旧的，
+     *  从相册 / 文件管理点开看到的永远是老版本。新文件下完整了才动旧的——下到一半失败，旧版原样留着。 */
     private static void publish(Context ctx, Task t) {
         try {
             if (t.uri != null && Build.VERSION.SDK_INT >= 29) {
                 ContentValues cv = new ContentValues();
                 cv.put(MediaStore.MediaColumns.IS_PENDING, 0);
                 ctx.getContentResolver().update(t.uri, cv, null, null);
+                replaceOldMediaStore(ctx, t);
             } else if (t.file != null) {
+                replaceOldFile(t);
                 MediaScannerConnection.scanFile(ctx, new String[]{ t.file.getAbsolutePath() }, new String[]{ t.mime }, null);
             }
         } catch (Exception ignored) {}
+    }
+
+    /** Android 10+：删掉「下载」里本 app 以前下的同名旧版，再把新文件改回原名。
+     *  只认来源相同的（DOWNLOAD_URI 记着服务器上的路径）——两个不同目录里都叫 README.md 的文件不会互相顶掉；
+     *  没记来源的是这版之前下的，同名就当同一份。别的 app 存的同名文件本 app 看不见也删不了，那时保留「名 (1)」。 */
+    private static void replaceOldMediaStore(Context ctx, Task t) {
+        String want = t.wantName;
+        if (want == null || want.isEmpty() || want.equals(t.name)) return;
+        ContentResolver cr = ctx.getContentResolver();
+        Uri coll = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+        long self = android.content.ContentUris.parseId(t.uri);
+        String src = t.urls.length > 0 ? sourceKey(t.urls[0]) : null;
+        boolean blocked = false;
+        try (Cursor c = cr.query(coll,
+                new String[]{ MediaStore.MediaColumns._ID, MediaStore.DownloadColumns.DOWNLOAD_URI },
+                MediaStore.MediaColumns.RELATIVE_PATH + "=? AND " + MediaStore.MediaColumns.DISPLAY_NAME + "=?",
+                new String[]{ Environment.DIRECTORY_DOWNLOADS + "/", want }, null)) {
+            while (c != null && c.moveToNext()) {
+                long id = c.getLong(0);
+                if (id == self) continue;
+                String old = c.getString(1);
+                if (old != null && !old.isEmpty() && src != null && !old.equals(src)) { blocked = true; continue; }   // 同名但不是同一份
+                try {
+                    if (cr.delete(android.content.ContentUris.withAppendedId(coll, id), null, null) <= 0) blocked = true;
+                } catch (Exception e) { blocked = true; }   // 不归本 app 管
+            }
+        } catch (Exception e) { return; }
+        if (blocked) return;
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, want);
+            cr.update(t.uri, cv, null, null);
+        } catch (Exception ignored) {}
+        String real = queryName(cr, t.uri);
+        if (real != null && !real.isEmpty()) t.name = real;
+    }
+
+    /** 老系统（直接写文件）：同名旧文件删掉、新文件改回原名。拿不到来源信息，同名就当同一份。 */
+    private static void replaceOldFile(Task t) {
+        String want = t.wantName;
+        File f = t.file;
+        if (want == null || want.isEmpty() || f == null || want.equals(f.getName())) return;
+        File old = new File(f.getParentFile(), want);
+        if (old.exists() && !old.delete()) return;
+        if (f.renameTo(old)) { t.file = old; t.name = old.getName(); }
+    }
+
+    /** 来源标识：只取路径 + 查询、去掉 token——在家走局域网、出门走隧道，主机名不同但是同一份文件。 */
+    private static String sourceKey(String url) {
+        try {
+            Uri u = Uri.parse(url);
+            Uri.Builder b = new Uri.Builder().scheme("bridge").encodedPath(u.getEncodedPath());
+            for (String k : u.getQueryParameterNames()) {
+                if ("token".equals(k)) continue;
+                for (String v : u.getQueryParameters(k)) b.appendQueryParameter(k, v);
+            }
+            return b.build().toString();
+        } catch (Exception e) { return null; }
     }
 
     /** 失败/取消：删掉没下完的半截文件。 */

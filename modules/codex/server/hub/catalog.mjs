@@ -8,12 +8,36 @@ import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { homesRoot } from '../pool/homes.mjs';
+import { cleanSpeeds, speedSlug } from '../models/speed.mjs';
 
 const EFFORT_DESC = {
   none: 'No reasoning', minimal: 'Minimal reasoning', low: 'Fast responses with lighter reasoning',
   medium: 'Balances speed and reasoning depth', high: 'Greater reasoning depth for complex problems',
   xhigh: 'Extra high reasoning depth', max: 'Maximum reasoning depth', ultra: 'Ultra reasoning depth',
 };
+
+// Codex 认的推理强度是固定枚举（二进制里的取值表：none minimal low medium high xhigh max ultra）：资料表里填了枚举外的值
+//（模型中心 / 插件档位表里的 off、on……）整张 model_catalog 都解析不了。网关那头 none 认回「关」档（responses/request.mjs effortFor）
+const CODEX_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const OFF_IDS = new Set(['off', 'none', 'disabled']);
+// 只有「开 / 关」两档的模型：「开」写成 high（网关 effortFor → tierForLevel 会把 high 换回这家唯一的开档），不然到 Codex 里只剩 none、再也打不开思考
+const ON_IDS = new Set(['on', 'enabled', 'think', 'thinking']);
+/** 一个档位 id → Codex 认得的强度名；认不出回 ''。 */
+export function codexEffortOf(x) {
+  const id = String(typeof x === 'string' ? x : x?.id || x?.value || '').toLowerCase();
+  if (OFF_IDS.has(id)) return 'none';
+  if (ON_IDS.has(id)) return 'high';
+  return CODEX_EFFORTS.has(id) ? id : '';
+}
+/** 档位表（[{ id } | 字符串]）→ Codex 认得的强度名（去重、保序；off / disabled 写成 none、on 写成 high，别的不认的丢掉）。 */
+export function codexEfforts(list) {
+  const out = [];
+  for (const x of Array.isArray(list) ? list : []) {
+    const id = codexEffortOf(x);
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
 
 /** 本机能找到的官方模型条目（slug -> 条目）：各号 home 与 ~/.codex 的 models_cache.json。 */
 export function officialModels(dirs = cacheDirs()) {
@@ -62,16 +86,25 @@ export function buildHubCatalog(services, official = officialModels()) {
       e.visibility = 'list';
       e.priority = priority++;
       e.upgrade = null;
-      // 这条通道不收 service_tier（Fast）：别让 Codex 以为能开
+      // 速度档不走 Codex 自己的 service_tier（App Server 只认 priority / default，没有 Ultrafast）：
+      // 一律清空，选了速度档就换用下面登记的「…@fast / …@ultrafast」别名（见 models/speed.mjs）
       e.service_tiers = [];
       e.additional_speed_tiers = [];
       if (Number.isFinite(m.contextWindow) && m.contextWindow > 0) e.context_window = m.contextWindow;
-      const efforts = (Array.isArray(m.efforts) ? m.efforts : []).map((x) => (typeof x === 'string' ? x : x?.id || x?.value)).filter(Boolean);
+      const efforts = codexEfforts(m.efforts);
       if (efforts.length) {
         e.supported_reasoning_levels = efforts.map((effort) => ({ effort, description: EFFORT_DESC[effort] || effort }));
-        if (!efforts.includes(e.default_reasoning_level)) e.default_reasoning_level = efforts.includes('medium') ? 'medium' : efforts[0];
+        // 默认档：服务给了就照它（插件里迁移来的 Qwen 默认 xhigh）；没给、或模板的默认档不在表里，取 medium，再不行取第一个能思考的
+        const want = codexEffortOf(m.effortDefault);
+        if (want && efforts.includes(want)) e.default_reasoning_level = want;
+        else if (!efforts.includes(e.default_reasoning_level)) e.default_reasoning_level = efforts.includes('medium') ? 'medium' : (efforts.find((x) => x !== 'none') || efforts[0]);
       }
       models.push(e);
+      // 有速度档的型号（只官方 OpenAI 的服务给 speeds）：每档登记一条隐藏别名，内容同本体、只改名字。
+      // Codex 按名字查资料（上下文、强度档），别名不登记就退回通用资料；visibility 'hide' 不进 model/list
+      for (const tier of cleanSpeeds(m.speeds)) {
+        models.push({ ...JSON.parse(JSON.stringify(e)), slug: speedSlug(e.slug, tier), visibility: 'hide', priority: priority++ });
+      }
     }
   }
   return models.length ? { models } : null;

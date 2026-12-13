@@ -21,6 +21,7 @@
 //   · 官方订阅会话里 Claude 别名（opus/sonnet/haiku/fable）花的是订阅额度：号池里各订阅号的 plan 等效单价取均值（basis 'sub'）；
 //   · 第三方服务：真实地址认得出是哪家的套餐端点、图谱里有这家 plan 的成本 → 这家各现行 plan 的均值（basis 'plan'）；
 //     否则按官方 API 价（basis 'api'）。自定义 API 会话里没有订阅，Claude 型号也按 API / plan 价。
+//   · 插件标了 local 的本机模型：成本 0（basis 'local'）；没加载的不进目录（claude-providers.subagentModelCatalog）。
 //
 // 匹配：配置里的型号 id / 显示名归一（小写、点与空格换横线、去 8 位日期后缀与 [1m]）后对快照里的 base（slug 去掉档位后缀）
 // 精确匹配，不做前缀匹配（claude-opus-5 不能吞掉 claude-opus-5-5）；对不上的查 ALIASES。配了但库里没有的照样列出（标「未评分」），
@@ -194,12 +195,13 @@ export function candidates({ catalog = [], official = false, routed = false, pla
     if (!vs.length) vs = bestByEffort(fam);
     if (levelsCapable(m.efforts)) vs = vs.filter((v) => LEVELS.includes(v.effort) || v.effort === '');
     else vs = [vs.reduce((a, b) => (b.ii > a.ii ? b : a))].map((v) => ({ ...v, effort: '' }));   // 档位不是官方五档：只认它最强的那条，effort 不写
-    const pl = planOf(m.pid);
+    // 本机模型（插件标了 local，12-04）：本机显卡、不计费 → 成本 0、basis 'local'（不按地址认 plan）
+    const pl = m.local ? null : planOf(m.pid);
     for (const v of vs) {
       const pc = pl ? planCost(R, pl.vkey, v.slug) : null;
       out.push({
         write: m.name, model: modelOf(m), label: m.label, effort: v.effort, ii: v.ii,
-        cost: pc != null ? pc : v.cost, basis: pc != null ? 'plan' : 'api', ...(pc != null ? { vkey: pl.vkey } : {}),
+        ...(m.local ? { cost: 0, basis: 'local' } : { cost: pc != null ? pc : v.cost, basis: pc != null ? 'plan' : 'api', ...(pc != null ? { vkey: pl.vkey } : {}) }),
         channel: 'api', provider: m.provider, creator: v.creator || '', slug: v.slug,
         ctx: m.contextWindow || 0, vision: !!m.vision, est: !!v.est,
       });
@@ -214,6 +216,8 @@ export { defaultFloors };
 
 // 档位自定义 → 候选里的那一格：模型 + 档位都对上 = 那一格；档位对不上但模型在 = 按最接近的档合成一格（ii / cost 借那一档，标 est）；
 // 模型不在候选里（被过滤 / 已删除 / 不调用非 Claude）→ null
+const notLocal = (c) => c.basis !== 'local';
+
 function overrideCell(list, ov) {
   return nearestEffortCell(list.filter((c) => c.model === ov.model), ov.effort);
 }
@@ -230,7 +234,9 @@ export function ladderOf(list, { floors, overrides } = {}) {
   return TIERS.map((t) => {
     const fd = def[t.key];
     const floor = floorOf(floors, t.key, fd);
-    const at = pickAtFloor(list, floor);
+    // 本机模型（basis 'local'，成本 0）：只在没有云端模型够得着这一档时才当首选，也不当备选——
+    // 一张显卡同一时间只跑一个模型，并行的子 agent 全派过去会在显卡上排队（同 dimensio 的阶梯，dispatch-ladder.ts）
+    const at = pickAtFloor(list, floor, { prefer: notLocal });
     const ok = at.ok;
     let pick = at.pick, short = at.short;
     let source = 'chart', overrideSkipped = false;
@@ -240,12 +246,13 @@ export function ladderOf(list, { floors, overrides } = {}) {
       if (hit) { pick = hit; source = 'override'; short = false; } else overrideSkipped = true;
     }
     // 备选：首选走订阅时给一个不占订阅额度的；否则换一个模型（首选服务报错 / 限额、或要交叉验证时用）
-    const pool = ok.filter((c) => (pick.channel === 'sub' ? c.channel !== 'sub' : c.write !== pick.write));
+    const pool = ok.filter((c) => notLocal(c) && (pick.channel === 'sub' ? c.channel !== 'sub' : c.write !== pick.write));
     let alt = cheapestAlt(pool);
     // 订阅额度用满时总得有地方派：不占额度的模型都够不着这档，就给其中最强的一个，标「略弱」
     if (!alt && pick.channel === 'sub') {
-      const api = list.filter((c) => c.channel !== 'sub');
-      if (api.length) alt = { ...strongest(api), weaker: true };
+      const paid = list.filter((c) => c.channel !== 'sub');
+      const api = paid.filter(notLocal);
+      if (api.length || paid.length) alt = { ...strongest(api.length ? api : paid), weaker: true };
     }
     return { ...t, floor, floorDefault: fd, pick, alt, source, short, overrideSkipped };
   });
@@ -314,8 +321,9 @@ export function resolveAuto(name, owner, { official = false, record = true } = {
  *   allowThirdParty  不给 = 策略文件里的
  * poolPlans = 号池里认出的套餐（去重）；只给能改策略的身份（canEditPolicy），其余身份恒为 []。
  * agentTool =普通子 agent（Agent 工具）那条路实际落到的，只在和 pick 不同时给，否则 null；custom 口径恒为 null。
+ *   ladder     true = 另带 ladder：系统提示用的那份阶梯全貌（ladderView，含备选、表外、未评分）；没有快照 → ladder:null
  */
-export function ladderPreview(ctx, { basis = 'official', strategy, allowThirdParty } = {}) {
+export function ladderPreview(ctx, { basis = 'official', strategy, allowThirdParty, ladder = false } = {}) {
   const b = basis === 'custom' ? 'custom' : 'official';
   const pol = policyFor(ctx);
   const st = strategy !== undefined && strategy !== null ? sanitizeStrategy(strategy) : activeStrategy(pol);
@@ -349,6 +357,37 @@ export function ladderPreview(ctx, { basis = 'official', strategy, allowThirdPar
     // 号池构成是主机配置：只给能改策略的身份，且只给去重后的套餐名（不透露有几个号）；快照访客 / 没命令行的成员给 []
     poolPlans: canEditPolicy(ctx) ? [...new Set(poolPlans())] : [],
     chart: chartMeta(),
+    ...(ladder ? { ladder: L ? ladderView(L) : null } : {}),
+  };
+}
+
+// 阶梯一格的对外样子：系统提示里一格写的全部信息（写法、档位、显示名、智力 / 成本、上下文与看图限制、「比这档略弱」）都在这里
+const cellView = (c) => ({
+  write: c.write, model: c.model, label: c.label, effort: c.effort || '', ii: c.ii, cost: c.cost, basis: c.basis, provider: c.provider,
+  ...(c.vkey ? { vkey: c.vkey } : {}), ...(c.est ? { est: true } : {}),
+  ...(c.channel !== 'sub' ? { ctx: c.ctx || 0, vision: !!c.vision } : {}), ...(c.weaker ? { weaker: true } : {}),
+});
+/**
+ * buildLadder 的结果 → dispatch.get（ladder:true）给 agent 看的完整阶梯。
+ * 12-04 起系统提示的调度段在有 bridge 工具时只留档位与写法，智力 / 成本、首选落点的显示名、备选整格、表外与未评分模型的写法
+ * 都靠这里取回——所以只能是同一份 buildLadder 的投影（同 owner、同付费口径、同策略），不能另算一套，否则两边会漂。
+ *   tiers      四档 [{ key, title, use, auto:'auto:<档>', source, short?, pick, alt }]：pick / alt 见 cellView，没有备选 → alt:null
+ *   agentTool  官方订阅口径里 Agent 工具那条路（只认 Claude 别名）的四档 [{ key, title, write, effort, label, ii, cost, source }]；custom 口径 → []
+ *   others     表外：被表里更便宜或更聪明的选项胜出的已配模型，每个模型一格（候选表里它的第一格）
+ *   unrated    配了但库里没有数据的 [{ write, model, label, provider }]
+ */
+export function ladderView(L) {
+  return {
+    generated: L.generated,
+    tiers: L.tiers.map((t) => ({
+      key: t.key, title: t.title, use: t.use, auto: 'auto:' + t.key, source: t.source, ...(t.short ? { short: true } : {}),
+      pick: cellView(t.pick), alt: t.alt ? cellView(t.alt) : null,
+    })),
+    agentTool: L.agentTool.map((t) => ({
+      key: t.key, title: t.title, write: t.pick.write, effort: t.pick.effort || '', label: t.pick.label, ii: t.pick.ii, cost: t.pick.cost, source: t.source,
+    })),
+    others: L.others.map(cellView),
+    unrated: L.unrated.map((m) => ({ write: m.name, model: modelOf(m), label: m.label, provider: m.provider })),
   };
 }
 

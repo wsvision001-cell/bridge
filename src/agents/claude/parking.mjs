@@ -17,7 +17,7 @@ import { stricterMode } from '../../runtime/permissions.mjs';
 import { newGen, MAX_PARALLEL_CHATS, setTurnOrigin, announceStart, closeTurn } from './turn-ledger.mjs';
 import { composeTurnPrompt } from './turn-input.mjs';
 import { WARM_IDLE_MS, SUGGEST_WAIT_MS, warmStat, warmRuns, evictWarm, SPARE_MS, spareRuns } from './warm.mjs';
-import { armBgWatch } from './bg-hold.mjs';
+import { armBgWatch, noteTaskNotification } from './bg-hold.mjs';
 import { notePermMode } from './permission.mjs';
 import { armGen } from './controls.mjs';
 
@@ -39,7 +39,7 @@ export function readNext(run) {
 // 返回 'taken' = 接走了；'busy' = 并发上限把它挡下（错误帧已回给这条 POST，CLI 原样留着停放）；false = 接不了。
 // adopt = { uuid }：不是推一条新消息，而是接住 CLI 自己已经开起来的那一轮（跨会话消息，见 parkWarm）——
 // 没有发起请求（nres 为空，别的设备经总线 run.start 挂上直播），也不往输入流推东西。
-function warmTake(run, { res: nres, message: nmsg, attachments: natts, pin: npin, source: nsrc, chatPrefs: nprefs, origin: norigin, family: nfam, permMode: nmode, limitReplay: nreplay, auto: nauto, adopt }) {
+function warmTake(run, { res: nres, message: nmsg, attachments: natts, pin: npin, source: nsrc, chatPrefs: nprefs, origin: norigin, client: nclient, family: nfam, permMode: nmode, limitReplay: nreplay, auto: nauto, adopt }) {
   const { ctx, permPolicy, memberCaps, billTo, turnInput } = run.plan;
   if (!run.turnClosed || run.userStopped || run.abort.signal.aborted || run.iterDone) return false;
   const g = newGen(run, nmsg, nsrc, run.gen.sessionId, natts);
@@ -69,7 +69,10 @@ function warmTake(run, { res: nres, message: nmsg, attachments: natts, pin: npin
   // 预热进程被新会话接管：会话 id 要等 init 帧才有，选择器记忆改用这条请求的、届时由 recordPrefs 落上。
   if (!run.gen.sessionId && nprefs) { run.chatPrefs = nprefs; run.prefsRecorded = false; }
   // 跨会话消息（source:'peer'）没有请求可认：发送端按会话间消息记
-  setTurnOrigin(run, norigin || (nfam && nfam.origin ? describeOrigin({ family: nfam }) : null), nmsg);
+  // client：这条消息的客户端形态（手机 App / 窄屏），手机文件工具与出图平台现读——它们不进签名，跨设备接手时要换成这条的。
+  // adopt（后台任务完成通知 / 跨会话消息让 CLI 自己开的轮）没有新请求可认：沿用上一轮的，看着这个会话的还是那一端，
+  // 按来源兜底会一律推成电脑，手机发起的会话里汇报那一轮的手机文件调用被拒、图表按电脑宽度出。
+  setTurnOrigin(run, norigin || (nfam && nfam.origin ? describeOrigin({ family: nfam }) : null), nmsg, adopt ? (nclient || run.turnClient) : nclient);
   if (billTo) { try { noteTurnStart(billTo); } catch {} }
   if (nres) genSubscribe(run.gen, nres);
   armGen(run, run.gen);
@@ -83,6 +86,7 @@ function warmTake(run, { res: nres, message: nmsg, attachments: natts, pin: npin
   run.shellSeenAt.clear(); run.cutShells.clear();
   run.softStopping = false;
   run.turnOut = 0; run.turnThink = 0;
+  if (run.rate) run.rate.resetTurn();
   run.authFailed = false;
   run.turnRejection = null; run.limitFrame = null;
   run.compactAwait = ''; run.compactSeen = false;
@@ -91,7 +95,7 @@ function warmTake(run, { res: nres, message: nmsg, attachments: natts, pin: npin
   run.ledger = makeRetractLedger();
   for (const k of Object.keys(run.streamBlocks)) delete run.streamBlocks[k];
   run.lastMsgAt = Date.now();
-  run.awaitingUser.add(uuid);
+  if (uuid) run.awaitingUser.add(uuid);   // 接住的任务通知轮没有 uuid：它的 result 不回 user_message_uuids，记了就永远销不掉
   // 这一轮的请求身份换成接管进来的这条：预热进程起的时候根本没有（预热不带 limitReplay），停放的进程是上一条的——
   // 不换的话，预热接管的会话计划卡永远没有「清空上下文后执行」，撞了限额也排不上自动续跑。
   // 先换再 announceStart：inflight 台账记的要是眼下这条请求（重启后自动继续靠它重放）
@@ -122,7 +126,7 @@ function warmTake(run, { res: nres, message: nmsg, attachments: natts, pin: npin
 // 停放：本轮已定局并结清台账（closeTurn），CLI 留着等同会话的下一条消息。期间顺带收输入建议。
 // 返回 true = 被新一轮接走（主循环 continue 接着读）；false = 到点 / 被关 / CLI 自己动了 → 照旧收尾退出。
 export async function parkWarm(run, sid) {
-  const { ctx, wantSuggest, warmDigest, warmSig } = run.plan;
+  const { ctx, wantSuggest, warmDigest, warmSig, appendDigest } = run.plan;
   if (!sid) return false;
   const idleMs = Math.max(WARM_IDLE_MS, wantSuggest ? SUGGEST_WAIT_MS : 0);
   if (!idleMs) return false;
@@ -137,7 +141,7 @@ export async function parkWarm(run, sid) {
   let finish;
   const done = new Promise((r) => { finish = r; });
   const entry = {
-    lk, sig: warmSig, digest: warmDigest, parkedAt: Date.now(), done, finish,
+    lk, sig: warmSig, digest: warmDigest, appendDigest, parkedAt: Date.now(), done, finish,
     stat: () => baseline,
     // 关：杀掉停放的 CLI（被接走之后再关是空操作——绝不能误杀正在跑的新一轮）。
     close: () => {
@@ -226,8 +230,25 @@ export async function parkWarm(run, sid) {
           settleAdopt();   // 等着的 take 在下一个微任务里看结论：没接住时 finally 里的 entry.close() 已先关好
         }
       }
+      // 停放期才到的完成通知（少见：通常在本轮里就到了）同样记账
+      if (m && m.type === 'system' && m.subtype === 'task_notification') { noteTaskNotification(run, m); continue; }
+      const selfTurn = m && (m.type === 'assistant' || m.type === 'stream_event' || m.type === 'result' || (m.type === 'system' && m.subtype === 'init'));
+      // 后台任务完成通知开的轮（任务在上一轮收尾前就跑完了：result 时电平已空、没悬停，CLI 定局后才出队通知）——
+      // 这是这个会话正经的续轮（悬停接住时它就在原来那一轮里），接住当一轮直播；以前一律当「没人在看」关掉，
+      // 关进程会把那一轮里正在跑的工具调用回成「The user doesn't want to take this action」，模型当成用户拦了它（12-02）。
+      // 没有消息要推（adopt），帧塞回 pendingNext 由主循环照常处理（init 要走 onInit）。
+      if (selfTurn && run.notifyOwed) {
+        if (warmTake(run, { res: null, message: '', attachments: [], source: 'task-notification', chatPrefs: null, adopt: { uuid: null } }) === 'taken') {
+          taken = true;
+          if (warmRuns.get(lk) === entry) warmRuns.delete(lk);
+          finish();
+          run.pendingNext = Promise.resolve(r.v);
+          console.log(`[claude] parked CLI ${sid.slice(0, 8)} started a turn for a background-task notification (${m.type}) — adopted as a turn`);
+          return true;
+        }
+      }
       // CLI 自己开了一轮（定时唤醒之类，没有人在看）——不替它挂着，照旧收掉。
-      if (m && (m.type === 'assistant' || m.type === 'stream_event' || m.type === 'result' || (m.type === 'system' && m.subtype === 'init'))) {
+      if (selfTurn) {
         console.log(`[claude] parked CLI ${sid.slice(0, 8)} started a turn on its own (${m.type}) — closing it`);
         break;
       }
@@ -244,13 +265,13 @@ export async function parkWarm(run, sid) {
 // 预热停放（见 SPARE_MS）：第一轮之前就停着，等新会话的第一条消息经 warmTake 接管。
 // 返回 true = 被接走（主循环照常读新一轮）；false = 到点 / 被换掉 / 初始化失败 → 收尾退出。
 export async function parkSpare(run) {
-  const { ctx, warmDigest, warmSig } = run.plan;
+  const { ctx, warmDigest, warmSig, appendDigest } = run.plan;
   closeTurn(run);   // 占位轮从没开始：结清它（停掉看门狗/心跳），warmTake 才认得这是「上一轮已收」
   let closed = false, taken = false, wake = null;
   const wakeP = new Promise((r) => { wake = r; });
   let deadline = Date.now() + SPARE_MS;
   const entry = {
-    sig: warmSig, digest: warmDigest, parkedAt: Date.now(), readyAt: 0,
+    sig: warmSig, digest: warmDigest, appendDigest, parkedAt: Date.now(), readyAt: 0,
     touch: () => { deadline = Date.now() + SPARE_MS; },
     close: () => {
       if (closed || taken) return;

@@ -16,11 +16,16 @@
   import { toolVerb, morphText } from '../../lib/toolVerbs.js';
   import { taskRunning } from '../../lib/taskModel.js';
   import { glyph } from '../../lib/claudeIcons.js';
-  import { childByTitle, resolveSessionRef, sessionTitle } from '../../lib/sessionFamily.svelte.js';
+  import { sessionTarget, sessionTitle } from '../../lib/sessionFamily.svelte.js';
   import { openSession } from '../../lib/chat.svelte.js';
+  import { openAgentSession } from '../../lib/collab/open.js';
+  import { hub } from '../../lib/collab/hub.svelte.js';
+  import { agentName } from '../../lib/collab/agents.js';
+  import AgentTile from './workspace/AgentTile.svelte';
   import { session } from '../../lib/state.svelte.js';
   import { IS_CSNAP } from '../../lib/csnap.js';
   import ToolCard from './ToolCard.svelte';   // 插件工具的结果卡片（render:'card'，lib/toolCard）
+  import { foldable, armToggle } from '../../lib/transitions.js';
 
   let { tool, run = undefined, inGroup = false, live = false } = $props();
 
@@ -56,13 +61,19 @@
   const ue = $derived(B && !stopped && le ? d.failedVerb : undefined);
   const verbText = $derived(ce ?? (V ? d.runningVerb : (ue ?? d.verb)));
   const showMeta = $derived(!!d.meta && !ce);
-  // 会话协作工具：meta 指向的会话（派生出的子会话按标题找；发消息 / 读会话按 to 找），找得到就能点过去
-  const refId = $derived.by(() => {
-    const r = d.sessionRef;
-    if (!r || IS_CSNAP) return '';
-    return r.title ? childByTitle('', r.title) : resolveSessionRef(session.id, r.to);
-  });
-  const refLabel = $derived(d.sessionRef && d.sessionRef.to ? (sessionTitle(refId, '') || d.meta) : d.meta);
+  // 会话协作工具：meta 指向的会话（派生出的子会话按标题找；发消息 / 读会话按 to 找），找得到就能点过去。
+  // 跨 agent（12-06）：别家的会话（'agy:<id>'、自动开的、按 name 找到的）点了进那一家分页的那条会话，meta 前带那一家的标志；
+  // 'grp_…' 显示那个工作组的目标、'call_…' 只显示——两种都不可点。Claude 自己的会话照旧在本页打开。
+  // start_session 开出来的别家会话按这一行的调用号（tool.id）精确对上；按标题回退只在同一家里找。
+  const target = $derived(d.sessionRef && !IS_CSNAP ? sessionTarget(session.id, d.sessionRef, tool.id || '') : null);
+  const refId = $derived(target && target.id ? target.id : '');
+  const refAgent = $derived(target && target.agent && target.agent !== 'claude' ? target.agent : '');
+  const groupGoal = $derived(target && target.group ? (hub.groups.find((g) => g && g.id === target.group)?.goal || '') : '');
+  const refLabel = $derived(groupGoal || (d.sessionRef && d.sessionRef.to && refId ? (sessionTitle(refId, '') || d.meta) : d.meta));
+  function openRef(e) {
+    e.stopPropagation();
+    if (refAgent) openAgentSession({ agent: refAgent, sessionId: refId }); else openSession(refId);
+  }
   const metaPrimary = $derived(!!(d.metaIsPath || d.metaIsCode));
   const danger = $derived(!V && B && !stopped && !interrupted && !rejected);
   const tail = $derived(V || (!stopped && !interrupted)
@@ -109,18 +120,26 @@
   });
   const expandable = $derived(hasParams || !!summaryLine);
 
-  let open = $state(false);
-  let mounted = $state(false);   // 首次展开后保持挂载（官方 Ny）
-  function toggle() { if (!expandable) return; open = !open; if (open) mounted = true; }
+  // 展开态记在「哪一条工具」上，而不是一个裸布尔：消息列表按下标复用组件（Thread 的 each 按下标 key、
+  // 单行工具不经分组的 keyed each），切会话 / 重建后这个组件可能接着渲染另一条工具——裸布尔会让
+  // 上一个会话里点开的那一行在新会话同一位置照样开着。工具 id 换了就自然算收起。
+  const openKey = $derived(tool.id || tool);
+  let openFor = $state(null);
+  const open = $derived(openFor !== null && openFor === openKey);
+  let mounted = $state(false);   // 首次展开后保持挂载（官方 Ny）；收起 / 显隐交给 foldable（带高度过渡）
+  function toggle() { if (!expandable) return; armToggle(); openFor = open ? null : openKey; if (openFor !== null) mounted = true; }
   function onKey(e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } }
 </script>
 
-<div class="wrap" class:ingroup={inGroup}>
+<div class="wrap" data-stage="card.tool" data-stage-key={tool.id} class:ingroup={inGroup}>
   <div class="row" class:expandable={expandable} role="button" tabindex="0" aria-expanded={expandable ? open : undefined} onclick={toggle} onkeydown={onKey}>
     <span class="verb" class:cl-shine={V} class:danger={danger} class:trunc={!!ce} class:nowrap={!ce} use:morphText={verbText}>{verbText}</span>
     {#if showMeta}
+      {#if refAgent}<span class="ag" title={agentName(refAgent)}><AgentTile agent={refAgent} size={16} clawd /><span class="sr-only">{agentName(refAgent)}</span></span>{/if}
       {#if refId}
-        <button class="meta pri trunc sref" title={refLabel} onclick={(e) => { e.stopPropagation(); openSession(refId); }}>{refLabel}</button>
+        <button class="meta pri trunc sref" title={refLabel} onclick={openRef}>{refLabel}</button>
+      {:else if groupGoal}
+        <span class="meta pri trunc" title={d.meta}>{groupGoal}</span>
       {:else if d.metaHref}
         <a class="meta pri trunc" href={d.metaHref} target="_blank" rel="noreferrer" onclick={(e) => e.stopPropagation()}>{d.meta}</a>
       {:else}
@@ -130,10 +149,10 @@
     {#if tail}<span class="tail" class:danger={tail === 'Failed'}>{tail}</span>{/if}
     {#if ranges}<span class="rng trunc">{ranges}</span>{/if}
     {#if H}<span class="sr-only">running</span>{/if}
-    {#if expandable}<span class="ic caret" aria-hidden="true">{glyph(open ? 'CaretDown' : 'CaretRight')}</span>{/if}
+    {#if expandable}<span class="ic caret" class:open aria-hidden="true">{glyph('CaretRight')}</span>{/if}
   </div>
   {#if mounted}
-    <div class="body sel-text" class:card={!inGroup} hidden={!open}>
+    <div class="body sel-text" class:card={!inGroup} use:foldable={open}>
       {#each bodies as b, i (b.tool.id || i)}
         <div class="params" class:sep={i > 0}>
           {#each b.params as p (p.key)}
@@ -161,11 +180,10 @@
   /* 文本行（官方 OF 形态 B）：gap 3px、r4、secondary 字色，hover 整体转 primary */
   .row {
     position: relative; display: flex; align-self: flex-start; max-width: 100%; min-width: 0; align-items: center; gap: 3px;
-    padding: 0; text-align: left; border-radius: 4px; outline: none; color: var(--serif); font-size: 14px; line-height: 20px;
+    padding: 0; text-align: left; border-radius: 4px; color: var(--serif); font-size: 14px; line-height: 20px;
     -webkit-tap-highlight-color: transparent; transition: color var(--mo-micro, 140ms);
   }
   .row.expandable { cursor: pointer; }
-  .row:focus-visible { box-shadow: 0 0 0 1px var(--serif); }
   @media (hover: hover) { .row.expandable:hover { color: var(--text); } }
   .trunc { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .nowrap { flex: none; white-space: nowrap; }
@@ -180,16 +198,22 @@
   .sref { font: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; text-align: left; min-width: 0; }
   @media (hover: hover) { .sref:hover { text-decoration: underline; text-underline-offset: 3px; } }
   .tail { flex: none; }
+  /* 别家的会话：meta 前一枚连接器方块（同会话消息卡），和动词之间多空一点 */
+  .ag { flex: none; display: inline-flex; line-height: 0; margin: 0 1px 0 2px; }
   .rng { color: inherit; }
   /* 展开箭头（官方 My customSize 14）：字体图标，可变字重 570 ≈ 14px 下的描边粗细 */
   .caret {
     flex: none; width: 1em; height: 1em; font-size: 14px; font-weight: 570;
     display: flex; align-items: center; justify-content: center; font-feature-settings: "liga" 0;
+    transition: transform 200ms cubic-bezier(.165,.84,.44,1);
   }
+  /* 同一枚 CaretRight，展开转 90° 朝下（不换字形——换字形是一帧跳） */
+  .caret.open { transform: rotate(90deg); }
   .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
   /* 展开体（官方 Xk 壳）：分组卡里只加 4px 上距；单独一行时自带描边小卡 */
-  .body[hidden] { display: none; }
+  /* hidden 由 foldable 动作在运行时设，编译器看不见，得写 :global 免得被剪掉 */
+  .body:global([hidden]) { display: none; }
   .body.card { margin-top: 6px; padding: 8px 10px; border-radius: 8px; box-shadow: 0 0 0 1px var(--divider); overflow: hidden; }
   .body:not(.card) { padding-top: 4px; }
   .params { display: flex; flex-direction: column; gap: 3px; min-width: 0; color: var(--serif); font-size: 13px; line-height: 18px; }

@@ -27,7 +27,7 @@
   import { isCg, accountsText } from './chatgptKit.js';
   import DpMenu from '../claude/dispatch/DpMenu.svelte';
   import { G, svg, AGENT_ORDER, ordAgents, claudeBlock, planAssign, pinFirst, normUrl, urlOk, hostOf, isLocal, keyTail, tailText, fmtCtx, fmtCacheMin, CACHE_STEPS } from './HsKit.js';
-  import { hub, hubPost, hubAsk, hubGet, loadHub, KINDS, KIND_NAME, AGENT_NAME, PROTO_NAME, mediaConfigList } from '../../lib/modelHub.svelte.js';
+  import { hub, hubPost, hubAsk, hubGet, loadHub, KINDS, KIND_NAME, AGENT_NAME, PROTO_NAME, mediaConfigList, openHubSheet } from '../../lib/modelHub.svelte.js';
   import { providerOf, vendorOf, vendorInfo } from '../../../../src/model-knowledge/brands.mjs';
   import { pushBackLayer } from '../../lib/nav.js';
   import { uiConfirm } from '../../lib/dialogs.js';
@@ -118,6 +118,8 @@
   const noGemini = $derived(proto === 'gemini' && !hub.claudeGemini);
   const dimOn = $derived(hub.dimensio !== null);
   const codexOn = $derived(hub.codexHub === true);
+  // Antigravity：三种协议都接（请求在 bridge 里翻译），模型 ID 与窗口的门槛同 Claude（翻译复用 Claude 代理那一套）
+  const agyOn = $derived(hub.agyHub === true);
   // Codex 只认 Responses：Gemini 协议的服务要借官方接口的 OpenAI 兼容地址才转得过去，别的地址不知道兼容接口在哪
   const codexGeminiOk = $derived(proto !== 'gemini' || /^generativelanguage\.googleapis\.com(:\d+)?$/i.test(svc ? svc.host || hostOf(svc.baseUrl) : hostOf(d.url)));
   const lastAt = $derived(Math.max(sid ? svc?.detectedAt || 0 : 0, catAt));
@@ -158,7 +160,7 @@
       else if (k !== 'text') {
         if (!studioOn) why = t('这台服务器没装 Media Studio');
         else if (!media || !(media.kinds || []).includes(k)) why = t('Media Studio 接不了这个服务的{kind}模型', { kind: tr(KIND_NAME[k]) });
-      } else if (!dimOn && (noGemini || block)) {
+      } else if (!dimOn && (noGemini || block) && !(agyOn && !block)) {
         why = [noGemini ? t('Gemini 接口不支持') : blockText(block), t('dimensio 未开启')].join(t('、'));
       }
     }
@@ -173,11 +175,15 @@
     const custom = madv ? mediaCustom(mediaCfg[id]) : !!a?.custom;
     // 手动添加的（目录里 source = manual，或已添加却不在目录里的老配置）：标出来、能删
     const manual = m.source === 'manual';
+    // 官方 OpenAI 的 Pro 派生型号（服务端读目录时派生，variantOf = 本体）：行上标「Pro」
+    const proOf = m.source === 'variant' && m.variantOf ? String(m.variantOf) : '';
     // 改备注名：已有服务里已添加的模型才能改（名字存在服务里、跟着发布给 Claude / dimensio / Studio）
     const ren = !!(sid && a && agents.length);
-    return { id, label, orig, kind: k, tab, vKey, vName, vLogo, agents, ctx, block, can: !why, why, hay, cache, adv, custom, media: madv, manual, ren };
+    return { id, label, orig, kind: k, tab, vKey, vName, vLogo, agents, ctx, block, can: !why, why, hay, cache, adv, custom, media: madv, manual, proOf, ren };
   }
-  const blockText = (b) => (b === 'ctx' ? t('上下文窗口不到 4096，Claude 用不了') : t('模型 ID 不合 Claude 格式'));
+  const blockText = (b, a = 'claude') => (a === 'agy'
+    ? (b === 'ctx' ? t('上下文窗口不到 4096，Antigravity 用不了') : t('模型 ID 不合 Antigravity 的格式'))
+    : (b === 'ctx' ? t('上下文窗口不到 4096，Claude 用不了') : t('模型 ID 不合 Claude 格式')));
 
   // —— 提示缓存时长（缓存冷了的提示、过期前自动压缩都按它；设置里各自选「不提示 / 只提示 / 自动压缩」）——
   // 显示：用户填了 → 那个数（0 =「不缓存」）；自动 → 自动值（不知道 =「缓存 ?」，说明里写为什么）
@@ -335,7 +341,7 @@
   // —— 勾选 → 去向 ——
   // 勾选跨搜索保留（搜一下、勾几个、再搜别的接着勾），所以按整栏算，不只算眼前筛出来的
   const selRows = $derived(rowsKind.filter((r) => r.can && picked.has(r.id)));
-  const destIds = $derived(kind === 'text' ? ['claude', 'dimensio', ...(codexOn ? ['codex'] : [])] : ['studio']);
+  const destIds = $derived(kind === 'text' ? ['claude', 'dimensio', ...(codexOn ? ['codex'] : []), ...(agyOn ? ['agy'] : [])] : ['studio']);
   // 勾中的模型去向是否一致：'' 没勾；'c:<去向>' 一致；'*' 不一致
   const initSig = $derived.by(() => {
     if (!selRows.length) return '';
@@ -358,11 +364,12 @@
     claude: noGemini ? t('Gemini 协议的服务不能给 Claude') : '',
     dimensio: dimOn ? '' : t('dimensio 未开启'),
     codex: codexGeminiOk ? '' : t('Gemini 协议的服务只有接的是 Google 官方接口才能给 Codex'),
+    agy: '',
     studio: !studioOn ? t('这台服务器没装 Media Studio')
       : !media || !(media.kinds || []).includes(kind) ? t('Media Studio 接不了这个服务的{kind}模型', { kind: tr(KIND_NAME[kind]) }) : '',
   });
-  // 这一行加不进这个去向的原因（'' = 能加）：去向整体用不了，或 Claude 不收这个模型（ID 不合 / 上下文窗口太小）
-  const blockOf = (a, r) => destOff[a] || (a === 'claude' && r.block ? blockText(r.block) : '');
+  // 这一行加不进这个去向的原因（'' = 能加）：去向整体用不了，或 Claude / Antigravity 不收这个模型（ID 不合 / 上下文窗口太小）
+  const blockOf = (a, r) => destOff[a] || ((a === 'claude' || a === 'agy') && r.block ? blockText(r.block, a) : '');
   // 去向片：勾中的行里没有一行加得进去（也没有一行已经在里面）才禁用——只有一部分加不进去的照样能点亮，
   // 保存时跳过那几行（见下面的 plan）。这样先勾模型再点去向、先点去向再勾模型，结果是一样的。开着的片总能点掉。
   const dests = $derived(destIds.map((id) => {
@@ -499,6 +506,8 @@
 
   // —— ChatGPT 订阅 ——
   function pickChatgpt() { if (!sid && phase === 'first') { via = 'chatgpt'; detErr = ''; keepFocus(); } }
+  // Vertex AI：整台服务器只有一份（Google 云凭据 + 项目），不建新服务——换到 Vertex 那张卡，它的返回键回到这一页
+  function pickVertex() { if (!sid && phase === 'first') openHubSheet({ type: 'vertex', back: { type: 'service', add: true } }); }
   // 登录成功、看过「你正在使用 ChatGPT 套餐额度」：目录换成这个账号能用的模型，进模型勾选（同识别成功）。
   // det 记下眼前草稿的连接（都是空的）：stale 恒假，关闭前照样问一句「放弃这个服务？」
   function useChatgpt(login) {
@@ -1016,7 +1025,8 @@
             {#if via === 'chatgpt'}
               <HsChatgptLogin mode="new" {narrow} ondone={useChatgpt} onback={() => { via = ''; keepFocus(); }} />
             {:else}
-              <HsConn mode="first" bind:d {narrow} {detecting} {detErr} ondetect={detect} onchatgpt={pickChatgpt} />
+              <HsConn mode="first" bind:d {narrow} {detecting} {detErr} ondetect={detect} onchatgpt={pickChatgpt}
+                onvertex={hub.vertex ? pickVertex : undefined} vertexOn={!!hub.vertex?.configured} />
             {/if}
           </div>
         </div>

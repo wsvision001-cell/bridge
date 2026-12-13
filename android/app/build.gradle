@@ -105,10 +105,13 @@ android {
     }
 }
 
-// No network dependencies on purpose: this is a single Activity hosting the framework
-// android.webkit.WebView, so there's nothing to pull from the network at build time.
-// The only library is vendored: ZXing core 3.5.3 (Apache-2.0, pure Java, from Maven Central,
-// sha1 ca1349214a356cd7958651b2d5a0e1f3811a9c4b) for the native QR scanner (ScanCamera).
+// 依赖：
+// - ZXing core 3.5.3（Apache-2.0，纯 Java，随仓库带着，sha1 ca1349214a356cd7958651b2d5a0e1f3811a9c4b）：原生扫码（ScanCamera）。
+// - Media3 ExoPlayer 1.4.1（Apache-2.0，Google Maven）：原生视频播放器（vp/）。HDR 直通要 SurfaceView + MediaCodec 直出，
+//   WebView 的 <video> 做不到。钉在 1.4.1：1.5 起要求 compileSdk 35，工具链里只有 android-34。
+//   媒体会话 / 通知用系统自带的 android.media.session，不引 media3-session（少一串 AndroidX 依赖）。
+//   构建时要能连 Google Maven / Maven Central（第一次拉下来后进 .toolchain/ghome 的缓存）。
 dependencies {
     implementation files('libs/zxing-core-3.5.3.jar')
+    implementation 'androidx.media3:media3-exoplayer:1.4.1'
 }

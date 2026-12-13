@@ -4,6 +4,7 @@ import path from 'node:path';
 import { startMultiHeartbeat } from '../../runtime/sse.mjs';
 import { tryStartGen, genWrite, genSubscribe, genEmit } from '../../runtime/gen.mjs';
 import { makeRetractLedger } from '../../runtime/retract-ledger.mjs';
+import { makeStreamRate, makeRunRates } from '../../runtime/tok-rate.mjs';
 import { sessionPaths } from '../../runtime/paths.mjs';
 import { noteTurnStart } from '../../users.mjs';
 import { makeCostMeter } from '../../runtime/usage-ledger.mjs';
@@ -15,10 +16,11 @@ import { upstreamEvents } from '../../runtime/claude-upstream.mjs';
 import { onFastFallback } from '../../runtime/claude-providers-proxy.mjs';
 // 拉取请求闭环（pr-monitor.mjs）：流里认 PR 自动绑定、真人发话清零 Auto-fix 连续唤醒、mcp__pr__* 工具
 import { makePrSniffer } from '../../runtime/pr-monitor.mjs';
-import { newGen, MAX_PARALLEL_CHATS, announceStart, recordPrefs, recordOrigin, closeTurn } from './turn-ledger.mjs';
+import { newGen, MAX_PARALLEL_CHATS, announceStart, recordPrefs, recordPhoneTools, recordOrigin, closeTurn } from './turn-ledger.mjs';
 import { warmRuns } from './warm.mjs';
 import { pluginTap } from './emit.mjs';
 import { armBgWatch } from './bg-hold.mjs';
+import { effortKey } from './controls.mjs';
 
 // 开一轮：建 gen、占并发槽、把这条请求挂上去。返回 false = 没占到位（错误已回给请求）。
 export function seatTurn(run, res) {
@@ -60,14 +62,16 @@ export function seatTurn(run, res) {
 // 占到位以后搭台：开场广播与落盘、事件出口、各种记账器、心跳与看门狗、换号 / fast 回退的订阅。
 // 这些字段的初值要用到 gen 与 send，所以不在 createRun 里；先后照旧（有的会当场发事件）。
 export function stageRun(run) {
-  const { message, sessionId, model, origin, ctx, snap, cpOwner, custom, turnPerm, prOn, routed, customFast, seamless } = run.plan;
+  const { message, sessionId, model, origin, turnClient, ctx, snap, cpOwner, custom, turnPerm, prOn, routed, customFast, seamless } = run.plan;
   announceStart(run);
   recordPrefs(run);
+  recordPhoneTools(run);
   // 这条消息从哪台客户端发来（runtime/client-origins.mjs）：不写进提示词——停放的 CLI 跨轮、跨设备复用，
   // 写死就会过时；agent 要在用户本地做事时经 devices 工具现查。接力 / 预热接管 / 插话各自换成那条消息的。
   // 新会话同 recordPrefs：等 init 拿到 id 再记。
   run.turnOrigin = origin || null;
   run.turnText = message;
+  run.turnClient = turnClient || { phone: false, narrow: false };   // 本轮客户端形态：手机文件工具、出图平台现读（见 setTurnOrigin）
   recordOrigin(run);
   // Deliberately NOT aborting on client disconnect: the generation keeps running
   // and buffering so a refreshed page can reattach via /api/attach.
@@ -102,7 +106,16 @@ export function stageRun(run) {
       const sp = sid ? sessionPaths(sid, (run.gen.mirror && run.gen.mirror.cwd) || ctx.cwd, ctx.configDir) : null;
       return sp ? path.join(sp.subdir, 'subagents') : '';
     },
+    // 输出速度（runtime/tok-rate.mjs）：子 agent / 工作流 agent 读各自转录；started = taskId → 开始时刻，
+    // agentTasks = Agent 工具行 id → taskId（子 agent 的 assistant 帧只带 parent_tool_use_id）
+    started: new Map(),
+    agentTasks: new Map(),
+    sid: () => run.gen.sessionId || sessionId || '',
   };
+  run.wfLive.rates = makeRunRates(() => run.wfLive.dir());
+  // 主线程按流计速（状态行的 tok/s），每轮 resetTurn
+  run.rate = makeStreamRate();
+  run.rateSentAt = new Map();
   // ---- 撤回记账（模型安全栅门）----
   // client lane 下被拒那截半成品可能已经流给了前端（先 stream_event，再来 model_refusal_fallback 通知，
   // 再由回退模型重试）。通知只给被撤回帧的 uuid，前端的 text 段对不上 uuid；所以服务端按 uuid 记
@@ -120,11 +133,15 @@ export function stageRun(run) {
 
   run.bgWatch = armBgWatch(run);
   run.runModel = model;
+  run.runEffort = effortKey(run.plan.effortOpts);   // 进程起来时的档位 / Ultracode（接力换档时对比，见 controls.mjs handoff）
   run.runPermMode = turnPerm.mode;
   run.askedPermMode = turnPerm.mode;
+  // 这个进程够不着自动模式的原因（第三方模型）：一个进程不会在官方 / 第三方模型之间切，进程起来时定一次
+  run.autoBlock = turnPerm.autoBlock || '';
 
   // 跨会话消息（session-peers.mjs）：peerGate = 改这个 CLI 的入站闸（hold 档「待你确认」卡放行 / 拒收用）
-  run.peerAware = peersOn(ctx, snap);
+  // 净室轮（运行模式）通道是关死的（claude-modes.mjs CLEAN_ENV），不登记入站闸——否则设置一改 / 停放复用时会被改回去
+  run.peerAware = peersOn(ctx, snap) && !run.plan.clean;
   if (seamless) upstreamEvents.on('switch', run.onUpstreamSwitch);
   // 自定义服务的 fast 被上游拒（fast 额度 429 / 没开通）：代理已按普通速度重发，这里在对话里说一声，芯片的「· Fast」跟着熄
   run.offFastFallback = customFast ? onFastFallback((ev) => {

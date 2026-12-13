@@ -1,12 +1,16 @@
 // 号池注册表：DATA_ROOT/codex/accounts.json。一个账号 = 一个 CODEX_HOME = 一个 app-server 进程。
 // 凭据只在各自 home 的 auth.json 里，这里不存、不抄（同一号的 auth.json 复制到两个 home 会互相作废 refresh token）。
 // 本机账号 local（home = CODEX_HOME 或 ~/.codex，与 Codex 桌面版共用）恒在：不能删、不能登出（会把桌面版登出），只能停用 / 取消共享。
+// 停用（disabled）与冻结（freeze: { at, until }，口径见核心 runtime/pool-freeze.mjs）的区别：停用是这个号整个不用了，
+// 钉在它上面的会话也打不开；冻结是暂时让它歇着——不开新会话、选号与撞线换号都不选它，钉在它上面的会话下一轮先迁到别的号再跑，
+// 到点自动解冻。当前号恒不冻结（选号关着时新会话直接用当前号）。
 
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { DATA_ROOT } from '@bridge/core/runtime/paths.mjs';
 import { readGuarded, writeGuarded } from './guarded-json.mjs';
+import { FREEZE_ERR, isFrozen, makeFreeze, normFreeze } from '@bridge/core/runtime/pool-freeze.mjs';
 
 export const LOCAL_ID = 'local';
 export const STRATEGIES = Object.freeze(['smart', 'fill', 'primary']);
@@ -37,7 +41,13 @@ function localEntry() {
 function normalize(raw) {
   const reg = blank();
   if (raw && typeof raw === 'object') {
-    if (Array.isArray(raw.accounts)) reg.accounts = raw.accounts.filter((a) => a && typeof a.id === 'string' && a.id);
+    if (Array.isArray(raw.accounts)) {
+      reg.accounts = raw.accounts.filter((a) => a && typeof a.id === 'string' && a.id).map((a) => {
+        const f = normFreeze(a.freeze);
+        const { freeze: _f, ...rest } = a;
+        return f ? { ...rest, freeze: f } : rest;
+      });
+    }
     if (typeof raw.activeId === 'string') reg.activeId = raw.activeId;
     if (raw.router && typeof raw.router === 'object') {
       reg.router.enabled = raw.router.enabled === true;
@@ -48,8 +58,16 @@ function normalize(raw) {
   }
   if (!reg.accounts.some((a) => a.id === LOCAL_ID)) reg.accounts.unshift(localEntry());
   if (!reg.accounts.some((a) => a.id === reg.activeId)) reg.activeId = LOCAL_ID;
+  if (isFrozen(reg.accounts.find((a) => a.id === reg.activeId))) {
+    const ok = reg.accounts.find((a) => usableForActive(a));
+    if (ok) reg.activeId = ok.id;
+  }
   return reg;
 }
+
+// 能当「当前号」的：没停用、没在登录、没冻结
+function usableForActive(a) { return !!a && !a.disabled && !a.pending && !isFrozen(a); }
+export { isFrozen as accountIsFrozen };
 
 let broken = false;
 function load() {
@@ -136,7 +154,7 @@ export function removeAccount(id) {
   const i = reg.accounts.findIndex((a) => a.id === id);
   if (i < 0) return false;
   reg.accounts.splice(i, 1);
-  if (reg.activeId === id) reg.activeId = LOCAL_ID;
+  if (reg.activeId === id) reg.activeId = (reg.accounts.find((x) => x.id === LOCAL_ID && usableForActive(x)) || reg.accounts.find(usableForActive) || { id: LOCAL_ID }).id;
   save('remove');
   return true;
 }
@@ -144,10 +162,33 @@ export function removeAccount(id) {
 export function setActive(id) {
   const reg = load();
   if (!reg.accounts.some((a) => a.id === id)) return false;
+  if (isFrozen(reg.accounts.find((a) => a.id === id))) return false;
   if (reg.activeId === id) return true;
   reg.activeId = id;
   save('active');
   return true;
+}
+
+/**
+ * 冻结 / 解冻。forMs：冻多久（0 = 直到手动解冻）。号池里得留一个没停用、没冻结的号；冻的是当前号就换到列表里第一个能用的号。
+ * @returns {{ ok:true, account:object, switchedTo?:string } | { error:string, status:number }}
+ */
+export function setFreeze(id, { frozen, forMs = 0 } = {}) {
+  const reg = load();
+  const a = reg.accounts.find((x) => x.id === id);
+  if (!a) return { error: '账号不存在', status: 404 };
+  if (!frozen) {
+    delete a.freeze;
+    save('freeze');
+    return { ok: true, account: { ...a } };
+  }
+  const next = reg.accounts.find((x) => x.id !== id && usableForActive(x));
+  if (!next) return { error: FREEZE_ERR.lastOne, status: 409 };
+  a.freeze = makeFreeze(forMs);
+  let switchedTo = '';
+  if (reg.activeId === id) { reg.activeId = next.id; switchedTo = next.id; }
+  save('freeze');
+  return { ok: true, account: { ...a }, ...(switchedTo ? { switchedTo } : {}) };
 }
 
 /** 调整顺序（primary / fill 策略按这个顺序取号）。 */

@@ -2,6 +2,7 @@
 // 按会话互斥串行化（load / mount / prompt）、请求超时、进程树清理、连续崩溃封顶与配置按序补发。
 
 import { mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +15,7 @@ import {
 import { normalizeAgyPath } from '../paths.mjs';
 import { noteAgyProcessStart } from '../proc-epoch.mjs';
 import { purgePendingDeletions } from '../purge-files.mjs';
-import { bridgeToolAutoAllow } from '../mcp/approval.mjs';
+import { bridgeToolAutoAllow, isCollabAskTool, isAlwaysAllowOption } from '../mcp/approval.mjs';
 import {
   convertSessionUpdate,
   extractConfigSummary,
@@ -22,7 +23,7 @@ import {
   normalizeElicitationRequest,
 } from '../events.mjs';
 import {
-  BYPASS_MODE, BYPASS_BASE_MODE, toAcpMode, decorateModeOptions, decorateModes, pickAllowOption,
+  BYPASS_MODE, toAcpMode, bypassBaseCandidates, isBypassExitMode, decorateModeOptions, decorateModes, pickAllowOption,
 } from './bypass.mjs';
 import {
   resolveEffectiveContextUsage,
@@ -57,6 +58,8 @@ const HISTORY_KEEP = 24;
 // --process-per-session 模式下每个已挂载会话对应一个独立 worker 进程（约 150MB 内存），
 // 保留最近活跃的若干空闲会话以保持切回速度，超出上限后自动 session/close 释放多余 worker。
 const DEFAULT_MAX_IDLE_MOUNTED_SESSIONS = 6;
+// agy 回的「没登录」：Authentication required / not logged in 一类
+const AUTH_ERROR_RE = /unauth|not logged in|login required|authentication/i;
 // session/load 的回放不全在响应之前：会话在常驻进程里热加载过一次后，再 load 时 agy 先回响应、
 // 剩下上百条历史（tool_call / agent_message 等）随后才推过来。session_info_update / available_commands_update
 // 只在冷进程首次 load 时落在结尾；热加载时它们夹在回放中间（实测第 377/487 条），不能当结束信号。
@@ -110,6 +113,20 @@ function buildAntigravityMeta({ systemPromptAppend, additionalDirectories, disab
   return Object.keys(agyMeta).length ? { antigravity: agyMeta } : undefined;
 }
 
+/**
+ * 一次挂载交给 agy 的参数指纹（工作目录 + MCP + 系统提示追加段 + 附加目录）。预挂载 / 预建的会话只有在
+ * 真发消息时算出来的指纹一模一样才接着用——这几样 agy 只在挂载那一刻收，挂上以后改不了。
+ */
+export function mountSigOf({ cwd = '', mcpServers = [], systemPromptAppend = '', additionalDirectories = [] } = {}) {
+  const rawDir = cwd || os.homedir();
+  const workDir = normalizeAgyPath(rawDir) || rawDir;
+  const dirs = (Array.isArray(additionalDirectories) ? additionalDirectories : []).map((d) => normalizeAgyPath(d) || String(d || ''));
+  return createHash('sha256')
+    .update(JSON.stringify([workDir, Array.isArray(mcpServers) ? mcpServers : [], String(systemPromptAppend || ''), dirs]))
+    .digest('hex')
+    .slice(0, 32);
+}
+
 export class AcpClient {
   constructor(options = {}) {
     this.command = options.command || null;
@@ -127,6 +144,13 @@ export class AcpClient {
     this.dataDir = options.dataDir || null;
     // 每次起进程之前先跑的一步（注册用户的进程用它装工具调用守卫）；抛错 = 这次不起进程
     this.beforeSpawn = typeof options.beforeSpawn === 'function' ? options.beforeSpawn : null;
+    // 本机没登录时借号池槽位号的登录（_spawnAndInitialize）：true / false 强制开关，不给 = 真 agy 才借
+    this.poolLogin = typeof options.poolLogin === 'boolean' ? options.poolLogin : undefined;
+    // 借的号变了时通知（主进程据此让号池的默认账号退出路由）：(source | null) => void
+    this.onLoginSource = typeof options.onLoginSource === 'function' ? options.onLoginSource : null;
+    this.loginSource = null;     // 借着的号 { accountId, email } | null
+    // 上游代理按这个分辨请求来自主机的进程还是注册成员的进程（成员只看得到共享给成员的外接模型，见 byok/）
+    this.upstreamScope = options.upstreamScope === 'member' ? 'member' : 'host';
     this.env = options.env || null;
     this.daemonCwd = options.daemonCwd || DEFAULT_DAEMON_DIR;
     this.logFile = options.logFile === undefined ? DEFAULT_LOG_FILE : options.logFile;
@@ -159,12 +183,20 @@ export class AcpClient {
     this.loadCollectors = new Map();     // sessionId -> array of raw update msgs while session/load runs
     // 正在按 desiredConfig 逐项补发配置的会话：期间 agy 推回的 config_option_update 仍带着旧 mode，不能误判为退出放行
     this.applyingConfig = new Set();
+    // agy 那头每个会话真实的模式（快照里的会被改写成 bypass，比较 / 补发要看这份）
+    this.agentModes = new Map();
     // sessionId -> 该会话的完整原始历史（session/load 回放 + 之后每轮在本进程里实时收到的更新）。
     // 打开一个正在跑的会话时不能 session/load（会打断在跑轮），靠它把「这一轮之前的历史」交给前端。
     this.historyUpdates = new Map();
     // sessionId -> 写入/同步该内存历史时磁盘 transcript 的指纹（空串 = 尚未与磁盘对齐）
     this.historyDiskStamps = new Map();
+    // sessionId -> 最近一次原始上下文用量（磁盘快读或实时 usage_update），供 session/resume 后切模型重算上限
+    this.historyRawUsages = new Map();
     this.sessionListeners = new Set();   // global observers for title/config updates
+    // 预挂载（../premount.mjs）挂上、还没被哪一轮用过的会话 → 挂载指纹：这一轮的挂载参数和它不一样就按这一轮的重挂
+    this.premounted = new Map();
+    // 预建的新会话（../spare.mjs）：sessionId → { sig, at }。session/new 时挂载指纹一致就直接拿来用，免掉起 worker 的那几秒
+    this.spareSessions = new Map();
 
     this.pendingPermissions = new Map(); // String(rpcId) -> { rpcId, sessionId, rootSessionId, sourceSessionId, payload, timer, onResolved, createdAt }
     this.pendingQuestions = new Map();   // String(rpcId) -> { rpcId, sessionId, rootSessionId, sourceSessionId, payload, timer, onResolved }
@@ -233,33 +265,56 @@ export class AcpClient {
   }
 
   // 记住一份会话历史（LRU，最多 HISTORY_KEEP 份；在跑轮的那份不淘汰）
-  _setHistory(sessionId, updates, diskStamp = '') {
+  _setHistory(sessionId, updates, diskStamp = '', rawUsage = null) {
     const id = String(sessionId || '');
     if (!id) return;
+    const list = Array.isArray(updates) ? updates : [];
     this.historyUpdates.delete(id);
-    this.historyUpdates.set(id, Array.isArray(updates) ? updates : []);
+    this.historyUpdates.set(id, list);
     if (diskStamp) this.historyDiskStamps.set(id, String(diskStamp));
     else this.historyDiskStamps.delete(id);
+    let resolvedRaw = rawUsage && (rawUsage.size || rawUsage.used)
+      ? { used: Math.max(0, Number(rawUsage.used) || 0), size: Math.max(0, Number(rawUsage.rawSize ?? rawUsage.size) || 0) }
+      : null;
+    if (!resolvedRaw) {
+      for (let i = list.length - 1; i >= 0; i--) {
+        const u = list[i]?.params?.update;
+        if (u?.sessionUpdate === 'usage_update') {
+          resolvedRaw = { used: Math.max(0, Number(u.used) || 0), size: Math.max(0, Number(u.size) || 0) };
+          break;
+        }
+      }
+    }
+    if (resolvedRaw && (resolvedRaw.size || resolvedRaw.used)) {
+      this.historyRawUsages.set(id, resolvedRaw);
+    }
     for (const key of [...this.historyUpdates.keys()]) {
       if (this.historyUpdates.size <= HISTORY_KEEP) break;
       if (key === id || this.turns.has(key)) continue;
       this.historyUpdates.delete(key);
       this.historyDiskStamps.delete(key);
+      this.historyRawUsages.delete(key);
     }
   }
 
   // 用磁盘快读结果预热内存历史：之后该会话续聊可直接走 session/resume（不必再跑慢 session/load），
   // 若已有实时挂载历史则仅在显式 force 时覆盖。
-  seedHistory(sessionId, updates, { diskStamp = '', force = false } = {}) {
+  seedHistory(sessionId, updates, { diskStamp = '', rawUsage = null, force = false } = {}) {
     const id = String(sessionId || '');
     if (!id || !Array.isArray(updates)) return false;
     if (!force && this.historyUpdates.has(id)) {
       if (diskStamp && !this.historyDiskStamps.get(id)) {
         this.historyDiskStamps.set(id, String(diskStamp));
       }
+      if (rawUsage && (rawUsage.size || rawUsage.used) && !this.historyRawUsages.has(id)) {
+        this.historyRawUsages.set(id, {
+          used: Math.max(0, Number(rawUsage.used) || 0),
+          size: Math.max(0, Number(rawUsage.rawSize ?? rawUsage.size) || 0),
+        });
+      }
       return false;
     }
-    this._setHistory(id, [...updates], diskStamp);
+    this._setHistory(id, [...updates], diskStamp, rawUsage);
     return true;
   }
 
@@ -299,14 +354,14 @@ export class AcpClient {
         const key = opt.id || opt.category;
         if (key === 'model' && desired.model) return { ...opt, currentValue: desired.model };
         if (key === 'thought_level' && desired.thought_level) return { ...opt, currentValue: desired.thought_level };
-        if (key === 'mode' && desired.mode) return { ...opt, currentValue: toAcpMode(desired.mode) };
+        if (key === 'mode' && desired.mode) return { ...opt, currentValue: toAcpMode(desired.mode, [opt]) };
         return opt;
       }),
       bypassOn,
     );
     const baseModes = mounted?.modes || this.lastCatalog?.modes || null;
     const modes = baseModes
-      ? decorateModes(desired.mode ? { ...baseModes, currentModeId: toAcpMode(desired.mode) } : baseModes, bypassOn)
+      ? decorateModes(desired.mode ? { ...baseModes, currentModeId: toAcpMode(desired.mode, baseOpts) } : baseModes, bypassOn)
       : null;
     const baseModels = mounted?.models || this.lastCatalog?.models || null;
     const models = baseModels && desired.model
@@ -320,7 +375,7 @@ export class AcpClient {
       models,
       commands: mounted?.commands || [],
       title: mounted?.title || '',
-      rawUsage: mounted?.rawUsage || null,
+      rawUsage: mounted?.rawUsage || (id ? this.historyRawUsages.get(id) : null) || null,
       usage: mounted?.usage || null,
       tier: mounted?.tier || this.lastTier || null,
     };
@@ -359,6 +414,8 @@ export class AcpClient {
       crashCount: this.crashCount,
       lastExitReason: this.lastExitReason || null,
       authState: this.authState,
+      // 本机没登录、借着号池里哪个槽位号的登录（null = 用的是本机自己的登录）
+      loginSource: this.loginSource ? { accountId: this.loginSource.accountId, email: this.loginSource.email } : null,
       pid: this.proc?.pid || null,
       startedAt: this.startedAt || null,
       uptimeMs: this.startedAt && running ? Math.max(0, Date.now() - this.startedAt) : 0,
@@ -428,6 +485,45 @@ export class AcpClient {
         if (entry.sessionId !== id && entry.rootSessionId !== id) continue;
         const allow = pickAllowOption(entry.payload?.options);
         if (allow) this.answerPermission(entry.requestId, { optionId: allow.optionId, auto: true });
+      }
+    }
+  }
+
+  // 记下 agy 报来的真实模式（configOptions 必须是 agy 原样给的，没经 decorate 改写）
+  _noteAgentMode(sessionId, configOptions, modeId = '') {
+    const id = String(sessionId || '');
+    if (!id) return;
+    const fromOpts = Array.isArray(configOptions)
+      ? configOptions.find((c) => c && (c.id === 'mode' || c.category === 'mode'))?.currentValue
+      : '';
+    const val = String(fromOpts || modeId || '');
+    if (val && val !== BYPASS_MODE) this.agentModes.set(id, val);
+  }
+
+  // 放行会话在 agy 那头垫哪个模式：按 auto → accept-edits → default 挨个试，先成的算数。
+  // auto 按账号灰度，切号后列表可能过期（列表里有、设了却报不可用），所以被拒就接着试下一个；
+  // 全落不了地也不算失败——审批由 bridge 自动放，放行照常生效。
+  async _applyBypassBase(sessionId) {
+    const id = String(sessionId || '');
+    const mounted = this.mountedSessions.get(id);
+    if (!mounted) return;
+    const real = this.agentModes.get(id) || '';
+    if (isBypassExitMode(real)) return;
+    for (const value of bypassBaseCandidates(mounted.configOptions)) {
+      if (real === value) return;
+      try {
+        const res = await this.request('session/set_config_option', { sessionId: id, configId: 'mode', value }, 20_000);
+        this.agentModes.set(id, value);
+        const now = this.mountedSessions.get(id);
+        if (res?.configOptions && now) {
+          this._noteAgentMode(id, res.configOptions);
+          now.configOptions = res.configOptions;
+          if (this.lastCatalog) this.lastCatalog.configOptions = this._decorCatalog(res.configOptions);
+        }
+        return;
+      } catch (err) {
+        // 只有 agy 明确拒绝（这个号没有这档）才换下一个；超时、进程没了就别再试
+        if (err?.code === undefined || err?.code === null) return;
       }
     }
   }
@@ -519,8 +615,11 @@ export class AcpClient {
     const id = String(sessionId || '');
     this.knownSessions.delete(id);
     this.mountedSessions.delete(id);
+    this.premounted.delete(id);
+    this.spareSessions.delete(id);
     this.historyUpdates.delete(id);
     this.historyDiskStamps.delete(id);
+    this.historyRawUsages.delete(id);
   }
 
   /**
@@ -556,7 +655,65 @@ export class AcpClient {
     return bootPromise;
   }
 
+  // 起进程 + 本机没登录时借号池槽位号的登录（GitHub muse-bridge#10，见 pool/borrow-login.mjs）。
+  // 数据目录里有它自己的凭据 → 照常起；借过 → 接着借（借的号没了就换 / 撤）；目录里什么都没有、号池里又有槽位号 →
+  // 起来先拿 session/list 探一下（Windows 的登录在钥匙串里，看文件看不出来），回 Authentication required 才借、按文件凭据重起。
   async _spawnAndInitialize(mySeq) {
+    const bl = this._poolLoginEnabled() ? await import('../pool/borrow-login.mjs') : null;
+    let state = bl ? bl.loginState(this.dataDir) : 'own';
+    this.loginSource = state === 'borrowed' ? bl.installBorrowedLogin(this.dataDir) : null;
+    if (state === 'borrowed' && !this.loginSource) state = 'none';
+    this._noteLoginSource();
+    const info = await this._spawnOnce(mySeq, !!this.loginSource);
+    if (state !== 'none' || !bl.canBorrow()) return info;
+    if (await this._probeLogin(mySeq) !== false) return info;
+    const got = bl.installBorrowedLogin(this.dataDir);
+    if (!got || mySeq !== this.bootSeq || this.shuttingDown) return info;
+    console.log(`[agy] ${this.label}：本机没登录 Antigravity，借号池里的 ${got.email || got.accountId} 登录，按文件凭据重起`);
+    this._discardFreshProcess();
+    this.loginSource = got;
+    this._noteLoginSource();
+    const info2 = await this._spawnOnce(mySeq, true);
+    await this._probeLogin(mySeq);
+    return info2;
+  }
+
+  // 真 agy、有数据目录的进程才借；测试里的假 agent（command）要显式 poolLogin:true
+  _poolLoginEnabled() {
+    if (!this.dataDir) return false;
+    return this.poolLogin === true || (this.poolLogin !== false && !this.command);
+  }
+
+  _noteLoginSource() {
+    try { this.onLoginSource?.(this.loginSource || null); } catch {}
+  }
+
+  // 刚起的进程探登录：true 登录着、false 没登录（Authentication required）、null 说不准（超时之类，按登录着处理）
+  async _probeLogin(mySeq) {
+    try {
+      await this._requestRaw('session/list', {}, 20_000);
+      if (mySeq === this.bootSeq) this.authState = 'authed';
+      return true;
+    } catch (err) {
+      return AUTH_ERROR_RE.test(String(err?.message || '')) ? false : null;
+    }
+  }
+
+  // 刚起、还没挂任何会话的进程：悄悄收掉，不算崩溃、不触发自动恢复（_handleProcessExit 见 this.proc 已换掉就不管）
+  _discardFreshProcess() {
+    const proc = this.proc;
+    this.proc = null;
+    this.ready = false;
+    this.startedAt = 0;
+    clearTimeout(this.stableTimer);
+    this.stableTimer = null;
+    try { this.reader?.close(); } catch {}
+    this.reader = null;
+    this.authState = null;
+    if (proc) killProcessTree(proc);
+  }
+
+  async _spawnOnce(mySeq, fileStore = false) {
     // 守护进程放到独立空且只读的目录启动：既避免无工作区记录的历史会话混入真实项目，也确保误写 daemon-cwd 当场失败
     prepareReadOnlyDaemonDir(this.daemonCwd);
     if (this.logFile) {
@@ -593,13 +750,15 @@ export class AcpClient {
     let spawnEnv = this.env;
     if (!this.command && process.env.AGY_NO_UPSTREAM !== '1') {
       const { ensureAgyUpstream } = await import('../pool/upstream.mjs');
-      const upstreamUrl = await ensureAgyUpstream();
+      const upstreamUrl = await ensureAgyUpstream(this.upstreamScope);
       if (upstreamUrl) {
         acpArgs.push('--cloud_code_endpoint', upstreamUrl);
         // 避免子进程把本机回环上游代理错误转发到系统 HTTP_PROXY / Clash。
         spawnEnv = withLoopbackNoProxy(this.env || process.env);
       }
     }
+    // 借来的登录是文件凭据：让 agy 走文件、别去系统钥匙串里找（见 pool/borrow-login.mjs）
+    if (fileStore) spawnEnv = { ...(spawnEnv || process.env), SSH_CONNECTION: '127.0.0.1 1 127.0.0.1 22' };
 
     let proc;
     try {
@@ -704,6 +863,7 @@ export class AcpClient {
     this.ready = false;
     this.startedAt = 0;
     this.mountedSessions.clear();
+    this.premounted.clear();
     this.subagentResumed.clear();
     this.subagentResuming.clear();
     try { this.reader?.close(); } catch {}
@@ -846,7 +1006,7 @@ export class AcpClient {
         const err = new Error(msg.error.message || JSON.stringify(msg.error));
         err.code = msg.error.code;
         err.data = msg.error.data;
-        if (/unauth|not logged in|login required|authentication/i.test(err.message)) {
+        if (AUTH_ERROR_RE.test(err.message)) {
           this.authState = 'logged_out';
           this.lastTier = null;
         }
@@ -948,7 +1108,29 @@ export class AcpClient {
         resolved(no ? 'selected' : 'cancelled', no ? String(no.optionId) : null);
         return;
       }
-      if (verdict && verdict.behavior === 'allow') {
+      // 协作空间里开着「先问我」（整分支审查 M2）：派活 / 发消息一定上卡——插件说放行、完全放行都不越过（插件放行当作没表态），
+      // 并去掉「始终允许」那一类选项。Claude 那边插件放行后工具里还有一道兜底问答卡，agy 没有，所以在这里挡。
+      // 这一轮里按开跑时算好的 turn.collabStrict；不在一轮里按这个会话的文件夹现算（拿不到目录 = false，维持原口径）。
+      // 协作空间外、或没开「先问我」：strict 为假，插件放行、自动放行的判断与原来一字不差
+      let strict = false;
+      try {
+        strict = isCollabAskTool(payload.toolCall)
+          && (inTurn ? turn.collabStrict === true : this.bgHandlers?.collabStrict?.(rootSid) === true);
+      } catch { strict = false; }
+      if (strict && Array.isArray(payload.options)) {
+        const kept = payload.options.filter((o) => !isAlwaysAllowOption(o));
+        if (kept.length !== payload.options.length) {
+          // 去掉之后一个允许项都不剩（agy 只给了「始终允许」和拒绝）：不去掉，宁可让 agy 记住一次授权，也别让卡上只剩「拒绝」、
+          // 这个空间里派活发消息彻底做不成（整分支审查 R1；真 agy 对 MCP 工具给哪些选项待上线后看一张真卡再定）
+          if (pickAllowOption(kept)) payload = { ...payload, options: kept };
+          else {
+            try {
+              console.warn(`[agy] 「先问我」审批卡：${payload.toolCall?.name || '?'} 的选项里只有「始终允许」这一类允许项，保留原选项（${payload.options.map((o) => `${o?.optionId}:${o?.kind}`).join(', ')}）`);
+            } catch {}
+          }
+        }
+      }
+      if (verdict && verdict.behavior === 'allow' && !strict) {
         const allow = pickAllowOption(payload.options);
         if (allow) {
           try { this._send({ id: rpcId, result: { outcome: { outcome: 'selected', optionId: String(allow.optionId) } } }); } catch {}
@@ -964,7 +1146,9 @@ export class AcpClient {
       }
 
       const bypassOn = Boolean(rootSid && (this.isBypass(rootSid) || this.bgHandlers?.isBypass?.(rootSid)));
-      const autoAllow = !forceAsk && (bypassOn || bridgeToolAutoAllow(payload.toolCall)) ? pickAllowOption(payload.options) : null;
+      // 「先问我」按这一轮开跑时算好的（turn.collabAskFirst）；不在一轮里（后台唤醒的审批）按开着算
+      const askFirst = inTurn ? turn.collabAskFirst !== false : true;
+      const autoAllow = !forceAsk && !strict && (bypassOn || bridgeToolAutoAllow(payload.toolCall, { askFirst })) ? pickAllowOption(payload.options) : null;
       if (autoAllow) {
         try {
           this._send({ id: rpcId, result: { outcome: { outcome: 'selected', optionId: String(autoAllow.optionId) } } });
@@ -1191,6 +1375,9 @@ export class AcpClient {
 
     const prevMounted = this.mountedSessions.get(id) || {};
     const bypassOn = this.isBypass(id);
+    if (result.configOptions || result.modes?.currentModeId) {
+      this._noteAgentMode(id, result.configOptions, result.modes?.currentModeId);
+    }
     const snapshot = {
       sessionId: id,
       cwd: params.cwd || prevMounted.cwd || '',
@@ -1199,7 +1386,7 @@ export class AcpClient {
       configOptions: decorateModeOptions(result.configOptions || prevMounted.configOptions || [], bypassOn),
       commands: prevMounted.commands || [],
       title: prevMounted.title || '',
-      rawUsage: prevMounted.rawUsage || null,
+      rawUsage: prevMounted.rawUsage || this.historyRawUsages.get(id) || null,
       usage: prevMounted.usage || null,
       tier: tier || prevMounted.tier || this.lastTier || null,
       lastActiveAt: Date.now(),
@@ -1220,13 +1407,16 @@ export class AcpClient {
     // 子代理仅为接通权限审批流而临时 resume：忽略其 session/update，免得冲掉主会话的目录/配置缓存或塞进历史
     if (this.subagentRoots.has(sessionId) && !this.mountedSessions.has(sessionId)) return;
 
-    // 放行中的会话被 agy 自己切到了 auto 以外的模式（比如模型调用切模式工具进计划）→ 视为退出放行；
+    // 放行中的会话被 agy 自己切进了计划模式（模型调用切模式工具）→ 视为退出放行。别的模式不算：
+    // agy 在切号、换模型、上游抖动时会把模式推回 default（auto 按账号灰度），那不是用户或模型的意思，
+    // 放行由 bridge 自动允许审批兜着，照旧生效。
     // 补发配置（model -> thought_level -> mode）途中 agy 推回的旧 mode 是中间态，不在此判定
-    if (this.isBypass(sessionId) && !this.applyingConfig.has(sessionId)) {
+    {
       const agentMode = update.sessionUpdate === 'current_mode_update'
         ? update.currentModeId
         : (update.sessionUpdate === 'config_option_update' ? extractConfigSummary(update.configOptions).mode : null);
-      if (agentMode && agentMode !== BYPASS_BASE_MODE && agentMode !== BYPASS_MODE) {
+      if (agentMode) this._noteAgentMode(sessionId, null, agentMode);
+      if (agentMode && isBypassExitMode(agentMode) && this.isBypass(sessionId) && !this.applyingConfig.has(sessionId)) {
         this.rememberSession(sessionId, { desiredConfig: { mode: agentMode } });
       }
     }
@@ -1251,6 +1441,7 @@ export class AcpClient {
         warmAgyContextLimits(this);
         const rawUsage = { used: Math.max(0, Number(update.used) || 0), size: Math.max(0, Number(update.size) || 0) };
         mounted.rawUsage = rawUsage;
+        this.historyRawUsages.set(sessionId, rawUsage);
         mounted.usage = this._resolveSessionUsage(sessionId, rawUsage) || rawUsage;
       }
     }
@@ -1306,6 +1497,8 @@ export class AcpClient {
     const id = String(sessionId || '');
     if (!id) return true;
     if (this.turns.has(id) || this.inflightLoads.has(id) || this.sessionLocks.has(id)) return true;
+    // 预建的新会话等着被下一次「新建」拿走，不能被空闲上限挤掉
+    if (this.spareSessions.has(id)) return true;
     for (const entry of this.pendingPermissions.values()) {
       if (entry.sessionId === id || entry.rootSessionId === id || entry.sourceSessionId === id) return true;
     }
@@ -1341,6 +1534,21 @@ export class AcpClient {
   async createSession({ cwd, mcpServers = [], systemPromptAppend = '', additionalDirectories = [], desiredConfig = {} } = {}) {
     const rawDir = cwd || os.homedir();
     const workDir = normalizeAgyPath(rawDir) || rawDir;
+
+    const spareId = this._claimSpare(mountSigOf({ cwd, mcpServers, systemPromptAppend, additionalDirectories }));
+    if (spareId) {
+      this.rememberSession(spareId, {
+        cwd: workDir, forceCwd: true, mcpServers, systemPromptAppend, additionalDirectories, desiredConfig,
+      });
+      let snapshot = this.mountedSessions.get(spareId);
+      snapshot.lastActiveAt = Date.now();
+      if (desiredConfig && Object.keys(desiredConfig).length > 0) {
+        snapshot = await this.applyDesiredConfig(spareId, desiredConfig);
+      }
+      this._evictIdleMountedSessions(spareId);
+      return snapshot;
+    }
+
     const meta = buildAntigravityMeta({ systemPromptAppend, additionalDirectories });
     const result = await this.request('session/new', {
       cwd: workDir,
@@ -1369,6 +1577,114 @@ export class AcpClient {
     return snapshot;
   }
 
+  // 先等进行中的空闲重启（工具指纹变了时会在这之前触发），再占「准备中」的位：期间不被空闲重启打断
+  async _whilePreparing(fn) {
+    while (this._idleRestartPromise) {
+      try { await this._idleRestartPromise; } catch {}
+    }
+    this.preparingTurns += 1;
+    try {
+      return await fn();
+    } finally {
+      this.preparingTurns = Math.max(0, this.preparingTurns - 1);
+      this._scheduleIdleRestartCheck();
+    }
+  }
+
+  /**
+   * 预建一个新会话（session/new，不发 prompt）备着：用户在新建页打字时调，真发出第一句时 createSession 按挂载指纹拿走它。
+   * 返回 sessionId。被拿走前它不进任何一轮、受保护不被空闲上限挤掉；用不上时由调用方 discardSpare。
+   * onClaim(sessionId)：被 createSession 拿走的那一刻同步调一次（预建方据此不再把它当备用、不收尸）。
+   */
+  async prepareSpareSession({ cwd, mcpServers = [], systemPromptAppend = '', additionalDirectories = [], onClaim = null } = {}) {
+    return this._whilePreparing(async () => {
+      await this.ensureStarted();
+      const rawDir = cwd || os.homedir();
+      const workDir = normalizeAgyPath(rawDir) || rawDir;
+      const meta = buildAntigravityMeta({ systemPromptAppend, additionalDirectories });
+      const result = await this.request('session/new', {
+        cwd: workDir,
+        mcpServers,
+        ...(meta ? { _meta: meta } : {}),
+      }, 45_000);
+      const sessionId = String(result.sessionId || '');
+      if (!sessionId) throw new Error('Antigravity ACP 未返回 sessionId');
+      this.rememberSession(sessionId, {
+        cwd: workDir, forceCwd: true, mcpServers, systemPromptAppend, additionalDirectories,
+      });
+      this._recordSessionResult(sessionId, result, { cwd: workDir });
+      this._setHistory(sessionId, []);
+      this.spareSessions.set(sessionId, {
+        sig: mountSigOf({ cwd, mcpServers, systemPromptAppend, additionalDirectories }),
+        at: Date.now(),
+        onClaim: typeof onClaim === 'function' ? onClaim : null,
+      });
+      this._evictIdleMountedSessions(sessionId);
+      return sessionId;
+    });
+  }
+
+  isSpareSession(sessionId) {
+    return this.spareSessions.has(String(sessionId || ''));
+  }
+
+  /** 预建的会话还能不能用（还挂在当前进程里；进程换过就不能了） */
+  spareAlive(sessionId) {
+    const id = String(sessionId || '');
+    return this.spareSessions.has(id) && this.mountedSessions.has(id);
+  }
+
+  // 指纹一致、还挂着的预建会话：从备用里摘掉并交出 id；指纹一致但进程换过、已经挂不着的只摘掉（由预建方收尸）
+  _claimSpare(sig) {
+    for (const [id, sp] of this.spareSessions) {
+      if (sp.sig !== sig) continue;
+      if (!this.mountedSessions.has(id)) continue;
+      this.spareSessions.delete(id);
+      try { sp.onClaim?.(id); } catch {}
+      return id;
+    }
+    return '';
+  }
+
+  /** 丢掉一个没用上的预建会话：关掉挂载、忘掉记录（agy 那边的文件由调用方删） */
+  async discardSpare(sessionId) {
+    const id = String(sessionId || '');
+    if (!this.spareSessions.has(id)) return false;
+    this.spareSessions.delete(id);
+    try { await this.closeSession(id); } catch {}
+    this.forgetSession(id);
+    return true;
+  }
+
+  /**
+   * 预挂载：用户点开一个没挂着的会话时，趁他看历史、打字先 session/resume 挂上（起 worker、拉控制面、预热 MCP）。
+   * 只挂内存里已有历史的会话（否则真发消息时会走 session/load，挂了也白挂）；在跑、已挂着的不动。
+   */
+  async premountSession(sessionId, opts = {}) {
+    const id = String(sessionId || '');
+    if (!id || this.turns.has(id) || this.mountedSessions.has(id) || !this.historyUpdates.has(id)) return null;
+    return this._whilePreparing(() => this._withSessionLock(id, async () => {
+      if (this.turns.has(id) || this.mountedSessions.has(id) || !this.historyUpdates.has(id)) return null;
+      const snap = await this._ensureSessionMountedUnlocked(id, opts);
+      this.premounted.set(id, mountSigOf(opts));
+      return snap;
+    }));
+  }
+
+  // 预挂载的会话第一次被一轮用上：挂载参数和预挂载时一样就直接用；不一样（比如这一轮带了别的目录里的附件）
+  // 就先关掉、按这一轮的参数重挂，和没预挂载时完全一样。调用方须已持有该会话的锁。
+  async _settlePremountUnlocked(sessionId, opts = {}) {
+    const id = String(sessionId || '');
+    const sig = this.premounted.get(id);
+    if (sig === undefined) return;
+    this.premounted.delete(id);
+    if (sig === mountSigOf(opts) || !this.mountedSessions.has(id)) return;
+    try {
+      await this.request('session/close', { sessionId: id }, 10_000);
+    } catch {}
+    this.mountedSessions.delete(id);
+  }
+
   // 按 model -> thought_level -> mode 顺序补发配置：切模型会改变 thought_level 的可选集合，顺序反了可能报档位不存在
   async applyDesiredConfig(sessionId, desired = {}) {
     const id = String(sessionId || '');
@@ -1388,17 +1704,35 @@ export class AcpClient {
       const opt = opts.find((c) => c && (c.id === configId || c.category === configId));
       if (opt) {
         // 快照里的模式值可能已被改写成 bypass，比较时按 agy 的真实值
-        const cur = configId === 'mode' ? toAcpMode(String(opt.currentValue)) : String(opt.currentValue);
+        const cur = configId === 'mode'
+          ? (this.agentModes.get(id) || (String(opt.currentValue) === BYPASS_MODE ? '' : String(opt.currentValue)))
+          : String(opt.currentValue);
         if (cur === String(targetVal)) return;
         const allowed = flattenConfigValues(opt);
         if (allowed.length > 0 && !allowed.includes(String(targetVal))) return;
+      } else if (configId === 'thought_level' && opts.length) {
+        // 已拿到这个会话的配置项、里面却没有思考档：当前模型不提供（比如 Orchestrator 系列）。
+        // 照发 agy 会报 Thinking level "high" is not offered，整轮失败（GitHub bridge#9）
+        return;
       }
-      const res = await this.request('session/set_config_option', {
-        sessionId: id,
-        configId: opt?.id || configId,
-        value: String(targetVal),
-      }, 20_000);
+      let res;
+      try {
+        res = await this.request('session/set_config_option', {
+          sessionId: id,
+          configId: opt?.id || configId,
+          value: String(targetVal),
+        }, 20_000);
+      } catch (err) {
+        // 思考档只是偏好：设不上（配置快照还是旧模型的、档位已不提供）就按模型自己的档位跑，别让整轮失败
+        if (configId === 'thought_level') {
+          console.log(`[agy] 会话 ${id} 跳过思考档 ${targetVal}：${err?.message || err}`);
+          return;
+        }
+        throw err;
+      }
+      if (configId === 'mode') this.agentModes.set(id, String(targetVal));
       if (res?.configOptions && mounted) {
+        this._noteAgentMode(id, res.configOptions);
         mounted.configOptions = res.configOptions;
         if (this.lastCatalog) this.lastCatalog.configOptions = this._decorCatalog(res.configOptions);
       }
@@ -1408,7 +1742,8 @@ export class AcpClient {
     try {
       if (desired.model) await applyOne('model', desired.model);
       if (desired.thought_level) await applyOne('thought_level', desired.thought_level);
-      if (desired.mode) await applyOne('mode', toAcpMode(desired.mode));
+      if (desired.mode === BYPASS_MODE) await this._applyBypassBase(id);
+      else if (desired.mode) await applyOne('mode', desired.mode);
       this._syncBypass(id);
     } finally {
       this.applyingConfig.delete(id);
@@ -1639,20 +1974,23 @@ export class AcpClient {
       const prevMode = this.knownSessions.get(id)?.desiredConfig?.mode;
       if (key === 'mode') this.rememberSession(id, { desiredConfig: { mode: val } });
       let res;
-      try {
-        res = await this.request('session/set_config_option', {
-          sessionId: id,
-          configId: key,
-          value: key === 'mode' ? toAcpMode(val) : val,
-        }, 20_000);
-      } catch (err) {
-        if (key === 'mode') this.rememberSession(id, { desiredConfig: { mode: prevMode } });
-        throw err;
+      if (key === 'mode' && val === BYPASS_MODE) {
+        // 放行不靠 agy 的哪个模式：垫底模式尽力设，设不上也照样放行
+        await this._applyBypassBase(id);
+      } else {
+        try {
+          res = await this.request('session/set_config_option', { sessionId: id, configId: key, value: val }, 20_000);
+        } catch (err) {
+          if (key === 'mode') this.rememberSession(id, { desiredConfig: { mode: prevMode } });
+          throw err;
+        }
+        if (key === 'mode') this.agentModes.set(id, val);
       }
 
       this.rememberSession(id, { ...sessionMeta, desiredConfig: desiredPatch });
       const mounted = this.mountedSessions.get(id);
       if (res?.configOptions && mounted) {
+        this._noteAgentMode(id, res.configOptions);
         mounted.configOptions = res.configOptions;
         if (this.lastCatalog) this.lastCatalog.configOptions = this._decorCatalog(res.configOptions);
       }
@@ -1677,11 +2015,16 @@ export class AcpClient {
       await this._ensureSessionMountedUnlocked(id, sessionMeta);
       const prevMode = this.knownSessions.get(id)?.desiredConfig?.mode;
       this.rememberSession(id, { desiredConfig: { mode: val } });
-      try {
-        await this.request('session/set_mode', { sessionId: id, modeId: toAcpMode(val) }, 20_000);
-      } catch (err) {
-        this.rememberSession(id, { desiredConfig: { mode: prevMode } });
-        throw err;
+      if (val === BYPASS_MODE) {
+        await this._applyBypassBase(id);
+      } else {
+        try {
+          await this.request('session/set_mode', { sessionId: id, modeId: val }, 20_000);
+        } catch (err) {
+          this.rememberSession(id, { desiredConfig: { mode: prevMode } });
+          throw err;
+        }
+        this.agentModes.set(id, val);
       }
       this.rememberSession(id, { ...sessionMeta, desiredConfig: { mode: val } });
       this._syncBypass(id);
@@ -1792,6 +2135,10 @@ export class AcpClient {
     onPermissionResolved,
     // 插件的审批策略（plugin-permission.mjs 造）：async (payload) → null | { behavior: 'allow' | 'deny' | 'ask', message? }
     permissionPolicy = null,
+    // 会话协作的「先问我」：false = 这一轮开会话 / 发消息不弹卡（只在协作空间里关了它时）；缺省 true（老口径）
+    collabAskFirst = true,
+    // 协作空间里且开着「先问我」：派活 / 发消息一定上卡（完全放行也不越过），不给「始终允许」
+    collabStrict = false,
     onQuestion,
     onQuestionResolved,
     // 这一轮正常收尾时问一句「后台还有没有要等的」：返回一组提示块就接着发（同一轮继续），返回空就真的结束。
@@ -1836,6 +2183,8 @@ export class AcpClient {
         onPermission,
         onPermissionResolved,
         permissionPolicy: typeof permissionPolicy === 'function' ? permissionPolicy : null,
+        collabAskFirst: collabAskFirst !== false,
+        collabStrict: collabStrict === true,
         onQuestion,
         onQuestionResolved,
         finish: (status, errorMsg = '', promptResult = null) => {
@@ -1925,6 +2274,7 @@ export class AcpClient {
             throw Object.assign(new Error('该 Antigravity 会话已有任务正在执行'), { status: 409 });
           }
           const mountOpts = { cwd, mcpServers, systemPromptAppend, additionalDirectories, desiredConfig };
+          await this._settlePremountUnlocked(targetSid, mountOpts);
           // 本进程还没有这个会话的历史（服务重启后直接续聊、或从别的端发来）：用 session/load 代替 resume 挂载，
           // 顺手拿到全量历史——之后有人在它跑的时候点开，才能看到这一轮之前的对话
           snapshot = this.historyUpdates.has(targetSid)

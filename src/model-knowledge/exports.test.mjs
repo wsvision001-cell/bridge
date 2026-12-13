@@ -19,7 +19,7 @@ function declared(file) {
   return names;
 }
 
-for (const base of ['knowledge', 'diagnose', 'editor', 'ratings', 'ladder', 'cache-ttl', 'index']) {
+for (const base of ['knowledge', 'diagnose', 'editor', 'ratings', 'ladder', 'cache-ttl', 'public', 'index']) {
   test(`${base}.d.mts 声明的导出与运行时一致`, async () => {
     const mod = await import(`./${base}.mjs`);
     const runtime = Object.keys(mod).sort();
@@ -91,6 +91,7 @@ test('地址和协议对不上：只有实测过的站说得肯定；中转的 �
   assert.deepEqual(K.protocolMismatch('anthropic', 'https://token-plan-cn.xiaomimimo.com/v1'), { to: 'openai', alt: 'https://token-plan-cn.xiaomimimo.com/anthropic', sure: true });
   assert.equal(K.protocolMismatch('anthropic', 'https://relay.example.com/v1').sure, false);
   assert.equal(K.protocolMismatch('anthropic', 'https://api.anthropic.com/v1'), null);
+  assert.equal(K.protocolMismatch('anthropic', 'https://api.commandcode.ai/provider/v1'), null, 'Command Code 的 /provider/v1 下 /messages 与 /chat/completions 并存');
   assert.equal(K.protocolMismatch('openai', 'https://x.example.com/anthropic').sure, true);
   assert.match(D.endpointHint('anthropic', 'https://relay.example.com/v1'), /^有的服务/);
   assert.match(D.endpointHint('anthropic', 'https://token-plan-cn.xiaomimimo.com/v1'), /^这个站/);

@@ -7,6 +7,7 @@
   import { collab, loadPeerHolds, resolvePeerHolds } from '../../lib/sessionFamily.svelte.js';
   import { IS_CSNAP } from '../../lib/csnap.js';
   import { t, tr } from '../../lib/i18n.js';
+  import { bandIn, bandOut } from '../../lib/transitions.js';
 
   $effect(() => { if (session.id && !IS_CSNAP) loadPeerHolds(session.id); });
   const items = $derived(session.id ? collab.holds[session.id] || [] : []);
@@ -19,8 +20,8 @@
   };
   const why = $derived([...new Set(items.map((x) => CAUSE[x.cause]).filter(Boolean))].join(' '));
   const msg = $derived(items.length === 1
-    ? t('{name}（{src}）发来一条消息，等你确认', { name: items[0].name || t('未命名会话'), src: srcOf(items[0]) })
-    : t('{n} 条其它 Claude 会话的消息等你确认', { n: items.length }));
+    ? t('来自 {name}（{src}）的消息待确认', { name: items[0].name || t('未命名会话'), src: srcOf(items[0]) })
+    : t('{n} 条来自其他 Claude 会话的消息待确认', { n: items.length }));
   let busy = $state(false);
   let err = $state('');
   async function act(action) {
@@ -33,7 +34,7 @@
 </script>
 
 {#if items.length && !IS_CSNAP}
-  <div class="band" role="status" aria-live="polite">
+  <div class="band" in:bandIn out:bandOut role="status" aria-live="polite">
     <div class="band-main">
       <span class="band-msg">{msg}</span>
       {#if items.length > 1}<span class="band-who">{items.map((x) => x.name || srcOf(x)).join('、')}</span>{/if}

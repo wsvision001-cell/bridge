@@ -71,13 +71,22 @@ export function behaviorSettings() {
 }
 
 /**
+ * 这一轮要的推理摘要档。设置里的「自动」存成空串，这里真按 auto 下发：
+ * Codex 自带的模型目录给每个型号的 default_reasoning_summary 都是 none，「跟随 Codex」= 一个字的思考都不回，
+ * 长时间只想不动手时界面一片空白（12-02 维护者报「出完图后过程截断了」，实为三分钟纯思考没有摘要）。
+ */
+export function reasoningSummaryOf(b = behaviorSettings()) {
+  return b.reasoningSummary || 'auto';
+}
+
+/**
  * 行为设置 → 建线程的参数：config 覆盖、[features] 开关的入参、要追加的指令（空串 = 没有）。
  * @returns {{ config: object, features: { userInputInDefaultMode: boolean }, instructions: string }}
  */
 export function behaviorThreadParams(b = behaviorSettings()) {
   const config = {};
   if (b.webSearch) config.web_search = b.webSearch;
-  if (b.reasoningSummary) config.model_reasoning_summary = b.reasoningSummary;
+  config.model_reasoning_summary = reasoningSummaryOf(b);
   if (b.verbosity) config.model_verbosity = b.verbosity;
   if (b.networkAccess) config.sandbox_workspace_write = { network_access: true };
   return { config, features: { userInputInDefaultMode: b.askUser !== false }, instructions: String(b.instructions || '').trim() };

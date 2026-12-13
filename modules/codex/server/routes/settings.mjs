@@ -26,7 +26,7 @@ function cliInfo() {
   if (file && process.env.CODEX_BIN && path.resolve(process.env.CODEX_BIN) === path.resolve(file)) source = 'env';
   else if (under(file, BUNDLED_CODEX_DIR)) source = 'bundled';
   else if (hit?.appServerArgs) source = 'download';
-  else if (under(file, path.join(localapp, 'OpenAI', 'Codex'))) source = 'desktop';
+  else if (under(file, path.join(localapp, 'OpenAI', 'Codex')) || /[\\/]WindowsApps[\\/]OpenAI\.Codex_/i.test(file)) source = 'desktop';   // 后者是商店版
   else if (under(file, path.join(os.homedir(), '.codex'))) source = 'plugin';
   else if (under(file, path.join(appdata, 'npm'))) source = 'npm';
   let version = null;

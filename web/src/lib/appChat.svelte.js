@@ -299,7 +299,7 @@ export class AppChat {
       case 'done': return this.finishTurn({ ok: ev.ok, interrupted: !!ev.interrupted, result: ev.result });
       case 'error': {
         const m = this.curMsg();
-        const msg = tr(String(ev.message || '')) || t('这一轮出错了');
+        const msg = tr(String(ev.message || '')) || t('这一轮失败');
         if (m) m.error = msg; else this.error = msg;
         return this.finishTurn({ errored: true });
       }

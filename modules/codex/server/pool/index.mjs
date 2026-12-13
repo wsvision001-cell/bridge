@@ -12,6 +12,7 @@ import { pickAccount, loggedIn } from './router.mjs';
 import { readLimits, cachedLimits, cooling, resetCredits, onLimitsChange } from './limits.mjs';
 import { activeFlows, onLoginChange, cleanupPending } from './login.mjs';
 import { onCatalogChange } from '../models/catalog.mjs';
+import { freezeView, isFrozen } from '@bridge/core/runtime/pool-freeze.mjs';
 
 export { LOCAL_ID } from './accounts.mjs';
 
@@ -19,7 +20,7 @@ const err = (status, message, code) => Object.assign(new Error(message), { statu
 
 const REASON_TEXT = {
   'none-shared': '管理员还没有共享 Codex 账号',
-  'none-available': '号池里暂时没有可用的 Codex 账号（都在冷却、停用或未登录）',
+  'none-available': '号池里暂时没有可用的 Codex 账号（都在冷却、停用、冻结或未登录）',
 };
 
 /** 账号的 CODEX_HOME（兼容旧调用：传 id）。 */
@@ -30,7 +31,14 @@ function checkReach(ctx, a, { existing }) {
   if (ctx?.kind !== 'admin' && !a.shared) throw err(403, '这个 Codex 账号没有共享给你', 'not-shared');
   if (a.disabled) throw err(409, `Codex 账号「${a.label || a.id}」已停用`, 'account-disabled');
   if (a.pending) throw err(409, `Codex 账号「${a.label || a.id}」还没登录完成`, 'account-pending');
+  // 已有会话钉在冻结的号上：发消息那条路（codex.mjs）会先把它迁走；走到这里说明没号可迁，或者是排队 / 压缩这类不迁的操作
+  if (isFrozen(a)) {
+    throw err(409, existing ? `这个会话所在的 Codex 账号「${a.label || a.id}」冻结了，号池里暂时没有能接手的号` : `Codex 账号「${a.label || a.id}」冻结着`, 'account-frozen');
+  }
 }
+
+/** 这个号此刻是否冻结着（给编排判断要不要先把会话迁走）。 */
+export function accountFrozen(id) { return isFrozen(accounts.getAccount(id)); }
 
 /**
  * 这一轮用哪个号、哪个进程。accountId：已有会话的号（sidecar）或管理员指定的号；不给就按选号策略挑。
@@ -84,7 +92,7 @@ export function useThreadServer(ctx, { accountId = null } = {}) {
 // ── 快照 ──────────────────────────────────────────────────────────────────────
 
 function publicAccount(a, { admin }) {
-  const base = { id: a.id, label: a.label || a.id, kind: a.kind, plan: a.plan || null, shared: !!a.shared, disabled: !!a.disabled };
+  const base = { id: a.id, label: a.label || a.id, kind: a.kind, plan: a.plan || null, shared: !!a.shared, disabled: !!a.disabled, ...freezeView(a) };
   if (!admin) return base;
   return {
     ...base,
@@ -97,7 +105,7 @@ function publicAccount(a, { admin }) {
 /** 号池快照。管理员看全量；成员只看共享号的名字、套餐与额度概况。 */
 export async function poolSnapshot(ctx, { withLimits = false, force = false } = {}) {
   const admin = ctx?.kind === 'admin';
-  const list = accounts.listAccounts().filter((a) => admin || (a.shared && !a.disabled && !a.pending));
+  const list = accounts.listAccounts().filter((a) => admin || (a.shared && !a.disabled && !a.pending && !isFrozen(a) && loggedIn(a)));
   const out = list.map((a) => publicAccount(a, { admin }));
   if (withLimits) {
     await Promise.all(out.map(async (a) => { try { a.limits = await readLimits(a.id, { force }); } catch { a.limits = null; } }));

@@ -2,7 +2,8 @@
   // 型号菜单（输入框右下的型号胶囊呼出）：从胶囊里长出来的一张面板（ui/MorphPanel：iOS 下拉按钮的展开 / 收起）。两页：
   //  · 型号页：顶上「模型」+ 当前服务胶囊（厂商标 + 名称 + ›）；型号列表（单选，名称 + 一行能力摘要，当前那个右侧墨色勾；
   //    多了（> 8）出搜索框，id 带 vendor/ 前缀的按前缀分组；放不下自己滚，下面的思考深度不跟着滚走）；思考深度（iOS 带刻度的
-  //    液态玻璃滑块，档名用官方原文；只有开 / 关两档的型号换成开关）；Fast mode（型号支持才露出，iOS 液态玻璃开关）。
+  //    液态玻璃滑块，档名用官方原文；只有开 / 关两档的型号换成开关）；速度（型号有速度档才露出：一行「速度」+ 只有图形的
+  //    胶囊分段 SpeedSeg——空心闪电 / 闪电 / 双闪电，只有 Fast 的型号两段；样稿 bridge前端设计/speed-tier-demo）。
   //  · 服务页：点服务胶囊，同一块面板原地变成服务列表（iOS 子菜单那样：内容横着换页、面板跟着长高 / 缩短，不另开浮层）。
   //    点一家＝切过去，切好回到型号页列它的型号；底下是「添加服务」和「在模型中心管理」（宿主的模型中心能开时才有）。
   // 选型号 / 选档位不关菜单（可以先挑型号再挑档位）；两者都只写全局配置（POST /api/config，后发的赢），本机先上屏。
@@ -14,11 +15,13 @@
     hasHostModelHub,
     modelEfforts,
     modelsOf,
-    modelSupportsFast,
+    modelSpeeds,
     openHostModelHub,
     providerModels,
     setEffort,
-    setFast,
+    setSpeed,
+    speedWant,
+    type SpeedTier,
     setModel,
     switchVendor,
     vendorChoices,
@@ -26,6 +29,7 @@
     vendorInfo,
     vendorSwitchNote,
   } from "../../lib/state.svelte.ts";
+  import * as api from "../../lib/api.ts";
   import { haptic } from "../../lib/touch.ts";
   import { usePane } from "../../lib/pane.ts";
   import { reducedMotion } from "../../lib/motion.ts";
@@ -35,8 +39,11 @@
   import VendorLogo from "../brand/VendorLogo.svelte";
   import TextField from "../ui/TextField.svelte";
   import DepthTrack from "./DepthTrack.svelte";
+  import SpeedSeg from "./SpeedSeg.svelte";
   // @ts-ignore —— bridge 的 JS 组件、没有类型声明；下面按用到的参数收窄
   import ToggleRaw from "../../../../../web/src/components/ios27/Toggle.svelte";
+  // @ts-ignore —— bridge 的共用库（JS、没有类型声明）：速度档的规则与图形四个分页共用一份
+  import { tiersOf, effectiveTier } from "../../../../../web/src/lib/speedTier.js";
   import { fmtTokens } from "../../lib/model-knowledge.ts";
   import { t, tc, tr } from "../../lib/i18n.ts";
 
@@ -61,10 +68,11 @@
   const toggleOnly = $derived(efforts.length === 2 && efforts.includes("off"));
   const onLevel = $derived(efforts.find((e) => e !== "off") ?? "");
   const vid = $derived(vendorId());
-  // fast mode（参照 bridge 本体 Claude 分页）：只有支持的型号才露出开关；开关状态粘性——切去不支持的型号不清除，
-  // 只是不显示、服务端也不发，切回来照旧开着。
-  const fastOk = $derived(modelSupportsFast(app.config?.provider, app.config?.model));
-  const fastOn = $derived(app.config?.fast === true);
+  // 速度档：型号能选哪几档看服务端目录（模型中心官方 OpenAI 型号的 speeds；官方 Claude 的 fast mode 当成只有 Fast）。
+  // 记的是「想要的档」（全局粘性：切到档少的 / 没有速度档的型号不清），这里显示的是这个型号上生效的档（往下就近）
+  const speeds = $derived(modelSpeeds(app.config?.provider, app.config?.model));
+  const tiers = $derived<SpeedTier[]>(tiersOf(speeds));
+  const tierNow = $derived<SpeedTier>(effectiveTier(speedWant(app.config), speeds));
   const vendorName = $derived(vendorInfo(vid).name);
 
   // 型号多了才有搜索；按 id 的 vendor/ 前缀分组（不带前缀的归在一起、排最前）
@@ -89,12 +97,20 @@
     return m.group && label.startsWith(m.group + "/") ? label.slice(m.group.length + 1) : label;
   };
   // 没有说明文字的型号（自定义服务的）：能力摘要
+  // 本机模型（插件标了 local）：此刻的状态——已在显卡上写「已加载」，没加载写「用时加载」（选了以后第一条消息要等它加载）；不知道就不写
+  function localState(m: any): string {
+    if (!m.local || typeof m.loaded !== "boolean") return "";
+    return m.loaded ? t("已加载") : t("用时加载");
+  }
   function capsLine(m: any): string | undefined {
-    if (m.note) return tr(m.note);
+    const st = localState(m);
+    // 有说明文字的照旧用说明，本机型号把状态接在后面（别被说明挡掉）
+    if (m.note) return st ? `${tr(m.note)} · ${st}` : tr(m.note);
     const parts: string[] = [];
     if (m.ctx) parts.push(fmtTokens(m.ctx));
     if (m.image) parts.push(t("视觉"));
     if (m.alwaysThinks || (Array.isArray(m.efforts) && m.efforts.some((e: string) => e !== "off"))) parts.push(t("会思考"));
+    if (st) parts.push(st);
     return parts.length ? parts.join(" · ") : undefined;
   }
 
@@ -122,9 +138,25 @@
     void page;
     void shown.length;
     void efforts.length;
-    void fastOk;
+    void tiers.length;
     if (!open) return;
     void tick().then(() => panel?.refit());
+  });
+
+  // 打开菜单时重拉一次 /api/info，只换掉里面的型号目录：本机模型加载 / 卸载只改目录里的 loaded，
+  // 而 app.info 平时只在启动、保存配置时才拉。只动 catalog，别的状态（能力位、兼容提示）不碰；拉失败就照旧用手上那份
+  $effect(() => {
+    if (!open) return;
+    let alive = true;
+    void api
+      .getInfo()
+      .then((info: any) => {
+        if (alive && info && Array.isArray(info.catalog) && app.info) app.info = { ...app.info, catalog: info.catalog };
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
   });
 
   const choices = $derived(app.info ? vendorChoices() : []);
@@ -278,14 +310,11 @@
             </div>
           {/if}
 
-          {#if fastOk}
+          {#if tiers.length}
             <div class="sec">
               <div class="row">
-                <span class="row-body">
-                  <span class="row-t">Fast mode</span>
-                  <span class="row-d">{t("输出更快，按更高单价计费")}</span>
-                </span>
-                <Toggle checked={fastOn} label="Fast mode" onchange={() => void setFast(!fastOn)} />
+                <span class="row-t">{t("速度")}</span>
+                <SpeedSeg {tiers} value={tierNow} onpick={(v) => void setSpeed(v)} />
               </div>
             </div>
           {/if}
@@ -594,24 +623,12 @@
     min-height: 32px;
     padding-bottom: 2px;
   }
-  .row-body {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
   .row > .row-t {
     flex: 1;
   }
   .row-t {
     font-size: var(--fs-base);
     color: var(--text);
-    line-height: 1.35;
-  }
-  .row-d {
-    font-size: var(--fs-sm);
-    color: var(--text3);
     line-height: 1.35;
   }
 

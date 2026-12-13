@@ -71,6 +71,26 @@ codex-projects.json
 /codex/
 agy-projects.json
 /agy/
+# 跨 agent 协作空间登记（按账号落盘，管理员的在程序根；见 src/collab/spaces.mjs）
+collab-spaces.json
+collab-spaces.json.tmp
+# 会话协作的收件箱与连续唤醒计数（按账号落盘，见 src/runtime/session-family.mjs）
+collab-inbox.json
+collab-inbox.json.tmp
+# 跨会话调用台账（按账号落盘，见 src/collab/calls.mjs）
+collab-calls.json
+collab-calls.json.tmp
+# 「看过」的记录（人 × 会话看到哪一轮，按账号落盘，见 src/collab/seen.mjs）
+collab-seen.json
+collab-seen.json.tmp
+# 工作组记录（目标、看板、接任，按账号落盘，见 src/collab/groups/store.mjs）
+collab-groups.json
+collab-groups.json.tmp
+# 「谁擅长什么」的用户改动（按账号落盘，见 src/collab/strengths.mjs）
+collab-agents.json
+collab-agents.json.tmp
+# 共用记忆的台账与清单（按账号、按记忆目录落盘，见 src/collab/memory/ledger.mjs）
+collab-memory/
 # 快照对话：当前那只一次性桶的指针 + 桶本身（用户数据，见 src/claude-quick.mjs）
 claude-quick.json
 quickchat/
@@ -86,6 +106,8 @@ status.json
 # 5 小时限额重置后自动继续的待续会话（含重放用的身份头，见 src/runtime/limit-resume.mjs）
 claude-limit-resume.json
 claude-limit-resume.json.tmp
+# 设置 › Claude › 运行组件的更新进度与结果（空闲安装脚本 scripts/idle-restart.ps1 -SdkVersion 写，见 src/runtime/harness-version/claude.mjs）
+/harness-update/
 # 服务意外重启后待自动继续的会话（同样含重放用的身份头，见 src/runtime/restart-resume.mjs）
 claude-restart-resume.json
 claude-restart-resume.json.tmp
@@ -100,11 +122,15 @@ claude-session-prs.json.tmp
 /claude-providers/
 # 模型中心：两边共用的模型服务配置 + 加密的 Key（runtime/model-hub/registry.mjs）
 /model-hub/
+# 公开模型目录缓存（src/runtime/model-public-catalog.mjs）
+/model-knowledge/
 # Media Studio 的媒体服务：配置 + 加密的 Key / 服务账号、个人设置、任务记录（modules/studio/server/providers.mjs）
 /studio-providers/
 ctx-usage.json
 code-stats-cache.json
 code-stats-cache.json.tmp
+usage-stats-cache.json
+usage-stats-cache.json.tmp
 local-pc-broker.json
 desktop-host.json
 remote-control.state.json

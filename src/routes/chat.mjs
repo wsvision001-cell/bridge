@@ -33,9 +33,11 @@ import { touchSnap, SNAP_MAX_TURNS, snapAllowsFable } from './chat-snapshot.mjs'
 import { getLimitResume, setLimitAutoContinue } from '../runtime/limit-resume.mjs';
 import { FAMILY_REQ } from '../runtime/session-family.mjs';
 import { projectSourceNote } from './project-mode.mjs';
+import { isModeShape, modeFor } from '../runtime/claude-modes.mjs';
 import { registerPermissionRoutes } from '../runtime/permissions.mjs';
 import { supersedeOffer } from '../runtime/session-proposals.mjs';
 import { startTurnTiming, markTurn, handedTurn } from '../runtime/turn-timing.mjs';
+import { normSpeed } from '../runtime/speed-tier.mjs';
 
 // 内部字段 pluginOrigin（插件应用页面开的会话，plugins/page-chat.mjs）：只认带进程内身份标记（INTERNAL_IDENTITY）的请求、
 // 只对新会话、快照轮不给。清洗：插件 id / 应用 id 照命名规则，标签一行、≤60 字。不合格 = 不打标。
@@ -53,6 +55,11 @@ export function pluginOriginFor(req, parsed, { sessionId, isSnap } = {}) {
 // 同 pluginOrigin 只认进程内请求，网络上来的 body 写了也不认。值只认几个 agent id；插件事件 turn.start / turn.end 的 via、
 // 插件消息改写与提示的 turn.via 据此知道「这条不是用户本人发的」。排队消息重放不经内部请求，不带 via。
 const VIA_AGENTS = ['agy', 'dimensio', 'codex'];
+// bridge 里的某个会话经 bridge 操作（mcp__bridge__call 的 chat.send）发来的请求：不是真人。只认进程内请求（INTERNAL_IDENTITY），
+// 客户端 JSON 里带了也不算（伪造不了）。
+export function viaSessionFor(req, parsed) {
+  return !!(req && req[INTERNAL_IDENTITY] && parsed && parsed.viaSession === true);
+}
 export function viaAgentFor(req, parsed, { isSnap } = {}) {
   if (isSnap || !req || !req[INTERNAL_IDENTITY]) return '';
   const v = parsed && parsed.viaAgent;
@@ -83,6 +90,9 @@ export function clientOf(headers, parsed, url = '/api/chat') {
   const narrow = parsed.narrow === true;
   return { ua, source, fromPhone, originDevice, fromComputer, narrow };
 }
+
+// 插话也带上那条消息的客户端形态（agents/claude/turn-ledger.mjs 的 setTurnOrigin，插话只升不降）：手机文件工具、出图平台按它现判。
+export const steerClient = (headers, parsed, url) => { const c = clientOf(headers || {}, parsed || {}, url); return { phone: c.fromPhone, narrow: c.narrow }; };
 
 // 这条消息从哪台客户端发来（runtime/client-origins.mjs）：不进提示词，agent 要在用户本地做事时用 devices 工具现查。
 // 桌面客户端只认这个身份自己、没吊销的设备；手机顺手记进手机名册（机型从 UA 抠）。
@@ -146,8 +156,9 @@ export function registerChatRoutes(router, { authOk, identify }) {
       if (live && !live.done && typeof live.steer === 'function') {
         const r = removeItem(ctx.key, sid, itemId);
         if (!r.raw) return reply(404, { error: '这条排队消息已经不在了', items: r.items });
-        const uuid = live.steer({ message: r.raw.text, attachments: r.raw.attachments, origin: chatOrigin(ctx, { headers: r.raw.headers, body: r.raw.body, url: r.raw.url }) });
-        if (uuid) return reply(200, { items: r.items, steered: true, uuid });
+        const uuid = live.steer({ message: r.raw.text, attachments: r.raw.attachments, origin: chatOrigin(ctx, { headers: r.raw.headers, body: r.raw.body, url: r.raw.url }), client: steerClient(r.raw.headers, r.raw.body, r.raw.url) });
+        // 用户在队列里点「立即发送」= 真人在这一轮中途插话：记下，派活方收到的汇报带 driver="user"（session-family 的 turnEndedCore）
+        if (uuid) { live.userTouched = true; return reply(200, { items: r.items, steered: true, uuid }); }
         // 插不进（这一轮恰好在收尾 / 挂起等后台任务）：放回队首，收尾后第一个发
         enqueueFront(ctx.key, sid, r.raw);
         return reply(200, { items: listQueue(ctx.key, sid), deferred: true });
@@ -215,7 +226,9 @@ export function registerChatRoutes(router, { authOk, identify }) {
 
     let parsed;
     try {
-      parsed = JSON.parse(await readBody(req));
+      // 服务端自己发起的轮（会话派生 / 会话间消息，FAMILY_REQ 只挂在进程内的假请求上）：开子会话可以把附带文件的全文
+      // 放进第一条消息（mcp/session-tools.mjs 的 files，最多 80 万字），1MB 装不下；网上来的请求照旧 1MB
+      parsed = JSON.parse(await readBody(req, req[FAMILY_REQ] ? 16_000_000 : undefined));
     } catch {
       res.writeHead(400, { 'Content-Type': 'text/plain' });
       res.end('bad json');
@@ -302,14 +315,21 @@ export function registerChatRoutes(router, { authOk, identify }) {
     // Ultracode = 常驻动态工作流（Workflow 派一群子 agent，成本倍增器）：快照访客不给
     //（claude.mjs 对无 shell 的沙箱用户再拦一道；Workflow 工具对快照已 disallow）。
     const ultracode = picked.ultracode && !isSnap;
-    const fast = parsed.fast === true && !isSnap;   // fast mode 消耗额外用量，快照访客不给
+    // 速度档（12-12）：speed = 想要的档（'standard' | 'fast' | 'ultrafast'），老客户端只带 fast: true 当作 'fast'。
+    // 消耗额外用量，快照访客不给。fast 留作「不是 Standard」给老的下游（sidecar、预热、插件）用；按型号算生效档在 planTurn
+    const speed = isSnap ? 'standard' : normSpeed(parsed.speed, parsed.fast === true);
+    const fast = speed !== 'standard';
     // 会话级选择器记忆：记「用户显式选了什么」而非 clamp 后的回落值——没选就存 null，
     // 恢复时选择器回到「默认」态，服务端默认将来变了也跟着走。快照访客不记。
+    // 新会话草稿里选的形态：项目对话，或插件登记的运行模式（runtime/claude-modes.mjs；这个身份用得了才收，用不了按普通对话）
+    const draftShape = isSnap || sessionId ? null : parsed.shape === 'project' ? 'project' : isModeShape(parsed.shape) && modeFor(ctx, parsed.shape) ? parsed.shape : null;
     const chatPrefs = isSnap ? null : {
       model: claudeModelOk(parsed.model) ? parsed.model : null,
       effort: effort || null,
       ultracode,
       fast,
+      // 想要的速度档（不是 Standard 才带，老的 sidecar 形状不变）；fast 照旧记，老前端读它
+      ...(speed !== 'standard' ? { speed } : {}),
       // 会话级输出风格（新会话在发第一条前从加号菜单选的；续聊的覆盖存在 chat-prefs 里，这里不带）。
       // 只收像风格名的字符串，claude-turn-settings 再按可选清单下发。带 sessionId 的一律不收：请求随带的风格
       // 优先级高于 chat-prefs 里的会话覆盖，限额续跑 / 排队重放的旧请求体会把用户后来改的覆盖悄悄撤回去。
@@ -317,7 +337,7 @@ export function registerChatRoutes(router, { authOk, identify }) {
       // 新会话在输入框下方的设备芯片里选的设备（设备 id / 'none'）。同理只收新会话：续聊改设备走 /api/devices/link。
       ...(!sessionId && typeof parsed.computer === 'string' && /^(none|d-[0-9a-f]{6,24})$/.test(parsed.computer) ? { computer: parsed.computer } : {}),
       // 项目模式（运行档位 › 项目，runtime/project-mode.mjs）：新会话草稿里选的形态。同理只收新会话——续聊按 chat-prefs 记的形态。
-      ...(!sessionId && parsed.shape === 'project' ? { shape: 'project' } : {}),
+      ...(draftShape ? { shape: draftShape } : {}),
     };
     const research = parsed.research === true; // 深度研究模式
     // 输入建议（官方 prompt suggestion）：新前端开着开关才带 suggest:true——老 apk 不带就不生成，
@@ -335,9 +355,10 @@ export function registerChatRoutes(router, { authOk, identify }) {
     // 项目对话（协调者）：新会话由请求带来，续聊由 runClaudeChat 按 chat-prefs 认。会话派生开出来的子会话不收（讨论串是普通会话）。
     // 定时任务开的新会话也能是项目对话（routines-runner 的 family origin 'routine'）；别的会话间重放照旧不收
     const fam0 = req[FAMILY_REQ] && req[FAMILY_REQ].origin;
-    const shape = !isSnap && !sessionId && parsed.shape === 'project' && (!fam0 || fam0.kind === 'routine') ? 'project' : undefined;
+    // 插件运行模式（'mode:…'）另外认会话派生：开子会话的 mode 参数写进首轮请求体（session-family.spawnChildNow），父会话的请求体从不带它
+    const shape = draftShape && (!fam0 || fam0.kind === 'routine' || (fam0.kind === 'spawn' && isModeShape(draftShape))) ? draftShape : undefined;
     // 转成项目（普通对话档位菜单里的「转成项目」）：新项目对话以原会话为背景，首条消息前面附一张「原会话」卡（routes/project-mode.mjs）
-    const fromNote = shape && !prewarm && typeof parsed.fromSession === 'string' && /^[0-9a-fA-F-]{8,}$/.test(parsed.fromSession) ? await projectSourceNote(ctx, parsed.fromSession).catch(() => '') : '';
+    const fromNote = shape === 'project' && !prewarm && typeof parsed.fromSession === 'string' && /^[0-9a-fA-F-]{8,}$/.test(parsed.fromSession) ? await projectSourceNote(ctx, parsed.fromSession).catch(() => '') : '';
     // Claude 项目制（与 codex 同构，项目=工作空间路径=运行 cwd）：
     // 新会话按 claudeProjectId 选项目（缺省=「工作空间」默认项目，胶囊/旧客户端零改动）；
     // 续聊按 transcript 所在目录反查项目——会话的 cwd 一经建立不可改，忽略客户端传值。
@@ -424,8 +445,14 @@ export function registerChatRoutes(router, { authOk, identify }) {
       // 「新会话 / 在这里做」卡还在等、用户没点卡直接发了新消息：卡作废，工具调用照官方告诉 Claude 先处理这条新消息
       if (live && !live.done) supersedeOffer(live);
       if (parsed.priority === 'next' && live && !live.done && typeof live.steer === 'function') {
-        const uuid = live.steer({ message, attachments, origin: chatOrigin(ctx, { headers: req.headers, body: parsed, url: req.url }) });
-        if (uuid) { handedTurn(req, sessionId, 'steer'); return reply(200, { ok: true, steered: true, uuid }); }
+        const uuid = live.steer({ message, attachments, origin: chatOrigin(ctx, { headers: req.headers, body: parsed, url: req.url }), client: steerClient(req.headers, parsed, req.url) });
+        if (uuid) {
+          // 真人在这一轮中途插话：记下（别的 agent 经 chat.send 代发的插话不算，见 viaAgentFor；bridge 里的会话经 chat.send
+          // 给自己插的话也不算——agent-api 只在进程内请求上带 viaSession，见 viaSessionFor；内核自己的插话不走这里）
+          if (!viaAgentFor(req, parsed, { isSnap: !!ctx.snap }) && !viaSessionFor(req, parsed)) live.userTouched = true;
+          handedTurn(req, sessionId, 'steer');
+          return reply(200, { ok: true, steered: true, uuid });
+        }
       }
       if (parsed.priority === 'later' && live && !live.done) {
         const headers = replayHeadersOf(req);
@@ -464,7 +491,7 @@ export function registerChatRoutes(router, { authOk, identify }) {
       res.writeHead(202, { 'Content-Type': 'application/json' });
       res.end('{"ok":true}');
       runClaudeChat(req, null, {
-        message: '', sessionId: undefined, model, effort, ultracode, fast, chatPrefs, attachments: [], research, suggest, compactFrac, source, fromPhone, narrow, originDevice, fromComputer, autoRetry,
+        message: '', sessionId: undefined, model, effort, ultracode, fast, speed, chatPrefs, attachments: [], research, suggest, compactFrac, source, fromPhone, narrow, originDevice, fromComputer, autoRetry,
         ctx: claudeCtx, prewarm: true, permissionMode, shape,
       }).catch((e) => console.log('[claude] prewarm failed:', e && e.message));
       return;
@@ -486,7 +513,7 @@ export function registerChatRoutes(router, { authOk, identify }) {
     const pluginOrigin = pluginOriginFor(req, parsed, { sessionId, isSnap });
     const viaAgent = viaAgentFor(req, parsed, { isSnap });
     return runClaudeChat(req, res, {
-      message: fromNote ? fromNote + '\n\n' + message : message, sessionId, model, effort, ultracode, fast, chatPrefs, attachments, research, suggest, compactFrac, source, fromPhone, narrow, originDevice, fromComputer, autoRetry,
+      message: fromNote ? fromNote + '\n\n' + message : message, sessionId, model, effort, ultracode, fast, speed, chatPrefs, attachments, research, suggest, compactFrac, source, fromPhone, narrow, originDevice, fromComputer, autoRetry,
       origin: isSnap ? null : chatOrigin(ctx, { headers: req.headers, body: parsed, url: req.url, family }),
       limitReplay, limitResume: (parsed.limitResume === true || restartResume > 0) && !isSnap, restartResume,
       globalMax: isSnap ? SNAP_MAX_TURNS : undefined,

@@ -5,17 +5,23 @@
   //（prompt / 输出摘要 / 错误）。工作流走 WorkflowDetail（详细卡），不走这条。
   import { toolTaskStatus, toolTaskTitle, toolTaskKind, taskNoun } from '../../lib/taskModel.js';
   import { fmtCompact, fmtDurPanel } from '../../lib/toolVerbs.js';
-  import { agentModelName } from '../../lib/claudeProviders.svelte.js';
+  import { stageTimeScale, stageTickMs } from '../../lib/stage.js';
+  import { cp, ensureCustomModels, agentModelName, agentEffortName } from '../../lib/claudeProviders.svelte.js';
   import { glyph } from '../../lib/claudeIcons.js';
   import { t, tr } from '../../lib/i18n.js';
+  import { prefs } from '../../lib/state.svelte.js';
+  import { agentTps } from '../../lib/tokRate.js';
+  import TokRate from './TokRate.svelte';
 
-  let { tool, focused = false, onTranscript = undefined, onStop = undefined } = $props();
+  let { tool, focused = false, statusOverride = undefined, onTranscript = undefined, onStop = undefined } = $props();
+  // 时长显示倍数：演出台把拟真的自然时长压进片子时会给（lib/stage.js），平时是 1
+  const ts = $derived(stageTimeScale(tool && tool.id));
 
   const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
   const STATUS_WORD = { running: 'Running', completed: 'Completed', failed: 'Failed', stopped: 'Stopped' };
   const task = $derived(tool.task || null);
   const kind = $derived(toolTaskKind(tool));
-  const status = $derived(toolTaskStatus(tool));
+  const status = $derived(statusOverride || toolTaskStatus(tool));
   const running = $derived(status === 'running');
   const title = $derived(toolTaskTitle(tool));
   // 种类词（官方 Agent / Remote agent / Bash / Monitor / Task）
@@ -30,17 +36,24 @@
   $effect(() => {
     if (!running) return;
     now = Date.now();
-    const id = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) now = Date.now(); }, 1000);
+    const id = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) now = Date.now(); }, stageTickMs(1000, ts));
     return () => clearInterval(id);
   });
   const timeText = $derived.by(() => {
-    if (running) return task && task.startedAt ? fmtDurPanel(Math.max(0, now - task.startedAt)) : '';
+    if (running) return task && task.startedAt ? fmtDurPanel(Math.max(0, now - task.startedAt) * ts) : '';
     const ms = (task && task.usage && task.usage.ms) || (task && task.endedAt && task.startedAt ? task.endedAt - task.startedAt : 0) || tool.ms || 0;
-    return ms > 0 ? fmtDurPanel(ms) : '';
+    return ms > 0 ? fmtDurPanel(ms * ts) : '';
   });
-  const modelText = $derived(task && task.model ? agentModelName(task.model) : '');
+  $effect(() => { if (!cp.modelsReady && task && String(task.model || '').startsWith('custom:')) ensureCustomModels(); });
+  const rawModel = $derived(task && task.model && !/^(?:default|inherit)$/i.test(String(task.model).trim()) ? String(task.model).trim() : '');
+  const modelText = $derived(rawModel ? agentModelName(rawModel) : '');
+  const effortText = $derived(task && task.effort ? agentEffortName(task.effort) : '');
+  const modelSpec = $derived([modelText, effortText].filter(Boolean).join(' · '));
+  const modelTitle = $derived(rawModel && rawModel !== modelText ? [modelSpec, rawModel].filter(Boolean).join(' · ') : modelSpec);
   const tokens = $derived(task && task.usage ? task.usage.tokens : 0);
   const toolUses = $derived(task ? (task.usage ? task.usage.toolUses : task.toolCount) : 0);
+  // 运行速度（设置里开）：子 agent 的平均输出速度，排在 tokens 后面（同一行的「量」与「快慢」挨着）
+  const rateV = $derived(prefs.tokRate && kind === 'agent' && task ? agentTps(task.rate) : 0);
   const lastTool = $derived(running && task ? (task.lastTool || task.latestToolName || '') : '');
   const prompt = $derived(task ? String(task.prompt || '') : '');
   // 后台 shell 的命令行（服务端 Stop hook 的 background_tasks[].command 合并进来的）——
@@ -79,10 +92,11 @@
       {#if !running}<span class:crit={status === 'failed'}>{STATUS_WORD[status] || cap(status)}</span>{/if}
       {#if timeText}<span class="num">{timeText}</span>{/if}
     </span>
-    {#if modelText || tokens || toolUses || lastTool || (kind === 'agent' && onTranscript)}
+    {#if modelText || effortText || tokens || rateV || toolUses || lastTool || (kind === 'agent' && onTranscript)}
       <span class="tk-row">
-        {#if modelText}<span class="t7">{modelText}</span>{/if}
+        {#if modelText || effortText}<span class="tk-model" title={modelTitle}>{#if modelText}<span class="t7">{modelText}</span>{/if}{#if modelText && effortText}<span class="tk-sep" aria-hidden="true">&nbsp;·&nbsp;</span>{/if}{#if effortText}<span class="tk-eff">{effortText}</span>{/if}</span>{/if}
         {#if tokens}<span><b class:t7={running}>{fmtCompact(tokens)}</b> tokens</span>{/if}
+        {#if rateV}<span class="tk-rate" title={t('平均输出速度（含首字前等待）')}><TokRate value={rateV} tone={running ? 'live' : 'plain'} /></span>{/if}
         {#if toolUses}<span><b class:t7={running}>{toolUses}</b> {toolUses === 1 ? 'tool use' : 'tool uses'}</span>{/if}
         {#if lastTool}<span class="trunc">{lastTool}</span>{/if}
         {#if kind === 'agent' && onTranscript}<button type="button" class="tk-link" aria-label={`View transcript for ${title}`} onclick={onTranscript}>View transcript</button>{/if}
@@ -108,8 +122,9 @@
   @media (hover: hover) { .tk:hover { background: var(--hover-strong); } }
 
   .tk-top { display: flex; align-items: flex-start; gap: 8px; }
-  .tk-stop { flex: none; width: 26px; height: 26px; margin: -3px -2px 0 0; border-radius: 7px; display: flex; align-items: center; justify-content: center;
-    color: var(--muted); border: 1px solid var(--divider); }
+  /* 卡右端的图标钮统一 24×24 / 圆角 6（同横条的关闭钮）；外边距跟着收 1px，图标中心不挪 */
+  .tk-stop { flex: none; width: 24px; height: 24px; margin: -2px -1px 0 0; border-radius: 6px; display: flex; align-items: center; justify-content: center;
+    color: var(--muted); border: 1px solid var(--divider); transition: background-color .12s ease, color .12s ease; }
   .tk-stop svg { width: 16px; height: 16px; }
   .tk-stop:active { background: var(--hover-strong); color: var(--text); }
   @media (hover: hover) { .tk-stop:hover { background: var(--hover-strong); color: var(--text); } }
@@ -121,6 +136,10 @@
   .tk-meta { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; line-height: 16px; color: var(--muted); overflow-wrap: anywhere; padding-bottom: 2px; }
   .tk-row { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; row-gap: 3px; min-width: 0; }
   .tk-row b { font-weight: 400; }
+  .tk-rate { display: inline-flex; --tkr-hi: var(--serif); }
+  .tk-model { max-width: 100%; overflow-wrap: anywhere; }
+  .tk-sep, .tk-eff { color: var(--muted); }
+  .tk-eff { white-space: nowrap; }
   .trunc { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tk-link { color: var(--coral); font-size: 12.5px; line-height: 16px; padding: 0; border-radius: 3px; }
   @media (hover: hover) { .tk-link:hover { text-decoration: underline; text-underline-offset: 1px; } }
@@ -133,6 +152,9 @@
   .shine { color: var(--text); background-image: linear-gradient(120deg, var(--sh-edge) 25%, var(--sh-mid) 50%, var(--sh-edge) 75%);
     background-size: 200% 100%; background-position: 150% 0; -webkit-background-clip: text; background-clip: text;
     -webkit-text-fill-color: transparent; animation: tkShine 3s infinite; }
+  /* 同 ToolGroup .cl-shine：background-position 动画进不了合成线程，单独成层后每帧只重画这几个字、不拖整条对话的滚动层。
+     只在触屏上开（安卓本来就是灰度抗锯齿，成层不改字形；桌面成层可能把 LCD 抗锯齿换成灰度，字会细一点）。标题是 flex 项，已块级化 */
+  @media (pointer: coarse) { .shine { will-change: transform; } }
   @keyframes tkShine { 0%, 22% { background-position: 150% 0; animation-timing-function: cubic-bezier(.5,.05,.45,.95); } 76%, 100% { background-position: -50% 0; } }
   @media (prefers-reduced-motion: reduce) { .shine { animation: none; background-position: 50% 0; } .tk.focused { animation: none; } }
   .t7 { color: var(--serif); }

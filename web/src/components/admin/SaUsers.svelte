@@ -7,6 +7,8 @@
   import { t, tc, tr } from '../../lib/i18n.js';
   import SaAdminSessions from './SaAdminSessions.svelte';
   import SaAccess from './SaAccess.svelte';
+  import { copyText as copyToClipboard } from '../../lib/clipboard.js';
+  import { pushBackLayer } from '../../lib/nav.js';
 
   $effect(() => { sa.tick; loadUsers(); });
 
@@ -16,11 +18,13 @@
   let delModal = $state(null);      // { name, id, mode: 'purge' | 'archive' }
   let createModal = $state(null);   // { name, pw, tier, service }
   let renameModal = $state(null);   // { name, id, next }
+  const anyModal = $derived(!!(inviteModal || resetModal || delModal || createModal || renameModal));
+  $effect(() => { if (anyModal) return pushBackLayer(() => { inviteModal = resetModal = delModal = createModal = renameModal = null; }, { name: 'sa-users-modal' }); });
   let open = $state('');            // 展开了「权限」面板的那个用户
   let busy = $state(false);
 
   // 名单摘要用的显示名（勾选格本身按服务端的 agent 状态逐项渲染，跟着 AGENTS 走）。2026-11-04 Gemini 对话下线、Media Studio 接替。
-  const AGENT_LABEL = { claude: 'Claude', studio: 'Media Studio', codex: 'Codex', agy: 'Antigravity', dimensio: 'dimensio' };
+  const AGENT_LABEL = { claude: 'Claude Code', studio: 'Media Studio', codex: 'Codex', agy: 'Antigravity', dimensio: 'dimensio' };
   // 这个 agent 能不能开给这个人：支持多用户，且标了「只给完全信任档」的要他是完全信任档
   const grantable = (a, u) => !!a && a.multiUser && (!a.fullTrust || u.tier !== 'user');
   // 某个 agent 对这个人实际生效没有：他被勾了 + 全局开着 + 支持多用户
@@ -41,7 +45,7 @@
   }
   const revokeInvite = (i) => post('/api/admin/invite/revoke', { code: i.code }, t('已作废'));
   const fmtDate = (ms) => (ms ? new Date(ms).toLocaleDateString() : '');
-  function copyText(text, msg = t('已复制')) { navigator.clipboard?.writeText(text).then(() => saToast(msg)).catch(() => {}); }
+  function copyText(text, msg = t('已复制')) { copyToClipboard(text).then((ok) => saToast(ok ? msg : t('复制失败'), !ok)); }
 
   async function post(path, body, okMsg) {
     try { const r = await api.post(path, body); if (r?.error) throw new Error(r.error); if (okMsg) saToast(okMsg); loadUsers(); return true; }
@@ -83,6 +87,7 @@
   let defaults = $state({});          // 策略里的默认额度（输入框占位符显示用）
   $effect(() => { sa.tick; api.get('/api/admin/policy').then((r) => { defaults = r?.policy?.quota || {}; }).catch(() => {}); });
   let qEdit = $state(null);           // { name, dayTurns, weekTurns, dayCostUsd, weekCostUsd }
+  $effect(() => { if (qEdit) return pushBackLayer(() => { qEdit = null; }, { name: 'sa-quota-edit' }); });
   const Q_FIELDS = [
     { k: 'dayTurns', label: t('每天轮数') }, { k: 'weekTurns', label: t('7 天轮数') },
     { k: 'dayCostUsd', label: t('每天美元') }, { k: 'weekCostUsd', label: t('7 天美元') },
@@ -178,7 +183,7 @@
       {@const offBySwitch = !sa.multiUser && !u.service}
       <div class="sa-tr ucols">
         <b class="sa-trunc" title={u.id && u.id !== u.name ? t('账号 id：{id}', { id: u.id }) : ''}>{u.name}{#if u.service}<span class="svc">{t('服务')}</span>{/if}</b>
-        <span>{@render tierBadge(u.tier)}{#if u.trustPending}<span class="pend" title={t('改名「完全信任」之前开的，等你确认')}>{t('待确认')}</span>{/if}</span>
+        <span>{@render tierBadge(u.tier)}{#if u.trustPending}<span class="pend" title={t('在改名为「完全信任」之前开通，待确认')}>{t('待确认')}</span>{/if}</span>
         <span>
           {#if u.disabled}<span class="sa-badge red">{t('已禁用')}</span>
           {:else if offBySwitch}<span class="sa-badge gray">{t('登不上')}</span>

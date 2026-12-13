@@ -1,5 +1,5 @@
 // dimensio 英文界面文案 · hx-lib-shell：工具动词、厂商与问候、档位胶囊、停靠卡提示、通知、分屏、斜杠命令、任务状态、
-// 设备名、本机 AI、附件、复制、会话引用、应用壳（App / Hero / ChatPane / DragLayer / ProjectDialog / Sheet）
+// 设备名、附件、复制、会话引用、应用壳（App / Hero / ChatPane / DragLayer / ProjectDialog / Sheet）
 //（键 = 中文原文，见 lib/i18n.ts）
 export default {
   // ── components/brand/ThemeMark.svelte：点标志切明暗 ──
@@ -37,8 +37,6 @@ export default {
   "智谱 · Z.ai": "Zhipu · Z.ai",
   "月之暗面": "Moonshot AI",
   "小米 · Xiaomi": "Xiaomi",
-  "dimensio::本机": "Local",
-  "llama.cpp · 离线": "llama.cpp · Offline",
   "夜深了": "Up late?",
   "早上好": "Good morning",
   "中午好": "Good afternoon",
@@ -52,16 +50,16 @@ export default {
   "要拒绝就写一句为什么（文字只会拒绝、不会批准）": "Type a reason to deny (a reply can’t approve)…",
   "直接写你的回答，或点上面的选项": "Type your answer, or pick an option above…",
   "写修改意见就是退回；批准请点卡片上的按钮": "Type feedback to request changes, or approve on the card…",
-  "一次操作等你批准": "An action is waiting for your approval",
-  "一个问题等你回答": "A question is waiting for your answer",
-  "一份计划等你审": "A plan is waiting for your review",
+  "一项操作待批准": "An action awaiting approval",
+  "一个问题待回复": "A question awaiting reply",
+  "一份计划待批准": "A plan awaiting approval",
   "{what}——在输入框上方": "{what}. It’s above the composer.",
   "{what}——停下输入后出现在输入框上方": "{what}. It’ll appear above the composer when you stop typing.",
   "{what}——排在上一张之后": "{what}. It’s queued after the previous card.",
 
   // ── lib/feed-units.ts：折叠行上的用时 ──
   "用时 {d}": "Worked for {d}",
-  "用时 {d}（等你的 {w}不算）": "Worked for {d} (not counting {w} waiting for you)",
+  "用时 {d}（不含待处理的 {w}）": "Worked for {d} (not counting {w} waiting for you)",
   // 紧凑用时走语境键：bridge 与 dimensio 的字典在 bridge 里合并成一份，plain「{n} 秒 / {n} 小时」在 bridge 是
   // 整写的 sec / hr（设置里的运行时长、播放器快进），同键会互相覆盖
   "dimensio::{n} 秒": "{n}s",
@@ -80,15 +78,15 @@ export default {
   "目标": "Goal",
 
   // ── lib/notify-policy.ts：系统通知 / 应用内提示 ──
-  "dimensio · 在等你批准": "dimensio · Waiting for your approval",
-  "dimensio · 在等你回答": "dimensio · Waiting for your answer",
-  "dimensio · 提交了计划，等你审": "dimensio · Plan ready for your review",
-  "dimensio · 完成": "dimensio · Done",
-  "{name}在等你批准（{tool}）": "{name} is waiting for your approval ({tool})",
-  "{name}在等你批准": "{name} is waiting for your approval",
-  "{name}在等你回答": "{name} is waiting for your answer",
-  "{name}提交了计划，等你审": "{name} submitted a plan for your review",
-  "{name}这一轮跑完了": "{name} is done",
+  "dimensio · 待批准": "dimensio · Awaiting approval",
+  "dimensio · 待回复": "dimensio · Awaiting reply",
+  "dimensio · 计划待批准": "dimensio · Plan awaiting approval",
+  "dimensio · 已完成": "dimensio · Completed",
+  "{name}待批准（{tool}）": "{name}: awaiting approval ({tool})",
+  "{name}待批准": "{name}: awaiting approval",
+  "{name}待回复": "{name}: awaiting reply",
+  "{name}的计划待批准": "{name}: plan awaiting approval",
+  "{name}已完成": "{name}: completed",
   "「{title}」": "“{title}”",
   "一个对话": "A chat",
 
@@ -126,10 +124,8 @@ export default {
   "在电脑上": "on your computer",
   "在{label}上": "on {label}",
 
-  // ── lib/localai.svelte.ts：本机 AI 状态 ──
-  "状态不可用": "Status unavailable",
+  // ── 共用的状态词 ──
   "加载中": "Loading…",
-  "未运行": "Not running",
 
   // ── lib/attach.svelte.ts：粘贴 / 拖入附件 ──
   "文件过多，只取前 {n} 个": "Too many files. Only the first {n} were added.",

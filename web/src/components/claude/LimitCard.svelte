@@ -10,6 +10,7 @@
   import { limitResume, fetchLimitResume, setLimitAutoContinue } from '../../lib/chat.svelte.js';
   import { t, tc, isEn, locale } from '../../lib/i18n.js';
   import { GLYPHS } from '../../visuals/data.js';
+  import { copyText as copyToClipboard } from '../../lib/clipboard.js';
 
   let { m, last = false, sid = '', onRetry } = $props();
 
@@ -69,7 +70,7 @@
   let open = $state(false);
   let copied = $state(false);
   async function copy() {
-    try { await navigator.clipboard.writeText(details); copied = true; setTimeout(() => { copied = false; }, 1400); } catch {}
+    if (await copyToClipboard(details)) { copied = true; setTimeout(() => { copied = false; }, 1400); }
   }
 
   // 用量仪表图标：原版字形（visuals/data.js 的 GLYPHS.usageGauge：{ viewBox, transform?, d }，填充轮廓）
@@ -135,7 +136,8 @@
   .lc-box svg { width: 12px; height: 12px; fill: none; stroke: var(--bg); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; opacity: 0; transition: opacity 80ms ease-out; }
   .lc-opt input:checked + .lc-box { background: var(--text); box-shadow: inset 0 0 0 1px var(--text); }
   .lc-opt input:checked + .lc-box svg { opacity: 1; }
-  .lc-opt input:focus-visible + .lc-box { outline: 2px solid color-mix(in srgb, var(--text) 40%, transparent); outline-offset: 2px; }
+  /* 真正得焦点的是视觉上藏起来的 input，环只能画在旁边的方框上；样式照抄全站那条（app.css :focus-visible） */
+  .lc-opt input:focus-visible + .lc-box { outline: 2px solid var(--coral); outline-offset: 2px; }
   .lc-optl { font-size: 13px; line-height: 18px; color: var(--serif); }
   @media (hover: hover) { .lc-opt:hover .lc-box { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 55%, transparent); } }
 

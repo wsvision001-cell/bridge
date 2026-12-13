@@ -11,6 +11,11 @@
 # 显式给的直接报错。-DebugSign 强制 debug 签名。
 # -AppIdSuffix .dev：包名加后缀（com.claudebridge.app.dev），能和官方包装在同一台手机上；这种包另起文件名，
 # 服务端不会把它当正式更新发出去（runtime/apk-source.mjs 只认 ClaudeBridge(-offline)-<版本号>.apk）。
+#
+# 几个工作树可以同时出包（2026-12-04 起）：前端暂存目录按工作树分开（%TEMP%\bridge-apk-www-<工作树名>-<路径哈希>），
+# 不再共用一个 %TEMP%\bridge-apk-www 互相删。每次出包在 %TEMP%\bridge-apk-builds\<同名>.json 写下这一包的状态
+# （工作树、提交、版本号、进程号、building / done / failed），别的会话用 node scripts\release-status.mjs 一眼看到谁在出哪个号，
+# 用不着为了「怕互踩」去等别人的包。
 param(
   [string]$Signing = '',
   [string]$Overlay = '',
@@ -20,6 +25,46 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot   # 仓库根（本脚本就在仓库根）
 $tc   = "$root\android\.toolchain"
+
+# ── 这一包的身份与状态：暂存目录、状态文件都按工作树分开（名字 + 路径哈希，不同仓库同名也不撞）─────────────
+$md5 = [System.Security.Cryptography.MD5]::Create()
+$wtKey = (Split-Path $root -Leaf) + '-' + ([System.BitConverter]::ToString($md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($root.ToLowerInvariant()))) -replace '-', '').Substring(0, 6).ToLower()
+$md5.Dispose()
+$buildDir = Join-Path $env:TEMP 'bridge-apk-builds'
+$buildState = Join-Path $buildDir "$wtKey.json"
+# 提交号拿不到（没装 git、不是仓库）也照常出包，状态里留空
+$wtCommit = ''; $wtDirty = $false
+try {
+  $wtCommit = [string]((& git -C $root rev-parse --short=8 HEAD 2>$null) | Select-Object -First 1)
+  $wtDirty = [bool]((& git -C $root status --porcelain --untracked-files=no 2>$null) | Select-Object -First 1)
+} catch {}
+$buildInfo = [ordered]@{
+  root      = $root
+  commit    = $wtCommit
+  dirty     = $wtDirty
+  code      = (Select-String -Path "$root\src\config\versions.mjs" -Pattern 'APP_VERSION_CODE = (\d+)').Matches[0].Groups[1].Value
+  suffix    = $AppIdSuffix   # 带后缀的是自己调试用的包，服务端不发、别的会话不用管它
+  pid       = $PID
+  startedAt = (Get-Date).ToString('o')
+  state     = 'building'
+}
+function Write-BuildState([string]$state, [string]$extra = '') {
+  $buildInfo.state = $state
+  $buildInfo.updatedAt = (Get-Date).ToString('o')
+  if ($extra) { $buildInfo.note = $extra }
+  try {
+    New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
+    [System.IO.File]::WriteAllText($buildState, ($buildInfo | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+  } catch { Write-Warning "写不了出包状态 $buildState：$_" }
+}
+# 中途出错：状态记成 failed 再照常抛出
+trap { Write-BuildState 'failed' ([string]$_); break }
+Write-BuildState 'building'
+
+# ── 更新日志要和 versions.mjs 对得上（设置 › 关于 › 更新日志读 src/config/changelog.json）：用别的办法升了号、
+# 这一版没进更新日志的，别出包——脚本会写清楚怎么补（bump-version.mjs --adopt）
+& node (Join-Path $root 'scripts/bump-version.mjs') --check
+if ($LASTEXITCODE -ne 0) { throw '更新日志（src/config/changelog.json）和 versions.mjs 对不上，见上面的说明' }
 
 # ── 签名配置（PowerShell 变量不分大小写：内部变量别和参数 $Signing 同名）──────────────────────────
 function Read-SigningProps([string]$file) {
@@ -123,7 +168,7 @@ Write-Host '[1/4] building frontend (fresh, apk-only)...' -ForegroundColor Cyan
 # 积着最多 7 天的陈旧 hash 资产（web/vite.config.js emptyOutDir:false + pruneOldAssets），
 # 整目录进包全是死 chunk——v4.36 实测 28.8MB vs 干净构建 14.6MB。BRIDGE_APK_OUT 让
 # vite 输出改道并 emptyOutDir（见 vite.config.js），生产 public/app 完全不动。
-$stage = "$env:TEMP\bridge-apk-www"
+$stage = Join-Path $env:TEMP "bridge-apk-www-$wtKey"
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 Push-Location "$root\web"
 # 原版字体、动画、玻璃图层等由 vite 随前端收进产物的 assets/（web/src/visuals/），离线壳首帧就是原版外观。
@@ -226,6 +271,8 @@ if ($AppIdSuffix) {
   Copy-Item $apk $out -Force
   $kb = [math]::Round((Get-Item $out).Length / 1KB)
   Write-Host "[OK] done: $out ($kb KB，包名 com.claudebridge.app$AppIdSuffix，服务端不会发它)" -ForegroundColor Green
+  $buildInfo.apk = $out
+  Write-BuildState 'done'
   return
 }
 
@@ -241,4 +288,6 @@ Get-ChildItem $root -Filter 'ClaudeBridge-offline-*.apk' |
   Sort-Object { [int]$_.BaseName.Split('-')[-1] } -Descending |
   Select-Object -Skip 2 | Remove-Item -Force
 $kb = [math]::Round((Get-Item $out).Length / 1KB)
+$buildInfo.apk = "$root\ClaudeBridge-offline-$code.apk"
+Write-BuildState 'done'
 Write-Host "[OK] done: $out + ClaudeBridge-offline-$code.apk ($kb KB)" -ForegroundColor Green

@@ -5,6 +5,7 @@ import { recall, remember } from './lastKnown.js';
 import { t } from './i18n.js';
 import { presets } from './liquidGlass.js';
 import { lastPrefs } from './chatPrefs.js';
+import { normTier } from './speedTier.js';
 import { IS_CSNAP } from './csnap.js';
 import { serverHosted } from './deployFlags.js';
 import { AGENT_IDS, screenAgents } from '../../../src/config/agents.mjs';
@@ -30,7 +31,9 @@ export const settings = $state({
   // Ultracode（动态工作流编排）：与 effort 档位独立的勾选（10-30，对齐桌面端 4.29）。只对当前会话生效，
   // 新对话从关着起步（lastPrefs 不带它）。
   ultracode: false,
-  fast: !!(_lp && _lp.fast),       // fast mode（Opus 5/4.8/4.7；加速输出、消耗额外用量）
+  // 速度档（12-12，原 fast 布尔）：'standard' | 'fast' | 'ultrafast'，记的是「想要的档」——显示与发送按当前模型实际生效的档
+  //（lib/speedTier.js 的 effectiveTier；官方 Opus 只有 Fast，模型中心的官方 OpenAI 型号有 Fast / Ultrafast）。老记录 fast: true 读成 'fast'
+  speed: normTier(_lp && _lp.speed, !!(_lp && _lp.fast)),
 
   research: false,   // Research 深度研究模式（注入研究指令，放开多轮 WebSearch/Task）
 });
@@ -52,6 +55,7 @@ export const ui = $state({
   drawerOpen: false,
   routinesOpen: false,    // the Routines (定时触发) full-screen page
   loginOpen: false,       // 登录/注册/用户信息卡（主页右上 pill 展开）
+  collabSheet: false,     // 主页协作通览的表单（新建目标 / 工作组详情）开着（components/collab/CollabHome 维护）：左上的品牌标题这时让位，免得压在表单的关闭键上
   serverSwitcherOpen: false, // 切换服务器面板（手机 App 多服务器档案，lib/serverProfiles.js + components/ServerSwitcher.svelte）
   serverSwitching: false, // 切换服务器的转场进行中（lib/serverSwitch.js）：主页标题让位给转场封面里的那一份
   pairScan: null,         // 手机端「扫一扫」登录网页版：null | { mode:'scan' } | { mode:'confirm', id, key }（系统相机扫到 ?pair= 直达确认卡）
@@ -64,7 +68,9 @@ export const ui = $state({
   settingsOpen: false,    // 设置页是否打开（从登录 pill 菜单 morph 扩展到全屏）
   serverAdminOpen: false, // 服务端控制台（桌面服务端形态，设置页右上角入口）——盖在设置页之上
   agentsOpen: false,      // 设置「Agent」页（各 agent 开关 / 能否运行 / 认证，admin）——同样盖在设置页之上
+  homeCovered: false,     // 设置页满宽、不透明、静止地盖住主页（Settings 维护）：主页壁纸 / 玻璃 / 景深视差这时停帧，IO 认不出遮挡
   settingsPreview: false, // 设置页拖滑块预览中——此刻设置页透明露出主页看实时折射，临时恢复主页 backdrop-filter
+  homeSlot: null,         // 主页眼下画的是明还是暗（'light' | 'dark'）。平时等于全局明暗；月桥壁纸演黄昏 / 黎明的那一两秒它慢半拍（lib/dualWallpaper.js）
   wpStage: false,         // 壁纸实景舞台中（设置页罩退散、主页即预览）——同样恢复主页 backdrop-filter
   homePop: 0,             // 自增计数：设置页返回主页时 bump 一下，触发主页四入口图标「鼓包」弹性（复用预载缓动）
   offline: false,         // 离线模式（连不上 PC，用本地 IndexedDB 缓存浏览历史聊天）——只读，发消息会失败
@@ -110,6 +116,9 @@ function normMe(m) {
   const kind = (m && m.kind) || 'none';
   return {
     kind, user: m?.user || null, tier: m?.tier || null,
+    // 个人资料（/api/me/profile）：name = 显示名（没设 = null，界面退回登录名，见 lib/profile.svelte.js）；avatar = 小图 data URL
+    name: typeof m?.name === 'string' && m.name ? m.name : null,
+    avatar: typeof m?.avatar === 'string' && m.avatar.startsWith('data:image/') ? m.avatar : null,
     // 账号 id 与 owner 键：本机账号保险箱（lib/accountVault.js）据此认「是不是同一个号」
     uid: m?.uid || null, key: m?.key || null,
     allowCodex: !!m?.allowCodex, allowAgy: !!m?.allowAgy, allowDimensio: !!m?.allowDimensio,
@@ -169,10 +178,13 @@ export function singleMode() { return rootScreen() !== 'home'; }
 // session{swapped} / model_notice scope=session）后，Composer 的模型芯片据此标「本会话已切换到 X」。
 // suggestions：按会话记的输入建议 {text, at, dismissed?}——每轮定局后 CLI 预测的下一句（总线 suggestion /
 // hello 帧），输入框空着时当占位文字显示，Tab 填入（见 chat.svelte.js noteSuggestion）。
-// 共享订阅的额度（账户卡、设置 › 账户、用量环都只拿它显示）：起始值是上次拿到的那份（lib/lastKnown），
+// 共享订阅的额度（limits / plan / noFiveHour = 激活号的，账户卡、设置 › 账户看它）：起始值是上次拿到的那份（lib/lastKnown），
 // 账户卡一展开就有两根条，而不是先「—」再跳成数字；接口回来再原地换。
+// sessionLimits：按会话记的「这个会话实际在用的号」的额度 { sessionId, account, label?, limits, updatedAt, plan, noFiveHour }
+//（/api/status?session= 的 session 字段、流式 limits 帧的 session 字段）。智能分派下各会话各绑各的号，用量弹层看它，没有才退回激活号。
+// draftLimits：新对话（还没有会话 id）按输入框所选模型预估会分到的号的那一份（/api/status?model=，带 model / predicted）。
 const lastStatus = recall('status') || {};
-export const status = $state({ limits: lastStatus.limits || null, context: null, contexts: {}, usages: {}, efforts: {}, models: {}, suggestions: {}, commands: null, plan: lastStatus.plan || null, noFiveHour: !!lastStatus.noFiveHour, updatedAt: 0, fast: null });
+export const status = $state({ limits: lastStatus.limits || null, sessionLimits: {}, draftLimits: null, context: null, contexts: {}, usages: {}, efforts: {}, models: {}, suggestions: {}, commands: null, plan: lastStatus.plan || null, noFiveHour: !!lastStatus.noFiveHour, updatedAt: 0, fast: null });
 $effect.root(() => { $effect(() => { const v = { limits: status.limits, plan: status.plan, noFiveHour: status.noFiveHour }; if (v.limits) remember('status', v); }); });
 
 // 任务详情（Agent 子转录 / Workflow 阶段面板）2026-09-05 起住进右侧工作台的「任务」视图
@@ -213,8 +225,19 @@ export function setTheme(theme) {
 // 否则下一次系统深浅变化会把它拉回去。跟随系统自己、跨标签页同步走的是上面不关跟随的 setTheme。
 export function pickTheme(theme) {
   if (theme !== 'dark' && theme !== 'light') return;
-  if (theme !== ui.theme && prefs.followSys) { prefs.followSys = false; savePrefs(); }
+  if (theme !== ui.theme) manualTheme();
   setTheme(theme);
+}
+// 手动选了明暗：关掉两种「自动」（跟随系统明暗、壁纸的跟着时间变化），否则下一次它们又把明暗换回去
+export function manualTheme() {
+  if (!prefs.followSys && !prefs.wpClock) return;
+  prefs.followSys = false; clockOff();
+  savePrefs();
+}
+// 关掉「跟着时间变化」。连同留给开机早绑定脚本的记号一起清（lib/wpClock.js 的 flag），否则马上刷新的话开机又按钟点定了明暗
+function clockOff() {
+  prefs.wpClock = false;
+  try { localStorage.setItem('bridge-wpclock', ''); } catch {}
 }
 export function toggleTheme() { pickTheme(ui.theme === 'dark' ? 'light' : 'dark'); }
 
@@ -232,20 +255,27 @@ export function toggleGlassMode() { setHomeMode(ui.glassMode === 'A' ? 'B' : 'A'
 
 // —— 偏好开关（设置页·通用/个性化）——
 // followSys: 跟随系统明暗（prefers-color-scheme 驱动全局明暗；手动切任何一处即关，见 pickTheme）
+// wpClock: 明暗通用的壁纸「跟着时间变化」（lib/wpClock.js：白天亮、夜里暗，清晨和傍晚慢慢过渡；和 followSys 只能开一个，手动切明暗即关）
 // followPage: 已废（11-07 全局明暗统一后恒跟随），字段只为兼容老存档保留
 // noEnterAnim: 禁用系统转场动画（claude/studio 入场全跳过，直切页面）
 // fullResMedia: 原图加载（相册/漫画查看器直接拉原图、预载也按原图跑；默认关=1280 轻量档+缩放时升级）
 // worktree: 输入栏分支胶囊右半的 worktree 勾选框——勾着开新对话＝先切一个 git worktree 再跑（官方同款，默认关）
 // promptSuggest: 输入建议（Claude 每轮回复完预测下一句，输入框空着时显示，Tab 填入；默认开，与官方同）
-// claudeMark: Claude 运行标记——'clay'=新版 Claude Code 的活动标记（默认）/ 'sprite'=新版 claude.ai 聊天页（星形→节点）/ 'classic'=原来的 claude.ai 星标五态
+// claudeMark: Claude 运行标记——'classic'=原来的 claude.ai 星标五态（12-04 起默认）/ 'clay'=新版 Claude Code 的活动标记 / 'sprite'=新版 claude.ai 聊天页（星形→节点）
+// markV: 存档里 claudeMark 的口径版本。没有 markV 的老存档里的 'clay' 是当时的默认值被顺手存下的，不算用户选的 → 迁成 'classic'；
+// 'sprite' 只可能是主动选的，照留。存档一律写 markV: 2，之后再选 'clay' 就认
 // compactFrac: Claude 自动压缩点（用量弹层计量条上的滑块）= 占模型窗口的比例，null = 默认（CLI 自定）
 // homeLayout: 主页入口的顺序与隐藏（{ order, hidden }，lib/homeLayoutCore 清洗；只存本机，不进账号）
+// tokRate: 运行速度（tok/s）——Claude 状态行、子 agent 行、工作流卡与详情里显示每秒输出 token 数（lib/tokRate.js），默认关
 // sysSelect: 触屏长按用系统自带的文字选择（关 = bridge 自己的墨、选择柄、工具条，见 lib/selection/touch.js，那边直接读本机存档）
 const PREFS_KEY = 'bridge-prefs';
 const fracOk = (v) => (typeof v === 'number' && v > 0 && v < 1 ? v : null);
+// clawd: Claude 分页的桌宠 Clawd——on 开关（默认开）/ quiet 安静（不自己找节目演）/ sound 音效 / away 回屋了（只露半个脑袋）/ home 上次把他放在哪块台面
+const CLAWD_HOMES = ['desk', 'chips', 'stats'];
+const clawdOk = (c) => ({ on: !c || c.on !== false, quiet: !!(c && c.quiet), sound: !!(c && c.sound), away: !!(c && c.away), home: c && CLAWD_HOMES.includes(c.home) ? c.home : null });
 function loadPrefs() {
-  try { const p = JSON.parse(localStorage.getItem(PREFS_KEY) || 'null'); if (p) return { followSys: !!p.followSys, followPage: !!p.followPage, noEnterAnim: !!p.noEnterAnim, fullResMedia: !!p.fullResMedia, promptSuggest: p.promptSuggest !== false, worktree: !!p.worktree, claudeMark: p.claudeMark === 'classic' || p.claudeMark === 'sprite' ? p.claudeMark : 'clay', compactFrac: fracOk(p.compactFrac), homeLayout: normalizeLayout(p.homeLayout), sysSelect: !!p.sysSelect }; } catch {}
-  return { followSys: false, followPage: false, noEnterAnim: false, fullResMedia: false, promptSuggest: true, worktree: false, claudeMark: 'clay', compactFrac: null, homeLayout: normalizeLayout(null), sysSelect: false };
+  try { const p = JSON.parse(localStorage.getItem(PREFS_KEY) || 'null'); if (p) return { followSys: !!p.followSys, wpClock: !!p.wpClock && !p.followSys, followPage: !!p.followPage, noEnterAnim: !!p.noEnterAnim, fullResMedia: !!p.fullResMedia, promptSuggest: p.promptSuggest !== false, worktree: !!p.worktree, claudeMark: p.claudeMark === 'sprite' || (p.markV === 2 && p.claudeMark === 'clay') ? p.claudeMark : 'classic', compactFrac: fracOk(p.compactFrac), homeLayout: normalizeLayout(p.homeLayout), sysSelect: !!p.sysSelect, clawd: clawdOk(p.clawd), tokRate: !!p.tokRate }; } catch {}
+  return { followSys: false, wpClock: false, followPage: false, noEnterAnim: false, fullResMedia: false, promptSuggest: true, worktree: false, claudeMark: 'classic', compactFrac: null, homeLayout: normalizeLayout(null), sysSelect: false, clawd: clawdOk(null), tokRate: false };
 }
 export const prefs = $state(loadPrefs());
 
@@ -254,7 +284,7 @@ export const prefs = $state(loadPrefs());
 // 工作台与归属芯片据此指向 worktree，而不是项目的主检出。
 export const sessionWt = $state({});
 export function savePrefs() {
-  try { localStorage.setItem(PREFS_KEY, JSON.stringify({ followSys: prefs.followSys, followPage: prefs.followPage, noEnterAnim: prefs.noEnterAnim, fullResMedia: prefs.fullResMedia, promptSuggest: prefs.promptSuggest, worktree: prefs.worktree, claudeMark: prefs.claudeMark, compactFrac: prefs.compactFrac, homeLayout: normalizeLayout(prefs.homeLayout), sysSelect: !!prefs.sysSelect })); } catch {}
+  try { localStorage.setItem(PREFS_KEY, JSON.stringify({ followSys: prefs.followSys, wpClock: !!prefs.wpClock, followPage: prefs.followPage, noEnterAnim: prefs.noEnterAnim, fullResMedia: prefs.fullResMedia, promptSuggest: prefs.promptSuggest, worktree: prefs.worktree, claudeMark: prefs.claudeMark, markV: 2, compactFrac: prefs.compactFrac, homeLayout: normalizeLayout(prefs.homeLayout), sysSelect: !!prefs.sysSelect, clawd: clawdOk(prefs.clawd), tokRate: !!prefs.tokRate })); } catch {}
 }
 
 // 按主页明暗系统的叫法手动切（点 THE BRIDGE、设置页选壁纸槽）：全局明暗统一，等价于 pickTheme。
@@ -269,6 +299,7 @@ if (typeof window !== 'undefined' && window.matchMedia) {
   const mq = window.matchMedia('(prefers-color-scheme: dark)');
   const apply = () => {
     if (!prefs.followSys) return;
+    if (prefs.wpClock) { clockOff(); savePrefs(); }   // 两种自动只能开一个：跟随系统一开，跟着时间就关
     setTheme(mq.matches ? 'dark' : 'light');
   };
   try { mq.addEventListener('change', apply); } catch {}

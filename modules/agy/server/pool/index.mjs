@@ -12,9 +12,13 @@ export {
   getActiveAccount,
   activeAccountId,
   localAccountId,
+  localSignedOutNow,
   hasNonLocalAccounts,
   highestTierAccountId,
   setActive,
+  setFreeze,
+  routableAccounts,
+  accountFrozen,
   addAccount,
   updateAccount,
   noteAccountMeta,
@@ -47,6 +51,8 @@ export {
 } from './oauth.mjs';
 
 export { deleteSlotDir } from './slots.mjs';
+
+export { checkHostLogin, hostLoginEmail, hostLoginStale } from './host-login.mjs';
 
 export {
   normalizeQuotaSummary,

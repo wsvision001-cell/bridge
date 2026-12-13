@@ -13,6 +13,7 @@
   import { layout, pointer } from '../../../lib/layout.svelte.js';
   import { renderMarkdown } from '../../../lib/md.js';
   import { t, tr } from '../../../lib/i18n.js';
+  import { pushBackLayer } from '../../../lib/nav.js';
 
   const items = $derived(compactItems(agyPeek.turns));
   const step = $derived(liveStep(agyPeek.turns));
@@ -52,6 +53,8 @@
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && pointer.fine) { e.preventDefault(); send(); }
     else if (e.key === 'Escape') { e.preventDefault(); closeAgyPeek(); }
   }
+  // 系统返回收起预览（手机上它是整屏的一层，不占这一层的话返回直接把整页送回主页、预览还开着）
+  $effect(() => { if (agyPeek.open) return pushBackLayer(closeAgyPeek, { name: 'agy-peek' }); });
   function openInAgy() {
     const sid = agyPeek.sid, path = agyPeek.path || agyPeek.cwd, plugin = agyPeek.plugin;
     closeAgyPeek();
@@ -159,7 +162,7 @@
   @media (hover: hover) { .apk-open:hover, .apk-x:hover { background: var(--hover); color: var(--text); } }
 
   .apk-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 10px; display: flex; flex-direction: column; gap: 12px;
-    font-size: 14px; line-height: 1.6; overscroll-behavior: contain; scrollbar-width: thin; }
+    font-size: 14px; line-height: 1.6; overscroll-behavior: contain; }
   .apk-note { color: var(--muted); font-size: 13px; }
   .apk-note.err { color: var(--crit); }
   .who { display: block; font-size: 12px; line-height: 16px; color: var(--muted); margin-bottom: 2px; }

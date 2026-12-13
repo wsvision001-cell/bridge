@@ -15,14 +15,19 @@
   import { isCg, accountsText, accountTags } from './chatgptKit.js';
   import DSwitch from '../../desktop/kit/DSwitch.svelte';
   import Toggle from '../ios27/Toggle.svelte';
+  import Segmented from '../ios27/Segmented.svelte';
   import Sym from '../ios27/Sym.svelte';
+  import HsSeg from './HsSeg.svelte';
+  import HubSearch from './search/HubSearch.svelte';
   import { hub, loadHub, hubPost, openHubSheet, hubLegacy, kindTally, adoptReach, KINDS, coolingCount, setHubPrefs } from '../../lib/modelHub.svelte.js';
+  import { loadHubSearch } from '../../lib/modelHubSearch.svelte.js';
   import { loadBalance, balanceBrief } from '../../lib/modelHubBalance.svelte.js';
   import { cp, loadProviders, updateProvider, canUseCustomApi } from '../../lib/claudeProviders.svelte.js';
   import { ds, loadDimensio, dimReady, keyVendors, canSetKey, openInDimensio, customSummary } from '../../lib/dimensioSettings.svelte.js';
   import { adoptDimensioService } from '../../lib/modelHubAdopt.js';
-  import { ags, loadPool, loadUsage } from '../../lib/agentSettings.svelte.js';
+  import { ags, loadPool, loadUsage, visibleClaudeAccounts } from '../../lib/agentSettings.svelte.js';
   import { openSettings } from '../../lib/settingsNav.svelte.js';
+  import { pluginPanels, watchPluginPanels, openPluginStandalone, inAndroidApp, panelTitle } from '../../lib/pluginPanels.svelte.js';
   import { me } from '../../lib/state.svelte.js';
   import { api } from '../../lib/api.js';
   import { uiConfirm, uiAlert } from '../../lib/dialogs.js';
@@ -36,6 +41,11 @@
   let settled = $state(false);      // 进来时那一轮拉取（总览 + Claude 服务）都有了结果，不论成败
   let retrying = $state(false);
   let now = $state(Date.now());     // 冷却是按时间过去的：每 30 秒重算一次「N 条线路冷却中」
+  let hubTab = $state('models');    // 'models' | 'search'（模型服务 | 搜索资源）
+  const HUB_TABS = $derived([
+    { value: 'models', label: t('模型服务') },
+    { value: 'search', label: t('搜索资源') },
+  ]);
   let kind = $state('all');
   let pend = $state({});            // 行 key → 开关的目标值：提交中先按目标值显示，失败删掉即回到真实值
   let busy = $state({});            // 行 key → true：「改为共用」进行中
@@ -105,7 +115,7 @@
   const fullClaude = (id) => cp.providers.find((x) => x.id === id) || null;
 
   const pct = (b) => (b && typeof b.pct === 'number' ? Math.round(b.pct) + '%' : '—');
-  const PLAN = { pro: 'Pro', max5x: 'Max 5x', max20x: 'Max 20x', ultra: 'Ultra', max: 'Max' };
+  const PLAN = { pro: 'Pro', max5x: 'Max', max20x: 'Ultra', ultra: 'Ultra', max: 'Max' };
   function acctSub(a) {
     const u = ags.usage[a.id];
     if (!u) return a.hasToken ? '…' + (a.tokenTail || '') : t('用本机登录态');
@@ -237,6 +247,8 @@
     const tags = [];
     if (!b.enabled) tags.push(tag(t('已停用')));
     if (b.shared && cp.canShare) tags.push(tag(t('已共享给成员'), 'on'));
+    // 被「本机模型」插件接管（12-04 第二轮）：加载与启动参数归插件，点开的面板里有去插件的那一行
+    if (b.managedBy) tags.push(tag(t('插件管理')));
     return {
       key: 'builtin:' + b.id, from: 'builtin', id: b.id, name: b.name, logo: '', meta: [t('本机')], counts,
       agents: b.enabled && Object.keys(counts).length ? ['studio'] : [], tags, toggle: null,
@@ -250,12 +262,21 @@
     toggle: null, open: null, aria: '', adopt: null, off: false, go: { label: t('重试'), fn: retry }, match: (k) => k !== 'text',
   } : null);
 
-  // ⑥ 插件提供的：地址和账号在插件自己的面板里管，这里只读
-  const pluginRows = $derived(hub.plugins.map((p) => ({
-    key: 'plugin:' + p.id, from: 'plugin', id: p.id, name: p.name, logo: '',
-    meta: [t('插件'), p.plugin], counts: p.kinds || { text: p.models || 0 }, agents: p.agents || [], tags: [],
-    toggle: null, open: null, aria: '', adopt: null, off: false,
-  })));
+  // ⑥ 插件提供的：地址和账号在插件自己的面板里管，这里只读。插件有控制面板（清单 ui.panel）就整行可点、打开那个面板：
+  // 网页 / 桌面推入设置里的插件页（plg-<id>，两套设置外壳都认）；手机 App 交给原生另起的干净 WebView（同设置根页的 openPlg）
+  watchPluginPanels();
+  function openPluginPanel(pp) {
+    if (inAndroidApp()) { openPluginStandalone(pp.id, { title: panelTitle(pp) }).catch((e) => uiAlert(tr(e?.body?.error || e?.message || String(e)), { type: 'error' })); return; }
+    openSettings('plg-' + pp.id);
+  }
+  const pluginRows = $derived(hub.plugins.map((p) => {
+    const pp = p.pluginId ? pluginPanels.list.find((x) => x.id === p.pluginId) : null;
+    return {
+      key: 'plugin:' + p.id, from: 'plugin', id: p.id, name: p.name, logo: '',
+      meta: [t('插件'), p.plugin], counts: p.kinds || { text: p.models || 0 }, agents: p.agents || [], tags: [],
+      toggle: null, open: pp ? () => openPluginPanel(pp) : null, aria: pp ? t('打开 {name}', { name: panelTitle(pp) || p.plugin }) : '', adopt: null, off: false,
+    };
+  }));
 
   const adminRows = $derived([...svcRows, vxRow, ...localRows, ...claudeRows, ...dimRows, ...studioRows, studioErrRow, ...pluginRows].filter(Boolean));
   // 只剩一行「未配置」的 Vertex 也算空：那一行不是用户接的服务
@@ -266,7 +287,7 @@
   // 订阅号与内置厂商都是文本模型：筛别的种类时这两组一并收起
   const textish = $derived(fk === 'all' || fk === 'text');
 
-  const acctRows = $derived(mode === 'admin' && ags.poolOk ? ags.accounts.map((a) => {
+  const acctRows = $derived(mode === 'admin' && ags.poolOk ? visibleClaudeAccounts().map((a) => {
     const name = a.label || t('默认账号');
     const plan = PLAN[ags.usage[a.id]?.plan];
     return {
@@ -342,7 +363,10 @@
   async function flip(r, v) {
     if (!r.toggle || r.key in pend) return;
     pend[r.key] = v;
-    try { await r.toggle.fn(v); }
+    try {
+      await r.toggle.fn(v);
+      loadHubSearch(true);
+    }
     catch (e) { uiAlert(e?.message || t('没改成'), { type: 'error' }); }
     finally { delete pend[r.key]; }
   }
@@ -566,7 +590,9 @@
   {@const rest = r.sub != null ? r.sub : [metaText(r), countsText(r.counts, fk)].filter(Boolean).join(' · ')}
   {@const host = r.sub == null ? r.host || '' : ''}
   {#if r.open}<button type="button" class="hh-hit" aria-label={r.aria} onclick={r.open}></button>{/if}
-  {#if r.icon}<span class="hh-lead hh-ico" aria-hidden="true">{@html r.icon}</span>
+  <!-- 手机 / 网页设置里服务行不放图标：没有可靠品牌标的服务只能拿首字母凑一个，一列里真标和凑的混着反而更乱；电脑端照旧 -->
+  {#if !desk}
+  {:else if r.icon}<span class="hh-lead hh-ico" aria-hidden="true">{@html r.icon}</span>
   {:else}<span class="hh-lead" class:off={r.off}><BrandLogo logo={r.logo || ''} name={r.name} size={36} /></span>{/if}
   <span class="hh-main">
     <span class="hh-name">{r.name}</span>
@@ -611,6 +637,20 @@
     {/if}
 
     {#if mode === 'admin'}
+      {#if !legacy}
+        <div class="hh-tabs">
+          {#if desk}
+            <div class="hh-tabs-desk">
+              <HsSeg tabs options={HUB_TABS} value={hubTab} label={t('模型中心分区')} onchange={(v) => { hubTab = v; if (v === 'search') loadHubSearch(); }} />
+            </div>
+          {:else}
+            <Segmented size="small" options={HUB_TABS} value={hubTab} label={t('模型中心分区')} onchange={(v) => { hubTab = v; if (v === 'search') loadHubSearch(); }} />
+          {/if}
+        </div>
+      {/if}
+      {#if !legacy && hubTab === 'search'}
+        <HubSearch {shell} />
+      {:else}
       {#if legacy}
         <div class="hh-note hh-note-plain" role="status"><span class="hh-note-tx">{oldServerText()}</span></div>
       {/if}
@@ -675,6 +715,7 @@
             {/each}
           </div>
         </section>
+      {/if}
       {/if}
 
     {:else}
@@ -803,7 +844,7 @@
   .ios .hh-row { min-height: 50px; padding: 0 16px; gap: 14px; }
   .hh-row + .hh-row::before { content: ''; position: absolute; top: 0; height: 1px; background: var(--hh-sep); pointer-events: none; z-index: 1; }
   .desk .hh-row + .hh-row::before { left: 14px; right: 14px; }
-  .ios .hh-row + .hh-row::before { left: 66px; right: 16px; }   /* 16 内边距 + 36 品牌标 + 14 间距 = 文字列起点 */
+  .ios .hh-row + .hh-row::before { left: 16px; right: 16px; }   /* 手机 / 网页不放行首图标：分隔线从文字列起点（内边距 16）开始 */
   /* 整行可点：一颗铺满的透明按钮垫在最下层，内容不吃指针，只有开关与文字按钮浮在它上面 */
   .hh-hit { position: absolute; inset: 0; z-index: 0; width: 100%; padding: 0; border: 0; border-radius: 0; background: transparent; cursor: pointer;
     transition: background-color 260ms var(--ea-fade, ease); }
@@ -860,6 +901,10 @@
   .hh-adopt:focus-visible { outline: none; box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--hh-ink) 35%, transparent); }
   @container hh (max-width: 559px) { .hh-adopt { display: none; } }
   @media (max-width: 699px) { .hh-adopt { display: none; } }
+
+  /* —— 顶部分区切换（模型服务 | 搜索资源） —— */
+  .hh-tabs { margin-bottom: 16px; }
+  .hh-tabs-desk { max-width: 280px; }
 
   /* —— 顶行：种类筛选 + 添加服务 —— */
   .hh-top { display: flex; align-items: center; gap: 12px; min-width: 0; margin-bottom: 12px; }

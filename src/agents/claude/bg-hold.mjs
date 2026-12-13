@@ -1,6 +1,9 @@
 // 后台任务悬停与收轮：悬停清单、看门狗的三道兜底、用户主动结束等待。
 
 import { emitDone } from './turn-ledger.mjs';
+import { pokeCollab } from '../../collab/step.mjs';   // 协作在跑表：后台任务数 / 悬停态变了（没有总线事件）说一声
+import { resolveSubagentRuntime } from '../../runtime/tool-summary.mjs';
+import { autoServed } from '../../runtime/model-ratings.mjs';
 
 // ---- 后台任务悬停收轮（08-27 agent/workflow；09-15 起后台 shell 同治）--------
 // SDK 'background_tasks_changed' 是存活后台任务的全量电平信号（replace 语义）。
@@ -21,10 +24,21 @@ export function liveBgTasks(run) {
   return run.bgTasks.filter((t) => t && t.task_id && !t.ambient && !run.cutShells.has(t.task_id));
 }
 
-// 悬停提示的载荷：电平信号只有 id/type/description，shell 的命令行只有 Stop hook 给得出。
+// 悬停提示的载荷：电平信号只有 id/type/description，shell 的命令行只有 Stop hook 给得出；
+// 子 agent 顺手补模型与 effort（复用 wfLive 缓存），让孤儿行（holdOrphans）与刷新接回的行也能立刻显示。
 export function bgPayload(run, list) {
+  let dir = '';
+  try { dir = run.wfLive ? run.wfLive.dir() || '' : ''; } catch {}
+  const cpOwner = run.plan && run.plan.cpOwner;
+  const custom = run.plan && run.plan.custom;
+  const resolveAuto = cpOwner ? (name) => autoServed(name, cpOwner, { official: !custom }) : null;
   return list.map((t) => {
     const info = run.bgInfo.get(t.task_id) || {};
+    const isAgent = t.task_type === 'local_agent' || t.task_type === 'remote_agent' || t.task_type === 'in_process_teammate';
+    let spec = null;
+    if (isAgent && (dir || resolveAuto)) {
+      try { spec = resolveSubagentRuntime(dir, t.task_id, { autoServed: resolveAuto, cache: run.wfLive && run.wfLive.cache }); } catch {}
+    }
     return {
       taskId: t.task_id,
       taskType: t.task_type || '',
@@ -32,6 +46,8 @@ export function bgPayload(run, list) {
       description: t.description || info.description || '',
       command: info.command || '',
       status: info.status || 'running',
+      ...(spec && spec.model ? { model: spec.model } : {}),
+      ...(spec && spec.effort ? { effort: spec.effort } : {}),
     };
   });
 }
@@ -101,13 +117,23 @@ export function releaseHold(run) {
 // 存活后台任务全量电平（replace 语义）——悬停收轮的判据，见声明处注释。
 export function onBgTasksChanged(run, msg) {
   run.bgTasks = Array.isArray(msg.tasks) ? msg.tasks : [];
+  for (const t of run.bgTasks) if (t && t.task_id && !t.ambient) run.bgEver.add(t.task_id);
   for (const t of run.bgTasks) if (t && t.task_id && t.task_type && !run.taskTypes.has(t.task_id)) run.taskTypes.set(t.task_id, t.task_type);
+  pokeCollab(run.plan && run.plan.ctx && run.plan.ctx.key);
   // 悬停期任务表变了（一个跑完还剩两个之类）：把新的挂起清单推给前端，计数与面板跟着变。
   // 清零那一刻也发（count:0 = 后台任务已完成、正在等模型续轮）。
   if (run.heldResult && !run.doneEmitted) {
     const live = liveBgTasks(run);
     run.send({ type: 'bg_hold', count: live.length, tasks: bgPayload(run, live), deadline: bgDeadline(run, live) });
   }
+}
+
+// 后台任务（进过电平的，不是前台 shell 顺带注册的 local_bash）完成：CLI 会把 <task-notification> 排进命令队列，
+// 本轮还在跑就可能折进本轮、本轮已收就自己再开一轮。记一笔「欠一轮」，下一个 init 清掉（parking.mjs 停放时据此接住）。
+// 子 agent 名下的任务（owned_by_subagent）通知进的是它自己的队列，不算。
+export function noteTaskNotification(run, msg) {
+  if (!msg || msg.subtype !== 'task_notification' || !msg.task_id || msg.ambient || msg.owned_by_subagent === true) return;
+  if (run.bgEver.has(msg.task_id)) run.notifyOwed = true;
 }
 
 // 后台任务（子 agent / 工作流 / 后台 shell）还活着 → 本轮悬停：不发 done、不 break。
@@ -126,6 +152,7 @@ export function deferResult(run, msg) {
   if (holdFor.length) {
     run.heldResult = msg;
     if (!run.holdStartedAt) run.holdStartedAt = Date.now();
+    pokeCollab(run.plan && run.plan.ctx && run.plan.ctx.key);
     run.send({ type: 'bg_hold', count: holdFor.length, tasks: bgPayload(run, holdFor), deadline: bgDeadline(run, holdFor) });
     console.log(`[claude] result with ${holdFor.length} live background task(s) [${holdFor.map((t) => t.task_type).join(',')}] — holding the turn open`);
     return true;

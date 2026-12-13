@@ -1,7 +1,7 @@
 // 设置页两套外壳共用的带状态部分。每个 create*() 在外壳组件初始化时调用：里面的 $state / $effect 跟着那个外壳实例走，
 // 关了设置就随之销毁，跟原来写在外壳里一样。外壳按原来的先后顺序调用，副作用（请求、effect）的次序不变。
 import { t, tc, tr, lang } from '../i18n.js';
-import { me, agentOn } from '../state.svelte.js';
+import { me, agentOn, ui } from '../state.svelte.js';
 import { api, getToken } from '../api.js';
 import { ags, agentById, addAccount, updateAccount } from '../agentSettings.svelte.js';
 import { cs } from '../claudeSettings.svelte.js';
@@ -13,11 +13,13 @@ import { saPing } from '../serverAdmin.svelte.js';
 import { serverOnThisMachine } from '../nativeDesktop.js';
 import { appVersionLine, fetchServerInfo } from '../appUpdate.js';
 import { DISTRO, feedbackDest } from '../distro.js';
-import { setServerBase } from '../server.js';
+import { setServerBase, lineState, onLinesChange, raceLines } from '../server.js';
+import { fmtLineMs } from '../lines.js';
 import { normalizeServerAddress } from '../connectPair.js';
 import { startPairLogin } from '../pair.js';
 import { changeMyPassword } from '../me.js';
 import { recall, remember } from '../lastKnown.js';
+import { copyText as copyToClipboard } from '../clipboard.js';
 
 // 两个入口探针的结果放在模块里、并记进快照（lib/lastKnown）：设置每开一次控制器都是新建的，
 // 结果要是跟着实例走，每次打开根页都从「没有」起步，探针一回来「服务器」那一组才插进来、把下面整列推开。
@@ -88,7 +90,7 @@ export function createAgentList({ devClaude = false } = {}) {
   // 显示条件：管理员看 /api/agents 里有没有 studio（关着也列出来，好在这里打开）；成员看自己的 agent 名单。
   const studioOn = $derived(studioDev || (me.kind === 'admin' && !!agentById('studio')) || (Array.isArray(me.agents) && me.agents.includes('studio')));
   const agentRows = $derived.by(() => {
-    const rows = (ags.agents?.agents?.length ? ags.agents.agents : agentOn('claude') || devClaude ? [{ id: 'claude', label: 'Claude', local: true }] : [])
+    const rows = (ags.agents?.agents?.length ? ags.agents.agents : agentOn('claude') || devClaude ? [{ id: 'claude', label: 'Claude Code', local: true }] : [])
       .filter((a) => (a.local || a.id === 'claude' || a.switch !== false) && a.id !== 'gemini');
     if (!ags.agents?.agents?.length && me.kind === 'user' && Array.isArray(me.agents) && me.agents.includes('dimensio')) rows.push({ id: 'dimensio', label: 'dimensio', local: true });
     // 被授权用 Codex 的成员（完全信任档）：分区里只有他自己的默认档与已归档的对话
@@ -291,10 +293,45 @@ export function createServerInfo() {
   let srvInfo = $state(null);
   let pubCopied = $state(false);
   async function copyPublic() {
-    try { await navigator.clipboard.writeText(srvInfo.publicOrigin); pubCopied = true; setTimeout(() => { pubCopied = false; }, 1500); } catch {}
+    if (await copyToClipboard(srvInfo.publicOrigin)) { pubCopied = true; setTimeout(() => { pubCopied = false; }, 1500); }
   }
   const load = () => fetchServerInfo().then((r) => { srvInfo = r; }).catch(() => {});
   return { get srvInfo() { return srvInfo; }, get pubCopied() { return pubCopied; }, copyPublic, load };
+}
+
+// —— 多条公网线路（lib/server.js lineState / raceLines）：服务器配了备用线路时，「当前线路」下面列出每条线路和实测耗时 ——
+// 只有一条线路（没配备用线路）时 multi 为 false，两套外壳都按原样只显示「当前线路」那一行。
+// watch(active) 由外壳的控制器在自己原有的 effect 之后调用：进到那一页就订阅变化并测一次，离开即退订。
+export function createLines() {
+  let st = $state(lineState());
+  function watch(active) {
+    $effect(() => {
+      if (!active()) return;
+      st = lineState();
+      const off = onLinesChange(() => { st = lineState(); });
+      raceLines();
+      return off;
+    });
+  }
+  const host = (o) => String(o || '').replace(/^https?:\/\//, '');
+  // 此刻请求真走这条线路吗：在家走局域网直连时，公网线路都只是备着
+  const list = $derived(st.lines.map((l) => {
+    const inUse = l.active && ui.connMode !== 'lan';
+    const tone = l.ok === false ? 'bad' : l.ok ? 'ok' : '';
+    const text = l.ok === false ? t('连不上')
+      : !l.ok ? t('测速中…')
+      : inUse ? t('使用中 · {ms}', { ms: fmtLineMs(l.ms) })
+      : t('备用 · {ms}', { ms: fmtLineMs(l.ms) });
+    return { origin: l.origin, host: host(l.origin), inUse, tone, text };
+  }));
+  return {
+    get multi() { return st.lines.length > 1; },
+    get list() { return list; },
+    get currentHost() { return host(st.current); },
+    // 线路是不是自动选的（手机 App）；网页 / 桌面开在哪个地址上就是哪条
+    get auto() { return st.auto; },
+    watch,
+  };
 }
 
 // —— 反馈去向（/api/feedback/upstream）：默认只留在这台服务器上。管理员主动打开「把用户反馈同时发给 bridge 开发者」

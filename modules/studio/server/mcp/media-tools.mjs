@@ -149,6 +149,14 @@ const MORE = {
     generate_music: ' Pass model to switch models; other card params go in params, unwanted elements in negative; some models take a reference audio (inputs role "audio"). Check with list_media_models.',
   },
 };
+// 选尺寸选模型的做法与出图后的自检清单（12-04 从系统提示里那段 MEDIA_NUDGE 搬来）：只在要出图时有用，放这里比每轮常驻合适。
+// 接在 MORE 之后。视频那两句（默认 720p、带声音或省钱预览换 Omni）上面的 generate_video 说明里本来就有，不再重复。
+const TIPS = {
+  phone: {
+    generate_image: ' 【按需选尺寸与模型】做网页等多图任务别一律默认顶配：显眼大图（hero/整屏背景）用默认模型 + imageSize:"4K"（页面轻量用 2K）；正文插图 2K；图标/小装饰用 imageSize:"1K" 或换 model:"gemini-3.1-flash-lite-image"（最省、只出 1K）省成本。同一页面多图复用同一组风格词保持一致。'
+      + '【质量门】正式图像素材生成后，务必用 Read 回看自检：① 主体/内容对不对 ② 构图能否用（hero 要留出放标题的负空间、关键物别被裁）③ 比例对不对 ④ 有无明显瑕疵（畸变 / 乱码文字 / 多余肢体 / 水印感）⑤ 风格是否跟页面其它素材一致。不过关且可修就调 prompt（加负面词，如 clean composition, no text, no watermark）或换模型/尺寸重生成，最多 2 次；仍不行就用最好一版并一句话说明短板。',
+  },
+};
 const LIST_DESC = {
   phone: '列出你能用的媒体模型——Media Studio 里的全部服务（含用户自己接的 fal / Replicate / OpenRouter / ElevenLabs 等）：模型键、能收的素材、参数键、默认模型。带 key 查某个模型全部参数的取值、默认值和生效条件（配音模型带音色）；q 按名字搜（含没列出的备选模型）。只读、不花钱。用非默认模型、传素材或高级参数前先查。',
   desktop: 'List the media models available in Media Studio (all configured services, incl. fal / Replicate / OpenRouter / ElevenLabs): model keys, accepted inputs, param keys, defaults. Pass key to get one model\'s full param spec (values, defaults, conditions; voices for TTS models); q searches by name (incl. unlisted shelf models). Read-only, free. Call before using a non-default model, inputs or advanced params.',
@@ -191,7 +199,7 @@ const BASE_SCHEMAS = {
     prompt: z.string().describe('图像描述 / image description'),
     aspectRatio: z.string().optional().describe('auto / 1:1 / 16:9 / 9:16 / 4:3 / 3:4 / 3:2 / 2:3 / 5:4 / 4:5 / 21:9，另有 4:1 / 1:4 / 8:1 / 1:8（仅 Nano Banana 2.1 gemini-nano-banana-2.1，其他模型按 auto 处理），默认 auto（不指定，由模型按内容/原图自选比例）。'),
     imageSize: z.string().optional().describe('1K / 2K / 4K，默认 2K。Pro/Flash 支持到 4K；Lite 只出 1K（传大了自动落回）。'),
-    model: z.string().optional().describe('可选模型 id，默认 Nano Banana Flash = gemini-3.1-flash-image（快/便宜，唯一同时支持思考+联网+图片搜索，出图到 4K）。其它：gemini-3-pro-image=Pro（画质最高，支持联网，无思考/图搜）、gemini-3.1-flash-lite-image=Lite（最省，仅 1K，支持思考，无联网/图搜——图标/小装饰首选）、gemini-nano-banana-2.1=2.1（新款，画质/文字更好，思考+联网+图搜都支持，独有 4:1/1:4/8:1/1:8 超宽比例，2K/4K 走 Gemini API 预付费额度）、gpt-image-2.6-sunburst=GPT Image 2.6 Sunburst（OpenAI 最新款，经 OpenRouter，排版/文字/指令遵循最精细，1K/2K/4K，无思考/联网）、gpt-image-2.5-sunburst=GPT Image 2.5 Sunburst（上一代，便宜不少）。'),
+    model: z.string().optional().describe('可选模型 id，默认 Nano Banana Flash = gemini-3.1-flash-image（快/便宜，唯一同时支持思考+联网+图片搜索，出图到 4K）。其它：gemini-3-pro-image=Pro（画质最高，支持联网，无思考/图搜）、gemini-3.1-flash-lite-image=Lite（最省，仅 1K，支持思考，无联网/图搜——图标/小装饰首选）、gemini-nano-banana-3=Nano Banana 3（最新，Vertex 原生出 1K–8K；params 里 background:transparent 出透明 PNG、task:upscale 只放大 edit 那张、task:svg 出可编辑的 SVG 分层 + PNG 预览；inputs 收 mask 蒙版做局部改；不收 temperature / seed）、gemini-nano-banana-2.1=2.1（新款，画质/文字更好，思考+联网+图搜都支持，独有 4:1/1:4/8:1/1:8 超宽比例，2K/4K 走 Gemini API 预付费额度）、gpt-image-2.6-sunburst=GPT Image 2.6 Sunburst（OpenAI 最新款，经 OpenRouter，排版/文字/指令遵循最精细，1K/2K/4K，无思考/联网）、gpt-image-2.5-sunburst=GPT Image 2.5 Sunburst（上一代，便宜不少）。'),
     thinking: z.string().optional().describe('思考强度 minimal / high，默认 minimal。仅 Nano Banana Flash 支持，其它模型自动忽略。'),
     useSearch: z.boolean().optional().describe('Google 联网搜索增强，提升真实世界（人物/品牌/地标/时事）准确度。【默认开启】，仅 Nano Banana Pro/Flash 支持；纯抽象/艺术图不需要可传 false。'),
     useImageSearch: z.boolean().optional().describe('图片搜索增强（含联网搜索），仅 Nano Banana Flash 支持。默认模型即 Flash，故【默认开启】；不需要可传 false。'),
@@ -230,11 +238,11 @@ const SCHEMA_SWAP = {
 const swapIn = (text, from, to) => text.replace(from, () => to);
 
 // 卡上参数 / 负面词 / 素材 / 续改（两种版本都有；素材的写法按版本不同：手机版收工作空间路径与作品 id，桌面版收绝对路径）
-const ROLES = ['edit', 'ref', 'first', 'last', 'audio', 'video'];
+const ROLES = ['edit', 'ref', 'mask', 'first', 'last', 'audio', 'video'];
 const PARAMS_FIELD = z.record(z.string(), z.any()).optional().describe('模型卡上的其它参数，键名照 list_media_models 查到的写（如 { "count": 2, "seed": 7, "quality": "high" }）；原样交给 Studio 按卡规范化（越界的夹紧、不认识的丢掉，回执会列出没生效的），和上面同名的字段同时给时以这里为准。卡上没有的上游参数写进 params.extra（JSON 对象，原样并入请求体；合并顺序：卡上映射出的字段 < 服务级额外参数 < extra，后者覆盖前者；卡上没有 extra 键的模型（Google 系内置卡）不收）。');
 const NEGATIVE_FIELD = z.string().optional().describe('负面提示词（不要出现什么），只在模型卡收 negative 时生效。');
 const inputsField = (flavor) => z.array(z.object({
-  role: z.enum(ROLES).describe('edit = 改这张图；ref = 参考图（主体 / 风格）；first / last = 视频首帧 / 尾帧；audio / video = 参考音频 / 视频'),
+  role: z.enum(ROLES).describe('edit = 改这张图；ref = 参考图（主体 / 风格）；mask = 蒙版（黑白 PNG，与改图同尺寸，白色 = 要改的地方，选区外像素不动；要配正好一张 edit，只有卡上写了收蒙版的模型才收，如 Nano Banana 3）；first / last = 视频首帧 / 尾帧；audio / video = 参考音频 / 视频'),
   path: z.string().optional().describe(flavor === 'desktop'
     ? 'absolute file path'
     : '文件路径：工作空间里的（相对或绝对）、上传目录里的，或之前生成的作品回执里那个绝对路径'),
@@ -299,7 +307,7 @@ export function buildMediaTools({ flavor = 'phone', adapter, defaults = null }) 
   // 设了默认模型：描述里写死内置默认的句子就地换掉；没写死的工具在末尾补一句（都只在改过设置时出现）
   const describe = (name) => {
     const d = defaultOf(name);
-    const more = (MORE[flavor] || MORE.phone)[name] || '';
+    const more = ((MORE[flavor] || MORE.phone)[name] || '') + ((TIPS[flavor] || {})[name] || '');
     if (!d) return desc[name] + more;
     if (swaps[name]) return swaps[name].reduce((t, [from, to]) => swapIn(t, from, to(d)), desc[name]) + more;
     return desc[name] + (flavor === 'desktop'

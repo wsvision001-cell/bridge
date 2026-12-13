@@ -27,6 +27,7 @@ import {
   shutdownSlotFlows,
   _resetSlotsForTest,
 } from './slots.mjs';
+import { emitSlotLoginReady } from './borrow-login.mjs';
 
 const OAUTH_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -82,7 +83,17 @@ const hostAuth = {
   at: 0,
 };
 
+// 本机刚换号、宿主进程还没重启时，它经代理带来的令牌与身份都是上一任的：host-login.mjs 装上这道闸，期间只记 UA
+let hostAuthStale = () => false;
+export function setHostAuthStaleCheck(fn) {
+  hostAuthStale = typeof fn === 'function' ? fn : () => false;
+}
+
 export function noteHostAuth({ authHeader = '', userAgent = '', project = '', email = '', tierId = '', tierName = '' } = {}) {
+  if (hostAuthStale()) {
+    if (userAgent && /antigravity/i.test(String(userAgent))) hostAuth.userAgent = String(userAgent).trim();
+    return;
+  }
   const m = /^Bearer\s+(.+)$/i.exec(String(authHeader || '').trim());
   if (m && m[1]) {
     hostAuth.accessToken = m[1].trim();
@@ -98,6 +109,13 @@ export function noteHostAuth({ authHeader = '', userAgent = '', project = '', em
   if (lid && (project || email || tierId || tierName)) {
     noteAccountMeta(lid, { email, project, tierId, tierName });
   }
+}
+
+// 本机登录换了人：上一任的访问令牌与 project 作废（UA 不随人变，留着）。新进程第一次经代理发请求时重新记上。
+export function clearHostAuth() {
+  hostAuth.accessToken = '';
+  hostAuth.project = '';
+  hostAuth.at = 0;
 }
 
 export function getHostAuth() {
@@ -571,6 +589,8 @@ async function finishSlotLoginFlow(flowId, rawInput, overrides = {}) {
         exactExpiry: !!cap.exactExpiry,
       });
       markSlotFlowResult(flowId, { ok: true, account: res.account || null, keepTmpDir: true });
+      // 槽位目录到位了：本机没登录 agy 的进程可以借这个号的登录重起了（acp/index.mjs）
+      emitSlotLoginReady(targetId);
       return { ok: true, id: targetId, account: res.account || null };
     } catch (err) {
       const msg = err?.message || String(err);

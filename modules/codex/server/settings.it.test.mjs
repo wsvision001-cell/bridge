@@ -44,11 +44,13 @@ test('行为设置随 thread/start 下发：推理摘要进请求、自定义指
   } finally { await h.cleanup(); }
 });
 
-test('行为设置全是默认时 thread/start 照常（不带任何覆盖）', { skip, timeout: TIMEOUT }, async () => {
+test('行为设置全是默认时 thread/start 照常（只带推理摘要 auto，不带别的覆盖）', { skip, timeout: TIMEOUT }, async () => {
   const h = await startHarness({ script: () => ({ items: [mockText('ok', 'msg_set_2')] }) });
   try {
     const params = threadParams({});
-    assert.deepEqual(Object.keys(params.config), ['features']);
+    // 推理摘要默认也要真下发 auto：Codex 模型目录的默认是 none，不发就一个字的思考都不回（见 settings.mjs reasoningSummaryOf）
+    assert.deepEqual(Object.keys(params.config), ['model_reasoning_summary', 'features']);
+    assert.equal(params.config.model_reasoning_summary, 'auto');
     const r = await h.client.runTurn({ message: 'hi', cwd: h.workDir, sandbox: 'read-only', model: 'mock-model', thread: { params }, timeoutMs: 90_000 });
     assert.equal(r.status, 'completed', r.errorMsg);
   } finally { await h.cleanup(); }

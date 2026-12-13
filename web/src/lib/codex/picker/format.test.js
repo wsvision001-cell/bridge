@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { fmtCtx, fmtTok, windowLabel, resetText, quotaRows, fiveHourLeft, needSearch, pickerGroups, accountsText } from './format.js';
+import { fmtCtx, fmtTok, windowLabel, resetText, quotaRows, fiveHourLeft, weeklyLeft, needSearch, pickerGroups, accountsText, brandOfModel } from './format.js';
 
 test('上下文大小：K / M，猜的带 ≈', () => {
   assert.equal(fmtCtx(400000), '400K');
@@ -45,7 +45,10 @@ test('额度行：主窗口 5 小时、次窗口每周', () => {
   ] }] }, now);
   assert.deepEqual(rows.map((r) => [r.label, r.left]), [['5 小时', 64], ['每周', 81]]);
   assert.equal(fiveHourLeft({ buckets: [{ id: 'codex', windows: [{ id: 'primary', durationMins: 300, remainingPercent: 64 }] }] }), 64);
+  assert.equal(weeklyLeft({ buckets: [{ id: 'codex', windows: [{ id: 'secondary', durationMins: 10080, remainingPercent: 81 }] }] }), 81);
+  assert.equal(weeklyLeft({ buckets: [{ id: 'codex', windows: [{ id: 'secondary', usedPercent: 25 }] }] }), 75);
   assert.equal(fiveHourLeft(null), null);
+  assert.equal(weeklyLeft(null), null);
 });
 
 const G = [
@@ -79,4 +82,11 @@ test('模型在哪些号上：只有多号时才标', () => {
   assert.equal(accountsText(['x', 'y'], acc), 'A 号、B 号');
   assert.equal(accountsText(['x'], [acc[0]]), '');
   assert.equal(accountsText([], acc), '');
+});
+
+test('按型号名认品牌：Kimi 新型号不带 kimi- 前缀也认得', () => {
+  for (const n of ['k3', 'K3-256k', 'k3.1-pro', 'K3.1 Pro', 'k3.1-pro-highspeed', 'kimi-for-coding', 'Kimi K2']) assert.equal(brandOfModel(n), 'kimi-color', n);
+  assert.equal(brandOfModel('k2-think'), '');
+  assert.equal(brandOfModel('', 'gpt-5.5'), 'openai');
+  assert.equal(brandOfModel('my-model'), '');
 });

@@ -40,7 +40,6 @@
     summaryValue,
     idleOptions,
     maxRunsOptions,
-    cliSourceLabel,
   } from '../../lib/codex/settings-logic.js';
 
   const { fl = () => false, enabled = true, openExt } = $props();
@@ -133,6 +132,7 @@
     <div class="drow cr" class:hl={fl('cx-pet')}>
       <span class="cr-tx">
         <span class="cr-t">{t('吉祥物')}</span>
+        <span class="cr-s">{t('站在输入栏上，跟着 Codex 干活演；右键或长按他有节目单')}</span>
       </span>
       <span class="cr-tr">
         <DSwitch checked={codexPrefs.pet && !noPets} disabled={noPets || !pets.loaded} onchange={(v) => setCodexPref('pet', v)} />
@@ -321,16 +321,6 @@
         <DSelect options={idleOptions()} value={cx.settings?.idleStopMinutes} onchange={(v) => saveSettings('run', { idleStopMinutes: v })} width="120px" />
       </span>
     </div>
-    <div class="drow cr" class:hl={fl('cx-cli')}>
-      <span class="cr-tx">
-        <span class="cr-t">
-          {t('Codex 程序')}
-          {#if cx.cli?.version}<span class="pill">v{String(cx.cli.version).replace(/^v/i, '')}</span>{/if}
-          {#if cx.cli?.source && cliSourceLabel(cx.cli.source)}<span class="pill">{cliSourceLabel(cx.cli.source)}</span>{/if}
-        </span>
-        <span class="cr-s mono sel-text">{cx.cli?.file || cx.cli?.command || '—'}</span>
-      </span>
-    </div>
   </DGroup>
   {#if cx.errors.settings && settingsFrom === 'run'}<p class="err">{cx.errors.settings}</p>{/if}
 
@@ -371,7 +361,6 @@
   .cr.dsp { flex-wrap: wrap; align-items: flex-start; row-gap: 8px; padding-bottom: 12px; }
   .cr-tx { gap: 3px; }
   .cr-t { flex-wrap: wrap; }
-  .cr-s.mono { font-family: var(--font-mono, ui-monospace, Menlo, Consolas, monospace); font-size: 12px; overflow-wrap: anywhere; }
   .ell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .arow .cr-t { flex-wrap: nowrap; }
   .more { justify-content: center; font-size: var(--dsk-fs-ui); }

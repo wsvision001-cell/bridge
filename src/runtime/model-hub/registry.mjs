@@ -2,7 +2,7 @@
 //
 // 以前同一个中转站 / 同一把 Key 要在「设置 › Claude › 模型服务」和 dimensio 的「模型服务」里各填一遍，Key 轮换、额度用尽也各管各的。
 // 这里的服务只填一次，去向细到每个模型（契约 §5）：
-//   · 文本模型 → claude / dimensio：经 model-services（插件供模型的那条路）注进它们的模型列表，models[i].agents 带上；
+//   · 文本模型 → claude / dimensio / codex / agy：经 model-services（插件供模型的那条路）注进它们的模型列表，models[i].agents 带上；
 //     请求都打到本机的模型网关（gateway.mjs），线路与 Key 在网关那头统一取、统一换（pool.mjs）。
 //   · 媒体模型（图像 / 视频 / 配音 / 音乐）→ studio：同步成 Media Studio 里的一个托管服务（studio-link.mjs），由 Studio 的驱动去调。
 //
@@ -17,7 +17,7 @@
 //           studio?: { id: Studio 托管服务的 id, dialect }, studioDirty?: true（媒体部分有改动没同步成：Studio 回来后补推）}
 // v1 → v2：读到 v:1 时在内存里升级（v1 只有文本这一条路：原来填的型号一律按文本、去向 = 原服务级 agents——升级不改变已经发布出去的集合），
 // 第一次升级时把原文件备份成 services.v1.bak.json；下次保存时写 v:2。服务级 agents 不再存，视图里给并集。
-// 校验（契约 §5.4）：文本 → {claude, dimensio}（给 claude 的 id 要合 Claude 的规则、上下文窗口至少 4096）；
+// 校验（契约 §5.4）：文本 → {claude, dimensio, codex, agy}（给 claude / agy 的 id 要合 Claude 的规则、上下文窗口至少 4096）；
 // 媒体 → {studio} 且种类在这个服务的媒体接口能做的范围内；other（向量、识别一类）不可添加。Vertex 这次不动：仍是服务级 agents。
 // Studio 的桥要等扩展加载完才有：启动时 server.mjs 在 loadModules 之后调 reconcileStudio() 对一次账（补删、补推、孤儿托管服务取消托管）。
 import { randomBytes } from 'node:crypto';
@@ -26,14 +26,15 @@ import path from 'node:path';
 import { DATA_ROOT } from '../paths.mjs';
 import { readJson, writeJson } from '../../jsonfile.mjs';
 import { readSecrets, writeSecrets } from '../../extension-secrets.mjs';
-import { provideModelService, MODEL_AGENTS, DEFAULT_MODEL_AGENTS } from '../model-services.mjs';
-import { guessModel, routeOf, providerOf, vendorOf, MODALITIES, cacheTtl, cacheTtlNote, normalizeCacheTtl } from '../../model-knowledge/index.mjs';
+import { provideModelService, MODEL_AGENTS, DEFAULT_MODEL_AGENTS, modelServices, serviceHash, setAutoResponsesUrl } from '../model-services.mjs';
+import { guessModel, routeOf, providerOf, vendorOf, MODALITIES, cacheTtl, cacheTtlNote, normalizeCacheTtl, thinkingTemplate } from '../../model-knowledge/index.mjs';
+import { withProVariants, isOfficialOpenAI, proBaseOf, withOfficialOpenAI, speedTiersOf } from './pro-mode.mjs';
 import { ensureGateway, gatewayUrl, setServiceResolver, registerUpstream } from './gateway.mjs';
 import { setResponsesModelSpec } from './responses.mjs';
 import { makePoolHandler, lineState, forgetService, clearCooldown, defaultAuthStyle, BAD_KEY_RE, BAD_KEY_MSG } from './pool.mjs';
 import { handleVertex, vertexConfigured, detectVertexChat, VERTEX_KNOWN_MODELS, VERTEX_DEFAULT_MODELS } from './vertex.mjs';
 import {
-  setCatalogRoot, readCatalog, writeCatalog, mergeCatalog, addCatalogModel, removeCatalogModel, removeCatalog, catalogMeta, cleanCatalogModel, CATALOG_MAX,
+  setCatalogRoot, setCatalogDecorator, readCatalog, writeCatalog, mergeCatalog, addCatalogModel, removeCatalogModel, removeCatalog, catalogMeta, cleanCatalogModel, CATALOG_MAX,
   cleanProbe, probeCaps, patchCatalogProbe,
   _resetCatalogCacheForTests,
 } from './catalog.mjs';
@@ -43,13 +44,15 @@ import {
 } from './studio-link.mjs';
 import { detectModels } from './detect.mjs';
 import { NATIVE_VENDOR_IDS, nativeVendor, nativeVendorOf, nativeEndpoint, hostedForeign } from '../../model-knowledge/dimensio-native.mjs';
-import { cleanOver, cleanParams, cleanCompat, autoCompat, isCustomized, cleanResponsesApi, autoResponsesApi } from './advanced.mjs';
+import { cleanOver, cleanParams, cleanCompat, autoCompat, hostCompat, isCustomized, cleanResponsesApi, autoResponsesApi } from './advanced.mjs';
 import { probeLineModel } from './probe.mjs';
+import { onPublicCatalogUpdate, ensurePublicKnown } from '../model-public-catalog.mjs';
 import { balanceSupported } from './balance.mjs';
 import { KIND as CHATGPT, PLAN_BASE, USAGE_URL } from './chatgpt/const.mjs';
 import { handleChatgpt } from './chatgpt/upstream.mjs';
 import { setChatgptRoot } from './chatgpt/store.mjs';
 import { startKeepAlive } from './chatgpt/tokens.mjs';
+import { handlePluginUpstream } from './plugin-upstream.mjs';
 import { serviceCatalog, forgetAccounts, accountsOf } from './chatgpt/accounts.mjs';
 
 export const HUB_PLUGIN = 'model-hub';
@@ -71,7 +74,7 @@ const MAX_SERVICES = 40, MAX_LINES = 30, MAX_TEXT = 100, MAX_MEDIA = 1500;   // 
 const TEXT_AGENTS = MODEL_AGENTS;
 // 没点名去向时给的（老数据、老接口、收编）：codex 只在用户明确勾了时才有，老数据读进来发布出去的集合不变
 const DEFAULT_TEXT_AGENTS = DEFAULT_MODEL_AGENTS;
-const ALL_AGENTS = [...MODEL_AGENTS, 'studio'];   // 视图里去向的顺序固定：claude → dimensio → codex → studio
+const ALL_AGENTS = [...MODEL_AGENTS, 'studio'];   // 视图里去向的顺序固定：claude → dimensio → codex → agy → studio
 const KIND_NAME = { text: '文本', image: '图像', video: '视频', voice: '配音', music: '音乐' };
 // update 收的字段（模型与去向只走 assign：一个入口校验、一个入口同步 Studio）
 const UPDATE_FIELDS = ['name', 'baseUrl', 'enabled', 'strategy', 'useProxy', 'timeoutSec', 'headers', 'lines', 'members', 'authStyle', 'defaultModel', 'compat', 'retries', 'responsesApi'];
@@ -92,6 +95,11 @@ let dirOverride = '';
 const dir = () => dirOverride || path.join(DATA_ROOT, 'model-hub');
 const file = () => path.join(dir(), 'services.json');
 setCatalogRoot(() => dir());   // 目录跟着注册表的数据目录走（测试换目录时一起换）
+// 官方 OpenAI 的服务：目录里给能开 Pro 推理模式的型号各派生一条 <本体>-pro（pro-mode.mjs）。注册表还没读进来时不派生（不缓存，下次读就有）
+setCatalogDecorator((sid, models) => {
+  const s = data && data.services.find((x) => x.id === sid);
+  return s && isOfficialOpenAI(s) ? withProVariants(models) : models;
+});
 setChatgptRoot(() => dir());
 
 let data = null;
@@ -333,6 +341,9 @@ function agentProblem(id, kind, a, protocol, mediaKinds, ctx) {
     if (a === 'studio') return '文本模型不能添加到 Media Studio';
     if (a === 'claude' && !CLAUDE_ID_RE.test(id)) return `「${short(id)}」里有 Claude 不认的字符（只能是字母、数字和 _ . : / @ + -），不能给 Claude`;
     if (a === 'claude' && ctx && ctx < CLAUDE_MIN_CTX) return `「${short(id)}」的上下文窗口只有 ${ctx}，Claude 至少要 ${CLAUDE_MIN_CTX}，不能给 Claude`;
+    // agy 那边的翻译复用 Claude 代理的服务规整与参数改写（modules/agy/server/byok/），型号 id 与窗口的门槛跟 Claude 一样
+    if (a === 'agy' && !CLAUDE_ID_RE.test(id)) return `「${short(id)}」里有 Antigravity 认不了的字符（只能是字母、数字和 _ . : / @ + -），不能给 Antigravity`;
+    if (a === 'agy' && ctx && ctx < CLAUDE_MIN_CTX) return `「${short(id)}」的上下文窗口只有 ${ctx}，Antigravity 至少要 ${CLAUDE_MIN_CTX}，不能给 Antigravity`;
     return '';
   }
   if (a !== 'studio') return `${KIND_NAME[kind]}模型只能添加到 Media Studio`;
@@ -465,8 +476,8 @@ function normalizeService(input, prev, { lenient = false, strictModels = true, i
     name, kind, baseUrl,
     authStyle: plan ? 'bearer' : AUTH_STYLES.includes(s.authStyle) ? s.authStyle : prev?.authStyle || defaultAuthStyle(kind),
     headers: plan ? [] : s.headers !== undefined ? cleanHeaders(s.headers) : prev?.headers || [],
-    // 一个人的 ChatGPT 套餐不能给别人用：订阅服务恒不共享给成员
-    members: plan ? false : typeof s.members === 'boolean' ? s.members : prev?.members === true,
+    // 共享给成员：ChatGPT 订阅也照普通服务（11-27 维护者要开；新建时默认不共享，额度是这个账号所有应用共用的）
+    members: typeof s.members === 'boolean' ? s.members : prev?.members === true,
     enabled: typeof s.enabled === 'boolean' ? s.enabled : prev?.enabled !== false,
     strategy: s.strategy === 'round-robin' || s.strategy === 'failover' ? s.strategy : prev?.strategy || 'failover',
     useProxy: typeof s.useProxy === 'boolean' ? s.useProxy : prev?.useProxy !== false,
@@ -491,6 +502,8 @@ function autoSpec(m, protocol, route = '') {
   // 探测出来的 reasoning_effort 档位（型号表没有这个型号的思考写法时才用得上：guessModel 里型号表优先）
   const p = m.probe?.effortIds?.length ? { reasoning: { supported_efforts: [...m.probe.effortIds, ...(m.probe.effortOff ? ['none'] : [])] } } : null;
   const g = guessModel(m.id, { protocol, route, api: p });
+  // Pro 型号（官方 API 上由网关开 reasoning.mode = pro，OpenRouter 上是同名真型号）：一律 low 到 max、必须思考，none 是 400
+  if (proBaseOf(m.id)) { const t = thinkingTemplate('gpt6', protocol, { dflt: 'medium' }); if (t) Object.assign(g, t); }
   const thinks = g.thinking && g.thinking !== 'none' && g.efforts?.length;
   return {
     contextWindow: m.contextWindow || known?.contextWindow || g.contextWindow,
@@ -558,7 +571,7 @@ function desiredSpecs() {
     // 两边都走原生 Gemini 接口（2026-11-13 起 Claude 的本机代理会翻译它；此前 Claude 走 OpenAI 兼容接口、网关代存思维签名）。
     // 仍登记成两条：Claude 侧的服务 id（p-<vertex-c 的哈希>）老会话还记着，不能变
     // codex 只认 Responses：它那条的 protocol 只是占位，真正用的是 responsesUrl（网关把它转成 Vertex 的 OpenAI 兼容接口）
-    for (const [suffix, agent, proto] of [['c', 'claude', 'gemini'], ['d', 'dimensio', 'gemini'], ['x', 'codex', 'openai']]) {
+    for (const [suffix, agent, proto] of [['c', 'claude', 'gemini'], ['d', 'dimensio', 'gemini'], ['x', 'codex', 'openai'], ['a', 'agy', 'gemini']]) {
       if (!d.vertex.agents.includes(agent)) continue;
       out.set(`${VERTEX_ID}-${suffix}`, {
         id: `${VERTEX_ID}-${suffix}`, name: 'Vertex', protocol: proto, baseUrl: gatewayUrl(VERTEX_ID, proto), authStyle: 'none',
@@ -583,9 +596,8 @@ function desiredSpecs() {
     }
     const upstream = upstreamHostOf(s);
     const route = routeOf(upstream);
-    // 上游就是官方 Anthropic：和官方预设一样开提示缓存、不精简请求体、转发 beta 头；用户在高级设置里改过的压在上面
-    const official = s.kind === 'anthropic' && upstream === 'api.anthropic.com';
-    const compat = { ...(official ? { promptCaching: true, slimBody: false, stripBetas: false } : {}), ...(s.compat || {}) };
+    // 按上游套默认（官方 Anthropic / 官方 OpenAI，见 hostCompat）；用户在高级设置里改过的压在上面
+    const compat = { ...hostCompat(s.kind, upstream), ...(s.compat || {}) };
     // 服务级 agents = 各模型去向的并集（model-services 按它取交集）；模型级 agents 决定每个 agent 看到哪几个
     out.set(s.id, {
       // 这两个键每次都给全：已登记的服务是把新规格合并到旧规格上，不给就会留着旧值（改了地址、加了混挂线路之后还按官方处理）
@@ -595,7 +607,7 @@ function desiredSpecs() {
       // codex 的 provider base_url 填它（Codex 自己在后面拼 /responses）；网关按 responsesApi 透传或转换
       responsesUrl: gatewayUrl(s.id, 'responses'),
       agents: TEXT_AGENTS.filter((a) => texts.some((m) => m.agents.includes(a))), members: s.members,
-      models: texts.map((m) => ({ ...modelSpec(m, protoOf(s), route), agents: [...m.agents] })),   // 不带 kind：Claude 的 normalizeModel 不认它
+      models: texts.map((m) => ({ ...modelSpec(m, protoOf(s), route), ...speedSpec(s, m.id), agents: [...m.agents] })),   // 不带 kind：Claude 的 normalizeModel 不认它
       defaultModel: pickDefault(texts, s.defaultModel), timeoutSec: s.timeoutSec, logo: brandLogoOf(s.baseUrl),
       native,
     });
@@ -604,6 +616,8 @@ function desiredSpecs() {
 }
 // 网关翻译 Responses 时要的型号规格与兼容项（和发布给 agent 的同一份算法）。Gemini 协议的服务翻译时走它的 OpenAI 兼容接口，规格按 OpenAI 协议算
 function responsesProfile(service) {
+  // 插件提供的服务（12-04）：规格就是插件给的那份（resolver 已按 codex 筛过模型）
+  if (service.kind === PLUGIN_KIND) return { upstream: '', compat: { ...(service.compat || {}) }, models: service.models || [] };
   const d = load();
   if (service.kind === 'vertex') {
     if (!d.vertex.agents.includes('codex')) return { models: [] };
@@ -612,13 +626,19 @@ function responsesProfile(service) {
   const s = d.services.find((x) => x.id === service.id);
   if (!s) return null;
   const upstream = upstreamHostOf(s), route = routeOf(upstream);
-  const official = s.kind === 'anthropic' && upstream === 'api.anthropic.com';
   const proto = s.kind === 'gemini' ? 'openai' : protoOf(s);
   return {
     upstream,
-    compat: { ...(official ? { promptCaching: true, slimBody: false, stripBetas: false } : {}), ...(s.compat || {}) },
-    models: s.models.filter((m) => m.kind === 'text' && m.agents.length).map((m) => ({ ...modelSpec(m, proto, route), agents: [...m.agents] })),
+    compat: { ...hostCompat(s.kind, upstream), ...(s.compat || {}) },
+    models: s.models.filter((m) => m.kind === 'text' && m.agents.length).map((m) => ({ ...modelSpec(m, proto, route), ...speedSpec(s, m.id), agents: [...m.agents] })),
   };
+}
+// 速度档（只在官方 OpenAI 的服务上）：{ speeds: ['fast'] | ['fast', 'ultrafast'] }，没有就不带这个字段（老规格形状不变）。
+// 各 agent 据此出速度控件，选了就把 @fast / @ultrafast 拼在型号名后面发给网关（pro-mode.mjs）
+function speedSpec(s, id) {
+  if (s.kind !== 'openai' || !isOfficialOpenAI(s)) return {};
+  const speeds = speedTiersOf(id);
+  return speeds.length ? { speeds } : {};
 }
 
 function publish() {
@@ -723,6 +743,7 @@ function cleanMediaHint(v) {
 function cleanCatalogList(list) {
   const seen = new Set(), out = [];
   for (const m of Array.isArray(list) ? list : []) {
+    if (m && m.source === 'variant') continue;   // 派生条目（Pro）由服务端自己算，前端带回来的不收
     const c = cleanCatalogModel(m, 'api');
     if (!c || seen.has(c.id)) continue;
     seen.add(c.id); out.push(c);
@@ -889,8 +910,24 @@ function catchUpStudio() {
 
 // —— 对外 ——
 /** 启动时调一次：起网关、接上游、把存着的服务发布出去。 */
+// 插件服务在网关上的 id：plugin:<16 位哈希>（随插件与服务 id 固定；网关的端口与键每次启动都变，地址只在运行时算）
+const PLUGIN_KIND = 'plugin';
+const PLUGIN_PREFIX = 'plugin:';
+const pluginGatewayId = (plugin, sid) => PLUGIN_PREFIX + serviceHash(plugin, sid, 16);
+/** 网关 resolver 的插件分支：只认勾了 codex 的插件服务（模型中心自己的服务不走这条）。 */
+function pluginServiceFor(id) {
+  const s = modelServices('codex').find((x) => x.plugin !== HUB_PLUGIN && pluginGatewayId(x.plugin, x.sid) === id);
+  if (!s) return null;
+  return {
+    id, kind: PLUGIN_KIND, name: s.name, plugin: s.plugin, sid: s.sid,
+    baseUrl: s.baseUrl, apiKey: s.apiKey, authStyle: s.authStyle, headers: s.headers,
+    timeoutSec: s.timeoutSec, compat: s.compat || {}, models: s.models,
+  };
+}
+
 export async function initModelHub() {
   setServiceResolver((id) => {
+    if (id.startsWith(PLUGIN_PREFIX)) return pluginServiceFor(id);
     const d = load();
     if (id === VERTEX_ID) return d.vertex.enabled ? { id: VERTEX_ID, kind: 'vertex', name: 'Vertex', location: d.vertex.location, models: d.vertex.models.map((x) => ({ id: x })) } : null;
     const s = d.services.find((x) => x.id === id);
@@ -899,10 +936,15 @@ export async function initModelHub() {
   setResponsesModelSpec(responsesProfile);
   registerUpstream('vertex', handleVertex);
   const pool = makePoolHandler(keyOf);
-  for (const k of KINDS) registerUpstream(k, pool);
+  for (const k of KINDS) registerUpstream(k, k === 'openai' ? withOfficialOpenAI(pool) : pool);   // 官方 OpenAI 的 Pro 型号与 Max 档改道 Responses
   registerUpstream(CHATGPT, handleChatgpt);
+  registerUpstream(PLUGIN_KIND, handlePluginUpstream);
   startKeepAlive();
+  // 公开模型目录拉到新型号的能力：重发规格（型号表没有的新模型，窗口 / 识图 / 思考档位跟着更正）
+  onPublicCatalogUpdate(() => changed());
   await ensureGateway();
+  // 插件的 OpenAI 服务点了 codex：自动拿到网关的 Responses 地址（网关起来前登记的这时重算补上）
+  setAutoResponsesUrl((plugin, sid) => (plugin === HUB_PLUGIN ? '' : gatewayUrl(pluginGatewayId(plugin, sid), 'responses')));
   publish();
 }
 
@@ -919,11 +961,10 @@ function serviceView(s, sec = secrets()) {
   if (s.kind !== CHATGPT) try { media = mediaInfo(s, meta.media, k); } catch (e) { console.error('[model-hub] 媒体接口信息算不出来：', e?.message || e); }
   const plan = s.kind === CHATGPT ? accountsOf(s) : null;
   const upstream = upstreamHostOf(s), route = routeOf(upstream);
-  const official = s.kind === 'anthropic' && upstream === 'api.anthropic.com';
   return {
     id: s.id, name: s.name, kind: s.kind, baseUrl: s.baseUrl, host: hostOf(s.baseUrl),
     // 高级设置：兼容项（compat 是用户改过的那几项，compatAuto 是不改时的值）、失败重试（retries 没有 = 1）
-    compat: s.compat || {}, compatAuto: autoCompat({ official }), retries: s.retries ?? null,
+    compat: s.compat || {}, compatAuto: autoCompat({ kind: s.kind, upstream }), retries: s.retries ?? null,
     // Responses 接口（codex 用）：responsesApi 是用户定的（null = 自动），responsesAuto 是自动时的走法
     responsesApi: s.responsesApi || null, responsesAuto: autoResponsesApi(s),
     brand: brand ? { key: brand.key, name: brand.name, logo: brand.logo } : null,
@@ -1060,7 +1101,7 @@ export function vertexView() {
   return {
     ...v, configured: vertexConfigured(), known, status,
     detect: det ? { at: det.at, location: det.location, ...(det.error ? { error: det.error } : {}), found: known.filter((k) => k.found).length } : null,
-    published: handles.has(`${VERTEX_ID}-c`) || handles.has(`${VERTEX_ID}-d`) || handles.has(`${VERTEX_ID}-x`),
+    published: ['c', 'd', 'x', 'a'].some((x) => handles.has(`${VERTEX_ID}-${x}`)),
   };
 }
 
@@ -1126,7 +1167,8 @@ export function createHubFromDetect(b) {
     native: nativeVendorOf(baseUrl),   // 地址是 dimensio 自带适配的那几家：勾给 dimensio 的模型走它的专门适配
   }, null);
   const catalog = cleanCatalogList(b.catalog);
-  const catMap = new Map(catalog.map((m) => [m.id, m]));
+  // 官方 OpenAI 的 Pro 派生型号不落盘，但新建时就能勾（同读目录时的派生）
+  const catMap = new Map((isOfficialOpenAI(s) ? withProVariants(catalog) : catalog).map((m) => [m.id, m]));
   // 识别结果里的 media（Studio 说这个地址的媒体接口是什么方言、能做哪几类）一起带回来：自定义地址按地址认不出方言时靠它
   const media = cleanMediaHint(b.media);
   s.models = applyAssign(s, b.assign ?? [], (id) => catMap.get(id), media);
@@ -1497,6 +1539,7 @@ export async function catalogAddAndProbe(id, model) {
   const s = findService(id);
   const { model: m } = catalogAddModel(id, model);
   // 订阅服务的模型能力按型号表来（探测要真打几次、吃套餐额度）
+  if (m.kind === 'text') await ensurePublicKnown([m.id]);
   if (m.kind !== 'text' || s.kind === CHATGPT || knownToTable(m.id, protoOf(s))) return { model: m };
   try {
     const r = await probeHubModel(s.id, m.id);
@@ -1577,6 +1620,22 @@ export function _resetHubForTests(d) {
   _resetCatalogCacheForTests();
 }
 export { keyOf as _hubKeyForTests };
+export function hubDataDir() { return dir(); }
+/** 仅服务端内部用（搜索资源复用模型中心凭据）：取某服务的线路与明文 Key，不下发给前端。 */
+export function hubServiceAuth(id) {
+  const s = load().services.find((x) => x.id === id);
+  if (!s) return null;
+  const sec = secrets();
+  return {
+    id: s.id, name: s.name, kind: s.kind, baseUrl: s.baseUrl, authStyle: s.authStyle,
+    headers: s.headers || [], useProxy: s.useProxy !== false, enabled: s.enabled !== false,
+    members: s.members === true, native: s.native || '',
+    lines: (s.lines || []).map((l) => ({
+      id: l.id, label: l.label || '', baseUrl: l.baseUrl || '', enabled: l.enabled !== false,
+      key: keyIn(sec, s.id, l.id),
+    })),
+  };
+}
 
 /**
  * 测试 / 拉模型用：定位一条线路 → { service, line, key }。

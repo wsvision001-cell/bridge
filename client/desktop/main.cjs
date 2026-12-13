@@ -76,6 +76,7 @@ const CONFIG_PATH = path.join(CLIENT_HOME, 'config', 'client.json');
 //   managed —— 本安装包自带的服务端组件（原「成为服务端」）：壳负责拉起与守护。
 // 老安装的 role.json 在 client.json 还没有 server 字段时自动换算（serverLink.resolve）。
 const serverLink = require('./server-link.cjs');
+const serverApi = require('./server-api.cjs');
 let serverSpecMemo = null;
 function serverSpec() {
   const now = Date.now();
@@ -151,6 +152,12 @@ if (macShell.windowsSwitches()) app.commandLine.appendSwitch('disable-features',
 if (macShell.windowsSwitches() && process.env.BRIDGE_VIDEO_OVERLAY !== '1') app.commandLine.appendSwitch('disable-direct-composition-video-overlays');
 // macOS：在 app.whenReady 前把已配置的 http: 服务器 origin 标为安全源，启用 navigator.locks 共享 /api/stream；非 macOS 空操作
 const macSecureOrigins = macSecureOrigin.applySecureOrigins({ app, clientHome: CLIENT_HOME, log });
+// GPU 进程不进沙箱（2026-11-28 实测）：沙箱里的 GPU 进程每次新建着色器，ANGLE 的 GetVertex/PixelExecutableTask
+// 会在 NVIDIA 驱动调用里干等 60–1300ms（多为 100ms 的整数倍，线程 CPU 只有 2–6ms），GPU 主线程卡在
+// Program::MainLinkLoadEvent::wait，整窗不出帧——重启客户端或整页重载后，每个分页、每种新画面第一次出现都在转场中途停帧。
+// 同一串首开对照：默认 9 次 >20ms 等待、最长停帧 624ms；不进沙箱 0 次。GpuAppContainer 开关都不管用，SkiaGraphite 更糟。
+// 代价：内置浏览器打开外部网页时 GPU 进程少一层隔离（渲染进程沙箱照旧）。BRIDGE_GPU_SANDBOX=1 可恢复沙箱。
+if (process.platform === 'win32' && process.env.BRIDGE_GPU_SANDBOX !== '1') app.commandLine.appendSwitch('disable-gpu-sandbox');
 
 let win = null;
 let setupWin = null;   // 本机服务端「访问信息」小窗（server-setup.html?mode=access），见 openServerSetup
@@ -515,9 +522,12 @@ async function setServerConnection(payload) {
   if (server.kind === 'managed' && !isServerInitialized()) {
     setRuntime('idle', t('等待初始化'));
     pauseServerWatch();
-    win?.loadFile(path.join(__dirname, 'server-setup.html'), { query: { lang: i18n.getLang() } }).catch(() => {});
+    // 向导「你好」里选了「用这台电脑当服务器」：页面就是向导本身，接着在原页上初始化，别整页重载打断它的动画
+    if (!onWizardPage()) win?.loadFile(path.join(__dirname, 'server-setup.html'), { query: { lang: i18n.getLang() } }).catch(() => {});
     return { ok: true, next: 'setup' };
   }
+  // 从向导页（「你好」里连远端 / 回到已设置好的本机服务端）过来：先回启动页等它——向导页上 finishBridgeUp 不会自己切主页（S6）
+  if (onWizardPage()) await showBootPage();
   runtimeBooted = false;
   bootRuntime().catch((error) => setRuntime('error', error.message, { error: error.stack }));
   return { ok: true, origin: serverOrigin() };
@@ -3080,10 +3090,10 @@ async function showBootPage() {
 async function startBridgeNow() {
   const kind = serverSpec().kind;
   if (!kind) {
-    // 还没选服务器：回连接页（改地址 / 第一次启动）
+    // 还没选服务器：回向导的「你好」（用这台电脑当服务器 / 连接已有的服务器；11-27 连接页并进了向导）
     setRuntime('idle', t('还没连接服务器'));
     pauseServerWatch();
-    if (win && !win.isDestroyed()) await win.loadFile(path.join(__dirname, 'connect.html'), { query: { lang: i18n.getLang() } }).catch(() => {});
+    if (win && !win.isDestroyed() && !onWizardPage()) await win.loadFile(path.join(__dirname, 'server-setup.html'), { query: { lang: i18n.getLang() } }).catch(() => {});
     return false;
   }
   // 本机服务端还没设置好（向导里写配置失败后从托盘 / 启动页点了重试、配置文件被删了）：回设置向导，
@@ -5128,10 +5138,9 @@ function createWindow(opts = null) {
   if (winState.maximized) win.maximize();
   for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) win.on(ev, scheduleSaveWindowState);
   win.on('close', saveWindowState);
-  // 就绪过直接进启动页；还没选服务器进连接页；本机自带服务端还没初始化进它的设置向导。全程不碰终端。
-  // 连本机工程（attach）永远走启动页：配置缺失由 attachHostBridge 在启动页报错，绝不让向导「重新初始化」那份工程。
-  const kind = serverSpec().kind;
-  const page = provisioned ? 'boot.html' : kind === 'managed' ? 'server-setup.html' : 'connect.html';
+  // 就绪过直接进启动页；还没选服务器、或本机自带服务端还没初始化，都进向导（「你好」里二选一，11-27 连接页并进了向导）。全程不碰终端。
+  // 连本机工程（attach）永远走启动页（isProvisioned 对 attach 恒真）：配置缺失由 attachHostBridge 在启动页报错，绝不让向导「重新初始化」那份工程。
+  const page = provisioned ? 'boot.html' : 'server-setup.html';
   // ?lang=：打开那一刻的界面语言（本地页面的兜底；以 BridgeDesktop.i18n.lang() 为准，见 i18n.cjs）。
   if (opts?.url && sameServerOrigin(opts.url)) win.loadURL(opts.url).catch(() => {});
   else win.loadFile(path.join(__dirname, page), { query: { lang: i18n.getLang() } });
@@ -5400,6 +5409,19 @@ const autostart = macLoginItem.createAutostart({ app, dialog, shell, log }) || a
 });
 // 本机服务端第一次设置好（向导 server:init，之前没初始化过）：默认打开开机自启，只替用户决定一次（localServer.autostartDefaulted）——
 // 之后在设置里关掉不会被再打开；全新安装时在任务页上明确取消了「开机自动启动」的、之前在 App 里亲手关过的也尊重。
+// 向导用：第一次设置好时会不会默认打开（与下面同一个判定，只读不写）
+function autostartWouldDefault() {
+  try {
+    const decision = autostartLib.defaultDecision({
+      defaulted: Boolean(clientConfig().localServer?.autostartDefaulted),
+      packaged: app.isPackaged,
+      installer: autostartLib.readInstallerChoice(CLIENT_HOME),
+      appOff: autostart.turnedOffInApp(),
+      enabled: autostart.state().enabled,
+    });
+    return decision === 'enable' || Boolean(autostart.state().enabled);
+  } catch { return false; }
+}
 function defaultManagedAutostart() {
   try {
     const decision = autostartLib.defaultDecision({
@@ -5473,7 +5495,7 @@ async function detectContainerRedirect() {
 // 打开「连接服务器」页（换地址 / 选本机服务端）。主窗口原地切过去；连上后 startBridge 会切回主页。
 function showConnectPage() {
   if (!win || win.isDestroyed()) return;
-  win.loadFile(path.join(__dirname, 'connect.html'), { query: { lang: i18n.getLang() } }).catch(() => {});
+  win.loadFile(path.join(__dirname, 'server-setup.html'), { query: { lang: i18n.getLang() } }).catch(() => {});
   win.show();
   win.focus();
 }
@@ -5617,6 +5639,31 @@ async function localPublicAccess(op, body = {}) {
 // 壳带访问令牌去要——页面拿不到令牌；config.json 只存了令牌哈希时退用主机密钥（remotePcSecret，服务端只在回环直连时认它）。
 // op：new 领票（回二维码 SVG、8 位配对码、码里的地址）/ wait 长轮询等手机连上 / cancel 作废没用的票 / revoke 收回刚发出去的会话。
 // 老服务端没有这个接口：new 回 { unsupported:true }，页面整组不显示。
+// 向导「分页」一步：装扩展、登各家账号（server:api）。页面只报操作名与参数，路径与字段由 server-api.cjs 的白名单定；
+// 壳带本机服务端的管理员令牌走回环，令牌不进页面。回服务端的原样回包（出错时带 error，页面经 tr() 翻）。
+async function localServerApi(op, payload = {}) {
+  if (serverSpec().kind !== 'managed' || !isServerInitialized()) throw new Error(t('本机服务端还没设置好'));
+  const req = serverApi.buildServerApiRequest(String(op || ''), payload);
+  const token = String(serverConfig().token || '');
+  let res;
+  try {
+    res = await fetch(bridgeUrl().replace(/\/$/, '') + req.path, {
+      method: req.method,
+      cache: 'no-store',
+      headers: { Authorization: 'Bearer ' + token, ...(req.method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
+      body: req.method === 'POST' ? JSON.stringify(req.body || {}) : undefined,
+      // 识别一家模型服务要去对方那里列模型、导入媒体服务要逐个探：给足时间
+      signal: AbortSignal.timeout(req.method === 'GET' ? 12000 : 90000),
+    });
+  } catch (error) {
+    throw new Error(t('连不上本机服务端：{reason}', { reason: String(error?.message || error) }));
+  }
+  const data = await res.json().catch(() => null);
+  if (!data) throw new Error(t('本机服务端返回 {status}', { status: res.status }));
+  if (!res.ok && !data.error) data.error = t('本机服务端返回 {status}', { status: res.status });
+  return data;
+}
+
 async function localPairConnect(op, payload = {}) {
   if (serverSpec().kind !== 'managed' || !isServerInitialized()) throw new Error(t('本机服务端还没设置好'));
   const cfg = serverConfig();
@@ -7073,7 +7120,8 @@ function registerIpc() {
   ipcMain.handle('server:state', async (e) => {
     requireLocalSetup(e);
     const { serverState } = await loadServerSetupModule();
-    return serverState();   // 不含访问令牌
+    // autostartDefault：第一次设置好时主进程会不会替人打开开机自启（向导「高级」里据此显示开关的初值，见 defaultManagedAutostart）
+    return { ...serverState(), autostartDefault: autostartWouldDefault() };   // 不含访问令牌
   });
   ipcMain.handle('server:probe-port', async (e, payload = {}) => {
     requireLocalSetup(e);
@@ -7137,6 +7185,11 @@ function registerIpc() {
     return localPairConnect(op, payload || {});
   });
   // 向导完成页「进入 bridge」/ 编辑形态「取消」：放开 S6 的停留，主窗口切到服务端页面（服务还没起来就先回启动页照常拉起）
+  // 向导「分页」：装扩展、登各家账号，{ op, body } → 本机服务端白名单接口的回包（server-api.cjs）
+  ipcMain.handle('server:api', (e, payload = {}) => {
+    requireLocalSetup(e);
+    return localServerApi(payload?.op, payload?.body && typeof payload.body === 'object' ? payload.body : {});
+  });
   ipcMain.handle('server:enter', async (e) => {
     requireLocalSetup(e);
     if (bridgeUpDone && runtimeState.state === 'ready') { await switchMainToBridge(); return { ok: true }; }

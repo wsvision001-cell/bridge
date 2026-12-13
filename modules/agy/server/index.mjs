@@ -2,17 +2,23 @@
 
 import { agentEnabled } from '@bridge/core/runtime/agent-status.mjs';
 import { getLiveGens, listGens } from '@bridge/core/runtime/gen.mjs';
+import { setAgyHubProbe } from '@bridge/core/runtime/model-hub/overview.mjs';
 import {
-  agyInstalled, agyCredentialsPresent, warmupAgy, restartAgy, shutdownAgy, getAgyDaemonStatus, getAcpClient,
+  agyInstalled, agyCredentialsPresent, warmupAgy, restartAgy, shutdownAgy, getAgyDaemonStatus, getAcpClient, allAcpClients,
 } from './acp/index.mjs';
+import { startByokWatch } from './byok/index.mjs';
 import { handleAgyChat } from './agents/agy.mjs';
 import { registerAgyRoutes } from './routes/agy.mjs';
 import { agyLive } from './presence.mjs';
+import { agyCollabDriver } from './collab.mjs';
+import './collab-memory.mjs';   // 共用记忆（协作第 5 期）：轮末写入回执的钩子在导入时登记；挂载说明经 mcp/config.mjs 接
 import { rejectDeletedChat } from './session-purge.mjs';
 import { agyAgentOps } from './agent-ops.mjs';
+import { agyUsageSource } from './usage.mjs';
+import { agyHarness } from './harness.mjs';
 import { ensureAgyUpstream, hasNonLocalAccounts } from './pool/index.mjs';
 import { accountEvents } from '@bridge/core/runtime/account-lifecycle.mjs';
-import { endTenantByKey, tenantStats } from './tenants.mjs';
+import { endTenantByKey, tenantStats, allTenantClients } from './tenants.mjs';
 import { agyGenKey } from './presence.mjs';
 import { stopAllMonitorsForKey, stopAllSubagentMonitors, countBackgroundBusySessions } from './subagent-monitor.mjs';
 
@@ -84,9 +90,13 @@ export function agyAuthed() {
 
 export function register(router, { authOk, identify }) {
   registerAgyRoutes(router, { authOk, identify });
+  // 模型中心据此给文本模型多一个「Antigravity」去向（byok/：勾给 agy 的模型塞进它的模型目录，请求在 bridge 里翻译后发出）
+  setAgyHubProbe(() => agentEnabled('agy') && agyInstalled());
 }
 
 export function startup() {
+  // 外接模型变了让 agy 进程空闲时重拉模型目录（它只在启动时拉一次）
+  startByokWatch({ clientsOf: (scope) => (scope === 'member' ? allTenantClients() : allAcpClients()) });
   if (process.env.AGY_NO_WARMUP === '1') return;
   if (agentEnabled('agy')) {
     ensureAgyUpstream().catch(() => {});
@@ -102,11 +112,6 @@ export const chat = {
   agy: rejectDeletedChat(handleAgyChat),
 };
 
-// bridge 的 agent 操作（sessions.* / chat.* 带 agent:'agy'）落到这里，见 src/modules/registry.mjs 的 agentOps
-export const agentOps = {
-  agy: agyAgentOps,
-};
-
 // 这个身份眼下在跑的 agy 轮与在等人的卡（GET /api/active 与总线 hello 的 ext）
 export function live(ctx) {
   if (!ctx?.allowAgy) return null;
@@ -115,3 +120,11 @@ export function live(ctx) {
 
 // agy 的「在等你 / 完成 / 出错」由服务端发会话消息通知（presence.mjs），前端不用再自己凑
 export const notices = true;
+
+// 跨 agent 协作的驱动：读侧（在跑表与工作空间表据此并进 agy）+ 写侧（开会话、送消息、停；轮边界钩子在 collab.mjs 导入时登记），见核心 src/collab/drivers.mjs。
+// ops = bridge 的 agent 操作（sessions.* / chat.* 带 agent:'agy'）落到这里（第 3 期起从顶层 agentOps 收进来，见 src/modules/registry.mjs）
+export const collab = { agy: { ...agyCollabDriver, ops: agyAgentOps } };
+// 设置 › 用量（核心 src/runtime/usage-stats/）：这个身份的 agy 数据目录与会话侧车里记的模型
+export const usage = { agy: agyUsageSource };
+// 设置 › Antigravity › 运行组件（核心 src/runtime/harness-version/）：agy 版本、官方最新版、agy update
+export const harness = { agy: agyHarness };

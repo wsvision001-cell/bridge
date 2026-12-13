@@ -124,6 +124,31 @@ test('选号开：primary / fill / smart；冷却、停用、未登录、模型�
   assert.ok(pickAccount(ADMIN, { model: 'gpt-nowhere' }).accountId);
 });
 
+test('冻结：选号关着也不用它、当前号被冻就顺延、留一个能用的号、到点自动解冻', (t) => {
+  freshRegistry(t);
+  addLoggedIn('cx-a');
+  addLoggedIn('cx-b');
+  accounts.setActive('cx-a');
+  assert.equal(pickAccount(ADMIN).accountId, 'cx-a');
+  const r = accounts.setFreeze('cx-a', { frozen: true, forMs: 3600_000 });
+  assert.equal(r.ok, true);
+  assert.equal(r.switchedTo, 'local', '当前号被冻：顺延到列表里第一个能用的号');
+  assert.equal(accounts.setActive('cx-a'), false, '冻结的号不能切过去');
+  accounts.setActive('cx-b');
+  assert.equal(pickAccount(ADMIN).accountId, 'cx-b');
+  accounts.setRouterSettings({ enabled: true, strategy: 'primary', seamless: true });
+  assert.deepEqual(eligible(ADMIN).map((a) => a.id).includes('cx-a'), false);
+  assert.notEqual(nextAccount(ADMIN, 'cx-b'), 'cx-a', '撞线换号不换到冻结的号');
+  accounts.updateAccount('local', { disabled: true });
+  assert.equal(accounts.setFreeze('cx-b', { frozen: true }).error, '至少要留一个没冻结的号');
+  // 过期的冻结记录读回来当没冻结
+  const a = accounts.getAccount('cx-a');
+  accounts.upsertAccount({ ...a, freeze: { at: Date.now() - 7200_000, until: Date.now() - 1000 } });
+  accounts._setRegistryFileForTest(path.join(accounts.registryDir(), 'accounts.json'));
+  assert.equal(accounts.accountIsFrozen(accounts.getAccount('cx-a')), false);
+  assert.ok(eligible(ADMIN).some((x) => x.id === 'cx-a'));
+});
+
 test('撞线换号：只在选号与无缝换号都开时给下一个号', (t) => {
   freshRegistry(t);
   addLoggedIn('cx-a');

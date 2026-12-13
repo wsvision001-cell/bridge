@@ -6,11 +6,11 @@
   import { ui, rootScreen } from '../../lib/state.svelte.js';
   import { isPageWindow } from '../../lib/windowPage.svelte.js';
   import { closePage } from '../../lib/pageMorph.js';
-  import { registerCloser } from '../../lib/nav.js';
+  import { pushBackLayer } from '../../lib/nav.js';
   import { layout, makeSideYield } from '../../lib/layout.svelte.js';
   import { agyDock, dock as claudeDock, openAgyDock, closeAgyDock } from '../../lib/dock.svelte.js';
   import { reportUi } from '../../lib/uiReport.js';
-  import { agy, bootAgy, newAgyChat, createAgyProjectAt, refreshAgySessions, agySessionsSyncedRecently, checkAgyForegroundSync } from '../../lib/agy/store.svelte.js';
+  import { agy, bootAgy, newAgyChatHere, createAgyProjectAt, refreshAgySessions, agySessionsSyncedRecently, checkAgyForegroundSync } from '../../lib/agy/store.svelte.js';
   import { agySubagents, refreshAgySubagents } from '../../lib/agy/subagents.svelte.js';
   import { agySwarm, refreshAgySwarm } from '../../lib/agy/swarm.svelte.js';
   import { agyPrefs } from '../../lib/agy/settings.svelte.js';
@@ -32,6 +32,9 @@
   import { decorFor } from '../../lib/pluginUi.svelte.js';
   import { decorFx, shownDecor } from '../../lib/agy/decor-flight.svelte.js';
   import { decorKey, duoPeers } from '../../lib/agy/decor-view.js';
+  import AgyBridgeMark from './AgyBridgeMark.svelte';
+  import { requestSideSearch } from '../../lib/agy/side-head.svelte.js';
+  import { isNewChatKey } from '../../lib/quickChat.js';
 
   const SB_KEY = 'bridge-agy-sidebar';
   const SB_W_KEY = 'bridge-agy-sidebar-w';
@@ -122,6 +125,33 @@
     try { localStorage.setItem(SB_KEY, open ? '1' : '0'); } catch {}
   }
 
+  // 页面级快捷键（和官方 Antigravity 同一套）：新建对话 Ctrl/⌘ ⇧ O（桌面壳另认 Ctrl/⌘ N）、搜索对话 Ctrl/⌘ K、收起 / 展开侧栏 Ctrl/⌘ B。
+  // 只在 agy 页在前台时生效；冒泡阶段听，工作区里的编辑器先接住（defaultPrevented）就不抢
+  const IS_SHELL = typeof window !== 'undefined' && !!window.BridgeDesktop;
+  $effect(() => {
+    if (!isActiveScreen) return;
+    const onKey = (e) => {
+      if (e.defaultPrevented || ui.settingsOpen || ui.screen !== 'agy') return;
+      const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+      if (!mod) return;
+      const k = String(e.key || '').toLowerCase();
+      if (isNewChatKey(e, { desktop: IS_SHELL })) {
+        e.preventDefault();
+        newAgyChatHere();
+        agy.drawerOpen = false;
+      } else if (!e.shiftKey && (k === 'k' || e.code === 'KeyK')) {
+        e.preventDefault();
+        if (wide) { if (!sidebarOpenWide) setSidebar(true); } else agy.drawerOpen = true;
+        requestSideSearch();
+      } else if (!e.shiftKey && (k === 'b' || e.code === 'KeyB')) {
+        e.preventDefault();
+        if (wide) setSidebar(!sidebarOpenWide); else agy.drawerOpen = !agy.drawerOpen;
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
   function toggleWorkspace() {
     if (agyDock.open) closeAgyDock();
     else openAgyDock();
@@ -130,6 +160,7 @@
   // 新对话（还没建会话）时才可换文件夹；建立后目录固定
   const canPickFolder = $derived(!agy.sessionId && agy.messages.length === 0);
   const pickLabel = $derived.by(() => {
+    if (agy.standalone) return t('对话');
     const proj = agy.projects.find((p) => p.id === agy.projectId);
     if (proj?.name) return proj.name;
     const dir = agy.cwd || agy.defaultCwd;
@@ -177,7 +208,7 @@
     const seen = () => {
       if (sid && !document.hidden) {
         untrack(() => {
-          noticeSessionSeen(sid);
+          noticeSessionSeen(sid, 'agy');
           checkAgyForegroundSync();
         });
       }
@@ -202,11 +233,9 @@
     return () => clearInterval(tid);
   });
 
-  $effect(() => registerCloser('agyLayer', () => {
-    if (!wide && agy.drawerOpen) { agy.drawerOpen = false; return true; }
-    if (agyDock.open) { closeAgyDock(); return true; }
-    return false;
-  }));
+  // 系统返回收侧栏抽屉（手机）。工作区自己占一层（dock/Workbench）；抽屉里的搜索、行菜单各占各的（Sidebar）
+  const drawerOn = $derived(!wide && agy.drawerOpen);
+  $effect(() => { if (drawerOn) return pushBackLayer(() => { agy.drawerOpen = false; }, { name: 'agy-drawer' }); });
 
   function startResize(ev) {
     ev.preventDefault();
@@ -304,10 +333,10 @@
                 type="button"
                 class="tb-icon-btn"
                 onclick={() => closePage('agy')}
-                title={t('返回主页')}
-                aria-label={t('返回主页')}
+                title={t('回到 bridge 主页')}
+                aria-label={t('回到 bridge 主页')}
               >
-                <span class="msr4">arrow_back</span>
+                <AgyBridgeMark />
               </button>
             {/if}
             <button
@@ -322,7 +351,7 @@
             <button
               type="button"
               class="tb-icon-btn"
-              onclick={() => newAgyChat()}
+              onclick={() => newAgyChatHere()}
               title={t('新建对话')}
               aria-label={t('新建对话')}
             >
@@ -338,11 +367,22 @@
                 class="tb-folder-btn pick"
                 class:on={agy.projectSheetOpen}
                 onclick={openFolderPicker}
-                title={agy.cwd || agy.defaultCwd || t('选择这次对话的工作空间文件夹')}
+                title={agy.standalone ? t('不进任何文件夹；点开可换成文件夹') : (agy.cwd || agy.defaultCwd || t('选择这次对话的工作空间文件夹'))}
               >
-                <span class="msr">folder</span>
+                <span class="msr">{agy.standalone ? 'chat_bubble' : 'folder'}</span>
                 <span class="tb-folder">{pickLabel}</span>
                 <span class="msr tb-chev" aria-hidden="true">expand_more</span>
+              </button>
+            {:else if agy.standalone}
+              <!-- 对话：不属于任何项目 / 文件夹。那只临时目录的名字没有意义，显示「对话」；点开照样看它的文件 -->
+              <button
+                type="button"
+                class="tb-folder-btn"
+                onclick={openSessionFiles}
+                title={t('对话 · 不属于任何文件夹')}
+              >
+                <span class="msr">chat_bubble</span>
+                <span class="tb-folder">{t('对话')}</span>
               </button>
             {:else if folderName}
               <button
@@ -361,7 +401,7 @@
               </button>
             {/if}
             {#if chatMode}
-              {#if canPickFolder || folderName}<span class="tb-sep" aria-hidden="true">/</span>{/if}
+              {#if canPickFolder || folderName || agy.standalone}<span class="tb-sep" aria-hidden="true">/</span>{/if}
               <span class="tb-title" title={agy.title || t('新对话')}>{agy.title || t('新对话')}</span>
             {/if}
           </div>
@@ -372,7 +412,7 @@
             <button
               type="button"
               class="tb-icon-btn"
-              onclick={() => newAgyChat()}
+              onclick={() => newAgyChatHere()}
               aria-label={t('新建对话')}
               title={t('新建对话')}
             >

@@ -13,6 +13,7 @@ import { contextFor } from '../runtime/identity.mjs';
 import { callOp, allOps, OpError } from '../agent-api/registry.mjs';
 import { identityOfCtx } from '../agent-api/internal.mjs';
 import { manualToc, manualChapter, manualSearch, tocMarkdown, searchMarkdown } from '../agent-api/manual.mjs';
+import { askFirstForChatSend } from '../agent-api/ops/chat-collab.mjs';
 import '../agent-api/ops/index.mjs';   // 登记操作（服务端里 http.mjs 也会 import，模块只求值一次）
 
 // studio.generate 也不给：从这里调会按「外部 agent」放行，绕过 设置 › Media Studio 里对 Claude 的开关；Claude 用 mcp__media__generate_*
@@ -34,6 +35,7 @@ export function makeBridgeMcp({ ctx, getGen, instance = '' }) {
   const opCtx = identity ? contextFor(identity) : null;
   if (opCtx && instance) opCtx.agentCaller = instance;
 
+  const compact = instance === 'codex';
   return createSdkMcpServer({
     name: 'bridge',
     version: '1.0.0',
@@ -43,7 +45,7 @@ export function makeBridgeMcp({ ctx, getGen, instance = '' }) {
         `查 bridge（用户正在用的这个 app 本身）的项目手册：界面在哪、功能怎么用、有没有某功能、各操作的参数。
 不带参数 = 目录；topic = 整章（如 claude、workspace、settings、routines、api）；q = 关键词检索，返回最相关的几个小节。
 查某个操作的参数：q=<操作名>（如 q=routines.create），排第一的就是它的参数表。
-用户问「这个 app 怎么 / 在哪 / 能不能……」先查这里；手册里没有的功能就当没有，别编。`,
+用户问「这个 app 怎么 / 在哪 / 能不能……」先查这里；手册里没有的功能就当没有，别编。${compact ? ' topic=ops 列出 call 的完整操作名、用途和风险标记。' : ''}`,
         {
           topic: z.string().max(40).optional().describe('章 id；填操作名则只回该操作的参数表'),
           q: z.string().max(200).optional().describe('关键词，空格分隔；可以直接写操作名'),
@@ -51,6 +53,7 @@ export function makeBridgeMcp({ ctx, getGen, instance = '' }) {
         },
         async (args) => {
           const origin = PUBLIC_ORIGIN || '';
+          if (compact && args.topic === 'ops') return text(opList());
           if (args.topic) {
             const c = manualChapter(args.topic, opCtx, origin);
             return c ? text(c.markdown) : err('没有这一章，也没有这个操作：' + args.topic + '。目录：' + manualToc(opCtx, origin).map((x) => x.id).join('、'));
@@ -61,7 +64,7 @@ export function makeBridgeMcp({ ctx, getGen, instance = '' }) {
       ),
       tool(
         'call',
-        `替用户操作 bridge 本身：调 bridge 的一个操作（和外部 agent 经 HTTP 调的同一套）。各操作的参数：manual q=<操作名>（直接返回该操作的参数表）。
+        compact ? '操作 bridge 的会话、额度、任务、界面、文件、插件、设备、媒体设置与反馈等。manual 搜关键词或 topic=ops 查目录，再以 topic=<操作名> 查参数与风险。并行会话、电脑操控、媒体生成走各自专用工具。' : `替用户操作 bridge 本身：调 bridge 的一个操作（和外部 agent 经 HTTP 调的同一套）。各操作的参数：manual q=<操作名>（直接返回该操作的参数表）。
 可用操作：${opList()}。
 会改东西的操作在手动审批模式下会先请用户批准；标 ⚠ 的（删除、不可撤回）先在对话里征得同意再调。
 另开并行会话优先用 mcp__sessions__start_session；操作电脑用 mcp__device__*，生成媒体用 mcp__media__*。`,
@@ -69,11 +72,16 @@ export function makeBridgeMcp({ ctx, getGen, instance = '' }) {
           op: z.string().max(60).describe('操作名，如 routines.list'),
           args: z.record(z.string(), z.any()).optional().describe('操作的参数（对象）'),
         },
-        async ({ op, args }) => {
+        async ({ op, args }, extra) => {
           if (!opCtx) return err('这一轮的身份不能用 bridge 操作');
           if (EXCLUDED(op)) return err(`${op} 不从这里调：操作电脑用 mcp__device__*，生成媒体用 mcp__media__*`);
           try {
             const g = getGen && getGen();
+            // 协作空间的「先问我」兜底（Claude 自己的会话：审批卡批过就放行，自动 / 绕过权限模式下改用问答卡问，见 ops/chat-collab.mjs）
+            if (op === 'chat.send' && !instance) {
+              const no = await askFirstForChatSend(ctx, g, args, String(extra?._meta?.['claudecode/toolUseId'] || '').slice(0, 128));
+              if (no) return err(no);
+            }
             const data = await callOp(opCtx, op, args || {}, {
               via: 'mcp', origin: PUBLIC_ORIGIN || '', identity, sessionId: (g && g.sessionId) || '',
               ...(instance ? { instance } : {}),

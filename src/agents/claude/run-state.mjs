@@ -42,6 +42,11 @@ export function createRun(plan) {
     // 被掐的 shell 不再算存活——停不掉的僵尸（比如卡死的 chrome 探测）不许反过来钉住本轮。
     shellSeenAt: new Map(),
     cutShells: new Set(),
+    // 任务通知欠的那一轮（12-02）：进过后台电平的任务 id（整个进程，不随轮清）+「来了完成通知、CLI 还没为它开轮」。
+    // 任务在本轮收尾之前就跑完时，result 那一刻电平已空、不悬停，CLI 却在定局后才出队通知自己开一轮——
+    // 停放循环据 notifyOwed 认出这一轮、接住直播，而不是当「没人在看的自发轮」关掉（见 parking.mjs）。
+    bgEver: new Set(),
+    notifyOwed: false,
     streamBlocks: {},   // content-block index -> { type, name, json, shown, id }
     widgets: undefined,
     // 文件编辑工具的 tool_use id → 目标路径：tool_result 成功后才推 {type:'fs'} 事件
@@ -60,6 +65,8 @@ export function createRun(plan) {
     hookLevel: null,   // ultracode 轮 Stop hook 回报的档位，等 settleEffort 定局
     turnOut: 0,
     turnThink: 0,   // running output / thinking token totals for the live thinking-status bar
+    rate: undefined,         // 主线程流式计速（runtime/tok-rate.mjs makeStreamRate），lifecycle 挂上
+    rateSentAt: undefined,   // 子 agent taskId → 上次发 task_rate 的时刻（限频）
     lastMainUsage: null,   // usage of the MAIN conversation's last API call (for real context fill)
     liveCtxUsed: 0,   // 上次发出的轮中实时填充（去重）
     costMeter: undefined,
@@ -88,6 +95,7 @@ export function createRun(plan) {
     steerItems: new Map(),
     interimResult: null,
     runModel: undefined,   // 这个 CLI 进程眼下的模型（接力时用户换了模型 → setModel）
+    runEffort: undefined,  // 这个 CLI 进程眼下的档位与 Ultracode（{ effort, ultra }；接力时换了 → applyFlagSettings）
     runPermMode: undefined,   // 这个 CLI 进程眼下的权限模式（init / status 帧实况、会话中切换）
     planFrom: null,             // Claude 自己进计划模式之前的权限模式（用户选的计划模式 = null），见 notePermMode
     askedPermMode: undefined,   // 眼下这一轮要的模式（停放复用 / 接力换成新请求的）——init 帧据此认 CLI 降级

@@ -26,15 +26,15 @@
   {@const w = workbenchByKey(view)}
   {#if w}<PluginWorkbench {w} {host} />{:else}<div class="wb-wait">{t('这个插件页面不在了（插件被关掉或卸载了）')}</div>{/if}
 {:else if view === 'memory'}
-  <!-- 记忆按工作目录找记忆库，不用等 meta -->
-  {#key st.ws}<MemoryPanel ws={st.ws} agent={host.memoryAgent} {theme} />{/key}
+  <!-- 记忆按工作目录找记忆库，不用等 meta；没有自己记忆库的宿主（Antigravity、Codex）传自己的 id，卡里只看共用记忆 -->
+  {#key st.ws}<MemoryPanel ws={st.ws} agent={host.memoryAgent || host.id} {theme} worktree={!!st.meta?.worktree} />{/key}
 {:else if view === 'files'}
   {#if files}
     {#key files.key}
       <!-- transform 造 containing block：工作空间页的 fixed 根 / 浮层 / 菜单全被圈进这张卡 -->
       <div class="wb-embed">
         <WorkspaceEmbed {wide} guest={snap} ws={files.ws} home={files.home} {rootName} initialPath={files.rel}
-          initialOpen={files.open || ''} {previewHost} {theme} onExit={onExitFiles} />
+          initialOpen={files.open || ''} sessionKey={`${host.id}|${st.ws}|${files.key}`} {previewHost} {theme} onExit={onExitFiles} />
         <MediaViewer host={host.previewHost} />
       </div>
     {/key}

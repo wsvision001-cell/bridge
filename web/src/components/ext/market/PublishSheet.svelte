@@ -9,6 +9,7 @@
   import { renderMarkdown } from '../../../lib/md.js';
   import { ic } from '../icons.js';
   import { kindText, capsText, SUB_TEXT, subDone } from './community.js';
+  import { copyText as copyToClipboard } from '../../../lib/clipboard.js';
 
   let { plugin, name = '', toast = () => {}, confirm = async () => true, onBack = () => {} } = $props();
 
@@ -61,7 +62,7 @@
       : t('登录没成：{reason}', { reason: tr(r.error || '') || t('未知原因') });
   }
   function cancelDevice() { stopDevice(); device = null; deviceMsg = ''; }
-  async function copyCode() { try { await navigator.clipboard.writeText(device.userCode); toast(t('已复制')); } catch { toast(device.userCode); } }
+  async function copyCode() { toast((await copyToClipboard(device.userCode)) ? t('已复制') : device.userCode); }
 
   let tokenOpen = $state(false);
   let token = $state('');
@@ -199,7 +200,7 @@
           <button class="cz-btn" onclick={copyCode}>{t('复制')}</button>
           <button class="cz-btn" onclick={cancelDevice}>{t('取消')}</button>
         </div>
-        <small>{t('等你在 GitHub 上确认…确认后这里自动登录。')}</small>
+        <small>{t('等待在 GitHub 上确认…确认后这里自动登录。')}</small>
       </div>
     {:else}
       <div class="cz-li">

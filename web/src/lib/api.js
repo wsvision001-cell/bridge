@@ -113,15 +113,12 @@ export const api = {
   // 单段超时/网络抖动时经 uploadRetry 换新 id 串行重试（不加并发、不重复追加）。
   uploadBlob: async (name, blob, opts = {}) => {
     const { onProgress, timeout = 120000, fdir = '', frel = '' } = opts || {};
-    const explicitTimeout = Boolean(opts && opts.timeout != null);
     const folder = fdir && frel ? `&fdir=${encodeURIComponent(fdir)}&frel=${encodeURIComponent(frel)}` : '';
     return await uploadBlobSequential({
       blob,
       onProgress,
       timeout,
-      explicitTimeout,
       chunkSize: UPLOAD_CHUNK,
-      onRetryableError: () => noteNetFail(),
       sendPiece: ({ id, piece, last, timeoutMs, onChunkProgress }) => new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', apiUrl(`/api/upload-chunk?id=${id}&last=${last ? 1 : 0}&name=${encodeURIComponent(name)}${folder}`));
@@ -179,7 +176,8 @@ export const api = {
 
   // live turn（多对话并发：status 可按会话取 context；stop 可点名停某一轮）
   // noFiveHour（激活号没有 5 小时限额，部分 Ultra）在这里统一落进 status，各处取额度快照的地方就不用逐个记。
-  status: (sessionId) => req('GET', '/api/status' + (sessionId ? '?session=' + encodeURIComponent(sessionId) : ''))
+  // model = 输入框里现在选的模型：用量弹层按它认号（智能分派下新对话也预估会分到哪个号），回在 d.session
+  status: (sessionId, model) => req('GET', '/api/status' + ((q) => (q ? '?' + q : ''))(new URLSearchParams({ ...(sessionId ? { session: sessionId } : {}), ...(model ? { model } : {}) }).toString()))
     .then((d) => { if (d && 'noFiveHour' in d) statusStore.noFiveHour = !!d.noFiveHour; return d; }),
   commands: () => req('GET', '/api/commands'),   // 斜杠命令表 {commands:[{name,description,argumentHint}], terminal:[], at}
   active: () => req('GET', '/api/active'),
@@ -208,8 +206,11 @@ export const api = {
   // 桌面客户端的默认工作空间直接走主进程预热索引：不经过 HTTP、不闪 loading，
   // 并由 fs.watch 主动失效。项目侧栏传了 ws（任意项目绝对路径）时仍走服务端权限边界。
   // opts.q：按名字在整个目录里筛（服务端先筛后截，上千项被截断的目录靠它找到后面的项）。
+  // opts.offset / opts.limit：分页（大目录滚到底接着要下一批；刷新时按已加载的量一次要回来），只走服务端
   files: (path, ws, opts) => {
-    const q = opts?.q ? '&q=' + encodeURIComponent(opts.q) : '';
+    let q = opts?.q ? '&q=' + encodeURIComponent(opts.q) : '';
+    if (opts?.offset) q += '&offset=' + opts.offset;
+    if (opts?.limit) q += '&limit=' + opts.limit;
     const http = () => req('GET', '/api/files?path=' + encodeURIComponent(path || '') + wsQuery(ws) + q, null, opts);
     return !ws && !q && hasNativeWorkspace() ? nativeWorkspaceList(path).catch(http) : http();
   },

@@ -6,12 +6,15 @@
   import { SI } from '../../../../lib/settingsIcons.js';
   import { t, tr } from '../../../../lib/i18n.js';
   import { grow } from '../../../../lib/arrive.js';
+  import FrozenTag from '../../../FrozenTag.svelte';
+  import { isFrozenNow } from '../../../../lib/poolFreeze.svelte.js';
   import {
     agyPool,
     loadAgyPool,
     loadAgyPoolUsage,
     setAgyRouter,
     accLabel,
+    visibleAgyAccounts,
     agyPlanPill,
     agyUsageTone,
     agyHhmm,
@@ -34,6 +37,8 @@
   $effect(() => {
     untrack(() => loadAgyPool({ usage: true }));
   });
+
+  const accounts = $derived(visibleAgyAccounts(agyPool.accounts, agyPool.localAuthed, agyPool.usage));
 </script>
 
 {#snippet chev()}<Sym name="chevron.right" weight={600} size={13} class="chev" />{/snippet}
@@ -53,20 +58,22 @@
 </div>
 
 <div class="ig">
-  {#each agyPool.accounts as acc (acc.id)}
+  {#each accounts as acc (acc.id)}
     {@const u = agyPool.usage[acc.id]}
     {@const planTag = agyPlanPill(u?.plan || acc.effectivePlan)}
     {@const pend = !u && (agyPool.usageBusy || !agyPool.usageLoaded)}
     {@const hasAnyBucket = !!(u && (u.gemini_5h || u.gemini_weekly || u.tp_5h || u.tp_weekly))}
     <!-- 第一次用时账号行晚到：从 0 长出来把下面平滑推开；有快照时跟着页面一起出现，不播 -->
-    <button class="r acct-r" type="button" transition:grow onclick={() => push?.('agy:acct:' + acc.id, accLabel(acc.label))}>
+    <button class="r acct-r" class:frozen={isFrozenNow(acc)} type="button" transition:grow onclick={() => push?.('agy:acct:' + acc.id, accLabel(acc.label))}>
       <span class="r-main">
         <span class="r-tx">
           <span class="acct-name">
             <span>{accLabel(acc.label)}</span>
             {#if planTag}<span class="pill">{planTag}</span>{/if}
             {#if acc.source === 'local'}<span class="pill">{t('本机')}</span>{/if}
-            {#if smartRouting()}
+            {#if isFrozenNow(acc)}
+              <FrozenTag {acc} skin="ios" />
+            {:else if smartRouting()}
               {#if runningOn(acc.id)}<span class="cur">{t('在跑 {n} 个任务', { n: runningOn(acc.id) })}</span>{/if}
             {:else if acc.active}
               <span class="cur">{t('使用中')}</span>
@@ -108,11 +115,10 @@
   </button>
 </div>
 {#if agyPool.err}<p class="gfoot err">{agyPool.err}</p>{/if}
-<!-- 脚注始终在、只换字：插进 / 撤掉一段脚注时 .ig:has(+ .gfoot) 会让卡的 26px 下外边距一帧内跳没。
-     号池还不知道时（第一次用、快照也没有）先写通用那句，别先画「去授权」再改口 -->
-<p class="gfoot">{(agyPool.loaded || agyPool.snap) && agyPool.accounts.length <= 1 && !agyPool.localAuthed && !agyPool.accounts.some((a) => a.hasToken)
-  ? t('可直接点击「添加 Google 账号」在线授权入池，或在电脑终端执行一次 agy 完成本机登录。')
-  : t('通过本机上游代理零重启切号；Gemini 与 Claude / GPT 额度相互独立，不改动系统钥匙串。')}</p>
+<!-- 只在还没有任何登录时给一句怎么授权；号池还不知道时（第一次用、快照也没有）不画，别先画「去授权」再撤 -->
+{#if (agyPool.loaded || agyPool.snap) && !accounts.length}
+  <p class="gfoot">{t('可直接点击「添加 Google 账号」在线授权入池，或在电脑终端执行一次 agy 完成本机登录。')}</p>
+{/if}
 
 <!-- 2. 撞上限额时 -->
 <h2 class="ghead">{t('撞上限额时')}</h2>
@@ -121,7 +127,7 @@
     <span class="r-main">
       <span class="r-tx">
         {t('额度用尽自动换号')}
-        {#if agyPool.accounts.length < 2}<span class="r-sub">{t('号池里至少要有两个账号才用得上')}</span>{/if}
+        {#if accounts.length < 2}<span class="r-sub">{t('号池里至少要有两个账号才用得上')}</span>{/if}
       </span>
       <Toggle
         checked={routerEnabled()}
@@ -141,21 +147,14 @@
         onclick={() => { if (routerStrategy() !== o.value) setAgyRouter({ strategy: o.value }); }}
       >
         <span class="r-main">
-          <span class="r-tx">{o.label}<span class="r-sub">{o.desc}</span></span>
+          <span class="r-tx">{o.label}</span>
           {#if routerStrategy() === o.value}{@render check()}{/if}
         </span>
       </button>
     {/each}
     <div class="r ind">
       <span class="r-main">
-        <span class="r-tx">
-          {t('会话中无缝换号')}
-          <span class="r-sub">
-            {smartRouting()
-              ? t('任务跑到一半、所在的号快用满或撞墙时，在两步之间把它换到别的号，对话不中断')
-              : t('快用满或撞 429 时原地切号重发，进行中的对话不中断')}
-          </span>
-        </span>
+        <span class="r-tx">{t('会话中无缝换号')}</span>
         <Toggle
           checked={!!agyPool.router?.settings?.seamless}
           disabled={agyPool.routerBusy}

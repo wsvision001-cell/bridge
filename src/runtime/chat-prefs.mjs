@@ -10,6 +10,8 @@
 // （ctx.dataDir）隔离，多用户互不可见；条目上限防无限膨胀。
 import path from 'node:path';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { busPublish } from './bus.mjs';
+import { normSpeed } from './speed-tier.mjs';
 
 const CAP = 400;           // 只留最近 N 个会话的偏好
 const cache = new Map();   // file -> data（bridge 单进程，读写都走这份内存，磁盘只是持久化）
@@ -34,6 +36,9 @@ function persist(file, data) {
   } catch {}
 }
 
+// 速度档（12-12）：想要的档。speed 只在请求显式带了、又不是 Standard 时记（老请求只带 fast: true 的，条目形状和以前一样，读的人按 fast 推出 'fast'）
+const speedOf = (p) => normSpeed(p && p.speed, !!(p && p.fast));
+const speedField = (p) => (p && typeof p.speed === 'string' && speedOf(p) !== 'standard' ? { speed: speedOf(p) } : {});
 // 只存显式选择：model/effort 为 null = 用服务端默认（前端选择器的「默认」态）。
 // ultracode 与档位独立（10-30）；旧写法 effort:'ultracode' 记成 xhigh + ultracode。
 const norm = (p) => {
@@ -41,7 +46,8 @@ const norm = (p) => {
   return {
     model: p && typeof p.model === 'string' && p.model ? p.model : null,
     effort: legacy ? 'xhigh' : p && typeof p.effort === 'string' && p.effort ? p.effort : null,
-    fast: !!(p && p.fast),
+    fast: speedOf(p) !== 'standard',
+    ...speedField(p),
     ...(legacy || (p && p.ultracode === true) ? { ultracode: true } : {}),
   };
 };
@@ -50,6 +56,9 @@ const lastOf = (p) => { const { ultracode: _drop, ...rest } = norm(p); return re
 // 会话级输出风格覆盖（2026-10-20，官方会话菜单「Output style」同款）：只挂在会话条目上，不进 last——
 // 新会话从设置里的默认风格起步（官方语义），不沿用上一个会话单独选的。null = 跟随默认。
 const styleOf = (p) => (p && typeof p.outputStyle === 'string' && p.outputStyle ? p.outputStyle : null);
+
+// 会话形态：项目对话，或插件运行模式（格式同 runtime/claude-modes.mjs 的 MODE_SHAPE；这里不 import 它，免得循环依赖）
+const shapeOf = (v) => (v === 'project' || (typeof v === 'string' && /^mode:[a-z][a-z0-9-]{0,47}\/[a-z][a-z0-9-]{0,31}$/.test(v)) ? v : null);
 
 export function recordChatPrefs(ctx, sessionId, prefs) {
   if (!ctx?.dataDir || !sessionId) return;
@@ -64,19 +73,31 @@ export function recordChatPrefs(ctx, sessionId, prefs) {
   const prevMode = prev?.permissionMode;
   //  · computer（会话连接的设备，setDeviceLink 写；新会话的第一轮可由请求带来）：同上，不进 last。
   const link = linkOf(prev?.computer) || linkOf(prefs?.computer);
-  //  · shape（项目模式，runtime/project-mode.mjs）：只在新会话的第一次记录时由请求带来，之后一直保住；不进 last。
-  const shape = prev?.shape === 'project' || prefs?.shape === 'project' ? 'project' : null;
-  const entry = { ...norm(prefs), ...(style ? { outputStyle: style } : {}), ...(prevMode ? { permissionMode: prevMode } : {}), ...(link ? { computer: link } : {}), ...(shape ? { shape } : {}), at: Date.now() };
+  //  · shape（项目模式 'project'，runtime/project-mode.mjs；插件运行模式 'mode:<插件>/<模式>'，runtime/claude-modes.mjs）：
+  //    只在新会话的第一次记录时由请求带来，之后一直保住；不进 last。
+  const shape = shapeOf(prev?.shape) || shapeOf(prefs?.shape);
+  //  · phoneTools（本会话挂过的手机工具组，notePhoneTools 写）：只增不减，原样带上；不进 last。
+  const tools = phoneToolsOf(prev?.phoneTools);
+  const entry = { ...norm(prefs), ...(style ? { outputStyle: style } : {}), ...(prevMode ? { permissionMode: prevMode } : {}), ...(link ? { computer: link } : {}), ...(shape ? { shape } : {}), ...(tools ? { phoneTools: tools } : {}), at: Date.now() };
   data.sessions[sessionId] = entry;
   data.last = { ...lastOf(prefs), at: entry.at };
   const ids = Object.keys(data.sessions);
   if (ids.length > CAP) {
-    // 项目对话的条目不淘汰：形态丢了，续聊就会拿普通会话的参数去跑一个协调者 transcript
-    const drop = ids.filter((id) => data.sessions[id]?.shape !== 'project');
+    // 带形态的条目不淘汰：形态丢了，续聊就会拿普通会话的参数去跑一个协调者 / 净室 transcript
+    const drop = ids.filter((id) => !shapeOf(data.sessions[id]?.shape));
     drop.sort((a, b) => (data.sessions[a]?.at || 0) - (data.sessions[b]?.at || 0));
     for (const id of drop.slice(0, ids.length - CAP)) delete data.sessions[id];
   }
   persist(file, data);
+  // 推给这个身份的所有设备：别的设备正开着这个会话（尤其一直在跑、不会重新加载的会话）时，输入栏芯片跟着换，
+  // 不再停在它自己上次记的模型上——人照着旧芯片再发一条，就真把会话换回旧模型了（12-09 手机停在 Fable）。
+  if (ctx.key) { try { busPublish(ctx.key, { type: 'chat.prefs', sessionId, prefs: wirePrefs(entry) }); } catch {} }
+}
+
+// 发给前端的选择器字段（会话连接的设备、权限模式这些不在这里带）
+export function wirePrefs(p) {
+  if (!p) return null;
+  return { model: p.model || null, effort: p.effort || null, fast: speedOf(p) !== 'standard', ...speedField(p), ...(p.ultracode ? { ultracode: true } : {}), at: p.at || 0 };
 }
 
 export function chatPrefsFor(ctx, sessionId) {
@@ -153,6 +174,35 @@ export function setDeviceLink(ctx, sessionId, link) {
   data.sessions[sessionId] = next;
   persist(file, data);
   return true;
+}
+
+// 会话粘住的手机工具组（12-04）：手机文件（fs）/ 手机操控（ctl）在这个会话里挂上过一次，之后每轮都照挂，
+// 不再按「这条消息是不是从手机 App 发的」逐条判。原因：工具集与系统提示里的手机段都进 warmSig，同一会话在
+// 手机和电脑之间换着发，签名就来回变——停放的 CLI 用不上、整段提示缓存重写（日志里约 140 次冷起有一半多是它）。
+// 只增不减：插件关了 / 快照访客 / 沙箱这些可用性闸门仍在 plan.mjs 里先判，粘住的只是「这一轮发自哪台设备」。
+// 不是手机发的那一轮，手机文件工具调用时直接报清楚（mcp/phone-tools.mjs），不会傻等手机回话。
+function phoneToolsOf(v) {
+  if (!v || typeof v !== 'object') return null;
+  const out = { ...(v.fs === true ? { fs: true } : {}), ...(v.ctl === true ? { ctl: true } : {}) };
+  return out.fs || out.ctl ? out : null;
+}
+
+export function phoneToolsFor(ctx, sessionId) {
+  if (!ctx?.dataDir || !sessionId) return {};
+  return phoneToolsOf(load(fileFor(ctx)).sessions[sessionId]?.phoneTools) || {};
+}
+
+// 记下这一轮挂上的组；没有新增就不写盘（每轮都会调到）。
+export function notePhoneTools(ctx, sessionId, { fs = false, ctl = false } = {}) {
+  if (!ctx?.dataDir || !sessionId || (!fs && !ctl)) return;
+  const file = fileFor(ctx);
+  const data = load(file);
+  // 占位条目的 at 记 0（同 setChatPrefsPermissionMode）：不让它在跨设备合并时盖掉本机的选择器记忆
+  const cur = data.sessions[sessionId] || { ...norm(null), at: 0 };
+  const had = phoneToolsOf(cur.phoneTools) || {};
+  if ((!fs || had.fs) && (!ctl || had.ctl)) return;
+  data.sessions[sessionId] = { ...cur, phoneTools: phoneToolsOf({ fs: fs || had.fs, ctl: ctl || had.ctl }) };
+  persist(file, data);
 }
 
 // 会话删除时的卫生清理（留着也只是占条目，但能清就清）。

@@ -137,6 +137,8 @@ test('toolEvent：命令带解析动作、耗时与目录；子 agent、看图�
   const gen = toolEvent({ type: 'imageGeneration', id: 'ig', status: 'completed', revisedPrompt: null, failure: null, generationId: null, result: 'A'.repeat(100), savedPath: 'C:\g.png' });
   assert.deepEqual(gen, { kind: 'image_generation', id: 'ig', status: 'completed', path: 'C:\g.png' }, '不带 base64 结果');
   assert.equal(toolEvent({ type: 'imageGeneration', id: 'ig2', status: 'generating', revisedPrompt: null, failure: null, generationId: null, fileId: 'f' }).path, null);
+  const limit = { type: 'usageLimitExceeded', limitId: 'x', resetsAt: null };
+  assert.deepEqual(toolEvent({ type: 'imageGeneration', id: 'ig3', status: 'failed', revisedPrompt: null, failure: limit, generationId: null, result: '' }).failure, limit, '没生成出来时带上原因');
   assert.deepEqual(toolEvent({ type: 'enteredReviewMode', id: 'r1', review: '当前改动' }), { kind: 'review', id: 'r1', phase: 'enter', review: '当前改动' });
   assert.deepEqual(toolEvent({ type: 'exitedReviewMode', id: 'r2', review: '没问题' }), { kind: 'review', id: 'r2', phase: 'exit', review: '没问题' });
   assert.deepEqual(toolEvent({ type: 'contextCompaction', id: 'cc' }), { kind: 'compaction', id: 'cc' });

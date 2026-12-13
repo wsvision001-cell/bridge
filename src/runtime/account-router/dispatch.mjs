@@ -5,6 +5,7 @@
 //   · 一段结束后又开新的一段（空闲超过 tasks.IDLE_GAP）：重新打分，留在原号有缓存加分——原号装不下这一段、或别处明显更合适时才换；
 //   · 段中间：不动。只有当前号对这个模型真被挡住了（快满 / 用满 / 撞墙冷却），且开着「会话中无缝换号」，才在两次请求之间换走；
 //     没开就让它在原号上撞墙，这一轮停下，重发 / 续跑那条再重新选号（老的轮级重试照常接得上）。
+//   · 原号被冻结了：不管在不在段中、开没开无缝换号，下一个请求就换走（listAccounts 只给没冻结的号，冻结的号对这里等于不存在）。
 // 账号额度、冷却、Pro 没有 Fable 这些判断全用 account-router 的 accountBlock，跟老策略同一套口径。
 
 import { familyOf } from './buckets.mjs';
@@ -16,7 +17,9 @@ const LOG_MAX = 30;
 
 /**
  * deps:
- *   listAccounts()                      [{ id, label }]（列表顺序 = 同分时的先后）
+ *   listAccounts()                      [{ id, label }]：能分派的号（不含冻结的；列表顺序 = 同分时的先后）
+ *   allAccounts()                       可选，含冻结号的全部号（只用来给记录取名字）
+ *   frozen(id)                          可选，这个号是不是冻结着（换走的理由记成 'frozen'）
  *   accountLimits(id)                   status.accountLimits
  *   planOf(id)                          套餐代号
  *   blocked(id, model, { soft })        account-router.accountBlock（null = 能用）
@@ -27,7 +30,8 @@ export function createDispatch(deps) {
   const meter = createMeter({ planOf: deps.planOf, limitsOf: deps.accountLimits });
   const tasks = createTasks();
   const log = [];
-  const labelOf = (id) => { const a = deps.listAccounts().find((x) => x.id === id); return a ? a.label : id; };
+  const labelOf = (id) => { const a = (deps.allAccounts || deps.listAccounts)().find((x) => x.id === id); return a ? a.label : id; };
+  const frozenNow = (id) => !!id && !!deps.frozen && !!deps.frozen(id);
   const exists = (id) => !!id && deps.listAccounts().some((a) => a.id === id);
   const changed = () => { try { deps.onChange && deps.onChange(); } catch {} };
 
@@ -48,7 +52,7 @@ export function createDispatch(deps) {
     const now = Date.now();
     const accounts = snapshot(t.family).filter((a) => a.id !== exclude);
     const current = exists(t.acct) && t.acct !== exclude ? t.acct : '';
-    const task = { family: t.family, est: tasks.estimate(t), rebuild: tasks.rebuildCost(t, now), warm: tasks.warm(t, now), current, parent: tasks.parentAcct(t) };
+    const task = { sid: t.sid, family: t.family, est: tasks.estimate(t), rebuild: tasks.rebuildCost(t, now), warm: tasks.warm(t, now), current, parent: tasks.parentAcct(t) };
     const rows = rankAccounts({ accounts, task, others: tasks.others(t, now), rate: meter.rate, demanded: (f) => tasks.demanded(f, now), now });
     return { rows, task };
   }
@@ -96,8 +100,11 @@ export function createDispatch(deps) {
     if (!rows.length) return cur ? { acct: cur, task: t, entry: null } : null;
     const best = rows[0].id;
     if (best === cur) return { acct: cur, task: t, entry: null };
+    const thawFrom = !cur && frozenNow(t.acct) ? t.acct : '';
     tasks.bind(t, best);
     changed();
+    // 原号被冻结：记成从它换走（不是新任务落位），前端照样弹「已换号」
+    if (thawFrom) return { acct: best, task: t, entry: note('move', t, thawFrom, best, 'frozen', task.est) };
     // 换走的原因：原号被挡住了就报挡住它的那个桶（快满 = near:<桶>），否则跟原号比哪一项差得最多
     const cb = cur ? deps.blocked(cur, model, { soft: true }) : null;
     const hb = cb ? deps.blocked(cur, model, { soft: false }) : null;
@@ -112,6 +119,28 @@ export function createDispatch(deps) {
   function boundAccount(sid) {
     const t = sid && tasks.find(sid);
     return t && exists(t.acct) ? t.acct : '';
+  }
+
+  /** 用量弹层：这个会话的额度花在哪个号上——主线程绑的号；只跑过 Haiku 的会话退到任一主线程任务。'' = 不知道。 */
+  function sessionAccount(sid) {
+    const a = tasks.mainAcct(sid);
+    return a && exists(a) ? a : boundAccount(sid);
+  }
+
+  /**
+   * 用量弹层的预估（只读，不建任务、不绑号、不记分派）：这个会话下一条用 model 发出去，主线程大概会落到哪个号。
+   *   · 这个会话里这个家族已经绑过号、而且那个号对它没被挡住（没快满 / 用满 / 冷却）→ 就是它（下一段多半留原号，缓存热）；
+   *   · 否则（新对话、刚换了模型家族、原号被挡住）→ 照新任务落位打一遍分，取第一名。
+   * 返回 { acct, bound }（bound = 就是已经绑着的号，不是预估）；null = 不归智能分派管（不认识的模型）或者没号可用，调用方退回老口径。
+   */
+  function preview({ sid = '', model }) {
+    const fam = familyOf(model);
+    if (fam === 'other') return null;
+    const cur = sid ? tasks.familyAcct(sid, fam) : '';
+    if (exists(cur) && !deps.blocked(cur, model, { soft: true })) return { acct: cur, bound: true };
+    const t = { key: '', sid: sid || '', agent: '', family: fam, acct: '', hint: '', lastAt: 0, inflight: 0, burstW: 0, burstAt: 0, ema: 0, n: 0, ctx: 0 };
+    const { rows } = rank(t);
+    return rows.length ? { acct: rows[0].id, bound: false } : null;
   }
 
   const begin = (t) => tasks.begin(t);
@@ -175,5 +204,5 @@ export function createDispatch(deps) {
   }
   const gc = () => tasks.gc();
 
-  return { pick, boundAccount, begin, end, usage, readings, limitHit, sessionLimitHit, setLabel, status, dump, load, gc, _meter: meter, _tasks: tasks };
+  return { pick, boundAccount, sessionAccount, preview, begin, end, usage, readings, limitHit, sessionLimitHit, setLabel, status, dump, load, gc, _meter: meter, _tasks: tasks };
 }

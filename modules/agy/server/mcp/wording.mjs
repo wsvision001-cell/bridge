@@ -1,16 +1,24 @@
 // 工具说明、工具返回、转给 agy 的会话消息都是照 Claude 写的（mcp__<服务>__<工具>、AskUserQuestion……），
 // 原样给 agy，模型会去找不存在的工具。这里统一改成 agy 这边实际的名字（模型看到的是 mcp_bridge_<下面的名字>）。
 
+const SESS_NAMES = Object.freeze({
+  start_session: 'sessions(action:"start")',
+  send_message: 'sessions(action:"send")',
+  list_sessions: 'sessions(action:"list")',
+  read_session: 'sessions(action:"read")',
+  dismiss_task: 'sessions(action:"dismiss")',
+});
 const WORDING = [
   [/[；，]?另开并行会话优先用 `?mcp__sessions__start_session`?[；。]?/g, (m) => (m.endsWith('。') ? '。' : m.startsWith('；') && m.endsWith('；') ? '；' : '')],
   [/操作手机用 `?mcp__phoneControl__\*`?(，读写手机文件用 `?mcp__phone__\*`?)?(，这两组只在可用时才有)?/g, '操作手机用 phone_control，读写手机上已授权的文件用 phone_files（这两样只在可用时才有）'],
   [/mcp__phoneControl__phone_([a-z_]+)/g, 'phone_control(action:"$1")'],
   [/mcp__phoneControl__\*/g, 'phone_control'],
+  [/mcp__sessions__(start_session|send_message|list_sessions|read_session|dismiss_task)/g, (m, n) => SESS_NAMES[n]],
   [/mcp__sessions__([a-z_]+)/g, '$1'],
   [/mcp__pr__(get_status|bind_pr|unbind_pr|set_monitor|set_auto_merge|sync_with_base_branch)/g, (m, n) => PR_NAMES[n]],
   [/mcp__project__memory_([a-z]+)/g, 'project_memory(action:"$1")'],
-  [/mcp__media__generate_(image|video|speech|music)/g, 'media_$1'],
-  [/mcp__media__\*/g, 'media_image / media_video / media_speech / media_music'],
+  [/mcp__media__generate_(image|video|speech|music)/g, 'media(action:"$1")'],
+  [/mcp__media__\*/g, 'media'],
   [/mcp__media__/g, 'media_'],
   [/mcp__device__/g, 'device_'],
   [/mcp__visualize__/g, 'visualize_'],
@@ -27,6 +35,9 @@ export const PR_NAMES = Object.freeze({
 });
 // 不带 mcp__ 前缀、但同样只在 Claude 分页成立的说法（工具名、界面位置）
 const WORDING_PLAIN = [
+  // 会话协作对 agy 合并成了 sessions 一个工具：核心回执里不带前缀的成员名（如「用 list_sessions 看 id」）也换掉。
+  // send_message 不换：agy 自带同名工具（发给它自己的子代理），裸写时分不清指的是哪个。
+  [/(?<![\w.])(start_session|list_sessions|read_session|dismiss_task)(?![\w(])/g, (m, n) => SESS_NAMES[n]],
   [/先用 AskUserQuestion 确认/g, '先在对话里问用户、得到同意再做'],
   [/用 AskUserQuestion 确认/g, '在对话里问用户确认'],
   [/prefer your own Bash tool/g, 'prefer your own command tool'],
@@ -34,12 +45,29 @@ const WORDING_PLAIN = [
   [/桌面端按 Ctrl\+Shift\+B 或点工作台的浏览器卡片，手机上点顶栏的眼睛键/g, '点右上角侧边工作区里的「浏览器」卡片（手机上先点顶栏的工作区按钮）'],
 ];
 
-/** 把照 Claude 写的工具名改成 agy 这边实际的名字（工具说明、返回文字都过一遍）。 */
-export function agyWording(text) {
-  let s = String(text ?? '');
+function reword(text) {
+  let s = text;
   if (s.includes('mcp__')) for (const [re, to] of WORDING) s = s.replace(re, to);
   for (const [re, to] of WORDING_PLAIN) s = s.replace(re, to);
   return s;
+}
+
+// 会话协作信封的开标签（<session-message …> / <note …>）原样跳过：属性里的标题、名字是别的会话起的，可能正好含
+// list_sessions 这类词，改写会塞进带双引号的 sessions(action:"list")，把属性截断、信封就坏了。
+// 属性值里的尖括号已被内核换成 ‹ ›（session-family/envelopes.mjs attr），所以 [^>]* 一定止于这个标签自己的 >。
+const ENVELOPE_OPEN = /<(?:session-message|note)\b[^>]*>/g;
+
+/** 把照 Claude 写的工具名改成 agy 这边实际的名字（工具说明、返回文字都过一遍）。信封开标签里的属性不动。 */
+export function agyWording(text) {
+  const s = String(text ?? '');
+  if (!s.includes('<session-message') && !s.includes('<note')) return reword(s);
+  let out = '';
+  let last = 0;
+  for (const m of s.matchAll(ENVELOPE_OPEN)) {
+    out += reword(s.slice(last, m.index)) + m[0];
+    last = m.index + m[0].length;
+  }
+  return out + reword(s.slice(last));
 }
 
 export function rewordResult(result) {

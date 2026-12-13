@@ -8,6 +8,11 @@ import {
 } from '../../../lib/devices.svelte.js';
 import { agentKeys, watchAgentKeys, createAgentKey, revokeAgentKey, copyText, fmtKeyDay } from '../../../lib/agentKeys.svelte.js';
 import { relTime } from '../../../lib/format.js';
+import {
+  connector, audit, watchConnector, setConnectorSettings, revokeConnectorGrant, loadAudit, closeAudit, grantTitle,
+  createConnectorClient, deleteConnectorClient,
+} from '../../../lib/connector.svelte.js';
+import { copyText as copyToClipboard } from '../../../lib/clipboard.js';
 
 export function createDevices(S) {
   // —— 设备：我的电脑（Claude 经设备通道操作它）、端口转发 ——
@@ -17,6 +22,8 @@ export function createDevices(S) {
   // 根页上按内置功能（插件）显隐的几行：设置 › 扩展 › 功能扩展里关掉就不出现
   const phoneRow = $derived(S.phone.hasPhoneCtrl && pluginOn('phone-control'));
   const devRow = $derived(hasDevices && pluginOn('devices'));
+  // 「Agent 接入」页：密钥（agent-api）与连接器（connector）两个插件共用，任一开着就有
+  const apiRow = $derived(hasDevices && (pluginOn('agent-api') || pluginOn('connector')));
   const myDeviceId = thisDeviceId();
   let dvErr = $state('');
   let dvNote = $state('');
@@ -29,16 +36,13 @@ export function createDevices(S) {
   const dvOnline = $derived(devices.list.filter((d) => d.online).length);
   const dvFwdChoices = $derived(devices.list.filter((d) => !d.revoked && (d.client?.caps || []).includes('http')).map((d) => ({ value: d.id, label: d.name })));
   const DV_TIERS = [
-    { value: 'off', label: tc('开关', '关闭'), sub: t('服务器上看这台电脑是离线') },
-    { value: 'observe', label: t('只看'), sub: t('能看屏幕、读界面；动手前先问你') },
-    { value: 'control', label: t('操作'), sub: t('能点键鼠、跑命令、读写文件') },
+    { value: 'off', label: tc('开关', '关闭') },
+    { value: 'observe', label: t('只看') },
+    { value: 'control', label: t('操作') },
   ];
   const dvThisFoot = $derived.by(() => {
     const d = thisComputer.device;
-    const conn = thisComputer.mode === 'off' ? '' : d && d.connected ? t('已连上服务器。') : d && d.error ? t('没连上：{err}', { err: d.error }) + ' ' : t('正在连接服务器…') + ' ';
-    return conn + (thisComputer.shortcut
-      ? t('被操作时屏幕上方有提示条，随时可急停或按 {shortcut}。档位由这台电脑自己把关，服务器改不了。', { shortcut: thisComputer.shortcut })
-      : t('被操作时屏幕上方有提示条，随时可急停。档位由这台电脑自己把关，服务器改不了。'));
+    return thisComputer.mode === 'off' ? '' : d && d.connected ? t('已连上服务器。') : d && d.error ? t('没连上：{err}', { err: d.error }) : t('正在连接服务器…');
   });
   async function dvRun(key, fn, okNote = '') {
     dvBusy = key; dvErr = ''; dvNote = '';
@@ -54,7 +58,7 @@ export function createDevices(S) {
     S.nav.push('fwd-new');
   }
   async function copyDv(text) {
-    try { await navigator.clipboard.writeText(text); dvNote = t('已复制'); dvErr = ''; } catch { dvErr = t('复制失败'); }
+    if (await copyToClipboard(text)) { dvNote = t('已复制'); dvErr = ''; } else dvErr = t('复制失败');
   }
   const renameDv = (d) => dvRun('name', () => renameDevice(d.id, dvName.trim()), t('已改名'));
   const stopDv = (d) => dvRun('stop', () => stopDevice(d.id), t('已断开，客户端会自动重连'));
@@ -71,7 +75,7 @@ export function createDevices(S) {
     if (ok) S.nav.pop();
   }
   return {
-    get hasDevices() { return hasDevices; }, get phoneRow() { return phoneRow; }, get devRow() { return devRow; }, myDeviceId,
+    get hasDevices() { return hasDevices; }, get phoneRow() { return phoneRow; }, get devRow() { return devRow; }, get apiRow() { return apiRow; }, myDeviceId,
     get dvErr() { return dvErr; }, get dvNote() { return dvNote; }, get dvBusy() { return dvBusy; },
     get dvName() { return dvName; }, set dvName(v) { dvName = v; },
     get dvFwdDevice() { return dvFwdDevice; }, set dvFwdDevice(v) { dvFwdDevice = v; },
@@ -95,12 +99,42 @@ export function createAgentKeys(S) {
   async function akCreate() { if (akLabel.trim() && !agentKeys.busy && await createAgentKey(akLabel)) akLabel = ''; }
   async function akRevoke(id) { akAsk = ''; if (await revokeAgentKey(id)) akFlash(t('已吊销，用这把密钥的 agent 立刻失去访问')); }
   const akMeta = (k) => [
-    t('创建于 {date}', { date: fmtKeyDay(k.created) }),
     k.seen ? t('最近使用 {when}', { when: relTime(k.seen) }) : t('还没用过'),
     k.expiresAt ? t('{date} 到期', { date: fmtKeyDay(k.expiresAt) }) : '',
   ].filter(Boolean).join(' · ');
   return {
     get akLabel() { return akLabel; }, set akLabel(v) { akLabel = v; }, get akAsk() { return akAsk; }, set akAsk(v) { akAsk = v; },
     get akNote() { return akNote; }, akCopy, akCreate, akRevoke, akMeta,
+  };
+}
+
+export function createConnector(S) {
+  // 「Agent 接入」页里的 bridge 连接器：页面露面期间拉状态、听总线 connector.grants；数据面 lib/connector.svelte.js，与桌面 ConnectorSection 同源
+  const cnOpen = $derived(S.nav.stack.includes('agentapi') && pluginOn('connector'));
+  $effect(() => { if (cnOpen) return untrack(() => watchConnector()); });
+  let cnAsk = $state('');      // 正在确认吊销的那一条
+  let cnNote = $state('');
+  let cnNoteTimer = 0;
+  function cnFlash(text) { cnNote = text; clearTimeout(cnNoteTimer); cnNoteTimer = setTimeout(() => { cnNote = ''; }, 1800); }
+  async function cnCopy(text) { cnFlash((await copyText(text)) ? t('已复制') : t('复制失败')); }
+  async function cnRevoke(id) { cnAsk = ''; if (await revokeConnectorGrant(id)) cnFlash(t('已吊销，那个客户端立刻失去访问')); }
+  const cnSet = (patch) => setConnectorSettings(patch);
+  // 手动登记客户端：名字、跳回地址（可选）、要不要密钥；cliAsk = 正在确认删除的那个
+  let cliName = $state(''), cliUri = $state(''), cliSecret = $state(false), cliAsk = $state('');
+  async function cliCreate() {
+    if (!cliName.trim() || connector.busy === 'client') return;
+    if (await createConnectorClient({ name: cliName, redirectUri: cliUri, secret: cliSecret })) { cliName = ''; cliUri = ''; cliSecret = false; }
+  }
+  async function cliDelete(id) { cliAsk = ''; if (await deleteConnectorClient(id)) cnFlash(t('已删除，它名下的授权一并失效')); }
+  const cnFilterName = $derived.by(() => {
+    const g = audit.grant && connector.grants.find((x) => x.id === audit.grant);
+    return g ? grantTitle(g) : '';
+  });
+  return {
+    get cnAsk() { return cnAsk; }, set cnAsk(v) { cnAsk = v; }, get cnNote() { return cnNote; }, get cnFilterName() { return cnFilterName; },
+    cnCopy, cnRevoke, cnSet, showAudit: (grant) => loadAudit(grant), closeAudit,
+    get cliName() { return cliName; }, set cliName(v) { cliName = v; }, get cliUri() { return cliUri; }, set cliUri(v) { cliUri = v; },
+    get cliSecret() { return cliSecret; }, set cliSecret(v) { cliSecret = v; }, get cliAsk() { return cliAsk; }, set cliAsk(v) { cliAsk = v; },
+    cliCreate, cliDelete,
   };
 }

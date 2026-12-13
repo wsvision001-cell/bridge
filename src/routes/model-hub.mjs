@@ -1,8 +1,9 @@
 // 设置 › 模型中心 的后端（只给服务器主机管理员）。逻辑在 runtime/model-hub/*。写操作全走 POST（离线 apk 跨源，CORS 只放 GET/POST）。
 // v2（2026-11-10，契约 §5.4）：服务加一次，去向细到每个模型（文本 → Claude / dimensio，媒体 → Media Studio）。
-//   GET  /api/model-hub                         → { ok, v: 2, codexHub, vertex, services, claude, dimensio|null, studio|null, studioErr?, plugins }   总览（不带任何 Key）
+//   GET  /api/model-hub                         → { ok, v: 2, codexHub, agyHub, vertex, services, claude, dimensio|null, studio|null, studioErr?, plugins }   总览（不带任何 Key）
 //        studio：null = 没开 Media Studio；读不出来时 [] + studioErr（人话）
 //        codexHub：true = codex 扩展接得上模型中心（文本模型可以多一个去向 codex，经网关的 Responses 端点）
+//        agyHub：true = agy 扩展接得上模型中心（文本模型可以多一个去向 agy，agy 的请求在 bridge 里翻译后经网关发出）
 //        服务视图里 responsesApi（'native' | 'translate' | null = 自动）与 responsesAuto（自动时的走法）；update 的 patch 收 responsesApi
 //   POST /api/model-hub/detect   {id} | {draft}  → { ok, conn, models, media|null, warnings }   识别协议、地址、模型目录
 //   GET  /api/model-hub/catalog?id=             → { ok, at, models }   一个服务的模型目录（已添加但目录里没有的补在后面）
@@ -47,6 +48,7 @@ import { hubOverview, exportDimensioProvider } from '../runtime/model-hub/overvi
 import { fetchLineModels, testLine } from '../runtime/model-hub/probe.mjs';
 import { readServiceBalance } from '../runtime/model-hub/balance.mjs';
 import { registerChatgptRoutes } from './model-hub-chatgpt.mjs';
+import { registerModelHubSearchRoutes } from './model-hub-search.mjs';
 
 const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
 const fail = (msg, status = 400) => Object.assign(new Error(msg), { status });
@@ -99,6 +101,7 @@ export function registerModelHubRoutes(router, { identify }) {
 
   post('/api/model-hub/detect', (b) => detectHub(b));
   registerChatgptRoutes(post);   // ChatGPT 订阅的登录与建服务（model-hub-chatgpt.mjs）
+  registerModelHubSearchRoutes(router, { guard, post, json, sendError });   // 搜索资源与统一搜索路由（model-hub-search.mjs）
   post('/api/model-hub/catalog/add', (b) => catalogAddAndProbe(id(b), b.model));
   post('/api/model-hub/model/probe', (b) => probeHubModel(id(b), String(b.model || ''), String(b.lineId || '')));
   post('/api/model-hub/create', (b) => {

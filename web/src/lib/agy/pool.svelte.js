@@ -5,6 +5,7 @@ import { agyApi } from './api.js';
 import { recall, remember, forget } from '../lastKnown.js';
 import {
   agyAccLabel,
+  visibleAgyAccounts,
   agyPlanPill,
   agyPlanChoices,
   agyUsageTone,
@@ -22,6 +23,7 @@ export {
   agyUsageTone,
   agyHhmm,
   agyAccLabel as accLabel,
+  visibleAgyAccounts,
   agyPlanChoices as planChoices,
   agyPoolResetIn as poolResetIn,
   agyPoolResetAt as poolResetAt,
@@ -52,7 +54,7 @@ export const agyPool = $state({
   router: null,
   routerBusy: false,
   upstream: null,
-  localAuthed: false,
+  localAuthed: null,
   authMode: 'oauth',
   manualTokenSupported: true,
   err: '',
@@ -150,11 +152,38 @@ export async function activateAgyAccount(acc) {
   }
 }
 
-export async function moveAgyAccount(acc, delta) {
-  if (!acc?.id) return false;
+// 冻结 / 解冻（服务端 accounts.mjs setFreeze）：forMs 0 = 直到手动解冻。错误回给调用方就地显示（冻结卡 / 冻结组）。
+export async function setAgyFreeze(acc, frozen, forMs = 0) {
+  if (!acc?.id) return { error: t('失败') };
   try {
-    const res = await agyApi.poolMove(acc.id, delta);
-    if (res?.error) throw new Error(res.error);
+    const res = await agyApi.poolFreeze(acc.id, frozen, forMs);
+    if (res?.error) return { error: res.error };
+    adoptPool(res);
+    clearErr();
+    return { ok: true };
+  } catch (e) {
+    return { error: e?.body?.error || e?.message || t('失败') };
+  }
+}
+
+export async function moveAgyAccount(acc, delta) {
+  if (!acc?.id || !delta) return false;
+  const list = agyPool.accounts;
+  const vis = visibleAgyAccounts(list, agyPool.localAuthed, agyPool.usage);
+  const vi = vis.findIndex((x) => x.id === acc.id);
+  const step = delta < 0 ? -1 : 1;
+  const vj = vi + step;
+  if (vi < 0 || vj < 0 || vj >= vis.length) return false;
+  const from = list.findIndex((x) => x.id === acc.id);
+  const to = list.findIndex((x) => x.id === vis[vj].id);
+  const steps = Math.abs(to - from);
+  if (!steps) return false;
+  try {
+    let res = null;
+    for (let k = 0; k < steps; k++) {
+      res = await agyApi.poolMove(acc.id, step);
+      if (res?.error) throw new Error(res.error);
+    }
     adoptPool(res);
     clearErr();
     return true;

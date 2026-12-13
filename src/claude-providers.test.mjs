@@ -139,7 +139,7 @@ test('OpenAI 请求翻译：系统 / 工具调用 / 工具结果 / 图片 / reas
 const K = await import('./runtime/claude-model-knowledge.mjs');
 
 test('识别：非对话模型 / 型号表 / 接口元数据 / 协议决定思考写法', () => {
-  for (const id of ['mimo-v2.5-asr', 'mimo-v2.5-tts-voiceclone', 'text-embedding-3-small', 'whisper-1', 'bge-reranker-v2', 'gpt-image-1']) assert.equal(K.guessKind(id), 'other', id);
+  for (const id of ['mimo-v2.5-asr', 'mimo-v2.5-tts-voiceclone', 'text-embedding-3-small', 'whisper-1', 'bge-reranker-v2', 'gpt-image-1', 'gpt-live-1', 'gpt-live-1.1']) assert.equal(K.guessKind(id), 'other', id);
   for (const id of ['mimo-v2.6-pro', 'deepseek-flash', 'qwen3.8-max', 'gpt-5', 'claude-opus-5-5', 'k3']) assert.equal(K.guessKind(id), 'chat', id);
   const a = K.guessModel('mimo-v2.6-pro', { protocol: 'anthropic' });
   assert.equal(a.contextWindow, 1_000_000);
@@ -888,4 +888,179 @@ test('共享：成员 CLI 的令牌按成员算（不是管理员的）；代理
     assert.equal((await post(envA.ANTHROPIC_BASE_URL)).status, 400);
     P.deleteProvider(sh.id); P.deleteProvider(priv.id);
   } finally { up.close(); }
+});
+
+test('插件服务（12-04 本机模型）：请求带 x-bridge-agent: claude；上游注释行 → 先补 message_start 再发 ping、首块不重发；local 模型放宽 CLI 流空闲上限；子 agent 目录照列本机模型、只翻 loaded 不让会话冷起', async () => {
+  const S = await import('./runtime/model-services.mjs');
+  const up = await fakeUpstream((req, res) => {
+    if (req.url.endsWith('/v1/messages')) {   // anthropic 协议的插件服务：原样回一段
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'm', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(': queued 0s\n\n');
+    res.write(': loading 35%\n\n');
+    setTimeout(() => {
+      res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '你好' }, finish_reason: 'stop' }] }) + '\n\n');
+      res.write('data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 5, completion_tokens: 2 } }) + '\n\n');
+      res.end('data: [DONE]\n\n');
+    }, 20);
+  });
+  const svc = S.provideModelService('local-models', '本机模型', {
+    protocol: 'openai', baseUrl: up.url + '/v1', apiKey: 'plug-key', authStyle: 'bearer', agents: ['claude'], timeoutSec: 1800,
+    models: [{ id: 'qwen-a', contextWindow: 131072, maxOutput: 32768, local: true, loaded: true }, { id: 'qwen-b', local: true, loaded: false }, { id: 'remote-c' }],
+  });
+  const ant = S.provideModelService('local-models', '本机模型', { id: 'ant', protocol: 'anthropic', baseUrl: up.url, apiKey: 'k2', agents: ['claude'], models: ['ant-m'] });
+  try {
+    const pid = 'p-' + S.serviceHash('local-models', 'default', 10);
+    const prov = P.findProvider(pid, P.HOST_OWNER);
+    assert.ok(prov?.plugin, '插件服务进了 Claude 的服务表');
+    const qa = prov.models.find((m) => m.id === 'qwen-a');
+    assert.equal(qa.local, true);
+    assert.equal(qa.loaded, true);
+    const env = await X.providerEngineEnv({ CLAUDE_STREAM_IDLE_TIMEOUT_MS: '1' }, { provider: prov, model: qa, effort: '' });
+    assert.equal(env.CLAUDE_STREAM_IDLE_TIMEOUT_MS, '1800000', 'local 模型：按服务超时放宽');
+    const envRemote = await X.providerEngineEnv({ CLAUDE_STREAM_IDLE_TIMEOUT_MS: '1' }, { provider: prov, model: prov.models.find((m) => m.id === 'remote-c'), effort: '' });
+    assert.equal(envRemote.CLAUDE_STREAM_IDLE_TIMEOUT_MS, '1', '不是 local 的不动（环境里原有的照旧）');
+
+    const r = await fetch(env.ANTHROPIC_BASE_URL + '/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'qwen-a', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hi' }] }) });
+    const ev = parseSse(await r.text());
+    const types = ev.map((e) => e.type);
+    assert.deepEqual(types.slice(0, 3), ['message_start', 'ping', 'ping'], '第一行注释先补 message_start，每行注释一个 ping');
+    assert.equal(types.filter((t) => t === 'message_start').length, 1, '真正的首块不再重复发 message_start');
+    // 12-06：message_start 带输入粗估（CLI 回复进行中的 token 数靠它），真实用量仍在 message_delta
+    assert.ok(ev[0].message.usage.input_tokens > 0, 'message_start 填输入粗估');
+    assert.equal(ev[0].message.usage.output_tokens, 0);
+    assert.equal(ev.filter((e) => e.delta && e.delta.type === 'text_delta').map((e) => e.delta.text).join(''), '你好');
+    assert.equal(types.at(-1), 'message_stop');
+    assert.equal(up.seen.at(-1).headers['x-bridge-agent'], 'claude');
+    assert.equal(up.seen.at(-1).headers.authorization, 'Bearer plug-key');
+
+    // anthropic 协议的插件服务同样带
+    const ap = P.findProvider('p-' + S.serviceHash('local-models', 'ant', 10), P.HOST_OWNER);
+    const env2 = await X.providerEngineEnv({}, { provider: ap, model: ap.models[0], effort: '' });
+    const r2 = await fetch(env2.ANTHROPIC_BASE_URL + '/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'ant-m', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] }) });
+    assert.equal(r2.status, 200);
+    assert.equal(up.seen.at(-1).url, '/v1/messages');
+    assert.equal(up.seen.at(-1).headers['x-bridge-agent'], 'claude');
+
+    // 用户自己配的服务不带
+    const own = P.createProvider({ name: 'Own', protocol: 'openai', baseUrl: up.url + '/v1', apiKey: 'k-own', compat: { useProxy: false }, models: [{ id: 'own-m' }] });
+    const env3 = await X.providerEngineEnv({}, { provider: P.getProvider(own.id), model: P.getProvider(own.id).models[0], effort: '' });
+    await (await fetch(env3.ANTHROPIC_BASE_URL + '/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'own-m', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hi' }] }) })).text();
+    assert.equal(up.seen.at(-1).headers['x-bridge-agent'], undefined);
+    P.deleteProvider(own.id);
+
+    // 子 agent 目录：本机模型不管加载没加载都列（这份清单进系统提示，按 loaded 筛会让加载 / 卸载一翻就改提示词）；列上的带 local
+    const cat = P.subagentModelCatalog(P.HOST_OWNER).filter((m) => m.pid === pid);
+    assert.deepEqual(cat.map((m) => m.name).sort(), ['qwen-a', 'qwen-b', 'remote-c']);
+    assert.equal(cat.find((m) => m.name === 'qwen-a').local, true);
+    assert.equal(cat.find((m) => m.name === 'qwen-b').local, true);
+    assert.equal('local' in cat.find((m) => m.name === 'remote-c'), false);
+    // 只翻 loaded：Claude 的会话签名（providersRev）不变 → 不冷起；内容一字未变的 update 连总版本号都不动
+    const rev0 = P.providersRev(P.HOST_OWNER), all0 = S.modelServicesRev();
+    svc.update({ models: [{ id: 'qwen-a', contextWindow: 131072, maxOutput: 32768, local: true, loaded: false }, { id: 'qwen-b', local: true, loaded: true }, { id: 'remote-c' }] });
+    assert.equal(P.providersRev(P.HOST_OWNER), rev0, '只翻 loaded 不改 Claude 会话签名');
+    assert.ok(S.modelServicesRev() > all0, 'dimensio 要知道加载状态：总版本号照加');
+    const all1 = S.modelServicesRev();
+    svc.update({ models: [{ id: 'qwen-a', contextWindow: 131072, maxOutput: 32768, local: true, loaded: false }, { id: 'qwen-b', local: true, loaded: true }, { id: 'remote-c' }] });
+    assert.equal(S.modelServicesRev(), all1, '内容没变：不通知');
+    svc.update({ models: [{ id: 'qwen-a', contextWindow: 65536, maxOutput: 32768, local: true, loaded: false }, { id: 'qwen-b', local: true, loaded: true }, { id: 'remote-c' }] });
+    assert.notEqual(P.providersRev(P.HOST_OWNER), rev0, '规格变了（上下文）才改会话签名');
+  } finally { svc.dispose(); ant.dispose(); up.close(); }
+});
+
+test('模型菜单（12-04 本机模型）：customModelsView 给本机型号带 local / loaded，云端型号不带；成员经 members 拿到的同样带；翻 loaded 菜单跟着变', async () => {
+  const S = await import('./runtime/model-services.mjs');
+  const spec = (aLoaded) => ({
+    protocol: 'openai', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'k', authStyle: 'bearer', agents: ['claude'], members: true,
+    models: [{ id: 'qwen-a', local: true, loaded: aLoaded }, { id: 'qwen-b', local: true, loaded: false }, { id: 'remote-c' }],
+  });
+  const svc = S.provideModelService('local-models', '本机模型', spec(true));
+  try {
+    const pid = 'p-' + S.serviceHash('local-models', 'default', 10);
+    for (const owner of [P.HOST_OWNER, 'u:menu-member']) {
+      const v = P.customModelsView(owner).filter((m) => m.provider === pid);
+      const by = (id) => v.find((m) => m.id === P.customModelId(pid, id));
+      assert.equal(by('qwen-a').local, true, owner);
+      assert.equal(by('qwen-a').loaded, true, owner);
+      assert.equal(by('qwen-b').local, true, owner);
+      assert.equal(by('qwen-b').loaded, false, owner);
+      assert.equal('local' in by('remote-c'), false, owner);
+      assert.equal('loaded' in by('remote-c'), false, owner);
+    }
+    svc.update(spec(false));
+    const a = P.customModelsView(P.HOST_OWNER).find((m) => m.id === P.customModelId(pid, 'qwen-a'));
+    assert.equal(a.loaded, false, '卸载后菜单视图跟着变');
+    // 子 agent 目录（进系统提示）照旧只带 local、不带 loaded
+    const cat = P.subagentModelCatalog(P.HOST_OWNER).filter((m) => m.pid === pid);
+    assert.ok(cat.every((m) => !('loaded' in m)));
+  } finally { svc.dispose(); }
+});
+
+test('速度档（12-12）：模型中心官方 OpenAI 型号带 speeds 进菜单；代理按 .f / .u 把型号名拼成 @fast / @ultrafast，型号没有这一档 / 换到别的服务不拼；官方 Anthropic 的 .u 按 Fast', async () => {
+  const S = await import('./runtime/model-services.mjs');
+  const up = await fakeUpstream((req, res) => {
+    if (req.url.endsWith('/v1/messages')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'message', content: [{ type: 'text', text: 'OK' }], usage: { input_tokens: 1, output_tokens: 1 } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 1 } }));
+  });
+  const svc = S.provideModelService('speed-hub', '模型中心', {
+    protocol: 'openai', baseUrl: up.url + '/v1', apiKey: 'k', authStyle: 'bearer', agents: ['claude'],
+    models: [{ id: 'gpt-6.2-astra', speeds: ['fast', 'ultrafast'] }, { id: 'gpt-6.3-astra', speeds: ['fast'] }, { id: 'plain-m' }, { id: 'weird-m', speeds: ['ludicrous'] }],
+  });
+  const other = S.provideModelService('speed-hub', '模型中心', { id: 'two', protocol: 'openai', baseUrl: up.url + '/v1', apiKey: 'k2', agents: ['claude'], models: [{ id: 'gpt-6.1-sol', speeds: ['fast', 'ultrafast'] }] });
+  P._fastHostForTests('127.0.0.1');
+  X._resetFastForTests();
+  try {
+    const pid = 'p-' + S.serviceHash('speed-hub', 'default', 10);
+    const view = P.customModelsView().filter((m) => m.provider === pid);
+    assert.deepEqual(view.map((m) => [m.id.split(':').pop(), m.speeds]),
+      [['gpt-6.2-astra', ['fast', 'ultrafast']], ['gpt-6.3-astra', ['fast']], ['plain-m', []], ['weird-m', []]]);
+    assert.ok(view.every((m) => m.fast === false), 'OpenAI 型号不算 fast mode（那是 Anthropic 的 speed 头）');
+
+    const prov = P.findProvider(pid, P.HOST_OWNER);
+    const model = (id) => prov.models.find((m) => m.id === id);
+    const ask = async (env, name) => {
+      const r = await fetch(env.ANTHROPIC_BASE_URL + '/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: name, max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] }) });
+      assert.equal(r.status, 200);
+      return up.seen.at(-1).body.model;
+    };
+    const envU = await X.providerEngineEnv({}, { provider: prov, model: model('gpt-6.2-astra'), effort: '', speed: 'ultrafast' });
+    assert.ok(envU.ANTHROPIC_BASE_URL.includes(`/p/${pid}/-.u/gpt-6.2-astra`));
+    assert.equal(await ask(envU, 'gpt-6.2-astra'), 'gpt-6.2-astra@ultrafast');
+    // 同一服务里的别的型号（后台小任务 / 子 agent 点名）：它的 speeds 里没有 Ultrafast 就不拼
+    assert.equal(await ask(envU, 'gpt-6.3-astra'), 'gpt-6.3-astra');
+    // 换到别的服务（pick.routed）：哪怕那边有这一档也不拼
+    assert.equal(await ask(envU, 'gpt-6.1-sol'), 'gpt-6.1-sol');
+
+    const envF = await X.providerEngineEnv({}, { provider: prov, model: model('gpt-6.2-astra'), effort: '', speed: 'fast' });
+    assert.ok(envF.ANTHROPIC_BASE_URL.includes('/-.f/'));
+    assert.equal(await ask(envF, 'gpt-6.2-astra'), 'gpt-6.2-astra@fast');
+    assert.equal(await ask(envF, 'gpt-6.3-astra'), 'gpt-6.3-astra@fast');
+
+    const envP = await X.providerEngineEnv({}, { provider: prov, model: model('plain-m'), effort: '', speed: 'fast' });
+    assert.equal(await ask(envP, 'plain-m'), 'plain-m', '没有速度档的型号不拼');
+    const envS = await X.providerEngineEnv({}, { provider: prov, model: model('gpt-6.2-astra'), effort: '' });
+    assert.ok(!/\.[fu]\//.test(envS.ANTHROPIC_BASE_URL));
+    assert.equal(await ask(envS, 'gpt-6.2-astra'), 'gpt-6.2-astra', 'Standard 不拼');
+
+    // 官方 Anthropic 服务只有 Fast：路径 .u 也按 Fast 带 speed 头
+    const ap = P.createProvider({ name: 'Anth', baseUrl: up.url, apiKey: 'k', compat: { useProxy: false }, models: [{ id: 'claude-opus-5-5' }] });
+    const aprov = P.getProvider(ap.id);
+    assert.deepEqual(P.customSpeeds(aprov, aprov.models[0]), ['fast']);
+    const envA = await X.providerEngineEnv({}, { provider: aprov, model: aprov.models[0], effort: '', speed: 'ultrafast' });
+    await ask(envA, 'claude-opus-5-5');
+    assert.equal(up.seen.at(-1).body.speed, 'fast');
+    assert.match(up.seen.at(-1).headers['anthropic-beta'], /fast-mode-2026-02-01/);
+    // 老写法 fast: true 照旧是 .f
+    const envOld = await X.providerEngineEnv({}, { provider: aprov, model: aprov.models[0], effort: 'high', fast: true });
+    assert.ok(envOld.ANTHROPIC_BASE_URL.includes('/high.f/'));
+    P.deleteProvider(ap.id);
+  } finally { svc.dispose(); other.dispose(); up.close(); X._resetFastForTests(); }
 });

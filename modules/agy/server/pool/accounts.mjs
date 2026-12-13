@@ -2,11 +2,14 @@
 // 数据落在数据根 agy/accounts.json，与核心 config.json 解耦，测试实例换 DATA_ROOT 天然隔离。
 // 首次启动自动播种一个 source:'local' 的「默认账号」（无 refreshToken，沿用本机 agy 系统钥匙串登录态），
 // 保证未添加多号时行为与原先完全一致。
+// 冻结（freeze: { at, until }，口径见核心 runtime/pool-freeze.mjs）：冻结的号不接新请求、路由不选它，到点自动解冻。
+// 激活号恒不冻结——路由关着时上游代理直接用激活号，靠这一条保证冻结的号一个请求都不接；冻结激活号时当场换到第一个没冻结的号。
 
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { DATA_ROOT } from '@bridge/core/runtime/paths.mjs';
 import { readJson, writeJson } from '@bridge/core/jsonfile.mjs';
+import { FREEZE_ERR, freezeView, isFrozen, makeFreeze, normFreeze } from '@bridge/core/runtime/pool-freeze.mjs';
 
 export const MANUAL_PLANS = Object.freeze(['free', 'pro', 'ultra']);
 export const STRATEGIES = Object.freeze(['smart', 'fill', 'primary']);
@@ -18,6 +21,22 @@ let accounts = [];
 let activeId = '';
 let routerCfg = { ...DEFAULT_ROUTER };
 const routerListeners = new Set();
+// 本机 agy 没登录、常驻进程借了号池里一个槽位号的登录（borrow-login.mjs）：这时「默认账号」签出去的其实就是
+// 那个槽位号，同一个 Google 号在池里算了两次——默认账号退出路由、不当激活号。只在内存里，不落盘。
+let localSignedOut = false;
+const accountsListeners = new Set();
+
+function isLocalAcct(a) {
+  return !!a && a.source === 'local' && !a.refreshToken;
+}
+function usable(a) {
+  return !isFrozen(a) && !(localSignedOut && isLocalAcct(a));
+}
+function notifyAccounts(kind) {
+  for (const fn of accountsListeners) {
+    try { fn(kind); } catch {}
+  }
+}
 
 function newId() {
   return 'ag-' + randomBytes(4).toString('hex');
@@ -37,9 +56,40 @@ export function tierToPlan(tierId = '', tierName = '') {
   return '';
 }
 
+// 「自动」档以实测额度为准：free 号的额度只有周桶、没有 5h 桶（11-28 实测），付费号两组都有 5h 桶。
+// loadCodeAssist 报的订阅档只在加号 / 首次记 project 时取过，升级、降级、试用到期后会一直停在旧值；
+// 额度桶每分钟都在刷新，拿它纠偏。只认上游真回来的桶（429 时 markBucketExhausted 补出来的 5h 桶不算）。
+// 只在内存里，启动时由 quota.mjs 读缓存回填。
+const planEvidence = new Map(); // accountId -> { has5h, hasWeekly }
+
+export function notePlanEvidence(id, buckets) {
+  if (!id) return;
+  const real = Array.isArray(buckets) ? buckets.filter((b) => b && !b.synthetic) : [];
+  if (!real.length) return;
+  planEvidence.set(id, {
+    has5h: real.some((b) => b.window === '5h'),
+    hasWeekly: real.some((b) => b.window === 'weekly'),
+  });
+}
+
+export function forgetPlanEvidence(id) {
+  planEvidence.delete(id);
+}
+
+/** 不看手动档的自动判定：额度桶优先，没有额度读数时退回订阅档名 */
+export function autoPlanOf(acct) {
+  if (!acct) return '';
+  const byTier = tierToPlan(acct.tierId, acct.tierName);
+  const ev = planEvidence.get(acct.id);
+  if (!ev) return byTier;
+  if (ev.has5h) return byTier === 'pro' || byTier === 'ultra' ? byTier : 'pro';
+  if (ev.hasWeekly) return 'free';
+  return byTier;
+}
+
 export function effectivePlan(acct) {
   if (!acct) return '';
-  return normPlan(acct.plan) || tierToPlan(acct.tierId, acct.tierName);
+  return normPlan(acct.plan) || autoPlanOf(acct);
 }
 
 const PLAN_RANK = { ultra: 3, pro: 2, free: 1, '': 0 };
@@ -59,6 +109,7 @@ function cleanAccount(raw) {
     project: String(raw?.project || '').trim(),
     refreshToken: token,
     addedAt: Number(raw?.addedAt) || Date.now(),
+    ...(normFreeze(raw?.freeze) ? { freeze: normFreeze(raw.freeze) } : {}),
   };
 }
 
@@ -81,6 +132,10 @@ function loadFromDisk() {
     activeId = raw.activeId && accounts.some((a) => a.id === raw.activeId)
       ? raw.activeId
       : accounts[0].id;
+    if (isFrozen(accounts.find((a) => a.id === activeId))) {
+      const ok = accounts.find((a) => !isFrozen(a));
+      if (ok) activeId = ok.id;
+    }
   } else {
     accounts = [cleanAccount({ id: newId(), label: '默认账号', source: 'local' })];
     activeId = accounts[0].id;
@@ -100,11 +155,12 @@ function loadFromDisk() {
 loadFromDisk();
 
 function safeView(a) {
-  const autoPlan = tierToPlan(a.tierId, a.tierName);
+  const autoPlan = autoPlanOf(a);
+  const effActiveId = effectiveActive()?.id || activeId;
   return {
     id: a.id,
     label: a.label,
-    active: a.id === activeId,
+    active: a.id === effActiveId,
     source: a.source,
     hasToken: !!a.refreshToken || a.source === 'slot',
     tokenTail: a.refreshToken ? a.refreshToken.slice(-6) : '',
@@ -116,6 +172,7 @@ function safeView(a) {
     tierName: a.tierName,
     hasProject: !!a.project,
     addedAt: a.addedAt,
+    ...freezeView(a),
   };
 }
 
@@ -123,6 +180,25 @@ export function listAccounts() {
   return accounts.map(safeView);
 }
 
+// 路由能选的号（没冻结的），列表顺序不变。router.mjs 算候选只看它。
+export function routableAccounts() {
+  return accounts.filter(usable).map(safeView);
+}
+
+export function setLocalSignedOut(v) {
+  localSignedOut = !!v;
+}
+export function localSignedOutNow() {
+  return localSignedOut;
+}
+/** 加号 / 删号 / 改凭据时通知（kind：'add' | 'delete' | 'update'），返回撤销函数 */
+export function onAccountsChanged(fn) {
+  accountsListeners.add(fn);
+  return () => accountsListeners.delete(fn);
+}
+export function accountFrozen(id) {
+  return isFrozen(accounts.find((a) => a.id === id));
+}
 export function listAccountsInternal() {
   return accounts.map((a) => ({ ...a }));
 }
@@ -132,13 +208,20 @@ export function getAccountInternal(id) {
   return a ? { ...a } : null;
 }
 
-export function getActiveAccount() {
+// 激活号是没登录的本机号时，实际干活的是号池里第一个能用的号（不改存档里的激活号：本机登录回来就还是它）
+function effectiveActive() {
   const a = accounts.find((x) => x.id === activeId) || accounts[0] || null;
+  if (a && localSignedOut && isLocalAcct(a)) return accounts.find(usable) || a;
+  return a;
+}
+
+export function getActiveAccount() {
+  const a = effectiveActive();
   return a ? { ...a } : null;
 }
 
 export function activeAccountId() {
-  return activeId || accounts[0]?.id || '';
+  return effectiveActive()?.id || '';
 }
 
 export function localAccountId() {
@@ -153,9 +236,10 @@ export function hasNonLocalAccounts() {
 // 供宿主拉取模型目录（fetchAvailableModels）时选档位最高的号，避免低档号把高档模型从列表里隐藏掉。
 export function highestTierAccountId() {
   if (!accounts.length) return '';
-  let best = accounts.find((a) => a.id === activeId) || accounts[0];
+  let best = effectiveActive();
   let bestRank = PLAN_RANK[effectivePlan(best)] || 0;
   for (const a of accounts) {
+    if (!usable(a)) continue;
     const r = PLAN_RANK[effectivePlan(a)] || 0;
     if (r > bestRank) {
       best = a;
@@ -168,9 +252,31 @@ export function highestTierAccountId() {
 export function setActive(id) {
   const target = String(id || '').trim();
   if (!accounts.some((a) => a.id === target)) return { error: '无此账号' };
+  if (isFrozen(accounts.find((a) => a.id === target))) return { error: FREEZE_ERR.frozenActive };
   activeId = target;
   persist();
   return { ok: true, active: activeId };
+}
+
+// 冻结 / 解冻。forMs：冻多久（0 = 直到手动解冻）。冻的是激活号就换到第一个没冻结的号（回 switchedTo）；最后一个没冻结的号不许冻。
+export function setFreeze(id, { frozen, forMs = 0 } = {}) {
+  const a = accounts.find((x) => x.id === id);
+  if (!a) return { error: '无此账号' };
+  if (!frozen) {
+    delete a.freeze;
+    persist();
+    return { ok: true, frozen: false };
+  }
+  const next = accounts.find((x) => x.id !== id && !isFrozen(x));
+  if (!next) return { error: FREEZE_ERR.lastOne };
+  a.freeze = makeFreeze(forMs);
+  let switchedTo = '';
+  if (activeId === id) {
+    activeId = next.id;
+    switchedTo = next.id;
+  }
+  persist();
+  return { ok: true, frozen: true, until: a.freeze.until, ...(switchedTo ? { switchedTo, active: activeId } : {}) };
 }
 
 export function addAccount({
@@ -201,6 +307,7 @@ export function addAccount({
       if (tierName) dup.tierName = String(tierName).trim();
       if (typeof plan === 'string' && plan.trim()) dup.plan = normPlan(plan);
       persist();
+      notifyAccounts('update');
       return { ok: true, id: dup.id, updated: true, account: safeView(dup) };
     }
   }
@@ -229,6 +336,7 @@ export function addAccount({
     }
   }
   persist();
+  notifyAccounts('add');
   return { ok: true, id: entry.id, activated, account: safeView(entry) };
 }
 
@@ -276,6 +384,21 @@ export function noteAccountMeta(id, { email, project, tierId, tierName } = {}) {
   return dirty;
 }
 
+// 本机登录换了人（桌面版 agy 换号）：默认账号上一任的邮箱、订阅档、project 全作废，换成新邮箱，其余等新进程上报。
+// noteAccountMeta 只会补写非空值，清不掉旧档，所以单开一个。
+export function resetAccountIdentity(id, { email = '' } = {}) {
+  const a = accounts.find((x) => x.id === id);
+  if (!a) return false;
+  a.email = String(email || '').trim();
+  a.tierId = '';
+  a.tierName = '';
+  a.project = '';
+  planEvidence.delete(id);
+  persist();
+  notifyAccounts('update');
+  return true;
+}
+
 export function moveAccount(id, delta) {
   const i = accounts.findIndex((a) => a.id === id);
   if (i < 0) return { error: '无此账号' };
@@ -290,10 +413,12 @@ export function deleteAccount(id) {
   const i = accounts.findIndex((a) => a.id === id);
   if (i < 0) return { error: '无此账号' };
   if (accounts.length <= 1) return { error: '至少保留一个账号' };
+  if (!accounts.some((a, j) => j !== i && !isFrozen(a))) return { error: FREEZE_ERR.deleteLeavesFrozen };
   const wasActive = activeId === id;
   accounts.splice(i, 1);
-  if (wasActive) activeId = accounts[0].id;
+  if (wasActive) activeId = (accounts.find((a) => !isFrozen(a)) || accounts[0]).id;
   persist();
+  notifyAccounts('delete');
   return { ok: true, active: activeId };
 }
 
@@ -320,10 +445,12 @@ export function setRouterSettings({ enabled, strategy, seamless } = {}) {
 
 export function _setAccountsFileForTest(filePath) {
   storeFile = filePath || path.join(DATA_ROOT, 'agy', 'accounts.json');
+  localSignedOut = false;
   loadFromDisk();
 }
 
 export function _resetAccountsForTest() {
+  localSignedOut = false;
   accounts = [cleanAccount({ id: newId(), label: '默认账号', source: 'local' })];
   activeId = accounts[0].id;
   routerCfg = { ...DEFAULT_ROUTER };

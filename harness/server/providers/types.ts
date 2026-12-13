@@ -2,8 +2,9 @@ import type { Turn } from "../agent/turn.ts";
 import type { StreamEvent } from "../agent/events.ts";
 import type { Tier } from "../model-knowledge.ts";
 import type { CustomParams } from "../custom-params.ts";
+import type { SpeedTier } from "../speed-tier.ts";
 
-export type BuiltinProviderId = "anthropic" | "openai" | "qwen" | "zhipu" | "kimi" | "mimo" | "gemini" | "local";
+export type BuiltinProviderId = "anthropic" | "openai" | "qwen" | "zhipu" | "kimi" | "mimo" | "gemini";
 // custom-<hex>：用户在「模型服务」里自己加的第三方接口（OpenAI / Anthropic / Gemini 协议，server/custom-providers.ts）
 export type ProviderId = BuiltinProviderId | `custom-${string}`;
 
@@ -26,6 +27,8 @@ export interface Capabilities {
   mediaBudget?: { maxImages: number; maxBytes: number; keepRecent?: number; maxImageBytes?: number };
   // 提示缓存这次能活多久（毫秒；空闲压缩按它倒推时机）。不给 = 不知道 / 没缓存
   cacheTtlMs?: number;
+  // 本机模型插件的型号（ModelSpec.local，registry.ts 填）：连不上立刻报「路由连不上」、503 按加载中等（agent/loop.ts）
+  local?: boolean;
 }
 
 export interface AdapterConfig {
@@ -37,8 +40,9 @@ export interface AdapterConfig {
   contextWindow?: number;
   maxOutputTokens?: number;
   thinking?: boolean;
-  // Anthropic fast mode 开关，每次请求现读（全局粘性设置，菜单一关下一次请求就停）；型号不支持时适配器自己不发。
-  fast?: () => boolean;
+  // 速度档（想要的档），每次请求现读（全局粘性设置，菜单一换下一次请求就按新的发）。适配器按这个型号能选的档算生效档
+  //（speed-tier.ts effectiveSpeed）：Anthropic 发 speed:"fast" + beta 头，OpenAI 协议把 @fast / @ultrafast 拼在型号名后面；型号没有就不发。
+  speed?: () => SpeedTier;
   // 提示缓存 TTL：主会话传 "1h"（官方端点才生效，见 anthropic.ts）；不传＝默认 5 分钟（子 agent）
   cacheTtl?: "1h";
   // 自定义服务（registry 现读注册表填）：鉴权与自定义头、型号的档位表等。有它时适配器不走按内置厂商 id / 型号名的分支。
@@ -46,6 +50,8 @@ export interface AdapterConfig {
   // 宿主模型中心接管的自带厂商（registry 从 plugin-providers.json 的 builtins 填）：服务的兼容项、这个型号的档位表与调用参数。
   // 适配器照旧按厂商 id 走；同一个服务托管的别家型号与手动设置靠它
   host?: HostWire;
+  // 这是子 agent 的调用（subagent.ts 填）：插件提供的服务据此多带 x-bridge-role: sub（registry.ts），插件按它记账 / 排队
+  role?: "sub";
 }
 
 export interface HostWire {

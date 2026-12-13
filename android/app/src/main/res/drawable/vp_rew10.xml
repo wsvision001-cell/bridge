@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 生成文件，别手改：node scripts/gen-native-icons.mjs（来源 web/src/lib/viewerIcons.js 的 skipBack10） -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:pathData="M12 5a7.9 7.9 0 1 1-5.87 2.61" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" />
+    <path android:pathData="M12.3 2.85v4.3L9 5z" android:fillColor="#FFFFFFFF" android:strokeColor="#FFFFFFFF" android:strokeWidth="1" android:strokeLineCap="round" android:strokeLineJoin="round" />
+    <path android:pathData="M8.45 11.1 9.9 9.8v6.2" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.5" android:strokeLineCap="round" android:strokeLineJoin="round" />
+    <path android:pathData="M13.85,9.8h0a1.85,2.5 0 0 1 1.85,2.5v1.2000000000000002a1.85,2.5 0 0 1 -1.85,2.5h0a1.85,2.5 0 0 1 -1.85,-2.5v-1.2000000000000002a1.85,2.5 0 0 1 1.85,-2.5z" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.5" android:strokeLineCap="round" android:strokeLineJoin="round" />
+</vector>

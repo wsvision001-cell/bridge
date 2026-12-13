@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as accounts from './pool/accounts.mjs';
-import { cleanApproval, cleanBehavior, behaviorSettings, behaviorThreadParams, effectiveSettings, INSTRUCTIONS_MAX } from './settings.mjs';
+import { cleanApproval, cleanBehavior, behaviorSettings, behaviorThreadParams, reasoningSummaryOf, effectiveSettings, INSTRUCTIONS_MAX } from './settings.mjs';
 import { homeFeatures } from './approvals/index.mjs';
 
 function freshRegistry(t) {
@@ -24,7 +24,9 @@ test('行为设置：只留认识的键与合法值，空值回到跟随 Codex',
 test('行为设置 → 线程参数：只覆盖设了的项，默认允许提问', (t) => {
   freshRegistry(t);
   const d = behaviorThreadParams();
-  assert.deepEqual(d.config, {});
+  // 推理摘要的「自动」真按 auto 下发（Codex 模型目录的默认是 none，不下发就一个字的思考都不回）
+  assert.deepEqual(d.config, { model_reasoning_summary: 'auto' });
+  assert.equal(reasoningSummaryOf(), 'auto');
   assert.equal(d.features.userInputInDefaultMode, true);
   assert.equal(d.instructions, '');
   accounts.setPoolSettings({ behavior: cleanBehavior({ webSearch: 'disabled', reasoningSummary: 'detailed', verbosity: 'low', networkAccess: true, askUser: false, instructions: '  用中文回答  ' }) });
