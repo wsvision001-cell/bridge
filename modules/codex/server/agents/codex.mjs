@@ -32,6 +32,7 @@ import { normSpeed } from '../models/speed.mjs';
 import { ownsThread, threadAccount, claimThread } from '../ownership.mjs';
 
 import { voicePaths, hearsAudio, voiceRefused } from './codex/voice.mjs';
+import { quoteFieldsOf, attachmentNote } from './codex/chat-quote.mjs';
 
 export { codexGenKey } from './codex/gen.mjs';
 export { pathsFromText, pathsFromTool } from './codex/artifacts.mjs';
@@ -45,11 +46,15 @@ function userAttachmentsOf(attachments, attachmentMeta) {
     const meta = metaByPath.get(path.resolve(file)) || {};
     let size = Number(meta.size) || 0;
     if (!size) { try { size = statSync(file).size; } catch {} }
+    // 引用的对话：入口校验过的字段（meta.quote）优先；没带元数据的（无头转来的轮）按存盘名认
+    const q = meta.voice ? {} : meta.quote ? meta : quoteFieldsOf({ path: file });
     return {
       name: String(meta.name || path.basename(file)), path: file,
-      kind: meta.voice ? 'voice' : kindOf(meta.name || file), size, mime: String(meta.mime || mimeType(meta.name || file, { fallback: '' })), source: 'upload',
+      kind: meta.voice ? 'voice' : q.quote ? 'chat' : kindOf(meta.name || file), size, mime: String(meta.mime || mimeType(meta.name || file, { fallback: '' })), source: 'upload',
       // 语音：时长和波形柱一起记进侧车，重开线程时气泡照原样画
       ...(meta.voice ? { ms: meta.ms, peaks: meta.peaks } : {}),
+      // 引用的对话：重开线程时画成对话卡，点了去被引的那一家打开
+      ...(q.quote ? { quoteId: q.quoteId, quoteAgent: q.quoteAgent } : {}),
     };
   });
 }
@@ -137,8 +142,8 @@ export async function runCodexChat(req, res, o) {
   // 语音不列进附件说明：模型直接听，不用它拿工具去打开那个文件
   const voice = voicePaths(userAttachments);
   const listed = (attachments || []).filter((p) => !voice.includes(p));
-  const attNote = listed.length
-    ? '本轮附件（只处理这些已授权路径）：\n' + listed.map((p) => '- ' + p).join('\n') + '\n\n' : '';
+  // 引用的对话（chatref 存盘名）行尾标注「引用的对话」并补一句先读再答（codex/chat-quote.mjs）
+  const attNote = attachmentNote(listed);
   const titleHint = (typeof o.titleHint === 'string' && o.titleHint.trim()) || message || userAttachments.map((a) => (a.kind === 'voice' ? '语音消息' : a.name)).join('、');
   // 请求没指定就用设置里这个身份的默认档；都夹到身份允许的范围
   const eff = effectiveSettings(ctx);
@@ -262,8 +267,9 @@ export async function runCodexChat(req, res, o) {
     const assistantAttachments = artifacts.collect(convId, r.text);
     if (r.contextUsage) state.contextUsage = r.contextUsage;
     finishTurn({ send, histDir, convId, message, result: r, attachments: assistantAttachments, meta: { ...meta(), assistantAttachments } });
-    // 这一轮实际用的设置记进 sidecar：续聊、会话操作载线程、前端恢复选择器都看它
-    if (convId) codexHist.updateThreadMeta(convId, histDir, { model: codexModel, effort: codexEffort || null, serviceTier: speed || null, sandbox: policy.sandbox, approvalPolicy: policy.approvalPolicy });
+    // 这一轮实际用的设置记进 sidecar：续聊、会话操作载线程、前端恢复选择器都看它。
+    // 这一轮跑着时父会话改过模型 / 档位（collab.mjs 的 configure，记在 gen.nextConfig）：盖在上面，下一轮按改过的跑
+    if (convId) codexHist.updateThreadMeta(convId, histDir, { model: codexModel, effort: codexEffort || null, serviceTier: speed || null, sandbox: policy.sandbox, approvalPolicy: policy.approvalPolicy, ...(gen.nextConfig || {}) });
     turnEndedOnce = true;
     tools.turnEnded(ctx, gen, { text: r.text || '', status: r.status });
   } catch (err) {

@@ -60,3 +60,35 @@ test('无障碍树按需开：只有读界面类动作要它；档位关闭、�
   assert.equal(accessibilityWanted({ mode: 'off', inFlight: 3, now, until: now + 5000 }), false);
   assert.equal(accessibilityWanted({}), false);
 });
+
+test('控制档下的可选项：默认不收紧，认不得的值回默认', () => {
+  const { normalizeOptions } = require('./local-pc-policy.cjs');
+  assert.deepEqual(normalizeOptions(), { scope: 'all', pointer: 'foreground', escStop: true });
+  assert.deepEqual(normalizeOptions({ scope: 'apps', pointer: 'background', escStop: false }), { scope: 'apps', pointer: 'background', escStop: false });
+  assert.deepEqual(normalizeOptions({ scope: 'whatever', pointer: 1, escStop: 0 }), { scope: 'all', pointer: 'foreground', escStop: true });
+  assert.equal(canRun('control', 'drag'), true);
+  assert.equal(canRun('observe', 'drag'), false);
+});
+
+test('按应用授权：不限制时一律放行；按应用时认路径、会话放行、敏感程序不能始终允许', () => {
+  const { decideApp, appKey, isSensitiveApp, appLabel } = require('./local-pc-policy.cjs');
+  const notepad = { path: 'C:\\Windows\\System32\\notepad.exe', process: 'notepad', description: '记事本' };
+  const keepass = { path: 'C:\\Program Files\\KeePassXC\\KeePassXC.exe', process: 'KeePassXC' };
+  assert.equal(decideApp({ scope: 'all' }, notepad), 'allow');
+  assert.equal(decideApp({ scope: 'all' }, keepass), 'allow');
+  assert.equal(decideApp({ scope: 'apps' }, notepad), 'ask');
+  // 路径不分大小写、正反斜杠都认
+  assert.equal(decideApp({ scope: 'apps', allowed: [{ path: 'c:/windows/system32/NOTEPAD.EXE' }] }, notepad), 'allow');
+  assert.equal(decideApp({ scope: 'apps', allowed: [{ path: 'C:\\other\\notepad.exe' }] }, notepad), 'ask');
+  assert.equal(decideApp({ scope: 'apps', granted: new Set([appKey(notepad)]) }, notepad), 'allow');
+  // 敏感程序：在「始终允许」名单里也照问，只认会话放行
+  assert.equal(isSensitiveApp(keepass), true);
+  assert.equal(isSensitiveApp({ process: 'bridge-client' }), true);
+  assert.equal(isSensitiveApp(notepad), false);
+  assert.equal(decideApp({ scope: 'apps', allowed: [keepass] }, keepass), 'ask');
+  assert.equal(decideApp({ scope: 'apps', granted: new Set([appKey(keepass)]) }, keepass), 'allow');
+  // 拿不到路径时按进程名认
+  assert.equal(appKey({ process: 'Foo' }), 'name:foo');
+  assert.equal(appLabel(notepad), '记事本');
+  assert.equal(appLabel({ path: 'D:\\x\\My App.exe' }), 'My App');
+});

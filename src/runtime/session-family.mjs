@@ -72,7 +72,7 @@ export {
 } from './session-family/state.mjs';
 export {
   familyLink, childrenOf, rootOfFamily, familySnapshot, familyMaps, addLink, forgetSession, agentOf, _claudeOwnCached,
-  isClaudeSession, _setDriverForTest, resolveTarget,
+  isClaudeSession, _setDriverForTest, resolveTarget, reportModeOf, REPORT_PARAM_DESC,
 } from './session-family/links.mjs';
 export {
   lastReport, reportOf, linkedSessions, sessionFileOf, lastActiveOf, sessionTitleOf,
@@ -105,5 +105,8 @@ export {
 export {
   reparentChildren,
 } from './session-family/reparent.mjs';
+export {
+  configureFor, configureSession, stopFor, ownChild,
+} from './session-family/control.mjs';
 export { defuseEnvelopes, envelopeNonce } from './session-family/envelopes.mjs';
 export { resolveProject, projectChoices, parentCtxFor } from './session-family/projects.mjs';

@@ -9,7 +9,7 @@ const OBSERVE_ACTIONS = new Set([
 const CONTROL_ACTIONS = new Set([
   ...OBSERVE_ACTIONS,
   'launch', 'focus_window', 'set_window', 'close_window',
-  'move', 'click', 'double_click', 'triple_click', 'right_click', 'scroll', 'type', 'key', 'uia_action', 'wait', 'batch',
+  'move', 'click', 'double_click', 'triple_click', 'right_click', 'scroll', 'drag', 'type', 'key', 'uia_action', 'wait', 'batch',
 ]);
 
 function normalizeMode(value) {
@@ -71,7 +71,56 @@ function accessibilityWanted({ mode, inFlight = 0, now = Date.now(), until = 0 }
   return inFlight > 0 || now < until;
 }
 
+// ── 「控制」档下的可选项 ────────────────────────────────────────────────────
+// 默认值都是「和之前一样」：不限制操作哪些程序、指针走真鼠标。收紧的那一档是用户自己选的，随时能改回来。
+//   scope    all＝不限制（控制档下任何程序都能操作）｜ apps＝按应用授权（第一次操作某个程序先问）
+//   pointer  指针默认怎么投递：foreground＝真鼠标｜ background＝消息直接投给目标窗口（不占用鼠标、不换前台）
+//   escStop  agent 操作时按键盘上的 Esc 叫停（默认开）
+function normalizeOptions(raw = {}) {
+  const o = raw && typeof raw === 'object' ? raw : {};
+  return {
+    scope: o.scope === 'apps' ? 'apps' : 'all',
+    pointer: o.pointer === 'background' ? 'background' : 'foreground',
+    escStop: o.escStop !== false,
+  };
+}
+
+// 程序的身份：exe 完整路径（不分大小写）；拿不到路径（受保护的进程）退回进程名
+const baseName = (p) => String(p || '').split(/[\\/]/).pop() || '';
+function appKey(app = {}) {
+  const p = String(app.path || '').trim().replace(/\//g, '\\');
+  return (p || 'name:' + String(app.process || '').trim()).toLowerCase();
+}
+function appLabel(app = {}) {
+  return String(app.description || app.process || baseName(app.path).replace(/\.exe$/i, '') || app.title || '').trim() || '未知程序';
+}
+// 密码管理器、系统安全与凭据界面、bridge 客户端自己：「按应用授权」下只能逐个会话放行，不提供「始终允许」
+const SENSITIVE_APPS = [
+  /^1password/, /^bitwarden/, /^keepass/, /^lastpass/, /^dashlane/, /^enpass/, /^nordpass/, /^roboform/, /^keeper/, /^proton ?pass/,
+  /^sechealthui$/, /^securityhealth/, /^credentialuibroker$/, /^consent$/, /^logonui$/, /^lockapp$/, /^bridge-client$/,
+];
+function isSensitiveApp(app = {}) {
+  const name = String(app.process || baseName(app.path)).trim().toLowerCase().replace(/\.exe$/, '');
+  return SENSITIVE_APPS.some((re) => re.test(name));
+}
+/**
+ * 「按应用授权」下这一步放不放行：'allow' | 'ask'。
+ * allowed＝用户点过「始终允许」的程序（[{path, process}]）；granted＝这个会话里临时放行的 appKey 集合。
+ */
+function decideApp({ scope, allowed = [], granted = null } = {}, app = {}) {
+  if (scope !== 'apps') return 'allow';
+  const key = appKey(app);
+  if (granted && granted.has(key)) return 'allow';
+  if (!isSensitiveApp(app) && allowed.some((a) => appKey(a) === key)) return 'allow';
+  return 'ask';
+}
+
 module.exports = Object.freeze({
+  normalizeOptions,
+  appKey,
+  appLabel,
+  isSensitiveApp,
+  decideApp,
   OBSERVE_ACTIONS,
   CONTROL_ACTIONS,
   AX_ACTIONS,

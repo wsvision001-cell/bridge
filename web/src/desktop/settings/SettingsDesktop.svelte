@@ -50,7 +50,7 @@
   import Customize from '../../components/ext/Customize.svelte';
   import HomeLayoutPanel, { HOME_GLYPH } from '../../components/settings/HomeLayoutPanel.svelte';   // 「主页」分区：Dock / 主页入口的顺序与显隐
   import PageGrantsPanel, { PAGE_GRANTS_GLYPH } from '../../components/settings/PageGrantsPanel.svelte';   // 「页面权限」分区：插件页面拿到的权限，逐项撤销
-  import CollabPanel from '../../components/settings/collab/CollabPanel.svelte';   // 「协作」分区：协作空间的开关与设置（子页 'collab#sp:<键>' / 'collab#hints'）
+  import CollabPanel from '../../components/settings/collab/CollabPanel.svelte';   // 「协作」分区：全局上限、各 agent 擅长、各协作空间的设置（子页 'collab#sp:<键>' / 'collab#hint:<agent>'）
   import { collabOn, collabDeskIndex } from '../../components/settings/collab/store.svelte.js';
   import { deskLoc as collabLoc } from '../../components/settings/collab/core.js';
   import PluginFrame from '../../components/ext/PluginFrame.svelte';
@@ -372,6 +372,9 @@
       { sec: 'agentapi', id: 'mc-clients', label: t('手动登记的客户端'), keys: t('bridge 连接器 登记 客户端编号 client_id Muse 密钥 client secret') },
     { sec: 'agentapi', id: 'mc-audit', label: t('连接器调用记录'), keys: t('bridge 连接器 调用 记录 日志 审计 connector audit log') },
     { sec: 'devices', id: 'dv-tier', label: t('Claude 能用这台电脑吗'), keys: t('本机 设备 观察 操作 权限 档位 agent') },
+    { sec: 'devices', id: 'dv-scope', label: t('可操作的程序'), keys: t('应用 程序 授权 范围 不限制 始终允许 名单') },
+    { sec: 'devices', id: 'dv-pointer', label: t('鼠标操作的默认方式'), keys: t('鼠标 指针 后台 前台 不占用 点击 投递') },
+    { sec: 'devices', id: 'dv-esc', label: t('按 Esc 停止'), keys: t('Esc 急停 停止 叫停 键盘') },
     { sec: 'devices', id: 'dv-forward', label: t('端口转发'), keys: t('端口 转发 dev server 预览 本机模型') },
     { sec: 'devices', id: 'dv-web-bridge', label: t('浏览器扩展 Web Bridge'), keys: t('浏览器 扩展 插件 Edge Chrome 安装') },
     { sec: 'home', id: 'home-layout', label: t('主页上的入口'), keys: t('主页 Dock 图标 应用 排序 隐藏 更多 home') },

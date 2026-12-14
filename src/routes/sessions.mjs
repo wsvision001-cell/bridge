@@ -17,11 +17,13 @@ import * as claudeQuick from '../claude-quick.mjs';
 import { collectDeliverables, deliverAnywhere, deliverNav, deliverRoots, isInside, resolveDeliverPath, streamArtifactFile, streamFolderZip, transcriptCwds } from '../runtime/deliverables.mjs';
 import { isHtmlFile, respondHtmlSite } from '../runtime/html-site.mjs';
 import { sanitizeName } from '../runtime/paths.mjs';
+import { chatRefMarkdown, cleanRefTurns, trimRefTitle, writeChatRef } from '../runtime/chat-ref.mjs';
 import { getLiveGens, findGenBySession, bridgeSessions, routineSessions, pluginSessions } from '../runtime/gen.mjs';
 import { findRewindAnchors, rewindClaudeFiles, pendingRewindAnchor, setPendingRewind } from '../agents/claude-rewind.mjs';
 import { releaseWarmClaude } from '../agents/claude.mjs';
 import { chatPrefsFor, lastChatPrefs, dropChatPrefs, setChatPrefsOutputStyle } from '../runtime/chat-prefs.mjs';
 import { validSessionOutputStyle } from '../runtime/claude-turn-settings.mjs';
+import { configureClaudeSession as configureSessionSettings } from '../runtime/session-config.mjs';
 import { sessionQuestions } from '../runtime/questions.mjs';
 import { getLibrary, applyLibraryOp, dropFromLibrary } from '../runtime/session-library.mjs';
 import { claudeSettingsSnapshot, setClaudeSettings, claudeSetting, onClaudeSettings } from '../runtime/claude-settings.mjs';
@@ -535,6 +537,27 @@ export function registerSessionRoutes(router, { authOk, identify }) {
     });
   });
 
+  // 不发消息改一个会话的模型 / 推理强度 / Ultracode / 速度档（12-13，runtime/session-config.mjs）：
+  // POST { session, model?, effort?, ultracode?, speed? }（model / effort 给 null = 回到默认）→ { ok, applied: 'live'|'next', prefs, notes }。
+  // 记进这个会话的选择器记忆（总线 chat.prefs 推给各设备的芯片），它在跑就在这一轮里当场换。
+  // 父会话的 mcp__sessions__configure_session、bridge 操作 chat.configure、api.call 都落到这里或同一个函数。
+  router.on('POST', '/api/claude/session-config', async (req, res) => {
+    const ctx = projCtx(req, res); if (!ctx) return;
+    const send = (code, data) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); };
+    if (ctx.snap) return send(403, { error: 'forbidden' });
+    let body; try { body = JSON.parse(await readBody(req, 8 * 1024)); } catch { return send(400, { error: 'bad json' }); }
+    const sid = String((body && (body.session || body.sessionId)) || '');
+    if (!/^[0-9a-fA-F-]{8,80}$/.test(sid)) return send(400, { error: 'bad session' });
+    if (!findGenBySession(ctx.key, sid) && !sessionFileOf(ctx, sid)) return send(404, { error: '这个账号下没有这个会话' });
+    const pick = {};
+    for (const k of ['model', 'effort', 'ultracode', 'speed']) if (body && body[k] !== undefined) pick[k] = body[k];
+    try {
+      const r = await configureSessionSettings(ctx, sid, pick);
+      if (!r.ok) return send(r.code === 'forbidden' ? 403 : 400, { error: r.reason, code: r.code });
+      return send(200, r);
+    } catch (e) { return send(500, { error: String((e && e.message) || e) }); }
+  });
+
   // 会话信息面板（官方 Session rail）要的两样服务端数据：「输出内容」（transcript 推算，session-outputs.mjs）
   // 与「连接器」（最近一轮 init 帧的 MCP 状态，session-mcp.mjs）。环境 / 上下文 / 更改前端已有现成来源。
   router.on('GET', '/api/claude/session-rail', async (req, res, url) => {
@@ -810,19 +833,38 @@ export function registerSessionRoutes(router, { authOk, identify }) {
         note: '这是用户从另一段对话里拖过来的【引用】，下面是那段对话的完整记录（只含双方正文，工具调用过程已略去）。'
           + '把它当作这次对话的背景材料，结合用户这条消息作答；用户没问到的部分不必复述。',
       });
-      mkdirSync(ctx.uploads, { recursive: true });
-      // 斜杠先换掉：sanitizeName 按路径取末段，「A/B 方案对比」会只剩「B 方案对比」
-      const safeTitle = sanitizeName(title.replace(/[\\/]+/g, ' ')).replace(/[.\s]+$/, '').slice(0, 60) || 'conversation';
-      const file = Date.now() + '-chatref-' + id + '-' + safeTitle + '.md';
-      const dest = path.join(ctx.uploads, file);
-      await writeFile(dest, lines.join('\n'), 'utf8');
+      // 存盘名带来源 agent（四家同一种，runtime/chat-ref.mjs）；name 回存盘名里的那份标题（清洗/截断过）：
+      // 重开历史时 parseQuoteFile 解出来的就是它，直播气泡与历史的附件名一致，前端合并时不会把这条用户消息当成变了而整条重建。
+      const r = await writeChatRef(ctx, { agent: 'claude', id, title, body: lines.join('\n'), count: msgs.length });
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      // name 回存盘名里的那份标题（清洗/截断过）：重开历史时 parseQuoteFile 解出来的就是它，
-      // 直播气泡与历史的附件名一致，前端合并时不会把这条用户消息当成变了而整条重建。
-      res.end(JSON.stringify({ ok: true, path: dest, name: safeTitle, file, count: msgs.length }));
+      res.end(JSON.stringify(r));
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: String(err?.message ?? err) }));
+    }
+  });
+
+  // 引用对话（正文由页面交来）：dimensio 的会话在 harness 里，bridge 这边读不到它的存档，页面经 harness 接口取来双方正文
+  // 再交到这里落盘（存盘名同 /api/session/quote）。只收 dimensio；其余三家各有自己的接口，按会话归属核过再整理。
+  router.on('POST', '/api/session/quote-turns', async (req, res) => {
+    const who = identify(req);
+    if (who.kind === 'none') { res.writeHead(401, { 'Content-Type': 'text/plain' }); res.end('unauthorized'); return; }
+    if (who.kind === 'share') { res.writeHead(403, { 'Content-Type': 'text/plain' }); res.end('share identity is read-only'); return; }
+    const ctx = contextFor(who);
+    let parsed;
+    try { parsed = JSON.parse(await readBody(req)); } catch { res.writeHead(400); res.end('bad json'); return; }
+    const reply = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    const agent = String(parsed.agent || '');
+    const id = String(parsed.id || '');
+    if (agent !== 'dimensio' || !/^[A-Za-z0-9_-]{1,80}$/.test(id)) { reply(400, { error: '找不到这个对话' }); return; }
+    const turns = cleanRefTurns(parsed.turns);
+    if (!turns.length) { reply(422, { error: '这个对话还没有内容' }); return; }
+    const title = trimRefTitle(parsed.title) || ('会话 ' + id.slice(0, 8));
+    try {
+      const body = chatRefMarkdown(turns, { agent, id, title, at: new Date() });
+      reply(200, await writeChatRef(ctx, { agent, id, title, body, count: turns.length }));
+    } catch (err) {
+      reply(500, { error: String(err?.message ?? err) });
     }
   });
 

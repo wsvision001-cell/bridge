@@ -753,6 +753,11 @@ contextBridge.exposeInMainWorld('BridgeDesktop', Object.freeze({
     state: () => ipcRenderer.invoke('local-pc:state'),
     setMode: (mode) => ipcRenderer.invoke('local-pc:set-mode', mode),
     stop: () => ipcRenderer.invoke('local-pc:stop'),
+    // 「控制」档下的可选项：{ scope: 'all'|'apps', pointer: 'foreground'|'background', escStop: boolean }，只传要改的那几项。
+    // 把 scope 从 apps 放开成 all 会在这台电脑上弹确认框。返回新的 state()
+    setOptions: (patch) => ipcRenderer.invoke('local-pc:set-options', patch),
+    // 从「始终允许」的程序名单里移除一个（key 来自 state().apps）
+    forgetApp: (key) => ipcRenderer.invoke('local-pc:forget-app', key),
     // 把 Web Bridge 扩展装进用户自己的 Edge / Chrome：弹窗引导（选中扩展文件夹、复制扩展页地址、拉起浏览器）
     installBrowserExtension: () => ipcRenderer.invoke('web-bridge:guide'),
     onState: (fn) => subscribe(localPcListeners, fn),

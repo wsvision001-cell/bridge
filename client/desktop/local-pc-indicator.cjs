@@ -222,6 +222,14 @@ function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log =
         send(overlayOf(to.id), { type: 'move', to: { x: to.x, y: to.y }, from: from && from.id === to.id ? { x: from.x, y: from.y } : null, ms: Number(evt.ms) || 0 });
         break;
       }
+      case 'drag': {
+        // 拖拽：指针从起点滑到终点
+        const to = toLocal(evt.to), from = toLocal(evt.from);
+        if (pointerDisplay != null && pointerDisplay !== to.id) send(overlayOf(pointerDisplay), { type: 'leave' });
+        pointerDisplay = to.id;
+        send(overlayOf(to.id), { type: 'move', to: { x: to.x, y: to.y }, from: from.id === to.id ? { x: from.x, y: from.y } : null, ms: 420 });
+        break;
+      }
       case 'click': case 'scroll': {
         const p = toLocal(evt);
         send(overlayOf(p.id), { type: evt.evt, x: p.x, y: p.y, button: evt.button, count: evt.count, amount: evt.amount });

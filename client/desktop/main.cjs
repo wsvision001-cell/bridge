@@ -516,6 +516,7 @@ async function setServerConnection(payload) {
     deviceAgent?.forgetGrants();
     // macOS：旧服务器下发的自动挂载（挂的卷、钥匙串里的 NAS 凭据）不留在这台电脑上；非 macOS 是空操作
     if (before) macMapping.revoke().catch((error) => log('[mac-mapping] 换服务器后清理自动挂载失败：' + error.message));
+    localPcAppGrants.clear();
   }
   if (server.kind === 'remote') stopOwnRuntime({ token: ownToken }).catch((error) => log('[server] 停本机服务端失败：' + error.message));
   refreshTray();
@@ -598,6 +599,11 @@ const {
   AX_ACTIONS,
   AX_LINGER_MS,
   accessibilityWanted,
+  normalizeOptions: normalizeLocalPcOptions,
+  appKey: localPcAppKey,
+  appLabel: localPcAppLabel,
+  isSensitiveApp: isSensitiveLocalPcApp,
+  decideApp: decideLocalPcApp,
 } = require('./local-pc-policy.cjs');
 
 // 设备权限档存在壳自己的 client.json（三种服务端都一样）。老版本存在本机服务端的 config.json 里
@@ -608,6 +614,131 @@ function configuredLocalPcMode() {
   if (own) return normalizeLocalPcMode(own);
   const legacy = serverConfig().localPc?.mode || serverConfig().localPcMode;
   return legacy ? normalizeLocalPcMode(legacy) : 'observe';
+}
+
+// ── 「控制」档下的可选项（local-pc-policy.cjs 的 normalizeOptions）与「始终允许」的程序名单 ──
+// 都存在 client.json 的 localPc 里。默认不收紧：操作范围不限制、指针走真鼠标、Esc 叫停开着。
+function localPcOptions() { return normalizeLocalPcOptions(clientConfig().localPc); }
+function localPcApps() {
+  const list = clientConfig().localPc?.apps;
+  return Array.isArray(list) ? list.filter((a) => a && (a.path || a.process)).slice(0, 200) : [];
+}
+// 「本会话允许」的程序：会话 → appKey → 到期时间（一小时，同设备授权弹窗）。不落盘，重启客户端即清
+const localPcAppGrants = new Map();
+let localPcHooks = null;        // 执行层的 Esc 急停 / 真人输入检测装没装上（null＝还不知道）
+let localPcAppConsentChain = Promise.resolve();
+
+function persistLocalPcOptions(patch) {
+  const next = normalizeLocalPcOptions({ ...localPcOptions(), ...(patch && typeof patch === 'object' ? patch : {}) });
+  const updated = updateConfigFile(CONFIG_PATH, {}, (cfg) => ({ ...cfg, localPc: { ...(cfg.localPc || {}), ...next } }), '[device] 写操作选项失败');
+  if (!updated) return false;
+  if (next.scope !== 'apps') localPcAppGrants.clear();
+  emitLocalPcState();
+  return true;
+}
+
+// 改选项。把「按应用授权」放开成「不限制」是放宽权限：和升到「控制」档一样，要在这台电脑上当面确认
+async function requestLocalPcOptions(patch) {
+  const cur = localPcOptions();
+  const next = normalizeLocalPcOptions({ ...cur, ...(patch && typeof patch === 'object' ? patch : {}) });
+  if (cur.scope === 'apps' && next.scope === 'all') {
+    const result = await dialog.showMessageBox(win && win.isVisible() ? win : undefined, {
+      type: 'warning',
+      title: t('不再按应用授权'),
+      message: t('改成「不限制」后，agent 在「控制」档下可以直接操作这台电脑上的任何程序，不再逐个询问。'),
+      buttons: [t('改成不限制'), t('取消')],
+      defaultId: 1,
+      cancelId: 1,
+    });
+    if (result.response !== 0) return localPcPublicState();
+  }
+  persistLocalPcOptions(next);
+  localPcAudit('options', 'user', true, `scope=${next.scope} pointer=${next.pointer} esc=${next.escStop}`);
+  return localPcPublicState();
+}
+
+function forgetLocalPcApp(key) {
+  const want = String(key || '').toLowerCase();
+  if (!want) return localPcPublicState();
+  updateConfigFile(CONFIG_PATH, {}, (cfg) => {
+    const list = Array.isArray(cfg.localPc?.apps) ? cfg.localPc.apps : [];
+    return { ...cfg, localPc: { ...(cfg.localPc || {}), apps: list.filter((a) => localPcAppKey(a) !== want) } };
+  }, '[device] 写应用名单失败');
+  for (const grants of localPcAppGrants.values()) grants.delete(want);
+  emitLocalPcState();
+  return localPcPublicState();
+}
+
+function rememberLocalPcApp(app) {
+  const key = localPcAppKey(app);
+  updateConfigFile(CONFIG_PATH, {}, (cfg) => {
+    const list = (Array.isArray(cfg.localPc?.apps) ? cfg.localPc.apps : []).filter((a) => localPcAppKey(a) !== key);
+    list.push({ path: String(app.path || ''), process: String(app.process || ''), name: localPcAppLabel(app), at: new Date().toISOString() });
+    return { ...cfg, localPc: { ...(cfg.localPc || {}), apps: list.slice(-200) } };
+  }, '[device] 写应用名单失败');
+  emitLocalPcState();
+}
+
+// 「按应用授权」：执行层在动手前问「这一步动的是这个程序，放不放行」。弹窗串行；90 秒没人点按拒绝。
+async function authorizeLocalPcApp(app, action, who = {}) {
+  const session = String(who.session || who.by || 'agent');
+  const key = localPcAppKey(app);
+  const now = Date.now();
+  const grants = localPcAppGrants.get(session);
+  const granted = new Set(grants ? [...grants].filter(([, until]) => until > now).map(([k]) => k) : []);
+  const state = { scope: localPcOptions().scope, allowed: localPcApps(), granted };
+  if (decideLocalPcApp(state, app) === 'allow') return true;
+  const ask = async () => {
+    // 排队等前一个弹窗的这段时间里，同一个程序可能已经被放行了
+    const again = localPcAppGrants.get(session);
+    if (again && (again.get(key) || 0) > Date.now()) return 'session';
+    if (!isSensitiveLocalPcApp(app) && localPcApps().some((a) => localPcAppKey(a) === key)) return 'always';
+    return askLocalPcAppConsent(app, action, who);
+  };
+  const answer = await (localPcAppConsentChain = localPcAppConsentChain.then(ask, ask));
+  if (answer === 'always') { rememberLocalPcApp(app); return true; }
+  if (answer === 'session') {
+    if (!localPcAppGrants.has(session)) localPcAppGrants.set(session, new Map());
+    localPcAppGrants.get(session).set(key, Date.now() + 3600_000);
+    if (localPcAppGrants.size > 64) localPcAppGrants.delete(localPcAppGrants.keys().next().value);
+    return true;
+  }
+  return false;
+}
+
+async function askLocalPcAppConsent(app, action, who = {}) {
+  const name = localPcSourceName(who.by);
+  const label = localPcAppLabel(app);
+  const sensitive = isSensitiveLocalPcApp(app);
+  const parent = win && !win.isDestroyed() && win.isVisible() ? win : undefined;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 90_000);
+  try {
+    const lines = [];
+    if (app.path) lines.push(String(app.path));
+    if (app.title && !app.launch) lines.push(t('窗口：{title}', { title: clipText(app.title, 60) }));
+    if (who.title) lines.push(t('来自会话「{title}」。', { title: who.title }));
+    lines.push(sensitive
+      ? t('这是密码管理、系统安全或凭据类的程序，只能按会话放行。「本会话允许」：这个会话一小时内不再询问。')
+      : t('「本会话允许」：这个会话一小时内不再询问。「始终允许」：以后操作这个程序都不再询问，可以在 设置 › 设备 里移除。'));
+    const buttons = sensitive ? [t('本会话允许'), t('拒绝')] : [t('本会话允许'), t('始终允许'), t('拒绝')];
+    const r = await dialog.showMessageBox(parent, {
+      type: 'question',
+      title: t('{name} 想操作「{app}」', { name, app: label }),
+      message: app.launch ? t('{name} 想启动「{app}」', { name, app: label }) : t('{name} 想操作「{app}」', { name, app: label }),
+      detail: lines.join('\n'),
+      buttons,
+      defaultId: buttons.length - 1,
+      cancelId: buttons.length - 1,
+      noLink: true,
+      signal: ctrl.signal,
+    });
+    const answer = r.response === 0 ? 'session' : (!sensitive && r.response === 1) ? 'always' : 'deny';
+    localPcAudit('app_consent', who.by, answer !== 'deny', `${answer} · ${label} · ${action}`);
+    return answer;
+  } catch {
+    return 'deny';
+  } finally { clearTimeout(timer); }
 }
 
 // Electron 默认只在检测到读屏软件时才生成网页内容的无障碍树，UI Automation 读 bridge 自己的界面只拿到几层空 Pane，
@@ -678,6 +809,7 @@ function persistLocalPcMode(mode) {
     hideLocalPcIndicator();
     deviceAgent?.stop('设备档位改成了关闭');
     deviceAgent?.forgetGrants();
+    localPcAppGrants.clear();
   } else {
     // 档位进了设备自报（X-Bridge-Client），重连一次服务端就看到新档位
     deviceAgent?.restart();
@@ -714,6 +846,10 @@ function localPcPublicState() {
     device: deviceAgent ? deviceAgent.status() : null,
     // 设置 · 设备「浏览器扩展」一行：连着的 Web Bridge 浏览器（扩展连上 / 断开经 hub.onChange 重发本状态）
     webBridge: { browsers: webBridgeHub ? webBridgeHub.browsers().map((b) => b.label) : [] },
+    // 「控制」档下的可选项与「始终允许」的程序；hooks＝Esc 叫停在这台电脑上装没装上（null＝还没用过，不知道）
+    options: localPcOptions(),
+    apps: localPcApps().map((a) => ({ key: localPcAppKey(a), name: a.name || localPcAppLabel(a), path: String(a.path || '') })),
+    hooks: localPcHooks,
   };
 }
 
@@ -830,6 +966,7 @@ function localPcActionLabel(action, args = {}) {
     case 'right_click': return t('右键点击');
     case 'move': return t('移动指针');
     case 'scroll': return t('滚动');
+    case 'drag': return t('拖拽');
     case 'type': return t('输入文字');
     case 'key': return t('按 {keys}', { keys: clipText(args.keys, 24) });
     case 'uia_action': return t('操作控件');
@@ -874,10 +1011,13 @@ function showLocalPcIndicator() {
     overlay: Date.now() < (localPcState.desktopUntil || 0) || localPcInFlight > 0,
     title: acting ? t('{name} 正在操作电脑', { name }) : t('{name} 正在查看屏幕', { name }),
     stopLabel: t('停止'), stoppedLabel: t('已停止'), shortcut: shortcut || '',
-    stopHint: shortcut ? t('立即停止 agent 操作这台电脑（{shortcut}）', { shortcut }) : t('立即停止 agent 操作这台电脑'),
+    stopHint: (shortcut ? t('立即停止 agent 操作这台电脑（{shortcut}）', { shortcut }) : t('立即停止 agent 操作这台电脑'))
+      + (localPcEscReady() ? t('；按键盘上的 Esc 可以叫停当前这一步') : ''),
   });
 }
 function hideLocalPcIndicator() { localPcIndicator?.hide('local'); }
+// Esc 叫停现在管不管用：选项开着，且执行层的钩子没有装失败
+const localPcEscReady = () => localPcOptions().escStop && localPcHooks !== false;
 
 // desktop＝这一步真在动桌面（runDesktopOp：看屏幕 / 鼠标键盘 / UIA）。全屏边缘微光与 Claude 指针只跟它走：
 // 浏览器（Web Bridge / 内置）、文件、终端、端口转发只亮顶部状态条（留着停止键），不给整块屏幕描光圈。
@@ -906,9 +1046,10 @@ function noteLocalPcAction(action, source, { acting = false, desktop = false } =
         const shortcut = localPcStopShortcut();
         new Notification({
           title: t('{source} 开始使用这台电脑', { source: localPcSourceName(source) }),
-          body: shortcut
+          body: (shortcut
             ? t('屏幕上方的状态条会一直显示它在做什么。随时点状态条的「停止」或托盘，或按 {shortcut}急停。', { shortcut })
-            : t('屏幕上方的状态条会一直显示它在做什么。随时点状态条的「停止」或托盘急停。'),
+            : t('屏幕上方的状态条会一直显示它在做什么。随时点状态条的「停止」或托盘急停。'))
+            + (localPcEscReady() ? t('它动手时按 Esc 可以叫停。') : ''),
         }).show();
       }
     } catch {}
@@ -985,11 +1126,24 @@ async function runDesktopOp(action, args, who = {}) {
     mod.__bridgeObserved = true;
     mod.setDesktopObserver((evt) => {
       try {
+        // 用户按了 Esc：执行层已经停手，这里把话写在状态条上、记进审计
+        if (evt.evt === 'stopped') {
+          localPcAudit('esc_stop', 'user', true);
+          localPcIndicator?.setAction(t('已按 Esc 叫停'));
+          return;
+        }
         const label = localPcEventLabel(evt);
         localPcIndicator?.event(evt, label);
         if (label) localPcIndicator?.setAction(label);
       } catch {}
     });
+  }
+  // 这台电脑的可选项交给执行层：指针默认怎么投递、Esc 叫停开没开；「按应用授权」只在「控制」档下起作用
+  //（「观察」档里要动手的每一步本来就先弹窗问过了）
+  const options = localPcOptions();
+  callArgs._policy = { scope: options.scope, pointer: options.pointer, escStop: options.escStop };
+  if (options.scope === 'apps' && configuredLocalPcMode() === 'control') {
+    callArgs._authorizeApp = (app, act) => authorizeLocalPcApp(app, act, who);
   }
   // 状态条的位置交给执行层：点击若会落在上面（它常驻顶部、停止键就在里面）就拒绝并说明
   const g = indicator().guard();
@@ -1003,7 +1157,14 @@ async function runDesktopOp(action, args, who = {}) {
   } catch (error) {
     localPcAudit(action, source, false, error.message);
     throw error;
-  } finally { localPcInFlight = Math.max(0, localPcInFlight - 1); localPcCurrent = null; }
+  } finally {
+    localPcInFlight = Math.max(0, localPcInFlight - 1); localPcCurrent = null;
+    // 钩子装没装上要等执行层第一次动手才知道：变了就告诉设置页（Esc 叫停那一行据此说明）
+    try {
+      const hooks = mod.desktopCaps ? mod.desktopCaps().hooks : null;
+      if (hooks !== null && hooks !== localPcHooks) { localPcHooks = hooks; scheduleLocalPcState(); }
+    } catch {}
+  }
 }
 
 // ── 设备：登记、令牌、设备通道 ───────────────────────────────────────────
@@ -7310,6 +7471,8 @@ function registerIpc() {
   ipcMain.handle('local-pc:state', () => localPcPublicState());
   ipcMain.handle('local-pc:set-mode', (_e, mode) => requestLocalPcMode(mode));
   ipcMain.handle('local-pc:stop', () => stopLocalPc());
+  ipcMain.handle('local-pc:set-options', (_e, patch) => requestLocalPcOptions(patch));
+  ipcMain.handle('local-pc:forget-app', (_e, key) => forgetLocalPcApp(key));
   ipcMain.handle('web-bridge:guide', () => guideWebBridgeInstall());
   // ── 长任务通知 ──
   ipcMain.handle('agent:state', () => agentPublicState());
