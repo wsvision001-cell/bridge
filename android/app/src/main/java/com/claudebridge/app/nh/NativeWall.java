@@ -27,6 +27,7 @@ import org.json.JSONObject;
  *   nhMorph(json)   网页分页转场同步：open / close / reset + 原点 + 弹簧
  *   nhCollab(json)  协作通览的玻璃此刻的样子（块、卡边、详情卡、整屏虚化；有变化才来，见 CollabGL）。nhVersion() = 3 起才有
  * 原生 → 网页：__nh.cross(dark)（天色过半，网页这一刻换图标明暗）
+ *            __nh.resync()（App 回到前台：请网页把协作玻璃整包重发一次，对齐到现在）
  */
 public final class NativeWall implements NhRenderer.Listener, SurfaceHolder.Callback {
     public interface Host {
@@ -80,7 +81,7 @@ public final class NativeWall implements NhRenderer.Listener, SurfaceHolder.Call
             float d = (float) o.optDouble("dpr", 3);
             s.dpr = d; dpr = d;
             s.dark = !"light".equals(o.optString("theme"));
-            s.clock = o.optBoolean("clock"); s.sky = (float) o.optDouble("sky", -1);
+            s.clock = o.optBoolean("clock"); s.sky = (float) o.optDouble("sky", -1); s.skyUp = o.optBoolean("skyUp", true);
             s.themeAnimate = !o.optBoolean("instant");
             JSONObject dk = o.optJSONObject("dock");
             if (dk != null) {
@@ -177,7 +178,11 @@ public final class NativeWall implements NhRenderer.Listener, SurfaceHolder.Call
     public void touch(android.view.MotionEvent e) { if (running && !paused) r.pointer(e); }
 
     public void onPause() { paused = true; r.setRunning(false); tilt.set(false); }
-    public void onResume() { paused = false; r.setRunning(running); tilt.set(running && parallaxOn); }
+    public void onResume() {
+        paused = false; r.setRunning(running); tilt.set(running && parallaxOn);
+        // 在后台那段网页不出帧，协作玻璃的最后几包可能没发出来：回到前台请它整包重发一次
+        if (active) host.js("window.__nh&&__nh.resync&&__nh.resync()");
+    }
     public void release() { tilt.set(false); r.release(); }
 
     @Override public void onShown() {

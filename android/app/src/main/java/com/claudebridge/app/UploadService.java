@@ -357,10 +357,10 @@ public class UploadService extends Service {
                 if (e instanceof HttpFail) {
                     HttpFail h = (HttpFail) e;
                     why = h.code == 404 ? L.t(ctx, "目标文件夹不存在", "Destination folder not found")
-                        : h.code == 413 ? L.t(ctx, "文件太大", "File too large")
+                        : h.code == 413 ? L.t(ctx, "文件过大", "File too large")
                         : h.code == 401 || h.code == 403 ? L.t(ctx, "没有权限", "Permission denied") : e.getMessage();
                 } else if (e instanceof SecurityException) {
-                    why = L.t(ctx, "读不了这个文件（授权已失效）", "Can’t read this file (access expired)");
+                    why = L.t(ctx, "无法读取此文件：访问授权已失效", "Couldn’t read this file: access expired");
                 } else {
                     why = L.t(ctx, "网络中断", "Network error");
                 }
@@ -656,7 +656,7 @@ public class UploadService extends Service {
         NotificationManager nm = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
         if (nm == null || nm.getNotificationChannel(CH) != null) return;
         NotificationChannel c = new NotificationChannel(CH, L.t(ctx, "文件上传", "File uploads"), NotificationManager.IMPORTANCE_LOW);
-        c.setDescription(L.t(ctx, "上传到电脑的进度与完成提醒", "Progress and completion of uploads to your PC"));
+        c.setDescription(L.t(ctx, "上传到电脑的进度与完成提醒", "Progress and completion of uploads to your computer"));
         c.setShowBadge(false);
         nm.createNotificationChannel(c);
     }

@@ -13,13 +13,13 @@ import { busOn } from '../../bus.js';
 import { t } from '../../i18n.js';
 import { codexApi } from '../api.js';
 import { api } from '../../api.js';
-import { newTurn, applyEvent, liveHead } from '../turns.js';
+import { newTurn, applyEvent, liveHead, sameAsLastMid } from '../turns.js';
 import { haptic, processHaptic, resetProcessHaptic, chime } from '../feedback.js';
 import { reduced } from '../motion.js';
 import { ui } from '../../state.svelte.js';
 import { codex, NEW, threadOf, blankThread, lastTurn } from './state.svelte.js';
 import { PERMS, permOf, loadPool, loadUsage, loadModels, speedOf, restoreFromLast, modelGroups, findModel } from './catalog.svelte.js';
-import { refreshSessions, ctxOf, errText } from './sessions.svelte.js';
+import { refreshSessions, ctxOf, errText, loadThread } from './sessions.svelte.js';
 import { prewarmUsed } from './warm.js';
 
 /** 正在跑的：线程对象 -> { handle, turn, pending, budget, lastAt } */
@@ -100,23 +100,44 @@ function moveNewThread(th, sid) {
 
 function onEvent(th, r, ev) {
   if (ev?.type === 'attach') {
-    // 重连会把这一轮从头重放一遍：清掉已收的，保留你的话
+    // 重连会把这一轮从头重放一遍：清掉已收的，保留你的话（或轮头转来卡）
     const old = r.turn;
-    const fresh = newTurn({ text: old.user.text, attachments: old.user.attachments, live: true });
+    let user = old.user;
+    let relay = old.relay;
+    if (!user?.text && !user?.attachments?.length && !relay && ev.userText) {
+      const head = liveHead(ev.userText);
+      user = { text: head.text, attachments: [] };
+      if (head.relay) relay = head.relay;
+    }
+    const fresh = newTurn({ text: user?.text || '', attachments: user?.attachments || [], live: true });
     fresh.key = old.key;
-    fresh.startedAt = ev.startedAt || old.startedAt;
-    Object.assign(old, { ...fresh, user: old.user });
+    fresh.startedAt = ev.startedAt || (Number.isFinite(ev.elapsedMs) ? Date.now() - ev.elapsedMs : 0) || old.startedAt;
+    Object.assign(old, { ...fresh, user, ...(relay ? { relay } : {}) });
+    r.budget = 0;
+    r.lastAt = 0;
     resetProcessHaptic();
     return;
   }
   if (TERMINAL.has(ev?.type)) {
     // 终态先压着：等屏幕上的字放完再收口（尾巴 0.55 秒内放完），小球领着最后几个字走完再收起
-    if (ev.result && String(ev.result).length > r.turn.answer.length) r.turn.answer = String(ev.result);
+    if (ev.result) {
+      const res = String(ev.result);
+      if (r.turn.answer) {
+        if (res.length > r.turn.answer.length) r.turn.answer = res;
+      } else if (!sameAsLastMid(r.turn, res)) {
+        r.turn.answer = res;
+      }
+    }
     r.pending = ev;
     schedule();
     return;
   }
+  const hadAnswer = !!r.turn.answer;
   const out = applyEvent(r.turn, ev);
+  if (hadAnswer && !r.turn.answer) {
+    r.budget = 0;
+    r.lastAt = 0;
+  }
   if (out.session) {
     const s = out.session;
     moveNewThread(th, s.sessionId);
@@ -186,7 +207,7 @@ function openTurn(msg, attachments) {
   const isNew = !codex.sessionId;
   const th = threadOf(codex.sessionId);
   if (runs.has(th)) return null;
-  if (isNew && !codex.projectId) { th.error = t('先选一个项目'); return null; }
+  if (isNew && !codex.projectId) { th.error = t('请先选择项目'); return null; }
   th.error = '';
   if (isNew) { th.projectId = codex.projectId; codex._pendingNew = th; prewarmUsed(); }
   const turn = newTurn({ text: msg, attachments, live: true });
@@ -254,7 +275,7 @@ export function sendVoice(clip) {
   (async () => {
     try {
       const blob = await clip.blob;
-      if (!blob) throw new Error(t('没有录到声音'));
+      if (!blob) throw new Error(t('未录制到声音'));
       att.url = URL.createObjectURL(blob);       // 刚发完就能回放，不等上传
       att.size = blob.size;
       const d = await api.uploadBlob(clip.name, blob);
@@ -263,7 +284,7 @@ export function sendVoice(clip) {
       if (!alive()) return;
       r.handle = startChat(o.params([att]), handlersFor(th, r), { scope: 'codex' });
     } catch (e) {
-      if (alive()) onEvent(th, r, { type: 'error', message: errText(e, t('语音没有发出去')), status: e?.status || '' });
+      if (alive()) onEvent(th, r, { type: 'error', message: errText(e, t('语音发送失败')), status: e?.status || '' });
     }
   })();
   return true;
@@ -290,16 +311,21 @@ export async function steer(text) {
   const r = runs.get(th);
   const msg = String(text || '').trim();
   if (!r || !msg || !th.id) return false;
-  r.turn.rows.push({ kind: 'steer', id: 'steer:' + Date.now(), text: msg, pending: true });
-  const row = r.turn.rows[r.turn.rows.length - 1];
+  const id = 'st:' + Date.now() + ':' + Math.random().toString(36).slice(2, 7);
+  applyEvent(r.turn, { type: 'steer', id, text: msg, pending: true });
+  r.budget = 0;
+  r.lastAt = 0;
+  const row = r.turn.rows.find((x) => x.kind === 'steer' && !x.relay && x.id === id);
   try {
-    await codexApi.op('steer', th.id, { text: msg });
-    row.pending = false;
+    await codexApi.op('steer', th.id, { text: msg, clientId: id });
+    if (row) row.pending = false;
     haptic('tick');
     return true;
   } catch (e) {
-    row.pending = false;
-    row.failed = errText(e, t('没插进去'));
+    if (row) {
+      row.pending = false;
+      row.failed = errText(e, t('插话失败'));
+    }
     return false;
   }
 }
@@ -326,7 +352,7 @@ export async function enqueue(text) {
     haptic('tick');
     return true;
   } catch (e) {
-    th.error = errText(e, t('没排上'));
+    th.error = errText(e, t('排队失败'));
     return false;
   }
 }
@@ -368,7 +394,7 @@ export async function answerAsk(th, payload) {
     return '';
   } catch (e) {
     if (e?.status === 404) { if (th.ask?.qid === ask.qid) th.ask = null; return ''; }
-    return errText(e, t('没送出去，再试一次'));
+    return errText(e, t('发送失败，请重试'));
   }
 }
 
@@ -381,6 +407,9 @@ async function attach(sessionId, userText = '', startedAt = 0, relaySource = nul
   const th = threadOf(sessionId);
   if (runs.has(th)) return;
   let turn = lastTurn(th);
+  // 历史里读到的「还在跑」那一轮（Codex 报 inProgress）：就地接上，别在后面再挂一轮——attach 事件会把它从头重放
+  const reused = !!turn && !turn.live && turn.status === 'exec';
+  if (reused) Object.assign(turn, { live: true, shown: 0, status: 'think', endedAt: null });
   if (!turn?.live) {
     const head = liveHead(userText, relaySource);
     const fresh = newTurn({ text: head.text, live: true });
@@ -400,10 +429,32 @@ async function attach(sessionId, userText = '', startedAt = 0, relaySource = nul
       th.running = false;
       th.turns = th.turns.filter((x) => x !== turn);
       th.loaded = false;
+      // 接的是历史里那一轮：拿掉之后重读，别让正开着的线程少一轮
+      if (reused) {
+        const l = { ...codex.liveRuns }; delete l[sessionId]; codex.liveRuns = l;
+        loadThread(sessionId, { follow: false });
+      }
     }
   } catch {
-    if (runs.get(th) === r) { runs.delete(th); th.running = false; }
+    if (runs.get(th) === r) {
+      runs.delete(th);
+      th.running = false;
+      if (reused) Object.assign(turn, { live: false, shown: -1, status: 'exec' });
+    }
   }
+}
+
+/**
+ * 读完历史后：这条线程此刻在跑（总线报过、或历史里最后一轮还是 inProgress）就接上看它跑。
+ * 页面开着时协作新开的线程，总线只记了 liveRuns（那时还没有这份线程，watchBus 不接）——
+ * 不补这一下，点进去看到的就是打开那一刻的快照，侧栏转着、正文不动。
+ */
+export function attachIfLive(sessionId) {
+  const th = codex.threads[sessionId];
+  if (!th || runs.has(th)) return;
+  const live = codex.liveRuns[sessionId];
+  if (!live && lastTurn(th)?.status !== 'exec') return;
+  attach(sessionId, live?.userText || '', live?.startedAt || 0);
 }
 
 /** 进页时接上所有在跑的轮（别的设备发起的、Codex 自己续跑的也算）。 */
@@ -430,8 +481,9 @@ export function watchBus() {
     }
     // 某个号的模型目录到了 / 变了（号刚起来）：重拉选择器
     if (ev?.type === 'codex.models') { loadModels(); return; }
-    // 父会话不发消息改了这个线程的模型 / 推理强度（会话工具 configure_session、bridge 操作 chat.configure，12-13）：
-    // 并进线程记着的 last；正开着它的这台设备当场把选择器换过去——否则下一条消息带着旧选择发出去，又把改的盖回去
+    // 别的会话不发消息改了这个线程的设置（会话工具 configure_session、bridge 操作 chat.configure）：
+    // 并进线程记着的 last；正开着它的这台设备当场把选择器换过去——否则下一条消息带着旧选择发出去，又把改的盖回去。
+    // 换了号（accountId，迁到号池里的别的号或模型中心）：线程挂到那个号上，额度卡跟着换。权限档是每台设备自己的选择，不跟
     if (ev?.type === 'codex.config' && ev.sessionId) {
       const th = codex.threads[ev.sessionId];
       if (th) {
@@ -439,8 +491,10 @@ export function watchBus() {
         // model: null = 回到默认模型（号池里标了默认的那个，同 settleSelection 的兜底）
         if ('model' in ev) last.model = ev.model || modelGroups().flatMap((g) => g.items).find((x) => x.isDefault && !x.hub)?.id || last.model;
         if ('effort' in ev) last.effort = ev.effort || findModel(last.model)?.defEffort || undefined;   // null = 这个模型的默认档
+        if ('serviceTier' in ev) last.serviceTier = ev.serviceTier || undefined;
         th.last = last;
-        if ((codex.sessionId || '') === ev.sessionId) restoreFromLast(last);
+        if (ev.accountId) { th.accountId = ev.accountId; loadPool(); }
+        if ((codex.sessionId || '') === ev.sessionId) { restoreFromLast(last); if (ev.accountId) loadUsage(ev.accountId); }
       }
       return;
     }

@@ -17,6 +17,7 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.pm.ServiceInfo;
+import android.graphics.Rect;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -175,7 +176,7 @@ public class PhoneControlService extends Service {
         if ((old != null) == relabel) {
             NotificationChannel c = new NotificationChannel(CH_CONTROL, L.t(ctx, "手机操控", "Phone control"),
                     old != null ? old.getImportance() : NotificationManager.IMPORTANCE_LOW);
-            c.setDescription(L.t(ctx, "Claude 可操控手机时常驻显示，点「停止操控」可随时关闭",
+            c.setDescription(L.t(ctx, "Claude 可操控手机期间常驻显示，点击「停止操控」可随时关闭。",
                     "Shown while Claude can control your phone. Tap “Stop control” to turn it off anytime."));
             c.setShowBadge(false);
             nm.createNotificationChannel(c);
@@ -184,8 +185,8 @@ public class PhoneControlService extends Service {
         if ((old != null) == relabel) {
             NotificationChannel c = new NotificationChannel(CH_NOTIFY, L.t(ctx, "操控提醒", "Phone control alerts"),
                     old != null ? old.getImportance() : NotificationManager.IMPORTANCE_HIGH);
-            c.setDescription(L.t(ctx, "Claude 操控手机时发出的提醒：做完了、需要你解锁、无障碍被关了等",
-                    "Alerts while Claude controls your phone, like when it’s done, needs you to unlock, or Accessibility is turned off"));
+            c.setDescription(L.t(ctx, "Claude 操控手机期间的提醒，例如任务完成、需要解锁手机、无障碍已关闭。",
+                    "Alerts while Claude controls your phone, such as when a task completes, the phone needs unlocking, or Accessibility is turned off."));
             nm.createNotificationChannel(c);
         }
     }
@@ -271,8 +272,10 @@ public class PhoneControlService extends Service {
                 + "&name=" + enc(DeviceIdentity.name(this))
                 + "&model=" + enc(Build.MODEL)
                 + "&android=" + enc(Build.VERSION.RELEASE)
-                + "&code=" + appCode();
+                + "&code=" + appCode() + "&api=" + API;
     }
+    /** 这一版手机端支持的操控协议版本：服务端按它决定能不能发连做多步、等条件、推模型的话这些新东西。 */
+    static final int API = 3;
     private String readyBits() {
         boolean acc = BridgeAccessibilityService.instance != null;
         return "a" + (acc ? 1 : 0) + "s" + (acc && Build.VERSION.SDK_INT >= 30 ? 1 : 0)
@@ -343,14 +346,15 @@ public class PhoneControlService extends Service {
     // 分发：execOp 抛异常=失败、返回 JSONObject(可空)=成功，统一回传。
     private void dispatch(String base, String token, String cmdId, String op, JSONObject args) {
         try {
-            driveShell(op);                              // 把真实操控活动映射到悬浮壳 HUD
-            // 会遮挡/干扰胶囊回复窗的操作 → 排到回复窗自然消失后再执行（仅胶囊对话中生效，封顶防卡）
-            if (interferesWithReply(op)) FloatingShellService.awaitReplyGap(REPLY_GAP_MAX_MS);
+            // 这条命令是谁发的：话卡上画哪一家的标志、按应用授权记在哪个会话头上、回复发回哪里
+            who = new Who(args.optString("_owner", ""), args.optString("_agent", ""), args.optString("_label", ""));
             JSONObject result = execOp(op, args);
             if (prevImeId != null) armImeRestore();     // 任务还在进行 → 「还键盘」顺延
             postResult(base, token, cmdId, true, result, null);
         } catch (Exception e) {
             try { postResult(base, token, cmdId, false, null, msgOf(e)); } catch (Exception ignored) {}
+        } finally {
+            FloatingShellService.fxDone();
         }
     }
     private static String msgOf(Exception e) {
@@ -358,39 +362,89 @@ public class PhoneControlService extends Service {
         return (m == null || m.isEmpty()) ? e.getClass().getSimpleName() : m;
     }
 
-    // ———————————————————————— 当协调器，把操控活动驱动到悬浮壳 ————————————————————————
-    private static final long SHELL_IDLE_MS = 3000;
-    private static final long REPLY_GAP_MAX_MS = 3500;
-    private static boolean interferesWithReply(String op) {
+    // ———————————————————————— 谁在操作、能不能动手 ————————————————————————
+    private static final class Who {
+        final String owner, agent, label;
+        Who(String o, String a, String l) { owner = o; agent = a; label = l; }
+    }
+    private volatile Who who = new Who("", "", "");
+    /** 会动手的 op：要先过「叫停后的冷却」，并让外壳亮起。 */
+    private static boolean acts(String op) {
         switch (op) {
-            case "screen": case "tap": case "long_press": case "swipe":
-            case "scroll": case "input": case "key": return true;
+            case "tap": case "long_press": case "swipe": case "scroll": case "input": case "key":
+            case "drag": case "pinch": case "element_action": case "batch":
+            case "open_app": case "open_url": case "open_settings": case "share":
+            case "compose_sms": case "send_sms": case "dial": case "call":
+                return true;
             default: return false;
         }
     }
-    private final Runnable idleDormant = () -> FloatingShellService.setAgentState("dormant");
-    private void driveShell(String op) {
-        if (!FloatingShellService.RUNNING || FloatingShellService.streamActive) return;
-        String state = shellStateFor(op);
-        if (state == null) return;
-        if (state.equals("acting")) FloatingShellService.hideInput();
-        FloatingShellService.setAgentState(state);
-        mainHandler.removeCallbacks(idleDormant);
-        mainHandler.postDelayed(idleDormant, SHELL_IDLE_MS);
-    }
-    private static String shellStateFor(String op) {
+    /** 直接在屏幕上那个 app 里动手的 op：按应用授权看的是它们。打开类的 op 只是把某个 app 叫出来，不算。 */
+    private static boolean touchesApp(String op, JSONObject args) {
         switch (op) {
-            case "screen": return "thinking";
-            case "tap": case "long_press": case "swipe": case "scroll": case "input": case "key":
-            case "open_app": case "open_url": case "open_settings": case "share":
-            case "compose_sms": case "send_sms": case "dial": case "call":
-                return "acting";
-            default: return null;
+            case "tap": case "long_press": case "swipe": case "scroll": case "input": case "drag": case "pinch": case "element_action":
+                return true;
+            case "key": { String k = args.optString("key", ""); return "back".equals(k) || "enter".equals(k); }
+            default: return false;
         }
     }
+    private static volatile long lastActAt = 0, haltUntil = 0;
+    private static final long HALT_MS = 20_000, SESSION_IDLE_MS = 90_000;
+    /** 现在有没有会话正在操作这台手机（音量下键只在这时被接管）。 */
+    static boolean operating() {
+        return RUNNING && (FloatingShellService.takenOver() || SystemClock.uptimeMillis() - lastActAt < 30_000);
+    }
+    /** 用户按住音量下键叫停：之后 20 秒动作类命令一律拒，并告诉服务端收回这台手机。操控服务本身不关。 */
+    static void hardStop(Context ctx) {
+        haltUntil = SystemClock.uptimeMillis() + HALT_MS;
+        FloatingShellService.halted();
+        try {
+            android.os.Vibrator v = (android.os.Vibrator) ctx.getSystemService(VIBRATOR_SERVICE);
+            if (v != null) { if (Build.VERSION.SDK_INT >= 26) v.vibrate(android.os.VibrationEffect.createOneShot(40, 200)); else v.vibrate(40); }
+        } catch (Exception ignored) {}
+        final Context app = ctx.getApplicationContext();
+        new Thread(() -> postEvent(app, "estop", null)).start();
+    }
+    private final Runnable idleRelease = FloatingShellService::release;
+    /** 动手之前：叫停冷却 → 按应用授权 → 外壳亮起（并顺延「太久没动静就交还」）。 */
+    private void beforeAct(String op, JSONObject args) throws Exception {
+        long now = SystemClock.uptimeMillis();
+        if (now < haltUntil) throw new Exception("用户刚按音量键叫停了（" + Math.max(1, (haltUntil - now) / 1000) + " 秒内不再动手）——停下，向用户说明做到哪一步、等他发话");
+        // 用户刚在聊天里允许了这个 app（外壳没开时改在那边问）：记到这个会话头上
+        String okPkg = args.optString("_appOk", "");
+        if (!okPkg.isEmpty()) PcPolicy.allowSession(who.owner, okPkg);
+        if (touchesApp(op, args)) {
+            BridgeAccessibilityService acc = BridgeAccessibilityService.instance;
+            String pkg = acc != null ? acc.foregroundPkg() : "";
+            if (!PcPolicy.mayOperate(this, who.owner, pkg)) {
+                JSONObject need = new JSONObject();
+                need.put("pkg", pkg); need.put("label", appLabel(pkg)); need.put("sensitive", PcPolicy.sensitive(pkg));
+                throw new Exception("APP_AUTH:" + need);
+            }
+        }
+        lastActAt = now;
+        FloatingShellService.takeover(who.agent, who.label);
+        mainHandler.removeCallbacks(idleRelease);
+        mainHandler.postDelayed(idleRelease, SESSION_IDLE_MS);
+    }
+    private String appLabel(String pkg) {
+        try { PackageManager pm = getPackageManager(); return String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0))); }
+        catch (Exception e) { return pkg; }
+    }
+    /** 外壳先让路（话卡挪开这一步要碰的地方），等它说的那一小会儿。 */
+    private static void makeWay(Rect zone) {
+        int hold = FloatingShellService.fxPrepare(zone);
+        if (hold > 0) { try { Thread.sleep(hold); } catch (InterruptedException ignored) {} }
+    }
+    private static Rect around(float x, float y, int r) { return new Rect(Math.round(x) - r, Math.round(y) - r, Math.round(x) + r, Math.round(y) + r); }
+    private static Rect pathZone(float x1, float y1, float x2, float y2, int pad) {
+        return new Rect(Math.round(Math.min(x1, x2)) - pad, Math.round(Math.min(y1, y2)) - pad, Math.round(Math.max(x1, x2)) + pad, Math.round(Math.max(y1, y2)) + pad);
+    }
+    private int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
     // ———————————————————————— op 执行 ————————————————————————
     private JSONObject execOp(String op, JSONObject args) throws Exception {
+        if (acts(op)) beforeAct(op, args);
         switch (op) {
             case "ping": {
                 JSONObject o = new JSONObject();
@@ -401,9 +455,9 @@ public class PhoneControlService extends Service {
             }
             case "status":        return opStatus();
             case "open_app":      return opOpenApp(args);
-            case "open_url":      return launchAndObserve(args, urlIntent(args.optString("url", "")));
+            case "open_url":      FloatingShellService.fxKey("open", args.optString("url", "")); return launchAndObserve(args, urlIntent(args.optString("url", "")));
             case "open_settings": return openSettings(args, args.optString("page", ""));
-            case "share":         return launchAndObserve(args, shareIntent(args.optString("text", ""), args.optString("target", "")));
+            case "share":         FloatingShellService.fxKey("open", L.t(this, "分享", "Share")); return launchAndObserve(args, shareIntent(args.optString("text", ""), args.optString("target", "")));
             case "clipboard_set": opClipboardSet(args.optString("text", "")); return null;
             case "clipboard_get": { JSONObject o = new JSONObject(); o.put("text", opClipboardGet()); return o; }
             case "notify":        opNotify(args.optString("title", ""), args.optString("text", "")); return null;
@@ -422,8 +476,17 @@ public class PhoneControlService extends Service {
             case "input":         return opInput(args);
             case "key":           return opKey(args);
             case "wait":          Thread.sleep(Math.max(0, Math.min(args.optInt("ms", 500), 10000))); return null;
-            // —— 高危确认：走悬浮胶囊 ✕/√ 卡片 ——
+            case "drag":          return opDrag(args);
+            case "pinch":         return opPinch(args);
+            case "element_action": return opElementAction(args);
+            case "wait_for":      return opWaitFor(args);
+            case "batch":         return opBatch(args);
+            // —— 外壳：模型说的话、交还手机 ——
+            case "say":           FloatingShellService.say(who.agent, who.label, who.owner, args.optString("text", ""), args.optBoolean("final", false), args.optString("state", "")); return null;
+            case "shell":         if ("release".equals(args.optString("event", ""))) { mainHandler.removeCallbacks(idleRelease); FloatingShellService.release(); } return null;
+            // —— 要用户点头的两种：高危确认、按应用授权 ——
             case "confirm":       return opConfirm(args);
+            case "authorize_app": return opAuthorizeApp(args);
             default: throw new Exception("未知操作：" + op + "（该能力尚未在本版实现）");
         }
     }
@@ -441,6 +504,11 @@ public class PhoneControlService extends Service {
         o.put("screenOn", screenOn());
         o.put("locked", locked());
         o.put("overlay", overlayOk());
+        o.put("api", API);
+        o.put("shell", FloatingShellService.RUNNING);
+        o.put("keyFilter", acc != null && acc.keyFilterReady());
+        o.put("estopKey", PcPolicy.estopKey(this));
+        o.put("appScope", PcPolicy.appScope(this));
         try {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
             if (pm != null) o.put("batteryIgnored", pm.isIgnoringBatteryOptimizations(getPackageName()));
@@ -541,9 +609,9 @@ public class PhoneControlService extends Service {
         long now = SystemClock.uptimeMillis();
         if (now - lastNeedUserAt > 60_000) {
             lastNeedUserAt = now;
-            postAlert(ID_NEED_USER, L.t(this, "Claude 在等你解锁手机", "Claude is waiting for you to unlock your phone"),
-                    L.t(this, "它要继续操作手机，请亮屏并解锁（解锁后回到对话里说一声「继续」）",
-                            "Claude needs to keep using your phone. Turn on the screen and unlock it, then say “continue” in the chat."), null);
+            postAlert(ID_NEED_USER, L.t(this, "Claude 请求解锁手机", "Claude needs you to unlock your phone"),
+                    L.t(this, "Claude 需继续操作手机。请点亮屏幕并解锁，然后在对话中发送「继续」。",
+                            "Claude needs to keep using your phone. Turn on the screen and unlock it, then send “continue” in the chat."), null);
         }
         throw new Exception(on ? "手机锁屏中——需要用户解锁后才能操作（已在手机上发通知提醒）" : "手机熄屏了——需要用户亮屏解锁后才能操作（已在手机上发通知提醒）");
     }
@@ -564,21 +632,30 @@ public class PhoneControlService extends Service {
     private static final int PIX_CHANGED_BITS = 24;
     /**
      * pixBefore：动作前的截图指纹（pixIfFresh 取，可为 null）——元素签名相同而截图明显变了时回报 changed=true、changedBy=pixels。
-     * sinceMs>0：打开类动作，只认动作之后来过的无障碍事件再算静止（见 awaitIdle 三参版）。
+     * sinceMs>0：只认动作发出之后来过的无障碍事件再算静止（见 awaitIdle 三参版）——不然动作刚发出、app 还没来得及反应时，
+     * 「上一个事件早就过去很久」会被当成已经静止，带回的是动作前的画面。
      */
     private JSONObject observeAfter(JSONObject args, String sigBefore, String pixBefore, long maxSettleMs, long sinceMs) throws Exception {
         String mode = args.has("observe") ? args.optString("observe", "both") : (args.optBoolean("withScreen", false) ? "elements" : "none");
         BridgeAccessibilityService s = BridgeAccessibilityService.instance;
         JSONObject o = new JSONObject();
-        if (s == null || "none".equals(mode)) return o;
+        // 调用方说了「等到什么为止」：就等那个条件，不靠「界面静下来」猜页面加载完没有
+        JSONObject expOut = null;
+        JSONObject exp = args.optJSONObject("expect");
+        if (exp != null && s != null) expOut = awaitExpect(s, exp, 5000);
+        if (s == null || "none".equals(mode)) { if (expOut != null) o.put("expect", expOut); return o; }
         if (!screenOn() || locked()) { o.put("note", "手机锁屏/熄屏中，没法看画面"); return o; }
-        long[] st = sinceMs > 0 ? s.awaitIdle(350, maxSettleMs, sinceMs) : s.awaitIdle(350, maxSettleMs);
-        boolean els = mode.equals("both") || mode.equals("elements");
-        boolean shot = mode.equals("both") || mode.equals("screenshot");
-        o = s.observe(true, shot, true, true, false);
+        long[] st = expOut != null ? s.awaitIdle(250, 800)
+                : sinceMs > 0 ? s.awaitIdle(350, maxSettleMs, sinceMs) : s.awaitIdle(350, maxSettleMs);
+        boolean auto = mode.equals("auto");
+        boolean els = auto || mode.equals("both") || mode.equals("elements");
+        int shot = auto ? BridgeAccessibilityService.SHOT_AUTO
+                : (mode.equals("both") || mode.equals("screenshot")) ? BridgeAccessibilityService.SHOT_YES : BridgeAccessibilityService.SHOT_NO;
+        o = s.observe(true, shot, true, true, false, sigBefore);
         if (!els) o.remove("elements");
         JSONObject settle = new JSONObject(); settle.put("ms", st[0]); settle.put("quiet", st[1] == 1);
         o.put("settle", settle);
+        if (expOut != null) o.put("expect", expOut);
         if (sigBefore != null) {
             boolean changed = !sigBefore.equals(o.optString("sig"));
             if (!changed && pixBefore != null && BridgeAccessibilityService.pixDistance(pixBefore, o.optString("pix", null)) > PIX_CHANGED_BITS) {
@@ -588,6 +665,13 @@ public class PhoneControlService extends Service {
             o.put("changed", changed);
         }
         return o;
+    }
+    private static JSONObject awaitExpect(BridgeAccessibilityService s, JSONObject exp, int defMs) throws Exception {
+        long[] w = s.waitFor(exp.optString("text", ""), exp.optString("gone", ""), exp.optString("package", ""),
+                Math.max(0, Math.min(exp.optInt("timeoutMs", defMs), 15000)));
+        JSONObject e = new JSONObject();
+        e.put("met", w[1] == 1); e.put("waitedMs", w[0]);
+        return e;
     }
     /** 动作前的签名现算（lastSig 可能是很久以前、甚至别的会话那次观察的）；现算失败退回 lastSig。 */
     private static String sigNow(BridgeAccessibilityService s) {
@@ -611,28 +695,38 @@ public class PhoneControlService extends Service {
         return o;
     }
     private static String fmtCoord(double v) { return v <= 1.0 ? String.format(Locale.US, "%.2f", v) : String.valueOf((int) v); }
+    /** 按 by / index / text / x,y 定位一次点按的落点。 */
+    private BridgeAccessibilityService.Tap locateTap(BridgeAccessibilityService s, JSONObject args, boolean longPress) throws Exception {
+        String by = args.optString("by", "index");
+        if (by.equals("text")) {
+            if (longPress) throw new Exception("长按不支持按文字找，请用编号或坐标");
+            return s.locateText(args.optString("text", ""));
+        }
+        if (by.equals("coord")) {
+            double x = args.optDouble("x", -1), y = args.optDouble("y", -1);
+            if (x < 0 || y < 0 || Double.isNaN(x) || Double.isNaN(y)) throw new Exception("按坐标点需要 x、y（0~1 屏幕比例，或像素）");
+            return s.locateXY(x, y, "坐标 (" + fmtCoord(x) + ", " + fmtCoord(y) + ")");
+        }
+        return s.locate(args.optInt("index", -1));
+    }
+    private static void putVia(JSONObject o, BridgeAccessibilityService.Tap t) throws Exception {
+        o.put("target", t.desc);
+        o.put("via", t.via);
+        if (t.covered != null) o.put("covered", t.covered);
+    }
     private JSONObject opTap(JSONObject args, boolean longPress) throws Exception {
         BridgeAccessibilityService s = requireAcc();
         requireInteractive();
         String sigBefore = sigNow(s);
         String pixBefore = s.pixIfFresh(sigBefore);
-        String by = args.optString("by", "index");
         int dur = args.optInt("durationMs", 650);
-        String target;
-        if (by.equals("text")) {
-            if (longPress) throw new Exception("长按不支持按文字找，请用编号或坐标");
-            target = s.tapText(args.optString("text", ""));
-        } else if (by.equals("coord")) {
-            double x = args.optDouble("x", -1), y = args.optDouble("y", -1);
-            if (x < 0 || y < 0 || Double.isNaN(x) || Double.isNaN(y)) throw new Exception("按坐标点需要 x、y（0~1 屏幕比例，或像素）");
-            boolean ok = longPress ? s.longPressXY(x, y, dur) : s.tapXY(x, y);
-            if (!ok) throw new Exception((longPress ? "长按" : "点按") + "手势被系统拒绝");
-            target = "坐标 (" + fmtCoord(x) + ", " + fmtCoord(y) + ")";
-        } else {
-            target = s.tapIndex(args.optInt("index", -1), longPress, dur);
-        }
-        JSONObject o = observeAfter(args, sigBefore, pixBefore, longPress ? 1500 : 2500, 0);
-        o.put("target", target);
+        BridgeAccessibilityService.Tap t = locateTap(s, args, longPress);
+        makeWay(t.bounds != null ? t.bounds : around(t.x, t.y, dp(30)));
+        FloatingShellService.fxTap(t.x, t.y, t.bounds, longPress, Math.max(450, dur));
+        long sent = SystemClock.uptimeMillis();
+        s.tapAt(t, longPress, dur);
+        JSONObject o = observeAfter(args, sigBefore, pixBefore, longPress ? 1500 : 2500, sent);
+        putVia(o, t);
         return o;
     }
     private JSONObject opSwipe(JSONObject args) throws Exception {
@@ -640,10 +734,13 @@ public class PhoneControlService extends Service {
         requireInteractive();
         String sigBefore = sigNow(s);
         String pixBefore = s.pixIfFresh(sigBefore);
-        boolean ok = s.swipe(args.optDouble("x1", 0), args.optDouble("y1", 0),
-                args.optDouble("x2", 0), args.optDouble("y2", 0), args.optInt("durationMs", 350));
-        if (!ok) throw new Exception("划动手势被系统拒绝");
-        return observeAfter(args, sigBefore, pixBefore, 2000, 0);
+        float[] a = s.px(args.optDouble("x1", 0), args.optDouble("y1", 0)), b = s.px(args.optDouble("x2", 0), args.optDouble("y2", 0));
+        int dur = args.optInt("durationMs", 350);
+        makeWay(pathZone(a[0], a[1], b[0], b[1], dp(30)));
+        FloatingShellService.fxSwipe(a[0], a[1], b[0], b[1], dur, 0);
+        long sent = SystemClock.uptimeMillis();
+        if (!s.swipePx(a[0], a[1], b[0], b[1], dur)) throw new Exception("划动手势被系统拒绝");
+        return observeAfter(args, sigBefore, pixBefore, 2000, sent);
     }
     private JSONObject opScroll(JSONObject args) throws Exception {
         BridgeAccessibilityService s = requireAcc();
@@ -651,14 +748,18 @@ public class PhoneControlService extends Service {
         String sigBefore = s.quickSig();   // 滚动要确切知道「有没有动」（没动=到头了），现算一次
         int index = args.has("index") && !args.isNull("index") ? args.optInt("index", -1) : -1;
         String pixBefore = s.pixIfFresh(sigBefore);
-        String region = s.scroll(args.optString("direction", "down"), (float) args.optDouble("amount", 0.6), index);
-        JSONObject o = observeAfter(args, sigBefore, pixBefore, 2000, 0);
-        if (!o.has("sig") && sigBefore != null) {   // observe=none 也要回报动没动
+        BridgeAccessibilityService.ScrollPlan sp = s.planScroll(args.optString("direction", "down"), (float) args.optDouble("amount", 0.6), index);
+        makeWay(pathZone(sp.x1, sp.y1, sp.x2, sp.y2, dp(30)));
+        FloatingShellService.fxSwipe(sp.x1, sp.y1, sp.x2, sp.y2, 400, 0);
+        long sent = SystemClock.uptimeMillis();
+        if (!s.swipePx(sp.x1, sp.y1, sp.x2, sp.y2, 400)) throw new Exception("滚动手势被系统拒绝");
+        JSONObject o = observeAfter(args, sigBefore, pixBefore, 2000, sent);
+        if (!o.has("sig") && sigBefore != null) {   // 不带回画面时也要回报动没动
             s.awaitIdle(300, 1500);
             String after = s.quickSig();
             if (after != null) o.put("changed", !sigBefore.equals(after));
         }
-        o.put("region", region);
+        o.put("region", sp.what);
         return o;
     }
     private JSONObject opKey(JSONObject args) throws Exception {
@@ -666,6 +767,8 @@ public class PhoneControlService extends Service {
         BridgeAccessibilityService s = requireAcc();
         String sigBefore = sigNow(s);
         String pixBefore = s.pixIfFresh(sigBefore);
+        FloatingShellService.fxKey(key, keyLabel(key));
+        long sent = SystemClock.uptimeMillis();
         if ("enter".equals(key)) {
             requireInteractive();
             BridgeIME ime = BridgeIME.instance;
@@ -676,7 +779,182 @@ public class PhoneControlService extends Service {
         } else if (!s.global(key)) {
             throw new Exception("不支持的按键：" + key + "（支持 back/home/recents/notifications/enter）");
         }
-        return observeAfter(args, sigBefore, pixBefore, 2000, 0);
+        return observeAfter(args, sigBefore, pixBefore, 2000, sent);
+    }
+    private String keyLabel(String key) {
+        switch (key) {
+            case "back": return L.t(this, "返回", "Back");
+            case "home": return L.t(this, "主屏幕", "Home");
+            case "recents": return L.t(this, "最近任务", "Recents");
+            case "notifications": return L.t(this, "通知栏", "Notifications");
+            case "enter": return L.t(this, "回车", "Enter");
+            default: return key;
+        }
+    }
+
+    // —— 拖动 / 双指缩放 / 元素自带的动作 ——
+    private JSONObject opDrag(JSONObject args) throws Exception {
+        BridgeAccessibilityService s = requireAcc();
+        requireInteractive();
+        String sigBefore = sigNow(s);
+        String pixBefore = s.pixIfFresh(sigBefore);
+        float x1, y1, x2, y2; String target;
+        if ("index".equals(args.optString("by", args.has("from") ? "index" : "coord"))) {
+            BridgeAccessibilityService.Tap a = s.locate(args.optInt("from", -1)), b = s.locate(args.optInt("to", -1));
+            x1 = a.x; y1 = a.y; x2 = b.x; y2 = b.y;
+            target = a.desc + " → " + b.desc;
+        } else {
+            float[] a = s.px(args.optDouble("x1", 0), args.optDouble("y1", 0)), b = s.px(args.optDouble("x2", 0), args.optDouble("y2", 0));
+            x1 = a[0]; y1 = a[1]; x2 = b[0]; y2 = b[1];
+            target = "(" + Math.round(x1) + "," + Math.round(y1) + ") → (" + Math.round(x2) + "," + Math.round(y2) + ")";
+        }
+        int hold = Math.max(120, Math.min(args.optInt("holdMs", 450), 3000)), dur = Math.max(120, Math.min(args.optInt("durationMs", 600), 5000));
+        makeWay(pathZone(x1, y1, x2, y2, dp(30)));
+        FloatingShellService.fxSwipe(x1, y1, x2, y2, dur, hold);
+        long sent = SystemClock.uptimeMillis();
+        if (!s.dragPx(x1, y1, x2, y2, hold, dur)) throw new Exception("拖动手势被系统拒绝");
+        JSONObject o = observeAfter(args, sigBefore, pixBefore, 2000, sent);
+        o.put("target", target);
+        return o;
+    }
+    private JSONObject opPinch(JSONObject args) throws Exception {
+        BridgeAccessibilityService s = requireAcc();
+        requireInteractive();
+        String sigBefore = sigNow(s);
+        String pixBefore = s.pixIfFresh(sigBefore);
+        int[] wh = s.screenWH();
+        float cx = wh[0] / 2f, cy = wh[1] / 2f;
+        if (args.has("index") && !args.isNull("index")) { Rect b = s.freshBoundsOf(args.optInt("index", -1)); cx = b.exactCenterX(); cy = b.exactCenterY(); }
+        else if (args.has("x") && args.has("y")) { float[] c = s.px(args.optDouble("x", 0.5), args.optDouble("y", 0.5)); cx = c[0]; cy = c[1]; }
+        double scale = args.optDouble("scale", 2);
+        if (Double.isNaN(scale) || scale <= 0 || Math.abs(scale - 1) < 0.05) throw new Exception("scale 要大于 1（放大）或小于 1（缩小）");
+        int dur = Math.max(150, Math.min(args.optInt("durationMs", 400), 3000));
+        int reach = Math.round(Math.min(wh[0], wh[1]) * 0.4f);
+        makeWay(new Rect(Math.round(cx) - reach, Math.round(cy) - dp(30), Math.round(cx) + reach, Math.round(cy) + dp(30)));
+        FloatingShellService.fxPinch(cx, cy, (float) scale, dur);
+        long sent = SystemClock.uptimeMillis();
+        if (s.pinchPx(cx, cy, (float) scale, dur) == null) throw new Exception("缩放手势没发出去（中心点离屏幕边太近，或被系统拒绝）");
+        return observeAfter(args, sigBefore, pixBefore, 2000, sent);
+    }
+    private JSONObject opElementAction(JSONObject args) throws Exception {
+        BridgeAccessibilityService s = requireAcc();
+        requireInteractive();
+        String sigBefore = sigNow(s);
+        String pixBefore = s.pixIfFresh(sigBefore);
+        int index = args.optInt("index", -1);
+        BridgeAccessibilityService.Tap t = s.locate(index);
+        makeWay(t.bounds);
+        FloatingShellService.fxTarget(t.bounds);
+        long sent = SystemClock.uptimeMillis();
+        PcNodes.perform(t.node, args.optString("action", ""), args.optDouble("value", Double.NaN),
+                args.has("start") ? args.optInt("start", -1) : -1, args.has("end") ? args.optInt("end", -1) : -1);
+        JSONObject o = observeAfter(args, sigBefore, pixBefore, 2000, sent);
+        o.put("target", t.desc);
+        o.put("performed", true);
+        return o;
+    }
+
+    // —— 等到条件成立 / 一次连做多步 ——
+    private JSONObject opWaitFor(JSONObject args) throws Exception {
+        BridgeAccessibilityService s = requireAcc();
+        if (args.optString("text", "").isEmpty() && args.optString("gone", "").isEmpty() && args.optString("package", "").isEmpty())
+            throw new Exception("要等什么：text（出现）、gone（消失）、package（前台 app）至少给一个");
+        JSONObject e = awaitExpect(s, args, 8000);
+        JSONObject a2 = new JSONObject(args.toString());
+        a2.remove("expect");
+        JSONObject o = observeAfter(a2, null, null, 800, 0);
+        o.put("met", e.optBoolean("met")); o.put("waitedMs", e.optLong("waitedMs"));
+        return o;
+    }
+    private static final int BATCH_MAX = 20;
+    private static boolean batchable(String op) {
+        switch (op) {
+            case "tap": case "long_press": case "swipe": case "scroll": case "input": case "key":
+            case "drag": case "pinch": case "element_action": case "wait_for": case "wait": case "open_app":
+                return true;
+            default: return false;
+        }
+    }
+    /**
+     * 一次连做多步：每一步都不单独带回画面，步与步之间在手机上等界面静一下（或按那一步的 expect 等），
+     * 哪一步失败就停在哪。省的是每一步经隧道长轮询来回一趟的时间。
+     */
+    private JSONObject opBatch(JSONObject args) throws Exception {
+        JSONArray steps = args.optJSONArray("steps");
+        if (steps == null || steps.length() == 0) throw new Exception("steps 是空的");
+        if (steps.length() > BATCH_MAX) throw new Exception("一次最多 " + BATCH_MAX + " 步");
+        BridgeAccessibilityService s = requireAcc();
+        String sig0 = sigNow(s);
+        JSONArray outSteps = new JSONArray();
+        int stoppedAt = -1;
+        for (int k = 0; k < steps.length(); k++) {
+            JSONObject st = steps.optJSONObject(k);
+            String op = st == null ? "" : st.optString("op", "");
+            JSONObject r = new JSONObject();
+            r.put("op", op);
+            try {
+                if (!batchable(op)) throw new Exception("「" + op + "」不能放进连做多步里");
+                JSONObject a = new JSONObject(st.toString());
+                a.remove("op");
+                boolean isWait = op.equals("wait_for") || op.equals("wait");
+                a.put("observe", "none");
+                if (acts(op)) beforeAct(op, a);
+                String before = isWait ? null : s.quickSig();
+                long stepAt = SystemClock.uptimeMillis();
+                JSONObject res = runStep(op, a);
+                if (res != null) {
+                    if (res.has("target")) r.put("target", res.opt("target"));
+                    if (res.has("via") && "action".equals(res.optString("via"))) r.put("via", "action");
+                    if (res.has("met")) r.put("met", res.optBoolean("met"));
+                    JSONObject e = res.optJSONObject("expect");
+                    if (e != null) r.put("met", e.optBoolean("met"));
+                    if (res.has("verified")) r.put("verified", res.optBoolean("verified"));
+                    if (res.has("submitted")) r.put("submitted", res.optBoolean("submitted"));
+                }
+                if (!isWait) {
+                    if (!a.has("expect")) s.awaitIdle(250, 1500, stepAt);
+                    String after = s.quickSig();
+                    if (before != null && after != null) r.put("changed", !before.equals(after));
+                }
+                r.put("ok", true);
+                // 等的条件没等到：后面的步骤是按「它成立」写的，不往下做
+                if (r.has("met") && !r.optBoolean("met")) { outSteps.put(r); stoppedAt = k; break; }
+            } catch (Exception e) {
+                r.put("ok", false); r.put("error", msgOf(e));
+                outSteps.put(r);
+                stoppedAt = k;
+                break;
+            }
+            outSteps.put(r);
+        }
+        JSONObject a2 = new JSONObject();
+        a2.put("observe", args.has("observe") ? args.optString("observe", "auto") : "auto");
+        JSONObject o = observeAfter(a2, sig0, null, 1500, 0);
+        o.put("steps", outSteps);
+        if (stoppedAt >= 0) o.put("stoppedAt", stoppedAt);
+        return o;
+    }
+    private JSONObject runStep(String op, JSONObject a) throws Exception {
+        switch (op) {
+            case "tap":            return opTap(a, false);
+            case "long_press":     return opTap(a, true);
+            case "swipe":          return opSwipe(a);
+            case "scroll":         return opScroll(a);
+            case "input":          return opInput(a);
+            case "key":            return opKey(a);
+            case "drag":           return opDrag(a);
+            case "pinch":          return opPinch(a);
+            case "element_action": return opElementAction(a);
+            case "open_app":       return opOpenApp(a);
+            case "wait":           Thread.sleep(Math.max(0, Math.min(a.optInt("ms", 500), 10000))); return null;
+            case "wait_for": {
+                BridgeAccessibilityService s = requireAcc();
+                JSONObject e = awaitExpect(s, a, 8000);
+                JSONObject o = new JSONObject(); o.put("met", e.optBoolean("met"));
+                return o;
+            }
+            default: throw new Exception("「" + op + "」不能放进连做多步里");
+        }
     }
 
     // —— 输入：Bridge 输入法优先，无障碍兜底；两条路都回读核对，提交如实回报 ——
@@ -730,6 +1008,12 @@ public class PhoneControlService extends Service {
         if (acc != null) target = byIndex ? acc.nodeOfIndex(index) : acc.focusedInput();
         if (byIndex && target == null) throw new Exception("编号 " + index + " 不是有效的输入框——请先看画面拿输入框的编号");
 
+        if (target != null) {
+            try {
+                Rect fb = new Rect(); target.getBoundsInScreen(fb);
+                if (fb.width() > 0 && fb.height() > 0) { makeWay(fb); FloatingShellService.fxType(fb); }
+            } catch (Exception ignored) {}
+        }
         InputOutcome out = new InputOutcome();
         StringBuilder a11yWhy = new StringBuilder();
         boolean done;
@@ -737,7 +1021,7 @@ public class PhoneControlService extends Service {
             // 指定了编号：先直接往那个节点写；不行就点它聚焦，再走输入法
             done = tryA11y(text, clear, submit, target, out, a11yWhy);
             if (!done && acc != null) {
-                try { acc.tapIndex(index, false, 0); Thread.sleep(350); } catch (Exception ignored) {}
+                try { acc.tapAt(acc.locate(index), false, 0); Thread.sleep(350); } catch (Exception ignored) {}
                 done = tryIme(text, clear, submit, acc.nodeOfIndex(index), out);
             }
         } else {
@@ -842,10 +1126,10 @@ public class PhoneControlService extends Service {
             a11yWarned = true;
             boolean settingOn = a11ySettingOn();
             // 点名「Bridge」：无障碍列表里显示的是 app 名（@string/app_name），不是品牌名 The Bridge。
-            postAlert(ID_A11Y_OFF, L.t(this, "手机操控的无障碍失效了", "Phone control lost Accessibility access"),
-                    settingOn ? L.t(this, "开关还开着但服务被系统停了：点这里，把 Bridge 的无障碍关掉再打开",
-                                    "The switch is on, but the system stopped the service. Tap here, then turn Bridge off and back on in Accessibility.")
-                              : L.t(this, "无障碍被关掉了，Claude 看不了屏也点不了：点这里重新打开",
+            postAlert(ID_A11Y_OFF, L.t(this, "手机操控的无障碍服务已失效", "Phone control lost Accessibility access"),
+                    settingOn ? L.t(this, "无障碍开关已开启，但服务已被系统停止。点击此处，将 Bridge 的无障碍关闭后重新开启。",
+                                    "Accessibility is on, but the system stopped the service. Tap here, then turn Bridge off and back on in Accessibility.")
+                              : L.t(this, "无障碍已关闭，Claude 无法读取或点按屏幕。点击此处重新开启。",
                                     "Accessibility is off, so Claude can’t read or tap the screen. Tap here to turn it back on."),
                     new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
         } catch (Exception ignored) {}
@@ -872,23 +1156,49 @@ public class PhoneControlService extends Service {
         try { NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE); if (nm != null) nm.cancel(id); } catch (Exception ignored) {}
     }
 
-    // —— 高危确认：悬浮胶囊展开 ✕/√ 卡片，阻塞等用户点 ——
-    // 悬浮壳在线才走：否则抛错，PC 端据此回退到聊天里的 AskUserQuestion。返回 {confirmed:bool}（超时按未确认）。
+    // —— 要用户点头的两种卡：高危确认、按应用授权。都阻塞等用户点（最多 120 秒）——
+    // 悬浮外壳在线才走：否则抛错，PC 端据此回退到聊天里问。
+    private int awaitChoice(java.util.function.Consumer<ShellView.ChoiceCb> ask) throws Exception {
+        final AtomicReference<Integer> result = new AtomicReference<>(null);
+        final CountDownLatch latch = new CountDownLatch(1);
+        ask.accept(which -> { result.compareAndSet(null, which); latch.countDown(); });
+        boolean answered = latch.await(120, TimeUnit.SECONDS);
+        Integer w = result.get();
+        if (!answered || w == null) { FloatingShellService.dismissAsk(); return -1; }
+        return w;
+    }
     private JSONObject opConfirm(JSONObject args) throws Exception {
         if (!FloatingShellService.RUNNING) throw new Exception("悬浮外壳未开启");
-        String q = args.optString("question", L.t(this, "确认执行该操作吗？", "Allow this action?"));
-        String detail = args.optString("detail", "");
-        String text = detail.isEmpty() ? q : q + "\n" + detail;
-        mainHandler.removeCallbacks(idleDormant);
-        final AtomicReference<Boolean> result = new AtomicReference<>(null);
-        final CountDownLatch latch = new CountDownLatch(1);
-        FloatingShellService.askConfirm(text, ok -> { result.compareAndSet(null, ok); latch.countDown(); });
-        boolean answered = latch.await(120, TimeUnit.SECONDS);
-        Boolean ok = result.get();
-        mainHandler.postDelayed(idleDormant, SHELL_IDLE_MS);
+        final String title = args.optString("title", "");
+        final String q = args.optString("question", L.t(this, "是否允许此操作？", "Allow this action?"));
+        final String detail = args.optString("detail", "");
+        final String yes = args.optString("yes", L.t(this, "允许", "Allow")), no = args.optString("no", L.t(this, "拒绝", "Deny"));
+        // 这次确认涉及画面上的哪几块：卡不压着它们，用户要看得见自己在确认什么
+        final java.util.ArrayList<Rect> focus = new java.util.ArrayList<>();
+        JSONArray refs = args.optJSONArray("refs");
+        BridgeAccessibilityService acc = BridgeAccessibilityService.instance;
+        if (refs != null && acc != null) for (int k = 0; k < refs.length(); k++) {
+            try { focus.add(acc.freshBoundsOf(refs.optInt(k, -1))); } catch (Exception ignored) {}
+        }
+        FloatingShellService.takeover(who.agent, who.label);
+        int w = awaitChoice(cb -> FloatingShellService.askConfirm(who.agent, title, q, detail, yes, no, focus, cb));
         JSONObject o = new JSONObject();
-        if (!answered || ok == null) { FloatingShellService.dismissConfirm(); o.put("confirmed", false); o.put("timedOut", true); }
-        else o.put("confirmed", ok.booleanValue());
+        if (w < 0) { o.put("confirmed", false); o.put("timedOut", true); }
+        else o.put("confirmed", w == 1);
+        return o;
+    }
+    private JSONObject opAuthorizeApp(JSONObject args) throws Exception {
+        if (!FloatingShellService.RUNNING) throw new Exception("悬浮外壳未开启");
+        final String pkg = args.optString("pkg", "");
+        if (pkg.isEmpty()) throw new Exception("没给包名");
+        final String label = args.optString("label", "").isEmpty() ? appLabel(pkg) : args.optString("label", "");
+        final boolean sensitive = PcPolicy.sensitive(pkg);
+        FloatingShellService.takeover(who.agent, who.label);
+        int w = awaitChoice(cb -> FloatingShellService.askApp(who.agent, label, sensitive, cb));
+        JSONObject o = new JSONObject();
+        if (w == 2 && !sensitive) { PcPolicy.allowAlways(this, pkg, label); PcPolicy.allowSession(who.owner, pkg); o.put("allow", "always"); }
+        else if (w >= 1) { PcPolicy.allowSession(who.owner, pkg); o.put("allow", "session"); }
+        else { o.put("allow", "deny"); if (w < 0) o.put("timedOut", true); }
         return o;
     }
 
@@ -912,6 +1222,7 @@ public class PhoneControlService extends Service {
         }
         Intent i = pm.getLaunchIntentForPackage(pkg);
         if (i == null) throw new Exception("该 app 无法启动：" + pkg);
+        FloatingShellService.fxKey("open", appLabel(pkg));
         startActivitySafe(i);
         JSONObject o = new JSONObject();
         o.put("pkg", pkg);
@@ -1191,6 +1502,39 @@ public class PhoneControlService extends Service {
     private void notifyEstop() { new Thread(() -> postEvent(getApplicationContext(), "estop", null)).start(); }
 
     // 给 PC 推一个事件（estop / crash）。同步小请求，2.5s 超时。读 SharedPreferences 自取地址+token。
+    /** 用户在话卡里回的一句话 → 发回那个会话。返回 null = 送到了；否则是没送到的原因（显示在卡上）。 */
+    static String postReply(Context ctx, String owner, String agent, String text) {
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences("bridge", Context.MODE_PRIVATE);
+            String base = sp.getString("bridge-server", "");
+            String token = sp.getString("bridge-token", null);
+            if (base == null || base.isEmpty() || token == null || token.isEmpty()) return L.t(ctx, "未连接服务器", "Not connected to the server");
+            base = base.replaceAll("/+$", "");
+            String dev = DeviceIdentity.id(ctx);
+            HttpURLConnection c = (HttpURLConnection) new URL(base + "/api/phone-control/event?device=" + enc(dev)).openConnection();
+            c.setRequestMethod("POST");
+            c.setRequestProperty("Authorization", "Bearer " + token);
+            c.setRequestProperty("X-Bridge-Device", dev);
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setConnectTimeout(6000); c.setReadTimeout(10000); c.setDoOutput(true);
+            JSONObject b = new JSONObject();
+            b.put("type", "reply"); b.put("owner", owner == null ? "" : owner); b.put("agent", agent == null ? "" : agent); b.put("text", text);
+            OutputStream os = c.getOutputStream(); os.write(b.toString().getBytes("UTF-8")); os.close();
+            int code = c.getResponseCode();
+            StringBuilder sb = new StringBuilder();
+            try {
+                BufferedReader r = new BufferedReader(new InputStreamReader(code < 400 ? c.getInputStream() : c.getErrorStream(), "UTF-8"));
+                String line; while ((line = r.readLine()) != null) sb.append(line);
+                r.close();
+            } catch (Exception ignored) {}
+            c.disconnect();
+            JSONObject res = null;
+            try { res = new JSONObject(sb.toString()); } catch (Exception ignored) {}
+            if (code == 200 && res != null && res.optBoolean("ok", false)) return null;
+            String err = res != null ? res.optString("error", "") : "";
+            return err.isEmpty() ? L.t(ctx, "发送失败", "Couldn’t send") : err;
+        } catch (Exception e) { return L.t(ctx, "发送失败", "Couldn’t send"); }
+    }
     static void postEvent(Context ctx, String type, String stack) {
         try {
             SharedPreferences sp = ctx.getSharedPreferences("bridge", Context.MODE_PRIVATE);
@@ -1281,8 +1625,8 @@ public class PhoneControlService extends Service {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(ctx, CH_CONTROL) : new Notification.Builder(ctx);
         b.setSmallIcon(R.drawable.ic_stat_bridge)
-         .setContentTitle(L.t(ctx, "Claude 可操控这台手机", "Claude can control this phone"))
-         .setContentText(DeviceIdentity.name(ctx) + L.t(ctx, " · 点此打开 app · 或点「停止操控」", " · Tap to open the app, or tap “Stop control”"))
+         .setContentTitle(L.t(ctx, "Claude 可操控此手机", "Claude can control this phone"))
+         .setContentText(DeviceIdentity.name(ctx))
          .setOngoing(true).setOnlyAlertOnce(true)
          .setContentIntent(openPi)
          .addAction(new Notification.Action.Builder(
@@ -1294,7 +1638,7 @@ public class PhoneControlService extends Service {
     private void stopControl() {
         running = false; RUNNING = false;
         try { getSharedPreferences("bridge", MODE_PRIVATE).edit().putBoolean("phoneControlOn", false).apply(); } catch (Exception ignored) {}
-        try { mainHandler.removeCallbacks(idleDormant); FloatingShellService.setAgentState("dormant"); } catch (Exception ignored) {}
+        try { mainHandler.removeCallbacks(idleRelease); FloatingShellService.release(); } catch (Exception ignored) {}
         try { mainHandler.removeCallbacks(imeRestore); } catch (Exception ignored) {}
         restorePrevIme();
         if (worker != null) worker.interrupt();
@@ -1305,8 +1649,8 @@ public class PhoneControlService extends Service {
     /** 前台服务被系统判超时（specialUse 正常不会触发，留作兜底）：必须自行停服，否则系统直接崩。 */
     @Override public void onTimeout(int startId) {
         try { opNotify(L.t(this, "手机操控已暂停", "Phone control paused"),
-                L.t(this, "系统限制了后台运行时长，请回到 app 重新开启操控",
-                        "The system limited how long it can run in the background. Open the app to turn phone control back on.")); } catch (Exception ignored) {}
+                L.t(this, "系统已限制后台运行时长，请返回应用重新开启手机操控。",
+                        "The system limited background run time. Open the app to turn phone control back on.")); } catch (Exception ignored) {}
         try { notifyEstop(); } catch (Exception ignored) {}
         stopControl();
     }

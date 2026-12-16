@@ -47,14 +47,27 @@ import { EnvHttpProxyAgent, Agent, setGlobalDispatcher, ProxyAgent } from 'undic
 import { KEEPALIVE, KEEPALIVE_LONG_IDLE, withWarm, retireDispatcher } from './upstream-conn.mjs';
 
 // 进程内 fetch 的全局出口：连接池调大空闲保留时间 + 模型上游保温（upstream-conn.mjs）。换出口时把旧的收掉。
-let currentGlobal = null, currentPlain = null, currentLongIdle = null;
+let currentGlobal = null, currentPlain = null, currentLongIdle = null, currentMake = null;
 /** 当前出口不带保温的那一层（同一个连接池）：订阅号上游代理用它——那条路 bridge 不许另发自己的请求，心跳也算。 */
 export const plainDispatcher = () => currentPlain;
 /** 同一出口、不保温、空闲连接留 3 分钟的另一个连接池（KEEPALIVE_LONG_IDLE）：给对端空闲回收很久、又不许发心跳的上游。 */
 export const longIdleDispatcher = () => currentLongIdle;
+/**
+ * 把长空闲连接池整个换新（同一出口），返回新池；旧池里空闲的连接随之关掉，在途的请求照常跑完。
+ * 给「请求发出去后对端一声不吭」用：连接在代理那头已经断了却没回断开，留在池里的同批连接多半也一样，不能再借。
+ * 出口还没装好时回 null。
+ */
+export function renewLongIdleDispatcher() {
+  if (!currentMake) return null;
+  const prev = currentLongIdle;
+  currentLongIdle = currentMake(KEEPALIVE_LONG_IDLE);
+  retireDispatcher(prev);
+  return currentLongIdle;
+}
 // make(连接池参数) → 新连接池：长空闲那份要和全局出口走同一条代理，所以两份按同一个造法各造一个
 function installGlobal(make) {
   const prev = currentGlobal, prevLong = currentLongIdle;
+  currentMake = make;
   const agent = make(KEEPALIVE);
   currentPlain = agent;
   currentLongIdle = make(KEEPALIVE_LONG_IDLE);
@@ -303,13 +316,13 @@ export function outboundHint(err) {
   const msg = String((err && (err.message || err)) || '');
   if (!/Request not allowed|403/.test(msg)) return '';
   if (state.proxy) {
-    return '（出站正走代理 ' + state.proxy + '，但仍被网关拒绝——多半是代理节点所在地区不被支持，换个节点试试）';
+    return '（当前经代理 ' + state.proxy + ' 出站，但仍被网关拒绝，可能是代理节点所在地区不受支持，请更换节点）';
   }
   // verified=false 的直连 ≠ 「TUN 兜底中」，而是「压根没验证出可用出口」——别再让人
   // 以为直连是正常状态（2026-08-24：实测 TUN 断开时直连 googleapis 100% 失败）。
   return state.verified
-    ? '（当前是直连出站且已验证可出海，但仍被网关拒绝——多半是出口 IP 所在地区不被支持）'
-    : '（当前没有已验证的出口：本地代理端口探不到、直连也打不通探针。请开启 Clash 的 TUN 模式或让混合端口可用，bridge 会在 1 分钟内自动接上）';
+    ? '（当前为直连出站且已验证可访问外网，但仍被网关拒绝，可能是出口 IP 所在地区不受支持）'
+    : '（当前没有已验证的出站线路：未检测到本地代理端口，直连也无法连通探测地址。请开启 Clash 的 TUN 模式或启用混合端口，Bridge 将在 1 分钟内自动连接）';
 }
 
 // 立刻重新探测一次（切了 Clash 想马上生效时用）。

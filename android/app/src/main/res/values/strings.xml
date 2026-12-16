@@ -2,8 +2,8 @@
 <resources>
     <string name="app_name">Bridge</string>
     <!-- 无障碍服务（手机操控 Tier 3 读屏/点按）在系统设置里显示的说明 -->
-    <string name="accessibility_desc">开启后，Claude 才能读取屏幕上的内容并代你点按、滑动、输入，完成「打开 app 并操作」这类任务。仅在你打开「手机操控」时使用；可随时在此关闭。</string>
+    <string name="accessibility_desc">开启后，Claude 可读取屏幕内容并代你点按、滑动和输入，以完成打开应用并操作等任务。仅在「手机操控」开启时使用，可随时在此关闭。</string>
     <!-- Bridge 隐形输入法（手机操控文本注入）在系统设置里显示的名称与子类型 -->
     <string name="ime_label">Bridge 输入法</string>
-    <string name="ime_subtype">Bridge 文本注入</string>
+    <string name="ime_subtype">Bridge 文本输入</string>
 </resources>

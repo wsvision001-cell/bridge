@@ -13,6 +13,8 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const http = require('node:http');
 const https = require('node:https');
+const net = require('node:net');
+const tls = require('node:tls');
 const { createHash } = require('node:crypto');
 const { t } = require('./i18n.cjs');
 
@@ -37,28 +39,157 @@ function readPlan(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, '')); } catch { return null; }
 }
 
+// —— 走代理（2026-12-15）——
+// Node 的 fetch(undici) 和 https.request 都不看系统代理 / Clash：直连 GitHub 不稳的网络里，实测下到一半
+// 就 connect ETIMEDOUT / 连接重置。代理由调用方经 deps 传进来（deps.proxy 或 deps.proxyFor(url)，
+// main.cjs 用 Electron 的 resolveProxy + 本机代理端口探测给出），这里只认 HTTP 代理，
+// 用 CONNECT 隧道把每条连接（探针、每个分块、单流）都挂上去。没给代理 = 原来的直连，一行不变。
+
+// 'http://h:p' / 'h:p' / Chromium PAC 串 'PROXY h:p; DIRECT' → { host, port }；认不出（SOCKS、HTTPS 代理、DIRECT）→ null
+function parseProxy(value) {
+  const s = String(value || '').trim();
+  if (!s) return null;
+  const first = s.split(';')[0].trim();
+  let m = /^PROXY\s+(\S+)$/i.exec(first);
+  let hostPort = m ? m[1] : null;
+  if (!hostPort) {
+    m = /^http:\/\/([^/?#]+)\/?$/i.exec(first);
+    if (m) hostPort = m[1].replace(/^[^@]*@/, '');
+    else if (/^[^\s:/]+:\d+$/.test(first)) hostPort = first;
+  }
+  if (!hostPort) return null;
+  const hp = /^\[?([^\]]+?)\]?:(\d+)$/.exec(hostPort);
+  if (!hp) return null;
+  const port = Number(hp[2]);
+  if (!(port > 0 && port < 65536)) return null;
+  return { host: hp[1], port };
+}
+function proxyLabel(p) { return p ? `${p.host}:${p.port}` : ''; }
+
+// 经代理开一条到 host:port 的 CONNECT 隧道，回调拿到已打通的裸 socket
+function openTunnel(proxy, host, port, timeoutMs, cb) {
+  const sock = net.connect({ host: proxy.host, port: proxy.port });
+  let buf = Buffer.alloc(0);
+  let done = false;
+  const finish = (error) => {
+    if (done) return;
+    done = true;
+    sock.removeListener('data', onData);
+    sock.setTimeout(0);
+    if (error) { sock.destroy(); cb(error); } else cb(null, sock);
+  };
+  const onData = (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    const at = buf.indexOf('\r\n\r\n');
+    if (at < 0) { if (buf.length > 16384) finish(new Error(t('代理 CONNECT 返回 {status}', { status: '?' }))); return; }
+    const status = Number(/^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(buf.subarray(0, at).toString('latin1'))?.[1] || 0);
+    if (status !== 200) return finish(new Error(t('代理 CONNECT 返回 {status}', { status: status || '?' })));
+    const rest = buf.subarray(at + 4);
+    if (rest.length) sock.unshift(rest);
+    finish(null);
+  };
+  sock.setTimeout(timeoutMs, () => finish(new Error(t('连接代理超时'))));
+  sock.once('error', (e) => finish(e));
+  sock.once('close', () => finish(new Error(t('代理已断开连接'))));
+  sock.on('connect', () => {
+    const target = `${host.includes(':') ? `[${host}]` : host}:${port}`;
+    sock.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\nProxy-Connection: keep-alive\r\n\r\n`);
+  });
+  sock.on('data', onData);
+}
+
+// 一个经代理隧道建连接的 Agent（https 目标在隧道里再握 TLS）。Agent 的 createConnection 允许走回调异步给 socket。
+function makeTunnelAgent(proxy, isTls, opts = {}, timeoutMs = 20_000) {
+  const Ctor = isTls ? https.Agent : http.Agent;
+  const agent = new Ctor(opts);
+  agent.createConnection = (options, cb) => {
+    const host = options.host || options.hostname || 'localhost';
+    const port = Number(options.port) || (isTls ? 443 : 80);
+    openTunnel(proxy, host, port, timeoutMs, (error, sock) => {
+      if (error) return cb(error);
+      if (!isTls) return cb(null, sock);
+      const servername = options.servername || (net.isIP(host) ? undefined : host);
+      const tlsSock = tls.connect({ ...options, host, port, socket: sock, servername });
+      cb(null, tlsSock);
+    });
+    return undefined;
+  };
+  return agent;
+}
+
+// 按 deps.proxy 给某个地址挑一次性 Agent（探针、单流、跨协议跳转用；分块走各自的常驻 Agent）
+function oneShotAgent(u, deps) {
+  if (!deps.proxy) return undefined;
+  return makeTunnelAgent(deps.proxy, u.protocol === 'https:', { keepAlive: false }, deps.timeoutMs || 20_000);
+}
+
+// 经代理的 GET：跟随跳转，拿到最终应答（IncomingMessage）。idleMs 同时管连接和读数据的停顿。
+function proxiedGet(url, headers, deps, idleMs, hops = 0) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const mod = u.protocol === 'https:' ? https : http;
+    const agent = oneShotAgent(u, deps);
+    const req = mod.request(u, { agent, headers });
+    let settled = false;
+    const fail = (error) => { if (settled) return; settled = true; req.destroy(); agent?.destroy(); reject(error); };
+    req.setTimeout(idleMs, () => { const e = new Error(t('连接超时')); req.destroy(e); fail(e); });
+    req.on('error', fail);
+    req.on('response', (res) => {
+      if (settled) return;
+      const location = res.headers.location;
+      if (REDIRECT_STATUSES.has(res.statusCode) && location && hops < MAX_REDIRECTS) {
+        let next = null;
+        try { next = new URL(location, u); } catch { /* 坏跳转按普通应答交回 */ }
+        if (next && (next.protocol === 'https:' || next.protocol === 'http:')) {
+          settled = true;
+          res.resume();
+          req.setTimeout(0);
+          agent?.destroy();
+          return resolve(proxiedGet(next.href, headers, deps, idleMs, hops + 1));
+        }
+      }
+      settled = true;
+      res.on('close', () => agent?.destroy());
+      resolve(res);
+    });
+    req.end();
+  });
+}
+
 /**
  * 探针：一个字节的 Range 请求。
  * 206 → 能分块，并从 Content-Range 拿权威总长；
  * 200 → 对端把 Range 吞了（body 是整包，必须立刻 cancel，别把 200MB 读进内存）。
  */
 async function probeRange(url, fallbackTotal = 0, deps = {}) {
-  const doFetch = deps.fetchImpl || fetch;
-  const response = await doFetch(url, {
-    cache: 'no-store',
-    headers: { Range: 'bytes=0-0' },
-    signal: AbortSignal.timeout(deps.timeoutMs || 20_000),
-  });
-  if (!response.ok) {
-    try { await response.body?.cancel(); } catch { /* 忽略 */ }
-    throw new Error(t('更新服务返回 {status}', { status: response.status }));
+  let status; let header; let cancel;
+  if (deps.proxy) {
+    const res = await proxiedGet(url, { Range: 'bytes=0-0', 'Cache-Control': 'no-store', 'Accept-Encoding': 'identity' },
+      deps, deps.timeoutMs || 20_000);
+    status = res.statusCode;
+    header = (name) => { const v = res.headers[name]; return v == null ? null : String(v); };
+    cancel = async () => { res.destroy(); };
+  } else {
+    const doFetch = deps.fetchImpl || fetch;
+    const response = await doFetch(url, {
+      cache: 'no-store',
+      headers: { Range: 'bytes=0-0' },
+      signal: AbortSignal.timeout(deps.timeoutMs || 20_000),
+    });
+    status = response.status;
+    header = (name) => response.headers.get(name);
+    cancel = async () => { await response.body?.cancel(); };
   }
-  const cr = /\/(\d+)\s*$/.exec(response.headers.get('content-range') || '');
+  if (status < 200 || status > 299) {
+    try { await cancel(); } catch { /* 忽略 */ }
+    throw new Error(t('更新服务返回 {status}', { status }));
+  }
+  const cr = /\/(\d+)\s*$/.exec(header('content-range') || '');
   let total = Number(fallbackTotal) || 0;
   let ranged = false;
-  if (response.status === 206 && cr) { ranged = true; total = Number(cr[1]) || total; }
-  else if (response.headers.get('content-length')) total = Number(response.headers.get('content-length')) || total;
-  try { await response.body?.cancel(); } catch { /* 忽略 */ }
+  if (status === 206 && cr) { ranged = true; total = Number(cr[1]) || total; }
+  else if (header('content-length')) total = Number(header('content-length')) || total;
+  try { await cancel(); } catch { /* 忽略 */ }
   return { ranged: ranged && total > 0, total };
 }
 
@@ -71,8 +202,9 @@ async function probeRange(url, fallbackTotal = 0, deps = {}) {
  * TCP 各自跑各自的拥塞窗口」来绕开单流在高 RTT 链路上的 BDP 天花板。所以这里退回
  * node:http(s)，用 maxSockets:1 的独立 Agent 把「一路一条连接」钉死。
  */
-function makeAgent(url) {
+function makeAgent(url, deps = {}) {
   const isTls = new URL(url).protocol === 'https:';
+  if (deps.proxy) return makeTunnelAgent(deps.proxy, isTls, { keepAlive: true, maxSockets: 1, maxFreeSockets: 1 }, deps.timeoutMs || 20_000);
   const Ctor = isTls ? https.Agent : http.Agent;
   return new Ctor({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1 });
 }
@@ -90,7 +222,15 @@ function fetchChunkInto(url, fh, start, end, onBytes, deps = {}, hops = 0) {
     const u = new URL(url);
     const mod = u.protocol === 'https:' ? https : http;
     // 这一路的 Agent 是按首个地址的协议建的；跳到另一种协议就用默认 Agent（https.Agent 喂给 http.request 会直接抛错）
-    const agent = deps.agent && (deps.agent instanceof https.Agent) === (u.protocol === 'https:') ? deps.agent : undefined;
+    // 走代理时，跨协议跳转也得经代理：临时建一个一次性的隧道 Agent，这块结束就销毁
+    const own = deps.agent && (deps.agent instanceof https.Agent) === (u.protocol === 'https:') ? deps.agent : undefined;
+    const temp = own ? undefined : oneShotAgent(u, deps);
+    const agent = own || temp;
+    if (temp) {
+      const destroyTemp = () => { try { temp.destroy(); } catch { /* 忽略 */ } };
+      resolve = ((r) => (v) => { destroyTemp(); r(v); })(resolve);
+      reject = ((r) => (e) => { destroyTemp(); r(e); })(reject);
+    }
     const req = mod.request(u, {
       agent,
       headers: {
@@ -107,7 +247,7 @@ function fetchChunkInto(url, fh, start, end, onBytes, deps = {}, hops = 0) {
       reject(error);
     };
     // socket 空闲计时：隧道抖动时连接常「不断也不动」，光等 TCP 自己超时要好几分钟。
-    req.setTimeout(stallMs, () => fail(new Error(t('分块停顿超时'))));
+    req.setTimeout(stallMs, () => fail(new Error(t('下载分块超时'))));
     req.on('error', fail);
     req.on('response', (res) => {
       const location = res.headers.location;
@@ -126,7 +266,7 @@ function fetchChunkInto(url, fh, start, end, onBytes, deps = {}, hops = 0) {
       // 206 之外一律当失败：200 说明对端把 Range 吞了，整包塞进来会覆盖别的分块。
       // 跳不过去的 3xx（没有 Location / 跳太多次）也交给单流——它用 fetch，会自己跟随跳转。
       if (res.statusCode !== 206) {
-        const error = new Error(t('分块响应 {status}', { status: res.statusCode }));
+        const error = new Error(t('下载分块返回 {status}', { status: res.statusCode }));
         error.noRange = res.statusCode === 200 || (res.statusCode >= 300 && res.statusCode < 400);
         res.resume();
         return fail(error);
@@ -134,7 +274,7 @@ function fetchChunkInto(url, fh, start, end, onBytes, deps = {}, hops = 0) {
       let pos = start;
       res.on('data', (buf) => {
         if (settled) return;
-        if (pos + buf.length - 1 > end) return fail(new Error(t('分块返回了超出请求范围的数据')));
+        if (pos + buf.length - 1 > end) return fail(new Error(t('下载分块返回的数据超出请求范围')));
         const at = pos;
         pos += buf.length;
         res.pause();                          // 落盘期间别再收，保证写入顺序与背压
@@ -143,11 +283,11 @@ function fetchChunkInto(url, fh, start, end, onBytes, deps = {}, hops = 0) {
           fail,
         );
       });
-      res.on('aborted', () => fail(new Error(t('分块连接被中断'))));
+      res.on('aborted', () => fail(new Error(t('下载分块连接已中断'))));
       res.on('error', fail);
       res.on('end', () => {
         if (settled) return;
-        if (pos !== end + 1) return fail(new Error(t('分块不完整（{got}/{want}）', { got: pos - start, want: end - start + 1 })));
+        if (pos !== end + 1) return fail(new Error(t('下载分块不完整（{got}/{want}）', { got: pos - start, want: end - start + 1 })));
         settled = true;
         req.setTimeout(0);                    // 别让计时器留在池化 socket 上
         resolve(pos - start);
@@ -193,9 +333,11 @@ async function downloadRanged(url, partial, total, latest, onProgress, deps = {}
   let agents = [];
   try {
     await fh.truncate(total);
-    const savePlan = () => fsp.writeFile(plan, JSON.stringify({
+    // 排队写：几路同时完成时并发 writeFile 同一个文件会写花（Windows 上实测 JSON 损坏 → 续传全丢）
+    let planChain = Promise.resolve();
+    const savePlan = () => (planChain = planChain.then(() => fsp.writeFile(plan, JSON.stringify({
       version: latest.version, size: total, sha256: latest.sha256 || '', chunkBytes, done: [...done],
-    })).catch(() => { /* 计划文件丢了最多是不能续传 */ });
+    }))).catch(() => { /* 计划文件丢了最多是不能续传 */ }));
 
     const queue = chunks.map((_, i) => i).filter((i) => !done.has(i));
     let cursor = 0;
@@ -228,7 +370,7 @@ async function downloadRanged(url, partial, total, latest, onProgress, deps = {}
       }
     };
     const lanes = Math.min(workers, Math.max(1, queue.length));
-    agents = Array.from({ length: lanes }, () => makeAgent(url));
+    agents = Array.from({ length: lanes }, () => makeAgent(url, deps));
     await Promise.all(Array.from({ length: lanes }, worker));
     if (fatal) {
       if (noRange) return { ok: false, resumedBytes };
@@ -243,6 +385,7 @@ async function downloadRanged(url, partial, total, latest, onProgress, deps = {}
 
 // 老路：一条流从头拉到尾。对端不支持 Range 时的兜底，没有续传。
 async function downloadSingleStream(url, partial, total, onProgress, deps = {}) {
+  if (deps.proxy) return downloadSingleStreamProxied(url, partial, total, onProgress, deps);
   const doFetch = deps.fetchImpl || fetch;
   await fsp.rm(partial, { force: true }).catch(() => {});
   const response = await doFetch(url, { cache: 'no-store' });
@@ -267,13 +410,72 @@ async function downloadSingleStream(url, partial, total, onProgress, deps = {}) 
   if (total && received !== total) throw new Error(t('下载不完整（{received}/{total}）', { received, total }));
 }
 
+// 单流的代理版：fetch 挂不上隧道，改用 node:http(s) + 隧道 Agent，语义同上（跟随跳转、失败抛错、不续传）
+async function downloadSingleStreamProxied(url, partial, total, onProgress, deps) {
+  await fsp.rm(partial, { force: true }).catch(() => {});
+  const res = await proxiedGet(url, { 'Cache-Control': 'no-store', 'Accept-Encoding': 'identity' }, deps, deps.stallMs || DEFAULT_STALL_MS);
+  if (res.statusCode < 200 || res.statusCode > 299) {
+    res.destroy();
+    throw new Error(t('下载更新失败（{status}）', { status: String(res.statusCode) }));
+  }
+  const out = fs.createWriteStream(partial, { flags: 'wx' });
+  let received = 0;
+  try {
+    await new Promise((resolve, reject) => {
+      res.on('aborted', () => reject(new Error(t('下载分块连接已中断'))));
+      res.on('error', reject);
+      res.on('data', (buf) => {
+        received += buf.length;
+        if (!out.write(buf)) { res.pause(); out.once('drain', () => res.resume()); }
+        onProgress(received);
+      });
+      res.on('end', resolve);
+      res.on('close', () => { if (!res.complete) reject(new Error(t('下载分块连接已中断'))); });
+    });
+    await new Promise((resolve, reject) => out.end((error) => error ? reject(error) : resolve()));
+  } catch (error) {
+    res.destroy();
+    out.destroy();
+    throw error;
+  }
+  if (total && received !== total) throw new Error(t('下载不完整（{received}/{total}）', { received, total }));
+}
+
 // 日志里绝不能出现设备令牌：中继地址长这样 https://…/d/<token>/client/download。
 function maskUrl(u) {
   return String(u).replace(/\/d\/[A-Za-z0-9_-]{8,}/, '/d/…').replace(/\?.*$/, '');
 }
 
-// 从一个源把包下到 partial（分块优先、必要时单流）。
+// 这个源该走的代理：deps.proxyFor(url)（调用方按地址判，本机/局域网的中继会给空）优先，其次固定的 deps.proxy
+async function pickProxy(url, deps) {
+  let raw = deps.proxy || '';
+  if (typeof deps.proxyFor === 'function') {
+    try { raw = (await deps.proxyFor(url)) || ''; } catch { raw = ''; }
+  }
+  return typeof raw === 'object' && raw && raw.host && raw.port ? { host: raw.host, port: Number(raw.port) } : parseProxy(raw);
+}
+
+// 从一个源把包下到 partial（分块优先、必要时单流）。有代理先走代理，网络类失败再直连试一次；
+// 分块进度（.partial + 计划文件）两条路共用，代理下到一半挂了，直连从断点接着下。
 async function downloadFrom(url, partial, total, latest, onProgress, deps) {
+  const log = deps.log || (() => {});
+  const proxy = await pickProxy(url, deps);
+  const routes = proxy ? [proxy, null] : [null];
+  for (let i = 0; i < routes.length; i++) {
+    const via = routes[i];
+    try {
+      if (via) log(`[update] 经代理 ${proxyLabel(via)} 下载 ${maskUrl(url)}`);
+      else if (i > 0) log(`[update] 代理不通，改直连再试一次：${maskUrl(url)}`);
+      return await downloadVia(url, partial, total, latest, onProgress, { ...deps, proxy: via });
+    } catch (error) {
+      if (error.noFallback || i === routes.length - 1) throw error;
+      log(`[update] 经代理 ${proxyLabel(via)} 失败：${error.message}`);
+    }
+  }
+  throw new Error(t('无可用的下载源'));
+}
+
+async function downloadVia(url, partial, total, latest, onProgress, deps) {
   const log = deps.log || (() => {});
   const plan = `${partial}.json`;
   const probe = await probeRange(url, total, deps);
@@ -281,7 +483,9 @@ async function downloadFrom(url, partial, total, latest, onProgress, deps) {
   const size = probe.total || Number(total) || 0;
   // 长度对不上就别下了——多半是镜像上放的还是上一版，下完也只会 sha 不过。
   if (latest.size && size && Number(latest.size) !== size) {
-    throw new Error(t('长度不符（{size} ≠ 清单里的 {expected}）', { size, expected: latest.size }));
+    const error = new Error(t('文件大小不符（{size}，清单中为 {expected}）', { size, expected: latest.size }));
+    error.noFallback = true;                    // 内容问题，换条路也一样
+    throw error;
   }
   let resumedBytes = 0;
   try {
@@ -318,7 +522,7 @@ async function downloadInstaller({ url, urls, partial, total, latest, onProgress
   const log = deps.log || (() => {});
   const plan = `${partial}.json`;
   const sources = (Array.isArray(urls) && urls.length ? urls : [url]).filter(Boolean);
-  let lastError = new Error(t('没有可用的下载源'));
+  let lastError = new Error(t('无可用的下载源'));
   for (let i = 0; i < sources.length; i++) {
     const src = sources[i];
     const last = i === sources.length - 1;
@@ -330,7 +534,7 @@ async function downloadInstaller({ url, urls, partial, total, latest, onProgress
         // 内容不可信：整份作废（不能留着续传，否则会一直续一个坏文件）。
         await fsp.rm(partial, { force: true }).catch(() => {});
         await fsp.rm(plan, { force: true }).catch(() => {});
-        throw new Error(t('包校验失败（sha256 不符）'));
+        throw new Error(t('安装包校验失败（SHA-256 不符）'));
       }
       return { ...out, source: src, digest };
     } catch (error) {
@@ -345,5 +549,6 @@ async function downloadInstaller({ url, urls, partial, total, latest, onProgress
 
 module.exports = {
   downloadInstaller, downloadFrom, downloadRanged, downloadSingleStream, probeRange, fileSha256, maskUrl,
+  parseProxy, makeTunnelAgent,
   DEFAULT_WORKERS, DEFAULT_CHUNK_BYTES,
 };

@@ -158,6 +158,25 @@ const macSecureOrigins = macSecureOrigin.applySecureOrigins({ app, clientHome: C
 // 同一串首开对照：默认 9 次 >20ms 等待、最长停帧 624ms；不进沙箱 0 次。GpuAppContainer 开关都不管用，SkiaGraphite 更糟。
 // 代价：内置浏览器打开外部网页时 GPU 进程少一层隔离（渲染进程沙箱照旧）。BRIDGE_GPU_SANDBOX=1 可恢复沙箱。
 if (process.platform === 'win32' && process.env.BRIDGE_GPU_SANDBOX !== '1') app.commandLine.appendSwitch('disable-gpu-sandbox');
+// 全屏窗口比显示器高 1px（2026-12-15，推测性修复，待维护者在 5090 + 5120×1440@239Hz 上确认）：关掉视频叠加层后，
+// 放视频不闪了，但「退出全屏 / 全屏里关掉播放器」还会整屏闪。全屏时页面的交换链恰好等于整块显示器，DWM 会把它
+// 提成独立翻转（independent flip / 直接上硬件平面），NVIDIA 对没有驱动配置的 exe 随之切 G-SYNC/VRR 或重排平面；
+// 退出全屏降回合成 = 再切一次，就是那一下闪。Edge 有驱动侧应用配置兜着。交换链比显示器多一行就不满足独立翻转条件，
+// 全程由 DWM 合成，进出全屏不再切显示模式；多出的那一行在屏幕外看不见。BRIDGE_FS_IFLIP=1 可恢复原样。
+if (process.platform === 'win32' && process.env.BRIDGE_FS_IFLIP !== '1') {
+  app.on('browser-window-created', (_e, w) => {
+    w.on('enter-full-screen', () => {
+      // Windows 上这个事件在真正切全屏之前发（Electron 先通知再 SetFullscreen），等这一轮走完再改尺寸
+      setTimeout(() => {
+        try {
+          if (w.isDestroyed() || !w.isFullScreen()) return;
+          const d = require('electron').screen.getDisplayMatching(w.getBounds()).bounds;
+          w.setBounds({ x: d.x, y: d.y, width: d.width, height: d.height + 1 });
+        } catch {}
+      }, 0);
+    });
+  });
+}
 
 let win = null;
 let setupWin = null;   // 本机服务端「访问信息」小窗（server-setup.html?mode=access），见 openServerSetup
@@ -436,7 +455,7 @@ function localSetupSender(e) {
   return kind === 'managed' || kind === '';
 }
 function requireLocalSetup(e) {
-  if (!localSetupSender(e)) throw new Error(t('只有这台电脑上的本机服务端设置页能用这个功能'));
+  if (!localSetupSender(e)) throw new Error(t('仅此电脑上的本机服务端设置页可使用此功能'));
 }
 
 // S6：主窗口停在设置向导上时（首次设置的启动进度 → 公网访问 → 完成页；重新配置的编辑页），服务就绪后不自动切主页——
@@ -468,20 +487,20 @@ function connectionPublicState() {
 // 连接页上「测试连接」：看这个地址是不是一台 bridge 服务端（/healthz 应答 + /api/auth 认得出）。
 async function probeServerOrigin(raw) {
   const origin = serverLink.normalizeOrigin(raw);
-  if (!origin) return { ok: false, error: t('地址不对：要 https://… 形式的完整地址（http 只允许本机或局域网）') };
+  if (!origin) return { ok: false, error: t('地址无效。请输入以 https:// 开头的完整地址，仅本机或局域网地址可使用 http。') };
   const { net } = require('electron');
   const local = serverLink.isPrivateHost(new URL(origin).hostname);
   const get = (p) => (local ? fetch(origin + p, { cache: 'no-store', signal: AbortSignal.timeout(6000) })
     : net.fetch(origin + p, { cache: 'no-store', signal: AbortSignal.timeout(10000) }));
   try {
     const h = await get('/healthz');
-    if (!h.ok) return { ok: false, origin, error: t('服务器应答 {status}，看起来不是 bridge', { status: h.status }) };
+    if (!h.ok) return { ok: false, origin, error: t('服务器返回 {status}，可能不是 Bridge 服务器', { status: h.status }) };
     const a = await get('/api/auth');
     const body = await a.json().catch(() => null);
-    if (!body || !('kind' in body || 'agents' in body)) return { ok: false, origin, error: t('这个地址不是 bridge 服务端') };
+    if (!body || !('kind' in body || 'agents' in body)) return { ok: false, origin, error: t('此地址不是 Bridge 服务器') };
     return { ok: true, origin, multiUser: Boolean(body.features?.multiUser) };
   } catch (error) {
-    return { ok: false, origin, error: t('连不上：{reason}', { reason: String(error?.message || error) }) };
+    return { ok: false, origin, error: t('无法连接：{reason}', { reason: String(error?.message || error) }) };
   }
 }
 
@@ -490,7 +509,7 @@ async function setServerConnection(payload) {
   const kind = payload.kind === 'managed' ? 'managed' : 'remote';
   let server;
   if (kind === 'managed') {
-    if (!serverLink.hasServerComponent(INSTALL_ROOT)) return { ok: false, error: t('这台电脑上没装服务端组件，请重新安装并勾选「同时在本机装服务端」') };
+    if (!serverLink.hasServerComponent(INSTALL_ROOT)) return { ok: false, error: t('此电脑未安装服务端组件，请重新安装并勾选「同时在本机安装 Bridge 服务端」') };
     server = { kind: 'managed' };
   } else {
     const probe = await probeServerOrigin(payload.origin);
@@ -507,7 +526,7 @@ async function setServerConnection(payload) {
   const before = serverOrigin();
   // 改连远端后 serverConfig() 就读不到本机服务端的令牌了：先记下，停沿用来的实例时要用它认 self
   const ownToken = spec.kind === 'managed' ? String(serverConfig().token || '') : '';
-  if (!saveServerChoice(server)) return { ok: false, error: t('写不进配置，看 desktop.log') };
+  if (!saveServerChoice(server)) return { ok: false, error: t('配置保存失败，请查看 desktop.log') };
   log(`[server] 改连 ${server.kind === 'managed' ? '本机服务端' : server.origin}`);
   // 换了服务器：设备通道断开（令牌按 origin 各存一份，回到旧服务器时还认），本机服务端子进程按需停/起，旧服的独立分页窗口一并收掉
   if (before !== serverOrigin()) {
@@ -644,9 +663,9 @@ async function requestLocalPcOptions(patch) {
   if (cur.scope === 'apps' && next.scope === 'all') {
     const result = await dialog.showMessageBox(win && win.isVisible() ? win : undefined, {
       type: 'warning',
-      title: t('不再按应用授权'),
-      message: t('改成「不限制」后，agent 在「控制」档下可以直接操作这台电脑上的任何程序，不再逐个询问。'),
-      buttons: [t('改成不限制'), t('取消')],
+      title: t('不再按应用授权？'),
+      message: t('改为「不限制」后，「控制」档位下的 agent 可直接操作此电脑上的任何程序，不再逐个确认。'),
+      buttons: [t('改为不限制'), t('取消')],
       defaultId: 1,
       cancelId: 1,
     });
@@ -719,13 +738,13 @@ async function askLocalPcAppConsent(app, action, who = {}) {
     if (app.title && !app.launch) lines.push(t('窗口：{title}', { title: clipText(app.title, 60) }));
     if (who.title) lines.push(t('来自会话「{title}」。', { title: who.title }));
     lines.push(sensitive
-      ? t('这是密码管理、系统安全或凭据类的程序，只能按会话放行。「本会话允许」：这个会话一小时内不再询问。')
-      : t('「本会话允许」：这个会话一小时内不再询问。「始终允许」：以后操作这个程序都不再询问，可以在 设置 › 设备 里移除。'));
+      ? t('此程序属于密码管理、系统安全或凭据类，仅可按会话授权。「本会话允许」：此会话 1 小时内不再询问。')
+      : t('「本会话允许」：此会话 1 小时内不再询问。「始终允许」：此后操作该程序不再询问，可在「设置 › 设备」中移除。'));
     const buttons = sensitive ? [t('本会话允许'), t('拒绝')] : [t('本会话允许'), t('始终允许'), t('拒绝')];
     const r = await dialog.showMessageBox(parent, {
       type: 'question',
-      title: t('{name} 想操作「{app}」', { name, app: label }),
-      message: app.launch ? t('{name} 想启动「{app}」', { name, app: label }) : t('{name} 想操作「{app}」', { name, app: label }),
+      title: t('{name} 请求操作「{app}」，是否允许？', { name, app: label }),
+      message: app.launch ? t('{name} 请求启动「{app}」，是否允许？', { name, app: label }) : t('{name} 请求操作「{app}」，是否允许？', { name, app: label }),
       detail: lines.join('\n'),
       buttons,
       defaultId: buttons.length - 1,
@@ -1011,8 +1030,8 @@ function showLocalPcIndicator() {
     overlay: Date.now() < (localPcState.desktopUntil || 0) || localPcInFlight > 0,
     title: acting ? t('{name} 正在操作电脑', { name }) : t('{name} 正在查看屏幕', { name }),
     stopLabel: t('停止'), stoppedLabel: t('已停止'), shortcut: shortcut || '',
-    stopHint: (shortcut ? t('立即停止 agent 操作这台电脑（{shortcut}）', { shortcut }) : t('立即停止 agent 操作这台电脑'))
-      + (localPcEscReady() ? t('；按键盘上的 Esc 可以叫停当前这一步') : ''),
+    stopHint: (shortcut ? t('立即停止 agent 操作此电脑（{shortcut}）', { shortcut }) : t('立即停止 agent 操作此电脑'))
+      + (localPcEscReady() ? t('；按 Esc 可中止当前步骤') : ''),
   });
 }
 function hideLocalPcIndicator() { localPcIndicator?.hide('local'); }
@@ -1045,11 +1064,11 @@ function noteLocalPcAction(action, source, { acting = false, desktop = false } =
         const source = localPcState.source || 'Agent';
         const shortcut = localPcStopShortcut();
         new Notification({
-          title: t('{source} 开始使用这台电脑', { source: localPcSourceName(source) }),
+          title: t('{source} 已开始使用此电脑', { source: localPcSourceName(source) }),
           body: (shortcut
-            ? t('屏幕上方的状态条会一直显示它在做什么。随时点状态条的「停止」或托盘，或按 {shortcut}急停。', { shortcut })
-            : t('屏幕上方的状态条会一直显示它在做什么。随时点状态条的「停止」或托盘急停。'))
-            + (localPcEscReady() ? t('它动手时按 Esc 可以叫停。') : ''),
+            ? t('屏幕顶部的状态栏显示 agent 的当前操作。可随时通过状态栏中的「停止」、系统托盘或快捷键 {shortcut} 停止。', { shortcut })
+            : t('屏幕顶部的状态栏显示 agent 的当前操作。可随时通过状态栏中的「停止」或系统托盘停止。'))
+            + (localPcEscReady() ? t('agent 操作时可按 Esc 中止。') : ''),
         }).show();
       }
     } catch {}
@@ -1077,12 +1096,12 @@ async function requestLocalPcMode(mode) {
     const shortcut = localPcStopShortcut();
     const result = await dialog.showMessageBox(win && win.isVisible() ? win : undefined, {
       type: 'warning',
-      title: t('允许 agent 直接操作这台电脑'),
-      message: t('Claude 等 agent 将能不经询问地看屏幕、用鼠标键盘操作其它应用、在这台电脑上执行命令和读写文件。'),
+      title: t('允许 agent 直接操作此电脑？'),
+      message: t('Claude 等 agent 将可在不经确认的情况下查看屏幕、通过鼠标和键盘操作其他应用、在此电脑上执行命令及读写文件。'),
       detail: shortcut
-        ? t('这是高权限档位，只在你愿意让 agent 操作整台电脑时开启。「观察」档也能用：agent 要动手时会先弹窗问你。操作期间屏幕上方一直有状态条，随时可用状态条或托盘，或按 {shortcut}急停。', { shortcut })
-        : t('这是高权限档位，只在你愿意让 agent 操作整台电脑时开启。「观察」档也能用：agent 要动手时会先弹窗问你。操作期间屏幕上方一直有状态条，随时可用状态条或托盘急停。'),
-      buttons: [t('我明白，允许操作'), t('取消')],
+        ? t('此为高权限档位，请仅在确定允许 agent 操作整台电脑时开启。也可选择「观察」档位，agent 执行操作前将请求确认。操作期间屏幕顶部始终显示状态栏，可随时通过状态栏、系统托盘或快捷键 {shortcut} 停止。', { shortcut })
+        : t('此为高权限档位，请仅在确定允许 agent 操作整台电脑时开启。也可选择「观察」档位，agent 执行操作前将请求确认。操作期间屏幕顶部始终显示状态栏，可随时通过状态栏或系统托盘停止。'),
+      buttons: [t('允许'), t('取消')],
       defaultId: 1,
       cancelId: 1,
     });
@@ -1106,7 +1125,7 @@ function stopLocalPc() {
 async function runDesktopOp(action, args, who = {}) {
   const source = String(who.by || 'agent').slice(0, 40);
   const grantVersion = localPcGrantVersion;
-  if (configuredLocalPcMode() === 'off') throw new Error(t('这台电脑已关闭 agent 操作'));
+  if (configuredLocalPcMode() === 'off') throw new Error(t('此电脑已关闭 agent 操作权限'));
   const mod = await loadLocalPcModule();
   // 读界面类动作要 bridge 自己界面的无障碍树：按需打开（首次会等 Chromium 建好树，约 400ms）。
   // 放在下面那次复核之前：这段等待里用户同样可能急停。
@@ -1115,7 +1134,7 @@ async function runDesktopOp(action, args, who = {}) {
   if (grantVersion !== localPcGrantVersion || configuredLocalPcMode() === 'off') {
     syncLocalPcAccessibility();   // 刚为这一步打开的无障碍树随档位一起收掉
     localPcAudit(action, source, false, t('权限已在操作开始前撤销'));
-    throw new Error(t('这台电脑的 agent 权限已在操作开始前撤销'));
+    throw new Error(t('此电脑的 agent 权限已在操作开始前撤销'));
   }
   const acting = !OBSERVE_LOCAL_PC_ACTIONS.has(action);
   noteLocalPcAction(action, source, { acting, desktop: true });
@@ -1129,7 +1148,7 @@ async function runDesktopOp(action, args, who = {}) {
         // 用户按了 Esc：执行层已经停手，这里把话写在状态条上、记进审计
         if (evt.evt === 'stopped') {
           localPcAudit('esc_stop', 'user', true);
-          localPcIndicator?.setAction(t('已按 Esc 叫停'));
+          localPcIndicator?.setAction(t('已通过 Esc 中止'));
           return;
         }
         const label = localPcEventLabel(evt);
@@ -1274,7 +1293,7 @@ async function ensureDeviceRegistered(opts = {}) {
     if (res.status === 409) {
       const j = await res.json().catch(() => null);
       holdDeviceReg(origin);
-      deviceRegRefusal = { reason: 'revoked', message: String(j?.error || '这台电脑已被吊销：重新登录后才能再登记') };
+      deviceRegRefusal = { reason: 'revoked', message: String(j?.error || '此电脑已被吊销，请重新登录后再登记') };
       log('[device] 登记被拒：这台电脑已被吊销，重新登录后才能再登记');
       return null;
     }
@@ -1335,11 +1354,11 @@ async function askDeviceConsent({ label, who }) {
   try {
     const r = await dialog.showMessageBox(parent, {
       type: 'question',
-      title: t('{name} 想操作这台电脑', { name }),
-      message: t('{name} 想在这台电脑上{label}', { name, label }),
+      title: t('{name} 请求操作此电脑', { name }),
+      message: t('{name} 请求在此电脑上{label}，是否允许？', { name, label }),
       detail: (who.title ? t('来自会话「{title}」。', { title: who.title }) + '\n' : '')
-        + t('「本会话允许」：这个会话一小时内同类请求不再询问。「一直允许」：把这台电脑的档位改成「控制」。拒绝后 agent 会收到说明。'),
-      buttons: [t('本会话允许'), t('一直允许'), t('拒绝')],
+        + t('「本会话允许」：此会话 1 小时内的同类请求不再询问。「始终允许」：将此电脑切换为「控制」档位。拒绝后，agent 将收到拒绝说明。'),
+      buttons: [t('本会话允许'), t('始终允许'), t('拒绝')],
       defaultId: 2,
       cancelId: 2,
       noLink: true,
@@ -1365,7 +1384,7 @@ function createDevice() {
     clientInfo: () => ({ version: currentVersion().version, machineId: machineId() }),
     runDesktop: (action, args, who) => runDesktopOp(action, args, who),
     runBrowser: (args, who) => runDeviceBrowser(args, who),
-    listBrowsers: () => listDeviceBrowsers(),
+    listBrowsers: (args) => listDeviceBrowsers(args),
     consent: askDeviceConsent,
     trash: (p) => shell.trashItem(p),
     spawnPty: loadNodePty() ? (file, args, opts) => {
@@ -1413,10 +1432,10 @@ function createDevice() {
 let remoteUpdateBusy = false;
 async function remoteUpdate() {
   if (!macShell.selfUpdates()) return { status: 'unsupported', reason: macShell.remoteUpdateRefusal() };
-  if (isAttach()) return { status: 'unsupported', reason: t('这台电脑的客户端连着本机工程，更新随工程走') };
+  if (isAttach()) return { status: 'unsupported', reason: t('此客户端连接的是本机工程，随工程一并更新') };
   // 已在下载 / 等对话跑完 / 交接安装：回原因（控制台原样显示，别只剩一个英文 busy）
   if (remoteUpdateBusy || pendingInstall || installLaunching || ['waiting-idle', 'handing-off'].includes(updateState.state)) {
-    return { status: 'busy', reason: updateState.state === 'waiting-idle' ? updateGate.ut('这台电脑已在等对话跑完后安装更新') : updateGate.ut('这台电脑正在下载或安装更新') };
+    return { status: 'busy', reason: updateState.state === 'waiting-idle' ? updateGate.ut('该电脑已在等待对话完成后安装更新') : updateGate.ut('该电脑正在下载或安装更新') };
   }
   const decision = updateGate.remoteDecision({ hosting: hostsLocalServer(), temporary: publicAddr.kind === 'temporary' });
   if (decision.action === 'refuse') {
@@ -1535,7 +1554,7 @@ function workspaceRootFor(locationId = 'primary') {
   const id = String(locationId || 'primary');
   if (id === 'primary') return primaryWorkspaceRoot();
   const hit = storedWorkspaceLocations().find((item) => item.id === id);
-  if (!hit) throw new Error(t('工作区位置未获授权'));
+  if (!hit) throw new Error(t('工作空间位置未获授权'));
   return hit.path;
 }
 
@@ -1551,7 +1570,7 @@ async function assertWorkspacePath(hit, { allowMissingLeaf = false, allowSymlink
   }
   if (allowMissingLeaf && !fs.existsSync(check)) check = path.dirname(check);
   const realTarget = await fsp.realpath(check).catch(() => check);
-  if (!isInside(realRoot, realTarget)) throw new Error(t('链接目标位于工作区之外'));
+  if (!isInside(realRoot, realTarget)) throw new Error(t('链接目标位于工作空间之外'));
   return hit;
 }
 
@@ -2038,8 +2057,8 @@ function workspaceWatchFailed(locationId, watcher, error) {
     try {
       if (Notification.isSupported()) {
         new Notification({
-          title: t('工作区文件监控已中断'),
-          body: t('正在自动恢复；恢复前，文件列表可能延迟刷新。'),
+          title: t('工作空间文件监控已中断'),
+          body: t('正在自动恢复，恢复完成前文件列表可能延迟刷新。'),
         }).show();
       }
     } catch {}
@@ -2196,7 +2215,7 @@ async function chooseWorkspaceLocation(ownerWin = null) {
 
 function removeWorkspaceLocation(locationId) {
   const id = String(locationId || '');
-  if (!id || id === 'primary') throw new Error(t('默认工作区不能移除'));
+  if (!id || id === 'primary') throw new Error(t('无法移除默认工作空间'));
   const locations = storedWorkspaceLocations();
   if (!locations.some((item) => item.id === id)) return { ok: true };
   writeWorkspaceLocations(locations.filter((item) => item.id !== id));
@@ -2287,7 +2306,7 @@ async function workspaceTransfer(payload = {}, mode = 'copy') {
   if (!destStat.isDirectory()) throw new Error(t('目标不是文件夹'));
   let target = path.join(dest.target, path.basename(source.target));
   if (source.target === target) throw new Error(t('源和目标相同'));
-  if (source.target !== source.root && target.startsWith(source.target + path.sep)) throw new Error(t('不能把文件夹放进自身'));
+  if (source.target !== source.root && target.startsWith(source.target + path.sep)) throw new Error(t('无法将文件夹放入其自身'));
   target = uniqueDestination(target);
   if (mode === 'move') {
     try { await fsp.rename(source.target, target); }
@@ -2400,7 +2419,7 @@ async function workspaceWriteB64(payload = {}) {
   let existing = path.dirname(hit.target);
   while (!fs.existsSync(existing) && isInside(hit.root, path.dirname(existing)) && path.dirname(existing) !== existing) existing = path.dirname(existing);
   const realExisting = await fsp.realpath(existing).catch(() => existing);
-  if (!isInside(realRoot, realExisting)) throw new Error(t('链接目标位于工作区之外'));
+  if (!isInside(realRoot, realExisting)) throw new Error(t('链接目标位于工作空间之外'));
   const missing = path.relative(existing, path.dirname(hit.target));
   await fsp.mkdir(path.dirname(hit.target), { recursive: true });
   // 新建了上级文件夹：最上面那层也报一次，列着它上级的视图才看得到
@@ -2463,7 +2482,7 @@ async function importWorkspacePaths(payload = {}, { move = false } = {}) {
       const stat = await fsp.stat(src);
       if (move && path.dirname(src).toLowerCase() === dest.target.toLowerCase()) { imported.push(path.basename(src)); continue; }   // 原地剪切=无操作
       const target = uniqueDestination(path.join(dest.target, path.basename(src)));
-      if (stat.isDirectory() && isInside(src, target)) throw new Error(t('不能把文件夹放进它自身'));
+      if (stat.isDirectory() && isInside(src, target)) throw new Error(t('无法将文件夹放入其自身'));
       if (move) {
         try { await fsp.rename(src, target); }
         catch (error) {
@@ -2583,7 +2602,7 @@ async function exportWorkspaceFile(payload = {}, ownerWin = null) {
   const hit = nativeWorkspacePayload(payload, { allowRoot: false });
   await assertWorkspacePath(hit);
   const stat = await fsp.stat(hit.target);
-  if (!stat.isFile()) throw new Error(t('只能另存文件'));
+  if (!stat.isFile()) throw new Error(t('仅支持另存文件'));
   const result = await dialog.showSaveDialog(ownerWin || win, {
     title: t('另存到电脑'),
     defaultPath: path.basename(hit.target),
@@ -2634,7 +2653,7 @@ async function connectRemoteBridge() {
     setRuntime('starting', t('正在连接 {origin}…', { origin: serverOrigin() }));
     ok = await waitForBridge(20000);
   }
-  if (!ok) setRuntime('error', t('连不上 {origin}——检查网络与服务器地址后点重试', { origin: serverOrigin() }));
+  if (!ok) setRuntime('error', t('无法连接 {origin}，请检查网络与服务器地址后重试', { origin: serverOrigin() }));
   return ok;
 }
 
@@ -2806,8 +2825,8 @@ async function pollPublicAddress() {
   log(`[address] 公网地址 ${prev} → ${origin}`);
   try {
     const n = new Notification({
-      title: t('公网地址变了'),
-      body: t('新地址：{url}。连过的手机 App 会自动跟过去；网页和分享出去的链接要换成新地址。', { url: origin.replace(/^https?:\/\//, '') }),
+      title: t('公网地址已变更'),
+      body: t('新地址：{url}。已连接过的手机 App 将自动切换；网页访问与已分享的链接需改用新地址。', { url: origin.replace(/^https?:\/\//, '') }),
     });
     n.on('click', () => { if (serverSpec().kind === 'managed' && isServerInitialized()) openServerSetup('access'); });
     n.show();
@@ -2924,9 +2943,9 @@ function killOwnedBridgeTreesSync(reason = 'process-exit') {
 // 附着形态：生产 bridge 常驻在附着工程里（计划任务/task-server.vbs 托管），壳只连接
 // 不接管——绝不 kill 旧进程、退出也不带走服务。连不上时才代为拉起一次 task-server.vbs。
 async function attachHostBridge() {
-  setRuntime('starting', t('正在连接本机 bridge 服务…'));
+  setRuntime('starting', t('正在连接本机 Bridge 服务…'));
   if (!serverConfig().token) {
-    setRuntime('error', t('读不到 {path}，请确认附着的 bridge 工程配置', { path: serverConfigPath() }));
+    setRuntime('error', t('无法读取 {path}，请检查所附着 Bridge 工程的配置', { path: serverConfigPath() }));
     return false;
   }
   await warmWorkspace().catch((error) => log('[workspace] warm failed: ' + error.message));
@@ -2934,13 +2953,13 @@ async function attachHostBridge() {
   if (!ok) {
     const vbs = path.join(attachRoot(), 'task-server.vbs');
     if (fs.existsSync(vbs)) {
-      setRuntime('starting', t('bridge 服务未在运行，正在拉起…'));
+      setRuntime('starting', t('Bridge 服务未运行，正在启动…'));
       try { spawn('wscript.exe', [vbs], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); }
       catch (error) { log('[attach] 拉起 task-server.vbs 失败：' + error.message); }
       ok = await waitForBridge(45000);
     }
   }
-  if (!ok) setRuntime('error', t('连不上本机 bridge（{url}），确认服务在跑后可点击重试', { url: bridgeUrl() }));
+  if (!ok) setRuntime('error', t('无法连接本机 Bridge 服务（{url}），请确认服务正在运行后重试', { url: bridgeUrl() }));
   return ok;
 }
 
@@ -2956,11 +2975,11 @@ async function managedPortClash() {
   try {
     const port = managedPort();
     const r = await probeManagedPort(port);
-    if (r.status === 'bridge') return t('端口 {port} 已被这台电脑上的另一套 bridge 占用。在托盘「本机服务端 › 重新配置…」里换一个端口。', { port });
+    if (r.status === 'bridge') return t('端口 {port} 已被此电脑上的另一个 Bridge 服务端占用。请在系统托盘的「本机服务端 › 重新配置…」中更换端口。', { port });
     if (r.status === 'other') {
       return r.detail === 'EACCES'
-        ? t('端口 {port} 被系统保留了，不能用。在托盘「本机服务端 › 重新配置…」里换一个端口。', { port })
-        : t('端口 {port} 被别的程序占用了。在托盘「本机服务端 › 重新配置…」里换一个端口。', { port });
+        ? t('端口 {port} 已被系统保留，无法使用。请在系统托盘的「本机服务端 › 重新配置…」中更换端口。', { port })
+        : t('端口 {port} 已被其他程序占用。请在系统托盘的「本机服务端 › 重新配置…」中更换端口。', { port });
     }
   } catch (error) { log('[runtime] 端口检查失败（照常启动）：' + error.message); }
   return '';
@@ -3022,19 +3041,19 @@ async function launchOwnRuntime() {
   // 新 server-run.mjs 会误判「已在运行」而不重起服务，改了的配置就没吃进新进程；换了端口时两套实例还会共用同一个数据根。
   const prevPort = await stopOwnRuntime();
   if (prevPort && !(await waitForBridgeGone(8000, prevPort))) {
-    setRuntime('error', t('本机服务端的旧实例（端口 {port}）没能退出，新配置还没生效。在任务管理器里结束 node.exe 后点重试。', { port: prevPort }), { error: 'old instance still running' });
+    setRuntime('error', t('本机服务端的旧实例（端口 {port}）未能退出，新配置尚未生效。请在任务管理器中结束 node.exe，然后点击「重试」。', { port: prevPort }), { error: 'old instance still running' });
     return false;
   }
   // 再查新配置的端口上有没有别人（重新配置换了端口时，旧结论不作数）
   const clash = await managedPortClash();
   if (clash) { setRuntime('error', clash, { error: 'port in use' }); return false; }
-  setRuntime('starting', t('正在预热工作空间与本地服务…'));
+  setRuntime('starting', t('正在准备工作空间与本地服务…'));
   await warmWorkspace().catch((error) => log('[workspace] warm failed: ' + error.message));
   const node = path.join(INSTALL_ROOT, 'runtime', 'node.exe');
   // 本包自带的服务端组件：agent/server-run.mjs 只做环境导向（数据根、监听地址），再起 src/server.mjs。
   const entry = path.join(INSTALL_ROOT, 'agent', 'server-run.mjs');
   if (!fs.existsSync(node) || !fs.existsSync(entry)) {
-    setRuntime('error', t('这台电脑上没装服务端组件，请重新安装并勾选「同时在本机装服务端」'), { error: 'missing runtime or agent/server-run.mjs' });
+    setRuntime('error', t('此电脑未安装服务端组件，请重新安装并勾选「同时在本机安装 Bridge 服务端」'), { error: 'missing runtime or agent/server-run.mjs' });
     return false;
   }
   const env = { ...process.env };
@@ -3082,7 +3101,7 @@ async function launchOwnRuntime() {
     if (serverExitedForInstall(code)) return;
     // 本包自带的服务端（managed）由壳守护：意外退出自动退避重启；连本机工程 / 远端不归壳管
     if (serverSpec().kind === 'managed') superviseManagedExit(code).catch((error) => log('[supervise] ' + error.message));
-    else setRuntime('error', t('本地服务退出（{code}），可点击重试', { code: String(code ?? 'unknown') }));
+    else setRuntime('error', t('本地服务已退出（代码 {code}），请重试', { code: String(code ?? 'unknown') }));
   });
   // 子进程中途退了就别干等 45 秒：exit 处理（守护重启 / 报错）已经接手。
   // 端口上有应答还不够：得是这份配置起的 bridge（self）——刚好有别人抢在前面占了端口时，server-run 马上会以 3 退出，
@@ -3125,7 +3144,7 @@ async function superviseManagedExit(code) {
     cancelManagedRestart();
     if (code === 2) { startBridge().catch((error) => log('[supervise] ' + error.message)); return; }
     const port = Number(process.env.BRIDGE_SERVER_PORT || serverConfig().port || 8787);
-    setRuntime('error', t('端口 {port} 被别的程序占用了。在托盘「本机服务端 › 重新配置…」里换一个端口。', { port }));
+    setRuntime('error', t('端口 {port} 已被其他程序占用。请在系统托盘的「本机服务端 › 重新配置…」中更换端口。', { port }));
     return;
   }
   // server-run 发现端口上已经是这份配置起的 bridge（上一个壳留下的实例）时不起第二个、以 0 退出：直接用它，不拉
@@ -3146,12 +3165,12 @@ async function superviseManagedExit(code) {
     if (superviseCrashes.length > SUPERVISE_MAX_CRASHES) {
       cancelManagedRestart();
       log(`[supervise] 本机服务端 10 分钟内意外退出 ${superviseCrashes.length} 次（最后一次退出码 ${code}），停止自动重启`);
-      setRuntime('error', t('本机服务端 10 分钟内意外退出了 {n} 次，已停止自动重启。看服务控制台里的日志后可点重试', { n: superviseCrashes.length }));
+      setRuntime('error', t('本机服务端在 10 分钟内意外退出 {n} 次，已停止自动重启。请在服务控制台查看日志后重试。', { n: superviseCrashes.length }));
       try {
         if (Notification.isSupported()) {
           const note = new Notification({
             title: t('本机服务端反复退出'),
-            body: t('已停止自动重启。点这里打开服务控制台看日志。'),
+            body: t('已停止自动重启。点击打开服务控制台查看日志。'),
           });
           note.on('click', () => showConsoleWindow('服务端反复退出'));
           note.show();
@@ -3166,7 +3185,7 @@ async function superviseManagedExit(code) {
     + (requested ? '' : `（10 分钟内第 ${superviseCrashes.length} 次）`));
   setRuntime('starting', requested
     ? t('本机服务端正在重启…')
-    : t('本机服务端意外退出（{code}），{s} 秒后自动重启…', { code: String(code ?? 'unknown'), s: Math.max(1, Math.round(delay / 1000)), n: Math.max(1, Math.round(delay / 1000)) }));
+    : t('本机服务端意外退出（{code}），将在 {s} 秒后自动重启…', { code: String(code ?? 'unknown'), s: Math.max(1, Math.round(delay / 1000)), n: Math.max(1, Math.round(delay / 1000)) }));
   if (superviseTimer) clearTimeout(superviseTimer);
   superviseTimer = setTimeout(async () => {
     superviseTimer = null;
@@ -3252,7 +3271,7 @@ async function startBridgeNow() {
   const kind = serverSpec().kind;
   if (!kind) {
     // 还没选服务器：回向导的「你好」（用这台电脑当服务器 / 连接已有的服务器；11-27 连接页并进了向导）
-    setRuntime('idle', t('还没连接服务器'));
+    setRuntime('idle', t('未连接服务器'));
     pauseServerWatch();
     if (win && !win.isDestroyed() && !onWizardPage()) await win.loadFile(path.join(__dirname, 'server-setup.html'), { query: { lang: i18n.getLang() } }).catch(() => {});
     return false;
@@ -3342,7 +3361,7 @@ async function finishBridgeUp(kind = serverSpec().kind) {
       } catch (error) { log('[auth] agent-partition cookie cleanup failed: ' + error.message); }
     }
   }
-  setRuntime('ready', kind === 'remote' ? t('已连接 {origin}', { origin: serverOrigin() }) : isAttach() ? t('本机 bridge 已就绪') : t('本地运行时已就绪'));
+  setRuntime('ready', kind === 'remote' ? t('已连接 {origin}', { origin: serverOrigin() }) : isAttach() ? t('本机 Bridge 服务已就绪') : t('本地运行时已就绪'));
   macWindows.onWindowsChanged();
   onBridgeBack({ reload: false });   // 下面马上整页 loadURL，不用它再拉一次
   startBrowserHostHeartbeat();
@@ -4163,7 +4182,7 @@ function updateDeviceBrowserTitle() {
   const entry = deviceShownTarget ? browserViews.get(deviceShownTarget) : null;
   let page = '';
   try { page = entry ? (entry.contents.getTitle() || entry.contents.getURL()) : ''; } catch {}
-  deviceBrowserWin.setTitle(page ? t('这台电脑上的浏览器 · {page}', { page: clipText(page, 60) }) : t('这台电脑上的浏览器'));
+  deviceBrowserWin.setTitle(page ? t('此电脑上的浏览器 · {page}', { page: clipText(page, 60) }) : t('此电脑上的浏览器'));
 }
 
 function layoutDeviceBrowser() {
@@ -4181,7 +4200,7 @@ function ensureDeviceBrowserWindow() {
   const icon = appIconPath();
   deviceBrowserWin = new BrowserWindow({
     width: 1120, height: 800, minWidth: 480, minHeight: 360, show: false,
-    title: t('这台电脑上的浏览器'), backgroundColor: '#ffffff', autoHideMenuBar: true,
+    title: t('此电脑上的浏览器'), backgroundColor: '#ffffff', autoHideMenuBar: true,
     ...(fs.existsSync(icon) ? { icon } : {}),
     // 同层：窗口里是一页本地画布（device-browser.html），画面与输入走和主窗面板同一套 preload
     ...(LAYERED_BROWSER ? { webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false } } : {}),
@@ -4290,11 +4309,22 @@ function startWebBridge() {
   return webBridgeStarting;
 }
 
-// 设备 op browsers：这台电脑上连着的浏览器（服务端 devices / status 列表用）
-async function listDeviceBrowsers() {
+// 设备 op browsers：这台电脑上连着的浏览器（服务端 devices / status 列表用）。
+// 服务端对账（src/runtime/web-bridge-reconcile.mjs）另带两种参数：
+//   { owners: true }      每个浏览器多报一栏 owners——还留着标签组 / 接手着标签的会话；
+//   { release: [会话键] }  这些会话已经删了 / 归档了：让扩展收掉它们的标签组、交还它们接手的标签。
+async function listDeviceBrowsers(args = {}) {
   const hub = await startWebBridge();
+  if (Array.isArray(args.release) && args.release.length) {
+    return { released: hub && typeof hub.releaseOwners === 'function' ? hub.releaseOwners(args.release) : 0 };
+  }
+  const browsers = hub ? hub.browsers() : [];
+  if (args.owners && hub && typeof hub.owners === 'function') {
+    const rows = await hub.owners();
+    for (const b of browsers) b.owners = rows.find((r) => r.id === b.id)?.owners || [];
+  }
   return {
-    browsers: hub ? hub.browsers() : [],
+    browsers,
     listening: Boolean(hub),
     port: hub?.port || 0,
     extensionDir: fs.existsSync(path.join(WEB_BRIDGE_DIR, 'manifest.json')) ? WEB_BRIDGE_DIR : '',
@@ -4304,7 +4334,7 @@ async function listDeviceBrowsers() {
 const WEB_BRIDGE_INSTALL_HINT = () => {
   const dir = fs.existsSync(path.join(WEB_BRIDGE_DIR, 'manifest.json')) ? WEB_BRIDGE_DIR : '';
   return dir
-    ? `\n要让 agent 用某个浏览器：最省事是请用户点托盘里的「把 Web Bridge 装到浏览器…」（会选中扩展文件夹、复制扩展页地址并打开浏览器）。手动装：在那个 Edge / Chrome 里打开 edge://extensions（或 chrome://extensions）→ 开「开发人员模式」→ 把文件夹 ${dir} 拖进去，或「加载解压缩的扩展」选它。扩展图标显示「已连接 bridge」即可；可以在扩展弹窗里给浏览器起名字。`
+    ? `\n要让 agent 用某个浏览器：最省事是请用户点托盘里的「将 Web Bridge 安装到浏览器…」（会选中扩展文件夹、复制扩展页地址并打开浏览器）。手动装：在那个 Edge / Chrome 里打开 edge://extensions（或 chrome://extensions）→ 开「开发人员模式」→ 把文件夹 ${dir} 拖进去，或「加载解压缩的扩展」选它。扩展图标显示「已连接 bridge」即可；可以在扩展弹窗里给浏览器起名字。`
     : '\n这个客户端的安装目录里没有 Web Bridge 扩展文件：请用户更新桌面客户端。';
 };
 
@@ -4318,10 +4348,10 @@ function webBridgeBrowsers() {
 function webBridgeTrayItem() {
   const linked = webBridgeHub ? webBridgeHub.browsers() : [];
   return {
-    id: 'web-bridge', icon: 'browser', label: t('把 Web Bridge 装到浏览器…'),
+    id: 'web-bridge', icon: 'browser', label: t('将 Web Bridge 安装到浏览器…'),
     sub: linked.length
       ? t('已连接：{names}', { names: linked.map((b) => b.label).join('、') })
-      : t('让 agent 用你自己的 Edge / Chrome'),
+      : '',
   };
 }
 
@@ -4329,22 +4359,22 @@ async function guideWebBridgeInstall() {
   if (!fs.existsSync(path.join(WEB_BRIDGE_DIR, 'manifest.json'))) {
     await dialog.showMessageBox({
       type: 'warning', title: 'Web Bridge', noLink: true, buttons: [t('知道了')],
-      message: t('安装目录里没有 Web Bridge 扩展文件'),
-      detail: t('请先把客户端更新到最新版。'),
+      message: t('安装目录中未找到 Web Bridge 扩展文件'),
+      detail: t('请将客户端更新到最新版本。'),
     }).catch(() => {});
     return;
   }
   const browsers = webBridgeBrowsers();
-  const buttons = [...browsers.map((b) => t('装到 {name}', { name: b.name })), t('只打开文件夹'), t('取消')];
+  const buttons = [...browsers.map((b) => t('安装到 {name}', { name: b.name })), t('仅打开文件夹'), t('取消')];
   const r = await dialog.showMessageBox({
     type: 'info', title: 'Web Bridge', noLink: true, buttons, defaultId: 0, cancelId: buttons.length - 1,
-    message: t('把 Web Bridge 扩展装进你的浏览器'),
+    message: t('将 Web Bridge 扩展安装到浏览器'),
     detail: [
       ...webBridgeBrowserList.guideSteps(),
-      t('2. 打开「开发人员模式」（Edge 在左侧栏底部，Chrome 在右上角）'),
-      t('3. 把选中的 web-bridge 文件夹拖进扩展页（或点「加载解压缩的扩展」选它）'),
+      t('2. 开启「开发人员模式」（Edge 位于左侧栏底部，Chrome 位于右上角）'),
+      t('3. 将选中的 web-bridge 文件夹拖到扩展页，或点击「加载解压缩的扩展」并选择该文件夹'),
       '',
-      t('扩展图标显示「已连接 bridge」就装好了；以后客户端更新，扩展会自动跟着更新。'),
+      t('扩展图标显示「已连接 bridge」即表示安装完成。客户端更新时，扩展将自动更新。'),
       t('扩展文件夹：{dir}', { dir: WEB_BRIDGE_DIR }),
     ].join('\n'),
   }).catch(() => ({ response: buttons.length - 1 }));
@@ -4358,7 +4388,7 @@ async function guideWebBridgeInstall() {
   try {
     if (Notification.isSupported()) new Notification({
       title: t('已复制 {page}', { page: browser.page }),
-      body: t('在 {name} 地址栏粘贴打开 → 打开「开发人员模式」（{where}）→ 把选中的 web-bridge 文件夹拖进去。', { name: browser.name, where: browser.devMode }),
+      body: t('在 {name} 地址栏中粘贴并打开，开启「开发人员模式」（{where}），然后将选中的 web-bridge 文件夹拖入扩展页。', { name: browser.name, where: browser.devMode }),
     }).show();
   } catch {}
 }
@@ -4375,14 +4405,14 @@ async function runDeviceBrowser(args, who = {}) {
   }
   const builtinWord = /^\s*(builtin|built-in|internal|bridge|内置|内置浏览器)?\s*$/i.test(String(sel ?? ''));
   const hub = builtinWord ? webBridgeHub : await startWebBridge();
-  if (!builtinWord && !hub) throw new Error(t('这个客户端的 Web Bridge 没有启动（端口被占用或版本过旧），用不了你自己的浏览器；不传 browser 可以用内置浏览器'));
+  if (!builtinWord && !hub) throw new Error(t('此客户端的 Web Bridge 未启动（端口被占用或版本过旧），无法使用你的浏览器；不传 browser 参数时将使用内置浏览器'));
   let target = 'builtin';
   if (!builtinWord) {
     try { target = hub.resolve(sel); } catch (error) { throw new Error(String(error?.message || error) + WEB_BRIDGE_INSTALL_HINT()); }
   }
   // 浏览器动作不点屏幕上的状态条 / 光圈：只有浏览器有反应（Web Bridge 扩展自己画标签组颜色、页面描边和停止键）
   if (target !== 'builtin') return { mcp: await hub.run(target, rest, who) };
-  if (!deviceBrokerUrl) throw new Error(t('内置浏览器还没准备好'));
+  if (!deviceBrokerUrl) throw new Error(t('内置浏览器尚未就绪'));
   if (!deviceBrowserModule) {
     deviceBrowserModule = importDeviceRuntime('browser-actions.mjs');
     deviceBrowserModule.catch(() => { deviceBrowserModule = null; });
@@ -4440,7 +4470,7 @@ function reconcileInstall() {
     ...updateState,
     state: 'failed',
     current,
-    error: t('安装被中止，仍是 {current}。多半是安装目录下有进程占着文件；详见 {log}。可直接双击已下载的安装包手动重装（会显示具体是哪个文件）。', {
+    error: t('安装已中止，当前仍为 {current}。可能是安装目录中的文件被其他进程占用，详见 {log}。也可双击已下载的安装包手动重新安装，安装程序将显示被占用的文件。', {
       current, log: updateState.logFile || path.join(CLIENT_HOME, 'updates', 'install.log'),
     }) + (exitWhy ? '\n' + exitWhy : ''),
   });
@@ -4566,7 +4596,7 @@ async function downloadUpdate() {
   try {
     result = await updateDownload.downloadInstaller({
       urls, partial, total, latest, onProgress, log,
-      workers: UPDATE_WORKERS, chunkBytes: UPDATE_CHUNK_BYTES,
+      workers: UPDATE_WORKERS, chunkBytes: UPDATE_CHUNK_BYTES, proxyFor: updateProxyFor,
     });
     knownTotal = result.total || knownTotal;
     parallel = result.ranged ? UPDATE_WORKERS : 1;
@@ -4643,7 +4673,7 @@ async function downloadModuleUpdates(latest, base) {
           setUpdate({ state: 'downloading', version: latest.version, module: id, received, total,
             pct: total ? Math.round(received / total * 1000) / 10 : 0, speed: secs > 0.5 ? Math.round(received / secs) : 0 });
         },
-        log, workers: UPDATE_WORKERS, chunkBytes: UPDATE_CHUNK_BYTES,
+        log, workers: UPDATE_WORKERS, chunkBytes: UPDATE_CHUNK_BYTES, proxyFor: updateProxyFor,
       });
       await fsp.rm(zip, { force: true }).catch(() => {});
       await fsp.rename(partial, zip);
@@ -4652,7 +4682,7 @@ async function downloadModuleUpdates(latest, base) {
       await fsp.rm(zip, { force: true }).catch(() => {});
       log(`[update] 功能扩展 ${id} 新版已排进待生效（${(total / 1048576).toFixed(1)}MB）`);
     } catch (error) {
-      const msg = t('功能扩展「{id}」的新版没下好：{reason}。主程序安装包已保留，重试只会补下扩展。', { id, reason: error.message });
+      const msg = t('功能扩展「{id}」的新版本下载失败：{reason}。主程序安装包已保留，重试时仅重新下载该扩展。', { id, reason: error.message });
       setUpdate({ state: 'error', error: msg, version: latest.version });
       throw new Error(msg);
     }
@@ -4669,8 +4699,8 @@ function stageModulePackage(id, zip, buildId) {
     try { execFileSync(BSDTAR, ['-xf', zip, '-C', tmp], { windowsHide: true, stdio: 'ignore' }); }
     catch { execFileSync(BSDTAR, ['--options', 'hdrcharset=UTF-8', '-xf', zip, '-C', tmp], { windowsHide: true, stdio: 'ignore' }); }
     const manifest = JSON.parse(fs.readFileSync(path.join(tmp, 'bridge-module.json'), 'utf8').replace(/^\uFEFF/, ''));
-    if (manifest.id !== id) throw new Error(t('离线包不是 {id}', { id }));
-    if (buildId && manifest.buildId !== buildId) throw new Error(t('离线包的打包号对不上'));
+    if (manifest.id !== id) throw new Error(t('离线包与 {id} 不匹配', { id }));
+    if (buildId && manifest.buildId !== buildId) throw new Error(t('离线包的构建号不匹配'));
     fs.mkdirSync(pending, { recursive: true });
     fs.rmSync(path.join(pending, id), { recursive: true, force: true });
     fs.rmSync(path.join(pending, id + '.remove'), { force: true });
@@ -4740,12 +4770,12 @@ async function installUpdate({ mode = 'ask', source = 'user' } = {}) {
     return { ok: true, waiting, handingOff: !waiting, live: Number(updateState.live) || 0 };
   }
   if (installAsking) return { ok: false, busy: true };
-  if (updateState.state !== 'ready' || !installReady()) throw new Error(t('没有已下载的更新'));
+  if (updateState.state !== 'ready' || !installReady()) throw new Error(t('暂无已下载的更新'));
   // 用户在窗口前点的、装完要不要把窗口亮回来：看他此刻是不是正看着；远程下发 / 等空闲（人可能早走了）一律托盘待命
   const hidden = source !== 'user' || !(win && !win.isDestroyed() && win.isVisible());
   if (!hostsLocalServer()) {
     const r = await launchInstaller({ hidden });
-    if (!r.ok) throw new Error(r.error || t('没有已下载的更新'));
+    if (!r.ok) throw new Error(r.error || t('暂无已下载的更新'));
     return r;
   }
   let live = 0;
@@ -4766,7 +4796,7 @@ async function installUpdate({ mode = 'ask', source = 'user' } = {}) {
   if (choice === updateGate.INSTALL_CHOICE.CANCEL) return { ok: false, cancelled: true };
   // 问的工夫里别处（远程下发）已经开始交接了：不覆盖
   if (pendingInstall || installLaunching) return { ok: true, waiting: updateState.state === 'waiting-idle', handingOff: updateState.state !== 'waiting-idle', live: Number(updateState.live) || 0 };
-  if (!installReady()) throw new Error(t('没有已下载的更新'));
+  if (!installReady()) throw new Error(t('暂无已下载的更新'));
   // 要等空闲（有轮在跑）时人多半不会守着：装完托盘待命；没轮在跑 / 立即更新时按他此刻在不在窗口前
   pendingInstall = { version: updateState.version, hidden: choice === updateGate.INSTALL_CHOICE.IDLE && live > 0 ? true : hidden, requestedAt: 0, goingAt: 0, misses: 0, timer: null };
   return beginServerHandoff(choice === updateGate.INSTALL_CHOICE.NOW ? 'now' : 'idle');
@@ -4799,7 +4829,7 @@ async function beginServerHandoff(mode) {
     log(`[update] 服务端没接下「${mode === 'now' ? '立即' : '空闲时'}更新」（${r ? (r.error || r.status) : (gone ? '已经退出' : '没应答')}）`
       + (direct ? '，直接装' : '，这次不装'));
     if (direct) return launchInstaller({ hidden: p.hidden });
-    const note = r ? updateGate.ut('服务端没接下「空闲后自动更新」，这次没有装。可以选「立即更新」。') : updateGate.ut('服务端没应答，这次没有装。稍后再点「一键更新」。');
+    const note = r ? updateGate.ut('服务端未接受「空闲后自动更新」，本次未安装更新。可选择「立即更新」。') : updateGate.ut('服务端无响应，本次未安装更新。请稍后再次点击「一键更新」。');
     abandonPendingInstall(note);
     return { ok: false, error: note };
   }
@@ -4852,7 +4882,7 @@ async function handoffTick(p) {
   }
   if (phase === 'dropped') {
     const expired = updateState.deadline && Date.now() >= updateState.deadline - 5000;
-    abandonPendingInstall(expired ? updateGate.ut('等了 30 分钟一直有对话在跑，这次没有装。空闲时再点「一键更新」，或选「立即更新」。') : updateGate.ut('服务端那边取消了等待，这次没有装。'));
+    abandonPendingInstall(expired ? updateGate.ut('等待 30 分钟后仍有对话在运行，本次未安装更新。请在空闲时再次点击「一键更新」，或选择「立即更新」。') : updateGate.ut('服务端已取消等待，本次未安装更新。'));
     return;
   }
   // 自己拉起的实例退出时由 exit 处理接手（serverExitedForInstall）；这里兜两种：沿用来的实例（收不到 exit）已经连不上了，
@@ -4890,7 +4920,7 @@ function abandonPendingInstall(note = '') {
 // 服务端已经在排空退出（选了立即更新 / 对话刚好跑完）时撤不回了：它照样会退，这时清掉交接只会落得「对话断了、更新也没装」。
 async function cancelPendingInstall() {
   if (!pendingInstall && updateState.state !== 'waiting-idle') return { ok: true };
-  const refuse = () => ({ ok: false, error: updateGate.ut('服务端已经在退出去装更新了，取消不了。') });
+  const refuse = () => ({ ok: false, error: updateGate.ut('服务端正在退出以安装更新，无法取消。') });
   if (installLaunching || pendingInstall?.goingAt || updateState.state === 'handing-off') return refuse();
   const r = await bridgePostJson('/api/admin/service/restart', { mode: 'cancel' }, 5000);
   if (r && r.restart && r.restart.going && pendingInstall) {
@@ -4911,7 +4941,7 @@ function serverExitedForInstall(code) {
   if (!pendingInstall) return false;
   // 接手前先确认还装得了：安装包没了（杀软隔离）、状态被改掉了，就别接——不然服务端就此没人拉
   if (!installReady()) {
-    abandonPendingInstall(updateGate.ut('已下载的更新不见了（可能被杀毒软件隔离），这次没有装；服务端照常重启。'));
+    abandonPendingInstall(updateGate.ut('已下载的更新文件丢失，可能已被杀毒软件隔离。本次未安装更新，服务端将照常重启。'));
     return false;
   }
   log(`[update] 本机服务端已退出（${code ?? 'unknown'}），开始装更新 ${pendingInstall.version}`);
@@ -4949,15 +4979,15 @@ async function launchInstaller(opts = {}) {
   try { return await launchInstallerNow(opts, run, fail); }
   catch (error) {
     log('[update] 起安装器出错：' + (error?.stack || error?.message || error));
-    return fail(updateGate.ut('安装程序没能启动，这次没有装。'));
+    return fail(updateGate.ut('安装程序启动失败，本次未安装更新。'));
   }
 }
 
 async function launchInstallerNow({ hidden = true } = {}, run, fail) {
   if (!installReady()) {
     return fail(updateState.file && !fs.existsSync(updateState.file)
-      ? updateGate.ut('已下载的更新不见了（可能被杀毒软件隔离），这次没有装；服务端照常重启。')
-      : t('没有已下载的更新'));
+      ? updateGate.ut('已下载的更新文件丢失，可能已被杀毒软件隔离。本次未安装更新，服务端将照常重启。')
+      : t('暂无已下载的更新'));
   }
   installLaunching = true;
   clearPendingInstall();
@@ -5035,7 +5065,7 @@ async function launchInstallerNow({ hidden = true } = {}, run, fail) {
     });
     if (spawnError) {
       log('[update] 起安装器失败：' + (spawnError.message || spawnError));
-      return fail(updateGate.ut('安装程序没能启动，这次没有装。'));
+      return fail(updateGate.ut('安装程序启动失败，本次未安装更新。'));
     }
   }
   // 记下「这次想装的是哪一版」：下次启动拿它和真实 version.json 对账，装没装上一目了然。
@@ -5322,11 +5352,11 @@ function trayIconDataUrl() {
 }
 
 function trayStatus() {
-  if (runtimeState.state === 'error') return { tone: 'err', sub: runtimeState.message || t('服务端出错') };
-  if (bridgeDownSince) return { tone: 'err', sub: t('服务没有应答') };
+  if (runtimeState.state === 'error') return { tone: 'err', sub: runtimeState.message || t('服务端异常') };
+  if (bridgeDownSince) return { tone: 'err', sub: t('服务无响应') };
   if (runtimeState.state === 'starting') return { tone: 'warn', sub: runtimeState.message || t('正在连接…') };
-  if (localPcPublicState().active) return { tone: 'busy', sub: t('{name} 正在使用这台电脑', { name: localPcSourceName(localPcState.source) }) };
-  if (agentCounts.askCount > 0) return { tone: 'busy', sub: t('{n} 个提问等你回答', { n: agentCounts.askCount }) };
+  if (localPcPublicState().active) return { tone: 'busy', sub: t('{name} 正在使用此电脑', { name: localPcSourceName(localPcState.source) }) };
+  if (agentCounts.askCount > 0) return { tone: 'busy', sub: t('{n} 个问题待回复', { n: agentCounts.askCount }) };
   if (agentCounts.busy) return { tone: 'busy', sub: t('{n} 个任务进行中', { n: Math.max(1, agentCounts.runCount) }) };
   if (runtimeState.state === 'ready') return { tone: 'ok', sub: t('运行中') };
   return { tone: '', sub: runtimeState.message || t('未连接') };
@@ -5335,16 +5365,16 @@ function trayStatus() {
 // 托盘标题：连本机工程叫「bridge 主机」，自带服务端叫「bridge 服务端」，连远端就是「bridge」。
 function shellTitle() {
   const kind = serverSpec().kind;
-  return kind === 'attach' ? t('bridge 主机') : kind === 'managed' ? t('bridge 服务端') : t('bridge');
+  return kind === 'attach' ? t('Bridge 主机') : kind === 'managed' ? t('Bridge 服务端') : t('bridge');
 }
 
 // 「这台电脑」在设备通道上的状态，一行话
 function deviceLine() {
   const st = deviceAgent ? deviceAgent.status() : null;
-  if (configuredLocalPcMode() === 'off') return t('agent 不能操作这台电脑');
-  if (!st || !st.registered) return t('登录后自动接入');
-  if (st.connected) return t('已接入，agent 可以使用这台电脑');
-  return st.error ? t('正在重连：{reason}', { reason: clipText(st.error, 24) }) : t('正在接入…');
+  if (configuredLocalPcMode() === 'off') return t('agent 无法操作此电脑');
+  if (!st || !st.registered) return t('登录后自动连接');
+  if (st.connected) return t('已连接，agent 可使用此电脑');
+  return st.error ? t('正在重新连接：{reason}', { reason: clipText(st.error, 24) }) : t('正在连接…');
 }
 
 function buildTrayModel() {
@@ -5359,8 +5389,8 @@ function buildTrayModel() {
     version: 'v' + currentVersion().version,
     quit: { id: 'quit', label: t('退出') },
   };
-  if (localPcPublicState().active) model.alerts.push({ id: 'stop-local', label: t('立即停止'), sub: t('agent 正在使用这台电脑') });
-  if (containerPackage) model.alerts.push({ id: 'env-container', label: t('客户端运行在别的应用的沙箱里'), sub: t('设置会写进影子副本：请从开始菜单重新打开') });
+  if (localPcPublicState().active) model.alerts.push({ id: 'stop-local', label: t('立即停止'), sub: t('agent 正在使用此电脑') });
+  if (containerPackage) model.alerts.push({ id: 'env-container', label: t('客户端正运行于其他应用的沙箱中'), sub: t('设置将保存到沙箱副本，请从「开始」菜单重新打开') });
 
   const macUpdateItem = macUpdate.trayItem();   // macOS 有新版时的一条提示；其它平台恒为 null
   if (macUpdateItem) model.sections.push({ items: [macUpdateItem] });
@@ -5373,9 +5403,9 @@ function buildTrayModel() {
   }
   model.sections.push({ items: [
     // 服务停了照样能开——它不走 bridge，是这个 app 自己的窗口。本机服务端才有可管的东西。
-    ...(isServerRole() ? [{ id: 'console', icon: 'console', label: t('服务控制台'), sub: t('启停、重启与日志') }] : []),
+    ...(isServerRole() ? [{ id: 'console', icon: 'console', label: t('服务控制台') }] : []),
     { id: 'restart-runtime', icon: 'restart', label: serverSpec().kind === 'managed' ? t('重新启动本机服务端') : t('重新连接服务端') },
-    { id: 'server', icon: 'link', label: t('换服务器…'), sub: serverOrigin() || t('还没连接服务器') },
+    { id: 'server', icon: 'link', label: t('更换服务器…'), sub: serverOrigin() || t('未连接服务器') },
   ] });
   if (isServerRole()) {
     const managed = serverSpec().kind === 'managed' && isServerInitialized();
@@ -5384,10 +5414,10 @@ function buildTrayModel() {
       // 公网地址常显在这一行（S1-1：临时地址重启会换，换了另有系统通知，见 pollPublicAddress）
       ...(managed ? [{ id: 'server-access', icon: 'link', label: t('访问信息…'), sub: publicAddr.origin
         ? (publicAddr.kind === 'temporary' ? t('临时地址 {url}', { url: publicAddr.origin.replace(/^https?:\/\//, '') }) : publicAddr.origin.replace(/^https?:\/\//, ''))
-        : t('访问令牌、局域网与公网地址') }] : []),
+        : '' }] : []),
       { id: 'workspace', icon: 'folder', label: t('打开工作空间') },
-      { id: 'data-dir', icon: 'data', label: isAttach() ? t('打开 bridge 工程目录') : t('打开数据目录') },
-      ...(managed ? [{ id: 'server-setup', icon: 'server', label: t('重新配置…'), sub: t('工作空间、端口、Claude 账号') }] : []),
+      { id: 'data-dir', icon: 'data', label: isAttach() ? t('打开 Bridge 工程目录') : t('打开数据目录') },
+      ...(managed ? [{ id: 'server-setup', icon: 'server', label: t('重新配置…') }] : []),
       // S1-3：这台电脑当服务器，插着电就别闲置睡眠（默认开；用电池时照常睡）
       ...(managed ? [{
         id: 'keep-online', kind: 'toggle', icon: 'power', label: t('插电时保持在线'), checked: keepOnlineEnabled(),
@@ -5397,7 +5427,7 @@ function buildTrayModel() {
     if (isAttach()) {
       // 本机工程的维护动作走工程自带的 admin.ps1——与手工维护同一只手。
       host.push(
-        { id: 'restart-host', icon: 'server', label: t('重启 bridge 服务'), sub: t('所有在线设备会短暂断开') },
+        { id: 'restart-host', icon: 'server', label: t('重启 Bridge 服务'), sub: t('所有在线设备将短暂断开连接') },
         { id: 'restart-tunnel', icon: 'cloud', label: t('重启 Cloudflare 隧道') },
       );
     }
@@ -5406,11 +5436,11 @@ function buildTrayModel() {
 
   const localMode = configuredLocalPcMode();
   const modeSub = {
-    off: t('agent 看不到也动不了这台电脑'),
-    observe: t('能看屏幕；要动手时先弹窗问你'),
-    control: t('能直接用鼠标键盘、命令和文件'),
+    off: t('agent 无法查看或操作此电脑'),
+    observe: t('可查看屏幕，操作前需确认'),
+    control: t('可直接使用鼠标、键盘、命令和文件'),
   };
-  model.sections.push({ label: t('这台电脑'), items: [
+  model.sections.push({ label: t('此电脑'), items: [
     {
       id: 'local-pc', kind: 'segment', icon: 'agent', label: t('agent 权限'), value: localMode, sub: modeSub[localMode] || '',
       options: [
@@ -5610,9 +5640,9 @@ function defaultManagedAutostart() {
 function explainContainer() {
   dialog.showMessageBox({
     type: 'warning',
-    title: t('客户端运行在别的应用的沙箱里'),
-    message: t('这个客户端是由「{pkg}」拉起的，运行在它的 MSIX 沙箱里', { pkg: containerPackage }),
-    detail: t('沙箱会把新写的配置（连接的服务器、设备令牌、语言…）重定向到它自己的影子目录，下次从开始菜单打开时就看不到了。请退出后从开始菜单或桌面快捷方式重新打开客户端。'),
+    title: t('客户端正运行于其他应用的沙箱中'),
+    message: t('此客户端由「{pkg}」启动，正运行于其 MSIX 沙箱中', { pkg: containerPackage }),
+    detail: t('沙箱将新保存的配置（例如服务器、设备令牌、语言）重定向到其自有目录，下次从「开始」菜单打开客户端时将无法读取。请退出后从「开始」菜单或桌面快捷方式重新打开客户端。'),
     buttons: [t('知道了')],
     noLink: true,
   }).catch(() => {});
@@ -5664,7 +5694,7 @@ function showConnectPage() {
 // 本机服务端的「重新配置…」（主窗口原地切到设置向导的编辑形态：预填、令牌保留，点「取消」回主页）
 // 与「访问信息…」（单独一扇小窗：令牌、地址、公网访问，不打断主窗口）。托盘、设置页、启动页都走这里。
 function openServerSetup(mode) {
-  if (serverSpec().kind !== 'managed') return { ok: false, error: t('这台电脑上没有本机服务端') };
+  if (serverSpec().kind !== 'managed') return { ok: false, error: t('此电脑未配置本机服务端') };
   const initialized = isServerInitialized();
   if (mode !== 'access' || !initialized) {
     if (!win || win.isDestroyed()) return { ok: false };
@@ -5741,9 +5771,29 @@ async function claudeCheckFetcher() {
   } catch (error) { log('[server-setup] 探测本机代理失败（直接连）：' + error.message); }
   return { fetch: (url, init) => net.fetch(url, init), via: '' };
 }
+// 更新下载走哪个代理（update-download.cjs 的 deps.proxyFor）：它用 Node 的 fetch / https.request，不看系统代理，
+// 直连 GitHub 不稳时下到一半就 ETIMEDOUT（11-14 实测）。本机 / 局域网的中继不走代理；
+// 系统代理是 HTTP（PROXY h:p）就用它，DIRECT 再探本机常见代理端口（同 claudeCheckFetcher）。SOCKS / HTTPS 代理不认，照旧直连。
+// 代理不通时下载器会自己退回直连一次。
+async function updateProxyFor(url) {
+  let host = '';
+  try { host = new URL(url).hostname.replace(/^\[|\]$/g, '').toLowerCase(); } catch { return ''; }
+  if (host === 'localhost' || host.endsWith('.local') || host === '::1'
+    || /^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) || (host.includes(':') && /^f[cd]/.test(host))) return '';
+  try {
+    const sys = String(await session.defaultSession.resolveProxy(url) || '').trim();
+    const first = sys.split(';')[0].trim();
+    if (/^PROXY\s+\S+$/i.test(first)) return first;
+    if (!/^DIRECT$/i.test(first)) return '';
+    for (const port of LOCAL_PROXY_PORTS) {
+      if (await localPortOpen(port)) return 'http://127.0.0.1:' + port;
+    }
+  } catch (error) { log('[update] 探测代理失败（直连）：' + error.message); }
+  return '';
+}
 async function checkClaudeCredential(payload = {}) {
   const value = String(payload.value || '').trim();
-  if (!value) return { ok: false, verdict: 'invalid', error: t('先填上订阅令牌或 API Key') };
+  if (!value) return { ok: false, verdict: 'invalid', error: t('请先填写订阅令牌或 API Key') };
   const apiKey = payload.kind === 'apiKey';
   if (!apiKey) return { ok: true, verdict: 'unchecked' };   // 订阅令牌不联网验证（见上）
   const { fetch: doFetch, via } = await claudeCheckFetcher();
@@ -5754,17 +5804,17 @@ async function checkClaudeCredential(payload = {}) {
     });
     if (res.ok) { res.body?.cancel?.().catch?.(() => {}); return { ok: true, verdict: 'valid' }; }
     const body = await res.text().catch(() => '');
-    if (res.status === 401) return { ok: false, verdict: 'invalid', error: t('Anthropic 不认这个 API Key（HTTP 401）：检查有没有复制完整、是不是已经删掉了。') };
+    if (res.status === 401) return { ok: false, verdict: 'invalid', error: t('Anthropic 拒绝了此 API Key（HTTP 401）。请检查是否完整复制，以及该 Key 是否已删除。') };
     if (res.status === 403) {
       log(`[server-setup] 验证 Claude 凭据回 403${via ? '（经本机代理 ' + via + '）' : '（直连 / 系统代理）'}：${body.slice(0, 200).replace(/\s+/g, ' ')}`);
       const region = /request not allowed/i.test(body);
       const error = region
-        ? (via ? t('Anthropic 拒绝了本机代理 {proxy} 的出口 IP（HTTP 403 Request not allowed），跟凭据无关：换个代理节点试试', { proxy: via })
-          : t('Anthropic 拒绝了这台电脑的出口 IP（HTTP 403 Request not allowed），跟凭据无关：多半是没走代理'))
-        : t('Anthropic 回了 HTTP 403：可能是出口 IP 被拒（检查代理），也可能是这个凭据权限不够');
+        ? (via ? t('Anthropic 拒绝了本机代理 {proxy} 的出口 IP（HTTP 403 Request not allowed），与凭据无关，请更换代理节点', { proxy: via })
+          : t('Anthropic 拒绝了此电脑的出口 IP（HTTP 403 Request not allowed），与凭据无关，请求可能未经过代理'))
+        : t('Anthropic 返回 HTTP 403：可能是出口 IP 被拒绝（请检查代理），或此凭据权限不足');
       return { ok: true, verdict: 'unknown', error };
     }
-    return { ok: true, verdict: 'unknown', error: t('Anthropic 回了 HTTP {status}', { status: res.status }) };
+    return { ok: true, verdict: 'unknown', error: t('Anthropic 返回 HTTP {status}', { status: res.status }) };
   } catch (error) {
     return { ok: true, verdict: 'unknown', error: String(error?.name === 'TimeoutError' ? t('连接超时') : (error?.message || error)) };
   }
@@ -5773,7 +5823,7 @@ async function checkClaudeCredential(payload = {}) {
 // 公网访问（服务端 runtime/public-access.mjs，接口 /api/admin/public-access）：向导与「访问信息」小窗经这里调——
 // 壳用本机服务端的管理员令牌走回环，令牌不进页面，页面也不用跨源请求 127.0.0.1。op：get / set（body = {mode,token?,url?}）/ restart。
 async function localPublicAccess(op, body = {}) {
-  if (serverSpec().kind !== 'managed' || !isServerInitialized()) throw new Error(t('本机服务端还没设置好'));
+  if (serverSpec().kind !== 'managed' || !isServerInitialized()) throw new Error(t('本机服务端尚未配置'));
   const token = String(serverConfig().token || '');
   const route = op === 'restart' ? '/api/admin/public-access/restart' : '/api/admin/public-access';
   const method = op === 'get' ? 'GET' : 'POST';
@@ -5788,9 +5838,9 @@ async function localPublicAccess(op, body = {}) {
       signal: AbortSignal.timeout(method === 'GET' ? 8000 : 130000),
     });
   } catch (error) {
-    throw new Error(t('连不上本机服务端：{reason}', { reason: String(error?.message || error) }));
+    throw new Error(t('无法连接本机服务端：{reason}', { reason: String(error?.message || error) }));
   }
-  if (res.status === 404) throw new Error(t('这个版本的服务端还不支持在这里设置公网访问'));
+  if (res.status === 404) throw new Error(t('此版本的服务端尚不支持在此设置公网访问'));
   const data = await res.json().catch(() => null);
   if (!data) throw new Error(t('本机服务端返回 {status}', { status: res.status }));
   return data;   // 400 / 409 时带 error（服务端原样的中文，页面经 tr() 翻）
@@ -5803,7 +5853,7 @@ async function localPublicAccess(op, body = {}) {
 // 向导「分页」一步：装扩展、登各家账号（server:api）。页面只报操作名与参数，路径与字段由 server-api.cjs 的白名单定；
 // 壳带本机服务端的管理员令牌走回环，令牌不进页面。回服务端的原样回包（出错时带 error，页面经 tr() 翻）。
 async function localServerApi(op, payload = {}) {
-  if (serverSpec().kind !== 'managed' || !isServerInitialized()) throw new Error(t('本机服务端还没设置好'));
+  if (serverSpec().kind !== 'managed' || !isServerInitialized()) throw new Error(t('本机服务端尚未配置'));
   const req = serverApi.buildServerApiRequest(String(op || ''), payload);
   const token = String(serverConfig().token || '');
   let res;
@@ -5817,7 +5867,7 @@ async function localServerApi(op, payload = {}) {
       signal: AbortSignal.timeout(req.method === 'GET' ? 12000 : 90000),
     });
   } catch (error) {
-    throw new Error(t('连不上本机服务端：{reason}', { reason: String(error?.message || error) }));
+    throw new Error(t('无法连接本机服务端：{reason}', { reason: String(error?.message || error) }));
   }
   const data = await res.json().catch(() => null);
   if (!data) throw new Error(t('本机服务端返回 {status}', { status: res.status }));
@@ -5826,7 +5876,7 @@ async function localServerApi(op, payload = {}) {
 }
 
 async function localPairConnect(op, payload = {}) {
-  if (serverSpec().kind !== 'managed' || !isServerInitialized()) throw new Error(t('本机服务端还没设置好'));
+  if (serverSpec().kind !== 'managed' || !isServerInitialized()) throw new Error(t('本机服务端尚未配置'));
   const cfg = serverConfig();
   const auth = String(cfg.token || cfg.remotePcSecret || '');
   const routes = { new: '/api/pair/connect', wait: '/api/pair/connect/wait', cancel: '/api/pair/connect/cancel', revoke: '/api/pair/connect/revoke' };
@@ -5845,7 +5895,7 @@ async function localPairConnect(op, payload = {}) {
     });
   } catch (error) {
     if (op === 'wait' || op === 'cancel') return { status: 'pending', retry: true };
-    throw new Error(t('连不上本机服务端：{reason}', { reason: String(error?.message || error) }));
+    throw new Error(t('无法连接本机服务端：{reason}', { reason: String(error?.message || error) }));
   }
   if (res.status === 404 && op === 'new') return { unsupported: true };
   const data = await res.json().catch(() => null);
@@ -5910,7 +5960,7 @@ function runAdmin(action) {
   if (mutating) forgetAdminStatus();
   return new Promise((resolve) => {
     const script = adminScriptPath();
-    if (!script || !fs.existsSync(script)) return resolve({ ok: false, out: '', error: t('这台机器上没有 admin.ps1') });
+    if (!script || !fs.existsSync(script)) return resolve({ ok: false, out: '', error: t('本机未找到 admin.ps1') });
     const port = Number(process.env.BRIDGE_SERVER_PORT || serverConfig().port || 8787);
     const ps = spawn('powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script,
@@ -5942,14 +5992,14 @@ function runAdmin(action) {
 }
 
 async function restartHostBridge() {
-  setRuntime('starting', t('正在重启本机 bridge 服务…'));
+  setRuntime('starting', t('正在重启本机 Bridge 服务…'));
   await runAdmin('restart-server');
   const ok = await waitForBridge(45000);
-  if (!ok) { setRuntime('error', t('bridge 重启后没起来，请查看 admin.ps1 与服务日志')); return; }
+  if (!ok) { setRuntime('error', t('Bridge 服务重启失败，请查看 admin.ps1 与服务日志')); return; }
   // 服务真应答了：重启间隙里查到并记下的「未运行」/ 旧 PID 作废，开着的控制台随健康广播现查一次
   // （重启往往不到 10 秒，健康巡检判不出掉线，onBridgeBack 不会被别处调到）。下面马上整页 reload，不用它再拉。
   onBridgeBack({ reload: false });
-  setRuntime('ready', t('本机 bridge 已就绪'));
+  setRuntime('ready', t('本机 Bridge 服务已就绪'));
   if (win && !win.isDestroyed()) win.webContents.reload();
 }
 
@@ -6040,19 +6090,19 @@ async function serverProcessAction(payload = {}) {
   const target = String(payload.target || '');
   const op = String(payload.op || '');
   const caps = serverProcess.capabilitiesFor(isAttach() ? 'attach' : 'own', hasAdminScript());
-  if (!(caps[target] || []).includes(op)) return { ok: false, error: t('这台机器上不支持这个动作') };
+  if (!(caps[target] || []).includes(op)) return { ok: false, error: t('本机不支持此操作') };
   if (target === 'server' && op === 'stop') explicitStopAt = Date.now();
   log(`[console] ${target}:${op}`);
 
   if (hasAdminScript()) {
     const action = serverProcess.adminAction(target, op);
-    if (!action) return { ok: false, error: t('未知动作') };
+    if (!action) return { ok: false, error: t('未知操作') };
     const result = await runAdmin(action);
     if (!result.ok) return { ok: false, error: result.error || t('admin.ps1 执行失败') };
     // start/restart 要等服务真的应答再回报成功，否则用户看到「完成」却打不开页面。
     if (target === 'server' && op !== 'stop') {
       const up = await waitForBridge(45000);
-      if (!up) return { ok: false, error: t('bridge 起来了但没在 {url} 应答，看 server.err.log', { url: bridgeUrl() }) };
+      if (!up) return { ok: false, error: t('Bridge 服务已启动，但未在 {url} 响应，请查看 server.err.log', { url: bridgeUrl() }) };
       onBridgeBack();
     }
     if (target === 'server' && op === 'stop') await waitForBridgeGone();
@@ -6062,17 +6112,17 @@ async function serverProcessAction(payload = {}) {
   if (!isAttach()) {
     if (op === 'stop') { const port = await stopOwnRuntime(); if (port) await waitForBridgeGone(8000, port); return { ok: true }; }
     const up = await startBridge();
-    return up ? { ok: true } : { ok: false, error: runtimeState.message || t('本地运行时没起来') };
+    return up ? { ok: true } : { ok: false, error: runtimeState.message || t('本地运行时启动失败') };
   }
 
   // 附着但脚本缺失：只剩「代拉一次 task-server.vbs」。
   const vbs = path.join(attachRoot(), 'task-server.vbs');
-  if (!fs.existsSync(vbs)) return { ok: false, error: t('找不到 {path}', { path: vbs }) };
+  if (!fs.existsSync(vbs)) return { ok: false, error: t('未找到 {path}', { path: vbs }) };
   try { spawn('wscript.exe', [vbs], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); }
   catch (error) { return { ok: false, error: error.message }; }
   const up = await waitForBridge(45000);
   if (up) onBridgeBack();
-  return up ? { ok: true } : { ok: false, error: t('拉起后 45 秒内没等到服务应答') };
+  return up ? { ok: true } : { ok: false, error: t('服务启动后 45 秒内未响应') };
 }
 
 /** 日志尾巴：控制台里直接看，不用去翻文件夹。只读最后 N KB，别把 8MB 日志全塞进 IPC。 */
@@ -6094,10 +6144,10 @@ function tailFile(file, maxBytes = 24 * 1024, maxLines = 200) {
 
 function serverProcessLogs() {
   // 第一条（桌面壳自己的日志）读不到也留着占位；label 按当前语言，所以别再拿它当判据。
-  const out = [{ label: t('桌面壳'), ...tailFile(LOG_FILE) }];
+  const out = [{ label: t('桌面客户端'), ...tailFile(LOG_FILE) }];
   if (isAttach()) {
-    out.push({ label: t('bridge 输出'), ...tailFile(path.join(attachRoot(), 'server.out.log')) });
-    out.push({ label: t('bridge 错误'), ...tailFile(path.join(attachRoot(), 'server.err.log')) });
+    out.push({ label: t('Bridge 输出'), ...tailFile(path.join(attachRoot(), 'server.out.log')) });
+    out.push({ label: t('Bridge 错误'), ...tailFile(path.join(attachRoot(), 'server.err.log')) });
   }
   return out.filter((entry, index) => entry.ok || index === 0);
 }
@@ -6110,7 +6160,7 @@ function ensureConsoleWindow() {
     minWidth: 560,
     minHeight: 520,
     show: false,
-    title: t('bridge 服务控制台'),
+    title: t('Bridge 服务控制台'),
     backgroundColor: themeBg(),
     autoHideMenuBar: true,
     webPreferences: {
@@ -6209,8 +6259,8 @@ async function pollHealth() {
       try {
         tray?.displayBalloon?.({
           iconType: 'warning',
-          title: t('bridge 服务没有应答'),
-          content: t('已经 {s} 秒连不上服务。服务控制台已在后台打开，可以看日志、重启。', { s: Math.round(downMs / 1000) }),
+          title: t('Bridge 服务无响应'),
+          content: t('已连续 {s} 秒无法连接服务。服务控制台已在后台打开，可查看日志或重启服务。', { s: Math.round(downMs / 1000) }),
         });
       } catch {}
     }
@@ -6324,7 +6374,7 @@ function applyAgentIndicators() {
   if (!dock.indicators({ askCount, runCount, busy }) && win && !win.isDestroyed()) {
     try {
       if (!key) win.setOverlayIcon(null, '');
-      else if (askCount > 0) win.setOverlayIcon(nativeImage.createFromBuffer(badgeIcon({ kind: 'ask' })), t('{n} 个提问等你回答', { n: askCount }));
+      else if (askCount > 0) win.setOverlayIcon(nativeImage.createFromBuffer(badgeIcon({ kind: 'ask' })), t('{n} 个问题待回复', { n: askCount }));
       else win.setOverlayIcon(nativeImage.createFromBuffer(badgeIcon({ kind: 'run', count: runCount })), t('{n} 个任务进行中', { n: runCount }));
     } catch (error) { log('[agent] 角标失败：' + error.message); }
     try {
@@ -6411,7 +6461,7 @@ function ensureToastIdentity() {
     return;
   }
   // i18n-ignore：快捷方式文件名是 Windows toast 认发送者的磁盘身份，不随界面语言变（翻了会多出一张快捷方式）。
-  const name = isAttach() ? 'bridge 主机' : isServerRole() ? 'bridge 服务端' : 'bridge-client';
+  const name = isAttach() ? 'Bridge 主机' : isServerRole() ? 'Bridge 服务端' : 'bridge-client';
   const link = path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', `${name}.lnk`);
   try {
     if (fs.existsSync(link)) {
@@ -6488,7 +6538,7 @@ function repairPackagedShortcuts() {
 
 function trayTooltip() {
   const role = shellTitle();
-  if (localPcPublicState().active) return t('{role} · {name} 正在使用这台电脑', { role, name: localPcSourceName(localPcState.source) });
+  if (localPcPublicState().active) return t('{role} · {name} 正在使用此电脑', { role, name: localPcSourceName(localPcState.source) });
   if (agentCounts.askCount > 0 || agentCounts.busy) return agentSummary(agentCounts, role);
   return role;
 }
@@ -6629,7 +6679,7 @@ function applyShortcuts() {
     catch (error) { failures.push({ id: item.id, accelerator: item.accelerator, reason: error.message }); continue; }
     // false = 被别的程序（或另一只 bridge 壳）占着。不抛异常，所以必须显式判。
     // reason 存中文字典键，shortcutsPublicState() 下发时再按当前语言翻译。
-    if (!ok) failures.push({ id: item.id, accelerator: item.accelerator, reason: '已被其它程序占用' });
+    if (!ok) failures.push({ id: item.id, accelerator: item.accelerator, reason: '已被其他程序占用' });
   }
   shortcutFailures = failures;
   log(`[shortcuts] 注册 ${wanted - failures.length}/${wanted}`
@@ -6643,13 +6693,12 @@ function applyShortcuts() {
 function shortcutsPublicState() {
   const { items, duplicates } = shortcutSpec.resolve(savedShortcuts());
   const failed = new Map(shortcutFailures.map((f) => [f.id, f.reason]));
-  // shortcuts.cjs 里的 label / hint 与占用原因是中文字典键，这里按当前语言翻好再给设置页。
+  // shortcuts.cjs 里的 label 与占用原因是中文字典键，这里按当前语言翻好再给设置页。
   return {
     groups: shortcutSpec.GROUPS.map((group) => ({ ...group, label: t(group.label) })),
     items: items.map((item) => ({
       ...item,
       label: t(item.label),
-      hint: t(item.hint),
       failure: failed.get(item.id) ? t(failed.get(item.id)) : '',
     })),
     duplicates,
@@ -7300,7 +7349,7 @@ function registerIpc() {
     requireLocalSetup(e);
     // 还没选过服务器就直接进了向导：这一步起就是本机服务端
     if (!serverSpec().kind) {
-      if (!serverLink.hasServerComponent(INSTALL_ROOT)) throw new Error(t('这台电脑上没装服务端组件，请重新安装并勾选「同时在本机装服务端」'));
+      if (!serverLink.hasServerComponent(INSTALL_ROOT)) throw new Error(t('此电脑未安装服务端组件，请重新安装并勾选「同时在本机安装 Bridge 服务端」'));
       saveServerChoice({ kind: 'managed' });
     }
     const { initServer, isServerInitialized: setupDone } = await loadServerSetupModule();
@@ -7446,7 +7495,7 @@ function registerIpc() {
   });
   // 服务回来后回到 app：主窗可能还停在离线缓存页上，重载一次才是真页面。
   ipcMain.handle('server-process:focus-app', async () => {
-    if (!win || win.isDestroyed()) return { ok: false, error: t('主窗口不在') };
+    if (!win || win.isDestroyed()) return { ok: false, error: t('主窗口未打开') };
     const reachable = await probeBridge();
     if (reachable) {
       const url = win.webContents.getURL();
@@ -7483,7 +7532,7 @@ function registerIpc() {
     // accelerator: 字符串=改键；''=关掉这一条；null/undefined=恢复默认。
     const result = shortcutSpec.patch(savedShortcuts(), payload?.id, payload?.accelerator);
     if (!result.ok) return { ok: false, error: result.error, state: shortcutsPublicState() };
-    if (!writeShortcuts(result.saved)) return { ok: false, error: t('配置写不进去，看 desktop.log'), state: shortcutsPublicState() };
+    if (!writeShortcuts(result.saved)) return { ok: false, error: t('配置保存失败，请查看 desktop.log'), state: shortcutsPublicState() };
     return { ok: true, state: applyShortcuts() };
   });
   ipcMain.handle('shortcut:reset', () => {
@@ -7722,7 +7771,7 @@ if (!app.requestSingleInstanceLock()) {
     // 就绪过才直接拉起运行时；否则由对应的设置向导完成后经 bootRuntime 启动。
     // 附着形态无向导，永远直接进 bootRuntime——配置缺失由 attachHostBridge 在启动页报错。
     if (isProvisioned()) bootRuntime().catch((error) => setRuntime('error', error.message, { error: error.stack }));
-    else setRuntime('idle', serverSpec().kind === 'managed' ? t('等待初始化') : t('还没连接服务器'));
+    else setRuntime('idle', serverSpec().kind === 'managed' ? t('等待初始化') : t('未连接服务器'));
   });
 }
 

@@ -119,8 +119,8 @@ final class MsgNotify {
             if (nm == null) return;
             if (!refresh && nm.getNotificationChannel(CH_MSG) != null) return;
             NotificationChannel ch = new NotificationChannel(CH_MSG, L.t(c, "会话消息", "Session messages"), NotificationManager.IMPORTANCE_HIGH);
-            ch.setDescription(L.t(c, "Claude 会话在等你回答、需要你批准、跑完或出错时，每个会话单独一条。提示音和振动在 App 的 设置 › 通用 › 通知 里改",
-                    "One notification per Claude session when it's waiting for you, needs approval, finishes or hits an error. Change the sound and vibration in the app under Settings › General › Notifications"));
+            ch.setDescription(L.t(c, "Claude 会话待回复、待批准、已完成或失败时发送通知，每个会话单独一条。提示音与振动可在应用的「设置 › 通用 › 通知」中更改。",
+                    "One notification per Claude session when it’s awaiting your reply or approval, completes, or fails. Change sound and vibration in the app under Settings → General → Notifications."));
             ch.setSound(null, null);
             ch.enableVibration(false);
             ch.setShowBadge(true);
@@ -302,19 +302,19 @@ final class MsgNotify {
 
     private static String label(Context c, String kind, String sub) {
         switch (kind) {
-            case "question": return "offer".equals(sub) ? L.t(c, "想另开一个会话", "Wants to start a new session") : L.t(c, "在等你回答", "Waiting for your answer");
-            case "permission": return "plan".equals(sub) ? L.t(c, "计划等你批准", "Plan awaiting approval") : L.t(c, "需要你批准", "Needs your approval");
+            case "question": return "offer".equals(sub) ? L.t(c, "建议新建会话", "Suggests a new session") : L.t(c, "待回复", "Awaiting reply");
+            case "permission": return "plan".equals(sub) ? L.t(c, "计划待批准", "Plan awaiting approval") : L.t(c, "待批准", "Awaiting approval");
             case "done": return L.t(c, "已完成", "Completed");
-            case "error": return L.t(c, "出错了", "Something went wrong");
+            case "error": return L.t(c, "发生错误", "Something went wrong");
             default: return L.t(c, "提醒", "Reminder");
         }
     }
     private static String fallback(Context c, String kind) {
         switch (kind) {
-            case "question": return L.t(c, "：有一个问题在等你选择", ": a question is waiting for your choice");
-            case "permission": return L.t(c, "：有一个操作在等你批准", ": an action is waiting for your approval");
-            case "done": return L.t(c, "：回复已生成", ": the reply is ready");
-            case "error": return L.t(c, "：这一轮没有跑完", ": this turn didn't finish");
+            case "question": return L.t(c, "：有一个问题待选择", ": a question is awaiting your choice");
+            case "permission": return L.t(c, "：有一项操作待批准", ": an action is awaiting approval");
+            case "done": return L.t(c, "：回复已生成", ": response ready");
+            case "error": return L.t(c, "：本轮未完成", ": this turn didn’t finish");
             default: return "";
         }
     }

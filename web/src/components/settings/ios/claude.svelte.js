@@ -6,7 +6,7 @@ import { t, tr } from '../../../lib/i18n.js';
 import { cs } from '../../../lib/claudeSettings.svelte.js';
 import { S as CS, val, setVal, errText } from '../../../lib/claudeSettingsView.js';
 import { branchPrefixError } from '../../../../../src/config/claude-settings.mjs';
-import { ags, loadUsage, loadResets, deleteAccount } from '../../../lib/agentSettings.svelte.js';
+import { ags, loadUsage, loadResets, deleteAccount, pollRouter } from '../../../lib/agentSettings.svelte.js';
 import { MARKS } from '../../../lib/settings/common.js';
 import { createAcctForm, createBypass } from '../../../lib/settings/common.svelte.js';
 
@@ -19,7 +19,7 @@ export const CL_CHOICE = { 'cl-perm': 'permissionMode', 'cl-style': 'outputStyle
   'cl-newsess': 'newSessionPolicy', 'cl-inbound': 'crossSessionInbound', 'cl-base': 'worktreeBaseRef', 'cl-attrib': 'attribution', 'cl-archive': 'autoArchiveDays', 'cl-quick': 'quickRetention',
   'cl-pmax': 'projectMaxLive', 'cl-pdaily': 'projectDailyThreads' };
 // 分页骨架「更多」里的子页（订阅号池单独一页；原来的「这台电脑」「扩展与记忆」「安全」「调试」并进「高级」）
-export const CL_GROUP = { 'cl-pool': () => t('订阅号池'), 'cl-chat': () => t('对话与工作流'), 'cl-sessions': () => t('会话与项目'), 'cl-git': () => t('Git 与拉取请求'),
+export const CL_GROUP = { 'cl-pool': () => t('订阅账号池'), 'cl-chat': () => t('对话与工作流'), 'cl-sessions': () => t('会话与项目'), 'cl-git': () => t('Git 与拉取请求'),
   'cl-notify': () => t('通知'), 'cl-adv': () => t('高级') };
 
 export function createClaudePrefs() {
@@ -38,7 +38,7 @@ export function createClaudePrefs() {
     if (bad) { e.err = tr(bad); return; }
     e.busy = true;
     if (await setVal('branchPrefix', e.value.trim() || null)) prefixEdit = null;
-    else { e.err = errText() || t('分支前缀没保存上，请重试'); cs.err = ''; e.busy = false; }
+    else { e.err = errText() || t('分支前缀保存失败，请重试'); cs.err = ''; e.busy = false; }
   }
   // 「思考动画」三套（MARKS 两套外壳共用，lib/settings/common.js）
   const markLabel = $derived((MARKS.find((x) => x.value === prefs.claudeMark) || MARKS[0]).label());
@@ -55,6 +55,7 @@ export function createClaudePool(S) {
   // Claude 页：进页才拉逐号用量（服务端 5 分钟缓存；每号一次 max_tokens:1 探针，别在根页就打）
   const claudeOpen = $derived(S.nav.stack.includes('ag-claude'));
   $effect(() => { if (claudeOpen && ags.poolOk) untrack(() => { loadUsage(); loadResets(); }); });
+  $effect(() => { if (claudeOpen && ags.poolOk) return pollRouter(); });
   const routerOn = $derived(!!ags.router?.settings?.enabled);
   const acctById = (id) => ags.accounts.find((x) => x.id === id) || null;
   // 添加 / 编辑账号（表单页）、删除账号（警告框）：表单状态两套外壳共用（lib/settings/common.svelte.js）

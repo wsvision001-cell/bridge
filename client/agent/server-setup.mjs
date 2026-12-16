@@ -150,7 +150,7 @@ function checkWorkspace(raw) {
   const sysRoots = [process.env.SystemRoot || process.env.windir, process.env.ProgramFiles, process.env['ProgramFiles(x86)']]
     .filter(Boolean).map((p) => path.resolve(p).toLowerCase());
   const low = ws.toLowerCase();
-  if (sysRoots.some((r) => low === r || low.startsWith(r + path.sep))) throw new Error('工作空间不能放在系统目录里：{path}'.replace('{path}', ws));
+  if (sysRoots.some((r) => low === r || low.startsWith(r + path.sep))) throw new Error('工作空间不能位于系统目录中：{path}'.replace('{path}', ws));
   try {
     mkdirSync(ws, { recursive: true });
     if (!statSync(ws).isDirectory()) throw new Error('not a directory');
@@ -158,7 +158,7 @@ function checkWorkspace(raw) {
     writeFileSync(probe, '');
     rmSync(probe, { force: true });
   } catch (error) {
-    throw new Error('工作空间建不出来或写不进去：{path}（{error}）'.replace('{path}', ws).replace('{error}', String(error?.code || error?.message || error)));
+    throw new Error('无法创建或写入工作空间：{path}（{error}）'.replace('{path}', ws).replace('{error}', String(error?.code || error?.message || error)));
   }
   return ws;
 }

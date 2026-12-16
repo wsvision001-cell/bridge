@@ -19,6 +19,7 @@ import { makePrSniffer } from '../../runtime/pr-monitor.mjs';
 import { newGen, MAX_PARALLEL_CHATS, announceStart, recordPrefs, recordPhoneTools, recordOrigin, closeTurn } from './turn-ledger.mjs';
 import { warmRuns } from './warm.mjs';
 import { pluginTap } from './emit.mjs';
+import { phoneSayTap } from '../../runtime/phone-say.mjs';
 import { armBgWatch } from './bg-hold.mjs';
 import { effortKey } from './controls.mjs';
 
@@ -27,6 +28,8 @@ export function seatTurn(run, res) {
   const { message, attachments, source, limitResume, globalMax, ctx, family, isSpare, ownSid, memberCaps, billTo } = run.plan;
   run.gen = newGen(run, message, source, ownSid, attachments);
   run.gen.family = family;   // 会话间发起的轮（session-family.mjs）：收尾时据此给父会话送汇报
+  // 服务意外重启后接着跑的那一轮（restart-resume.mjs，origin 'restart'）：被打断那一轮真人插过话就照记，汇报照旧带 driver="user"
+  if (family && family.userTouched === true) run.gen.userTouched = true;
   run.gen.autoTurn = !!limitResume || !!(family && family.origin && (family.origin.kind === 'routine' || family.origin.kind === 'idle-compact'));   // 额度重置后的自动续跑 / 定时任务：没人在场，sessions MCP 不替用户开会话（session-tools.mjs）
   // 全服上限：快照访客（c:）一个通道；注册用户（u:）合计一个通道（策略 maxUserTurns，0 = 不限）。管理员不设。
   const userCap = ctx.kind === 'user' ? getPolicy().maxUserTurns : 0;
@@ -42,12 +45,12 @@ export function seatTurn(run, res) {
   if (!slot.ok) {
     const full = slot.reason === 'global';
     genWrite(res, full && ctx.snap
-      ? { type: 'error', kind: 'busy', title: '快照通道繁忙', message: '现在同时进行的快照对话太多，稍等片刻再发送。' }
+      ? { type: 'error', kind: 'busy', title: '快照通道繁忙', message: '当前进行中的快照对话过多，请稍后再发送。' }
       : full
-        ? { type: 'error', kind: 'busy', title: '服务器正忙', message: '现在大家同时在跑的对话已经到上限（' + userCap + ' 个），稍等片刻再发送这条消息。' }
+        ? { type: 'error', kind: 'busy', title: '服务器正忙', message: '全局并发对话已达上限（' + userCap + ' 个），请稍后重新发送此消息。' }
         : slot.reason === 'session'
-          ? { type: 'error', kind: 'busy', title: '会话正在启动', message: '这个会话已有一轮刚刚开始，请稍后再试。' }
-          : { type: 'error', kind: 'busy', title: '并行对话已满', message: '同时最多 ' + perKeyCap + ' 个对话在跑。等一个完成，或到带呼吸点的对话里按「停止」，再重发这条消息。' });
+          ? { type: 'error', kind: 'busy', title: '会话正在启动', message: '该会话刚开始新一轮，请稍后重试。' }
+          : { type: 'error', kind: 'busy', title: '并发对话已达上限', message: '并发对话已达上限（' + perKeyCap + ' 个）。请等待其中一个完成，或在运行中的对话里点击「停止」，然后重新发送此消息。' });
     res.end();
     return false;
   }
@@ -75,7 +78,8 @@ export function stageRun(run) {
   recordOrigin(run);
   // Deliberately NOT aborting on client disconnect: the generation keeps running
   // and buffering so a refreshed page can reattach via /api/attach.
-  run.send = (obj) => { if (!run.userStopped) { genEmit(run.gen, obj); pluginTap(run, obj); } };
+  // phoneSayTap：这一轮动过手机时，模型的话推到那台手机的外壳上（runtime/phone-say.mjs）
+  run.send = (obj) => { if (!run.userStopped) { genEmit(run.gen, obj); pluginTap(run, obj); phoneSayTap(ctx.key, run.gen.sessionId, obj); } };
   // 号名是管理员的数据：只告诉主机 admin，沙箱用户 / 快照访客不发。
   run.showAccounts = !snap && !ctx.sandbox;
   if (routed && run.showAccounts) run.send({ type: 'account_switch', from: routed.fromLabel, to: routed.toLabel, reason: reasonText(routed.reason) });

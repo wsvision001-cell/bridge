@@ -95,7 +95,7 @@ public class AgentService extends Service {
         MsgNotify.ensureChannel(ctx, false);
         if (nm.getNotificationChannel(CH_ALERT) == null) {
             NotificationChannel al = new NotificationChannel(CH_ALERT, L.t(ctx, "Claude 提醒", "Claude alerts"), NotificationManager.IMPORTANCE_HIGH);
-            al.setDescription(L.t(ctx, "Claude 主动推送的提醒，以及它在等你回答的问题", "Alerts Claude sends you, and questions it is waiting for you to answer"));
+            al.setDescription(L.t(ctx, "Claude 推送的提醒与待回复的问题", "Alerts from Claude and questions awaiting your reply"));
             nm.createNotificationChannel(al);
         }
     }
@@ -169,7 +169,7 @@ public class AgentService extends Service {
                     int nRuns = (claudeActive ? (runs == null ? 1 : Math.max(1, runs.length())) : 0) + extRuns;
                     // 只有一家在跑就写它的名字；两家都有（或一家好几轮）只说几个会话
                     String who = claudeActive ? (extRuns > 0 ? "bridge" : "Claude") : extLabel(st);
-                    String head = nRuns > 1 ? L.n(this, nRuns, who + " · {n} 个会话在跑", who + " · {n} session running", who + " · {n} sessions running")
+                    String head = nRuns > 1 ? L.n(this, nRuns, who + " · {n} 个会话运行中", who + " · {n} session running", who + " · {n} sessions running")
                             : L.t(this, who + " · 处理中", who + " · Working");
                     String text = claudeActive ? st.optString("userText", "") : (extRun == null ? "" : extRun.optString("userText", ""));
                     long started = claudeActive ? st.optLong("startedAt", 0) : (extRun == null ? 0 : extRun.optLong("startedAt", 0));
@@ -180,7 +180,7 @@ public class AgentService extends Service {
                     if (!idleShown) {
                         idleShown = true;
                         updateProgress(L.t(this, "Claude · 在线", "Claude · Online"),
-                                L.t(this, "会话在等你、跑完或出错时会通知你", "You'll be notified when a session needs you, finishes or hits an error"), false);
+                                L.t(this, "会话待处理、已完成或失败时将发送通知。", "You’ll be notified when a session needs your input, completes, or fails."), false);
                     }
                 } else if (sawActive) {
                     onCompleted();                      // active→inactive：这一轮跑完了
@@ -303,7 +303,7 @@ public class AgentService extends Service {
                 shownAsks.put(id, nid);
                 if (quiet) continue;
                 String q = a.optString("question", "");
-                notify(nid, buildAlert(L.t(this, "Claude 在等你回答", "Claude is waiting for your answer"), q.isEmpty() ? a.optString("header", "") : q));
+                notify(nid, buildAlert(L.t(this, "Claude · 待回复", "Claude · Awaiting reply"), q.isEmpty() ? a.optString("header", "") : q));
             }
         }
         // 问题已经答了 / 这一轮收了：撤掉那条「在等你」
@@ -322,7 +322,7 @@ public class AgentService extends Service {
         cancelAsks();
         if (!stoppedByUser && !noticesMode) {   // 按会话模式：完成那条已经按会话弹过了
             cancel(ID_PROGRESS);
-            notify(ID_DONE, buildDone(L.t(this, "Claude · 完成", "Claude · Done"), L.t(this, "回复已生成，点击查看", "Response ready. Tap to view.")));
+            notify(ID_DONE, buildDone(L.t(this, "Claude · 已完成", "Claude · Done"), L.t(this, "回复已生成，点击查看", "Response ready. Tap to view.")));
         }
         running = false;
         try { stopForeground(STOP_FOREGROUND_REMOVE); } catch (Exception ignored) {}

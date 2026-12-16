@@ -3,7 +3,7 @@
 //     插不进（这一轮恰好在收尾）回 reason:'busy'，会话协作那边会把消息放回收件箱、过几秒再来；
 //     ifBusy 'busy' → 不动，回 busy 让调用方以后再来（自动修复只在空闲时叫醒；会话协作的 ifBusy:'queue' 也落到这里）；
 //   · 没在跑：无头开一轮（runCodexChat 不带请求 / 响应），项目按 sidecar；模型 / 推理强度 / 服务档按 sidecar 记的
-//     （上一轮实际用的，或父会话 configure_session 改过的；老 sidecar 没记就看还留着的那一轮缓冲里的 session 事件），
+//     （上一轮实际用的，或会话管理 configure_session 改过的；老 sidecar 没记就看还留着的那一轮缓冲里的 session 事件），
 //     都拿不到就交给编排按号的默认夹紧。
 // 会话协作内核送来的（opts.family 给了）：插话成功时把 opts.from 并进这一轮的 gen.familyTouched、opts.family.calls 并进
 // gen.familyCalls（不碰 gen.family——用户自己发起的轮一旦有了它就会被判成「没人在场」）；无头开的那一轮 gen.family = opts.family。
@@ -59,6 +59,7 @@ async function steer(ctx, live, sid, message, opts) {
   } catch (e) {
     return { ok: false, reason: 'busy', detail: String(e?.message || e) };
   }
+  try { server.noteSteer?.(sid, ''); } catch {}
   if (opts?.family) noteFamily(live, opts);
   try { genEmit(live, { type: 'relay', sessionId: sid, turnId, text: message, ...(opts?.source ? { source: opts.source } : {}) }); } catch {}
   return { ok: true, how: 'inserted' };
@@ -105,5 +106,5 @@ export async function deliverToCodex(ctx, sessionId, text, { ifBusy = 'steer', f
     if (settled) break;
     await new Promise((r) => setTimeout(r, 50));
   }
-  return { ok: false, reason: '没能开跑' };
+  return { ok: false, reason: '启动失败' };
 }

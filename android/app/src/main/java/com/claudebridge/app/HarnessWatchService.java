@@ -54,7 +54,7 @@ public class HarnessWatchService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         Notification n = buildProgress(L.t(this, "dimensio · 跟踪中", "dimensio · Watching"),
-                L.t(this, "有对话在跑时，等你处理或跑完会通知你", "You’ll be notified when a running chat needs you or finishes."));
+                L.t(this, "运行中的对话待处理或已完成时将发送通知。", "You’ll be notified when a running chat needs your input or completes."));
         try {
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(ID_PROGRESS, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
@@ -117,8 +117,8 @@ public class HarnessWatchService extends Service {
                 }
                 for (String id : wasRunning) {
                     if (!nowRunning.contains(id) && !baseline && !quiet && nDone) {
-                        alert("done:" + id, L.t(this, "dimensio · 完成", "dimensio · Done"),
-                                name(titles.get(id)) + L.t(this, "这一轮跑完了", " is done"));   // 与网页 notify-policy 的英文一致
+                        alert("done:" + id, L.t(this, "dimensio · 已完成", "dimensio · Done"),
+                                name(titles.get(id)) + L.t(this, "本轮已完成", ": completed"));   // 与网页 notify-policy 的英文一致
                     }
                 }
                 wasRunning = nowRunning;
@@ -127,10 +127,10 @@ public class HarnessWatchService extends Service {
                     if (++idleCount >= 3) break;
                 } else {
                     idleCount = 0;
-                    updateProgress(waitingCount > 0 ? L.t(this, "dimensio · 等你处理", "dimensio · Waiting for you") : L.t(this, "dimensio · 处理中", "dimensio · Working"),
+                    updateProgress(waitingCount > 0 ? L.t(this, "dimensio · 待处理", "dimensio · Needs input") : L.t(this, "dimensio · 处理中", "dimensio · Working"),
                             waitingCount > 0
-                                    ? L.n(this, waitingCount, "{n} 个对话在等你", "{n} chat waiting for you", "{n} chats waiting for you")
-                                    : L.n(this, nowRunning.size(), "{n} 个对话在跑", "{n} chat running", "{n} chats running"));
+                                    ? L.n(this, waitingCount, "{n} 个对话待处理", "{n} chat needs input", "{n} chats need input")
+                                    : L.n(this, nowRunning.size(), "{n} 个对话运行中", "{n} chat running", "{n} chats running"));
                 }
             }
             try { Thread.sleep(5000); } catch (InterruptedException e) { break; }
@@ -141,36 +141,36 @@ public class HarnessWatchService extends Service {
     // 英文与网页端同一组通知（harness/web/src/lib/notify-policy.ts 的字典值）逐字一致。
     private String waitTitle(String kind) {
         switch (kind) {
-            case "permission": return L.t(this, "在等你批准", "Waiting for your approval");
-            case "ask": return L.t(this, "在等你回答", "Waiting for your answer");
-            case "plan": return L.t(this, "等你审计划", "Plan ready for your review");
-            default: return L.t(this, "在等你", "Waiting for you");
+            case "permission": return L.t(this, "待批准", "Awaiting approval");
+            case "ask": return L.t(this, "待回复", "Awaiting reply");
+            case "plan": return L.t(this, "计划待批准", "Plan awaiting approval");
+            default: return L.t(this, "待处理", "Pending");
         }
     }
 
-    /** 通知正文：{对话名}{在等什么}。英文以对话名作主语（name() 已按语言给出「…」/“…” 或「一个对话」/A chat）。 */
+    /** 通知正文：{对话名}{在等什么}。英文以对话名作主语（name() 已按语言给出「…」/“…” 或「某个对话」/A chat）。 */
     private String waitText(String who, String kind, String tool) {
         boolean hasTool = tool != null && !tool.isEmpty();
         if (L.en(this)) {
             switch (kind) {
-                case "permission": return who + " is waiting for your approval" + (hasTool ? " (" + tool + ")" : "");
-                case "ask": return who + " is waiting for your answer";
-                case "plan": return who + " submitted a plan for your review";
-                default: return who + " is waiting for you";
+                case "permission": return who + " is awaiting approval" + (hasTool ? " (" + tool + ")" : "");
+                case "ask": return who + " is awaiting your reply";
+                case "plan": return who + " submitted a plan for approval";
+                default: return who + " needs your input";
             }
         }
         switch (kind) {
-            case "permission": return who + "在等你批准" + (hasTool ? "（" + tool + "）" : "");
-            case "ask": return who + "在等你回答";
-            case "plan": return who + "提交了计划，等你审";
-            default: return who + "在等你";
+            case "permission": return who + "待批准" + (hasTool ? "（" + tool + "）" : "");
+            case "ask": return who + "待回复";
+            case "plan": return who + "已提交计划，待批准";
+            default: return who + "待处理";
         }
     }
 
     private String name(String title) {
         String t = title == null ? "" : title.replaceAll("\\s+", " ").trim();
         boolean en = L.en(this);
-        if (t.isEmpty()) return en ? "A chat" : "一个对话";
+        if (t.isEmpty()) return en ? "A chat" : "某个对话";
         if (t.length() > 24) t = t.substring(0, 24) + "…";
         return en ? "“" + t + "”" : "「" + t + "」";
     }

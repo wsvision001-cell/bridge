@@ -48,6 +48,7 @@ import { makeAgyPermissionPolicy } from '../plugin-permission.mjs';
 import { agyMemoryTurnStart, noteAgyToolWrite } from '../collab-memory.mjs';
 import { resolveContinueTarget, resolveNewTarget, collectExtraDirs, wantsStandalone, turnWorkDir } from './agy/work-dir.mjs';
 import { takeSpareStandaloneDir, awaitPendingSpare } from '../spare.mjs';
+import { phoneSayTap } from '@bridge/core/runtime/phone-say.mjs';
 
 export { extractDeliverablePaths, agyGenKey, buildPromptBlocks };
 
@@ -227,7 +228,7 @@ export async function runAgyChat(req, res, {
         }
         if (res) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ error: '该 Antigravity 会话已有任务正在执行，请等待完成或先停止当前任务' }));
+          res.end(JSON.stringify({ error: '该 Antigravity 会话已有任务正在执行，请等待完成或停止当前任务' }));
         }
         return;
       }
@@ -270,7 +271,8 @@ export async function runAgyChat(req, res, {
 
   setCurrentGen(genKey, gen);
   if (res) genSubscribe(gen, res);
-  const send = (obj) => genEmit(gen, obj);
+  // phoneSayTap：这一轮动过手机时把 agy 说的话推到那台手机上，轮末放租约（核心 runtime/phone-say.mjs）
+  const send = (obj) => { genEmit(gen, obj); phoneSayTap(ctx?.key || 'admin', gen.sessionId, obj); };
   const hb = startMultiHeartbeat(gen.subscribers);
 
   const settings = loadAgySettings(ctx?.agyDir);

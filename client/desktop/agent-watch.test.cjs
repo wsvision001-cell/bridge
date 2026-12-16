@@ -91,7 +91,7 @@ test('老 bridge 只回 pending（无 pendingDetail）时退化成每会话提�
 
 test('文案不谎称成功，等回答的提醒带问题原文', () => {
   const done = notificationFor({ kind: 'done', func: 'claude', text: '整理下载夹', elapsedMs: 185_000 });
-  assert.match(done.title, /跑完了/);
+  assert.match(done.title, /本轮已结束/);
   assert.doesNotMatch(done.title, /成功/);
   assert.match(done.title, /3 分钟/);
   assert.match(done.body, /整理下载夹/);
@@ -106,7 +106,7 @@ test('文案不谎称成功，等回答的提醒带问题原文', () => {
 test('tooltip 文案：等回答优先于在跑', () => {
   assert.equal(summary({ runCount: 0, askCount: 0 }, 'bridge'), 'bridge');
   assert.equal(summary({ runCount: 2, askCount: 0 }, 'bridge'), 'bridge · 2 个任务进行中');
-  assert.equal(summary({ runCount: 2, askCount: 1 }, 'bridge'), 'bridge · 1 个提问等你回答');
+  assert.equal(summary({ runCount: 2, askCount: 1 }, 'bridge'), 'bridge · 1 个问题待回复');
 });
 
 test('服务端带 notices：Claude 的完成 / 提问按会话条目出，第一拍只记基线', () => {
@@ -124,7 +124,7 @@ test('服务端带 notices：Claude 的完成 / 提问按会话条目出，第�
   assert.deepEqual(second.events.map((e) => [e.kind, e.sessionId, e.notice && e.notice.id]), [['done', 's2', 'b'], ['ask', 's3', 'c']]);
   const err = notificationFor(second.events[0]);
   assert.equal(err.title, '跑测试');
-  assert.match(err.body, /出错了：额度用完/);
+  assert.match(err.body, /发生错误：额度用完/);
   assert.equal(notificationFor(second.events[1]).urgent, true);
   assert.equal(second.askCount, 1);   // 角标照算
   // 第三拍：同样的条目不重复

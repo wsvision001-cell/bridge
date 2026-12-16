@@ -256,6 +256,12 @@ public final class MoonDust {
   private int W, H;
   private RTs RT;
   private RT finalRT;
+  // Backstop for an all-black wallpaper (see selfCheck): 1x1 probe target, async read-back buffer, pending fence
+  private int chkProg, chkLoc = -1, chkPbo, chkZero, heals;
+  private RT chkRT;
+  private long chkFence;
+  private double chkNext;
+  private boolean chkOff;
   private double cssW = 1, cssH = 1, renderScale = 1, sizeCss = 1, dynK = 1;
   private Cam CAM;
   private Wat WAT;
@@ -492,6 +498,7 @@ public final class MoonDust {
     freeAllRT();
     freeFluid();
     freeRT(finalRT); finalRT = null;
+    checkRelease();
     int[] a = {quadVao, ptVao};
     GLES30.glDeleteVertexArrays(2, a, 0);
     int[] b = {quadBuf, ptBuf};
@@ -716,6 +723,16 @@ public final class MoonDust {
     }
     int st = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER);
     if (st != GLES30.GL_FRAMEBUFFER_COMPLETE) Log.w(TAG, "framebuffer " + w + "x" + h + " incomplete: 0x" + Integer.toHexString(st));
+    // GLES leaves a new texture's contents undefined (WebGL zero-fills it, and the web page relies on that). A rebuild
+    // (fold / unfold, the automatic resolution drop) gets recycled GPU memory, and old bytes read as half floats are
+    // often NaN / Inf. The accumulators then keep them forever: even their "fresh" pass (mix factor 1) does
+    // NaN * 0 + cur = NaN, and the bloom smears one bad pixel over the whole screen (an all-black wallpaper).
+    GLES30.glDisable(GLES30.GL_SCISSOR_TEST);
+    GLES30.glColorMask(true, true, true, true);
+    GLES30.glClearColor(0, 0, 0, 0);
+    int bits = GLES30.GL_COLOR_BUFFER_BIT;
+    if (depth) { GLES30.glDepthMask(true); GLES30.glClearDepthf(1); bits |= GLES30.GL_DEPTH_BUFFER_BIT; }
+    GLES30.glClear(bits);
     return rt;
   }
   private Pair pair(int w, int h) { return pair(w, h, GLES30.GL_LINEAR); }
@@ -985,6 +1002,9 @@ public final class MoonDust {
   // inject velocity along "previous position -> current position"; CSS px of the view, y down
   private void fluidSplat(double x, double y, double dx, double dy, double radius, double px, double py) {
     if (FLD == null) return;
+    // a non-finite splat spreads over the whole field through the pressure solve
+    if (!(Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(dx) && Double.isFinite(dy)
+        && Double.isFinite(radius) && Double.isFinite(px) && Double.isFinite(py))) return;
     double r = radius / 200;
     GLES30.glDisable(GLES30.GL_BLEND);
     use(fSplat); target(FLD.vel.write);
@@ -1035,6 +1055,9 @@ public final class MoonDust {
     java.util.Arrays.sort(s);
     vsync = s[s.length >> 1];
   }
+  /** Host: the frames around now are slow for reasons outside the wallpaper (the shell is redrawing glass every frame):
+   *  don't count them towards the "can't keep up" resolution drop, which only ever goes down. Render thread. */
+  void perfHold() { if (skipPerf < 12) skipPerf = 12; }
   // frame-rate cap at this moment (touch tier: 60 while something moves fast, otherwise 30)
   private double rates(double now, double vx, double vy, double pAmp) {
     boolean busy = tSun.moving() || L.moving() || slow || intro < 1 || (now - ptrLast < 1200) || Math.hypot(vx, vy) > 0.002 || (now - stirLast < 1500);
@@ -1145,6 +1168,94 @@ public final class MoonDust {
     draw(simTime, frameDt, now);
     rendered = true;
     if (!ready) ready = true;
+    selfCheck(now);
+  }
+
+  // ---------------------------------------------------------------- backstop: all-black final image
+  // Every few seconds the final image is reduced to one pixel (the brightest channel over a 16x16 grid, times 16) and
+  // read back through a pixel-pack buffer + fence, so the frame never waits on the GPU. No healthy frame is that dark
+  // everywhere: even the night sky sits around 10/255 and the arch glows; a broken pipeline is black (NaN stores as 0,
+  // and where mdFin catches it, only the final pass's +-1/255 dither is left). Two black probes in a row = rebuild
+  // every buffer, the same way a resize does.
+  private static final String FS_CHECK = "#version 300 es\nprecision highp float;\nprecision highp sampler2D;\n"
+      + "uniform sampler2D uTex; out vec4 fragColor;\n"
+      + "void main(){ float m = 0.0;\n"
+      + "  for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {\n"
+      + "    vec3 c = textureLod(uTex, (vec2(float(x), float(y)) + 0.5)/16.0, 0.0).rgb; m = max(m, max(c.r, max(c.g, c.b))); }\n"
+      + "  fragColor = vec4(min(m*16.0, 1.0), 0.0, 0.0, 1.0); }\n";
+  private static final double CHECK_EVERY_MS = 2500;
+  private static final int BLACK_BELOW = 40;   // probe byte: brightest sample < 2.5/255
+  private static final int MAX_HEALS = 8;
+
+  private void selfCheck(double now) {
+    if (chkOff || finalRT == null) return;
+    if (chkFence != 0) {
+      int st = GLES30.glClientWaitSync(chkFence, 0, 0);
+      if (st == GLES30.GL_TIMEOUT_EXPIRED) return;   // not there yet: look again next frame
+      GLES30.glDeleteSync(chkFence); chkFence = 0;
+      if (st == GLES30.GL_WAIT_FAILED) return;
+      GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, chkPbo);
+      java.nio.Buffer b = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, 4, GLES30.GL_MAP_READ_BIT);
+      int v = b instanceof ByteBuffer ? ((ByteBuffer) b).get(0) & 0xff : -1;
+      if (b != null) GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER);
+      GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
+      if (v < 0) return;
+      if (v < BLACK_BELOW) { if (++chkZero >= 2) heal(); }
+      else chkZero = 0;
+      return;
+    }
+    if (now < chkNext) return;
+    chkNext = now + CHECK_EVERY_MS;
+    if (chkProg == 0 && !checkInit()) return;
+    target(chkRT);
+    GLES30.glDisable(GLES30.GL_BLEND);
+    GLES30.glUseProgram(chkProg);
+    GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
+    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, finalRT.tex);
+    GLES30.glUniform1i(chkLoc, 0);
+    quad();
+    GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, chkPbo);
+    GLES30.glReadPixels(0, 0, 1, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0);
+    GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
+    chkFence = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+  }
+  private boolean checkInit() {
+    int vs = GLES30.glCreateShader(GLES30.GL_VERTEX_SHADER), fs = GLES30.glCreateShader(GLES30.GL_FRAGMENT_SHADER);
+    GLES30.glShaderSource(vs, VS_QUAD); GLES30.glCompileShader(vs);
+    GLES30.glShaderSource(fs, FS_CHECK); GLES30.glCompileShader(fs);
+    int p = GLES30.glCreateProgram();
+    GLES30.glAttachShader(p, vs); GLES30.glAttachShader(p, fs);
+    GLES30.glBindAttribLocation(p, 0, "aPos");
+    GLES30.glLinkProgram(p);
+    GLES30.glDeleteShader(vs); GLES30.glDeleteShader(fs);
+    int[] ok = new int[1];
+    GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, ok, 0);
+    if (ok[0] == 0) {
+      Log.w(TAG, "self-check shader: " + GLES30.glGetProgramInfoLog(p));
+      GLES30.glDeleteProgram(p); chkOff = true; return false;
+    }
+    chkProg = p; chkLoc = GLES30.glGetUniformLocation(p, "uTex");
+    chkRT = makeRT(1, 1, GLES30.GL_NEAREST, false, false, true);
+    int[] id = new int[1];
+    GLES30.glGenBuffers(1, id, 0); chkPbo = id[0];
+    GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, chkPbo);
+    GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, 4, null, GLES30.GL_STREAM_READ);
+    GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0);
+    return true;
+  }
+  private void heal() {
+    chkZero = 0;
+    heals++;
+    Log.w(TAG, "final image was black twice in a row: rebuilding every buffer (#" + heals + ")");
+    if (heals >= MAX_HEALS) { chkOff = true; Log.w(TAG, "self-check: giving up after " + heals + " rebuilds"); }
+    W = H = 0;   // doResize only takes its full path (all targets + fluid) when the size changed
+    sizeDirty = true; need = true;
+  }
+  private void checkRelease() {
+    if (chkFence != 0) { GLES30.glDeleteSync(chkFence); chkFence = 0; }
+    if (chkProg != 0) { GLES30.glDeleteProgram(chkProg); chkProg = 0; }
+    if (chkPbo != 0) { GLES30.glDeleteBuffers(1, new int[]{chkPbo}, 0); chkPbo = 0; }
+    freeRT(chkRT); chkRT = null;
   }
   private void restoreState() {
     GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
@@ -1726,6 +1837,8 @@ float mist(vec3 p){
 precision highp float;
 precision highp int;
 precision highp sampler2D;
+vec4 mdFin(vec4 v, vec4 f){ return all(lessThan(abs(v), vec4(6e4))) ? v : f; }
+vec3 mdFin(vec3 v, vec3 f){ return all(lessThan(abs(v), vec3(6e4))) ? v : f; }
 """;
 
     static final String VS_QUAD = """
@@ -2162,7 +2275,8 @@ void main(){
   vec2 uv = gl_FragCoord.xy/uOutRes;
   vec2 o = uSrcTexel;
 
-  vec3 c = f(uv);
+
+  vec3 c = mdFin(f(uv), vec3(0.0));
   float br = max(c.r, max(c.g, c.b));
   float rq = clamp(br - uThresh + uKnee, 0.0, 2.0*uKnee);
   rq = rq*rq/(4.0*uKnee + 1e-4);
@@ -2262,6 +2376,7 @@ void main(){
   else if (uDbg > 2.5) c = texture(uMed, uv).rgb;
   else if (uDbg > 1.5) c = vec3(0.5) + vec3(texture(uFluidDbg, uv).xy, 0.0)*0.08;
   else if (uDbg > 0.5) c = texture(uVol, (uv - 0.5)/uOS + 0.5).rgb*4.0;
+  c = mdFin(c, vec3(0.0));
   c *= uExposure;
   vec2 q = uv - 0.5;
   c *= 1.0 - uVignette*dot(q, q)*2.0;
@@ -3106,8 +3221,8 @@ uniform float uHasFluid;
 out vec4 fragColor;
 void main(){
   vec2 uv = gl_FragCoord.xy/uOutRes;
-  vec4 cur = texture(uCur, uv);
-  vec4 prev = texture(uPrev, uv);
+  vec4 cur = mdFin(texture(uCur, uv), vec4(0.0));
+  vec4 prev = mdFin(texture(uPrev, uv), cur);
   float keep = step(uThresh, dot(prev.rgb, vec3(0.299, 0.587, 0.114)));
   vec4 after = max(cur, prev*(uDamp*keep));
 
@@ -3128,8 +3243,8 @@ out vec4 fragColor;
 void main(){
   vec2 uv = gl_FragCoord.xy/uOutRes;
   vec3 v = texture(uVol, uv).rgb;
-  vec4 cur = vec4(texture(uCur, uv).rgb + v, dot(v, vec3(0.2126, 0.7152, 0.0722)));
-  fragColor = mix(texture(uPrev, uv), cur, uK);
+  vec4 cur = mdFin(vec4(texture(uCur, uv).rgb + v, dot(v, vec3(0.2126, 0.7152, 0.0722))), vec4(0.0));
+  fragColor = mix(mdFin(texture(uPrev, uv), cur), cur, uK);
 }
 """;
     static final String FS_REFS = FS_HEAD + FS_REFS_1;
@@ -3142,7 +3257,8 @@ uniform float uK;
 out vec4 fragColor;
 void main(){
   vec2 uv = gl_FragCoord.xy/uOutRes;
-  fragColor = mix(texture(uPrev, uv), texture(uCur, uv), uK);
+  vec4 c = mdFin(texture(uCur, uv), vec4(0.0));
+  fragColor = mix(mdFin(texture(uPrev, uv), c), c, uK);
 }
 """;
     static final String FS_ACC = FS_HEAD + FS_ACC_1;
@@ -3187,7 +3303,7 @@ uniform float dt;
 uniform float dissipation;
 void main(){
   vec2 coord = vUv - dt*texture(uVelocity, vUv).xy*texelSize;
-  fragColor = dissipation*texture(uSource, coord);
+  fragColor = mdFin(dissipation*texture(uSource, coord), vec4(0.0));
   fragColor.a = 1.0;
 }
 """;
@@ -3213,7 +3329,7 @@ void main(){
   float d = segmentDistance(vUv, prevPoint, point);
   vec3 splat = exp(-(d*d)/max(radius, 1e-6))*color;
   vec3 base = texture(uTarget, vUv).xyz;
-  fragColor = vec4(base + splat, 1.0);
+  fragColor = vec4(mdFin(base + splat, vec3(0.0)), 1.0);
 }
 """;
     static final String FS_FL_SPLAT = FL_HEAD + FS_FL_SPLAT_1;
@@ -3249,7 +3365,7 @@ void main(){
   force *= curl*C;
   force.y *= -1.0;
   vec2 vel = texture(uVelocity, vUv).xy;
-  fragColor = vec4(vel + force*dt, 0.0, 1.0);
+  fragColor = mdFin(vec4(vel + force*dt, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0));
 }
 """;
     static final String FS_FL_VORT = FL_HEAD + FS_FL_VORT_1;
@@ -3278,7 +3394,7 @@ void main(){
 uniform sampler2D uTexture;
 uniform float value;
 void main(){
-  fragColor = value*texture(uTexture, vUv);
+  fragColor = mdFin(value*texture(uTexture, vUv), vec4(0.0));
 }
 """;
     static final String FS_FL_CLEAR = FL_HEAD + FS_FL_CLEAR_1;
@@ -3294,7 +3410,7 @@ void main(){
   float B = texture(uPressure, vB).x;
   float divergence = texture(uDivergence, vUv).x;
   float pressure = (L + R + B + T - divergence)*0.25;
-  fragColor = vec4(pressure, 0.0, 0.0, 1.0);
+  fragColor = mdFin(vec4(pressure, 0.0, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0));
 }
 """;
     static final String FS_FL_PRES = FL_HEAD + FS_FL_PRES_1;
@@ -3310,7 +3426,7 @@ void main(){
   float B = texture(uPressure, vB).x;
   vec2 velocity = texture(uVelocity, vUv).xy;
   velocity.xy -= vec2(R - L, T - B);
-  fragColor = vec4(velocity, 0.0, 1.0);
+  fragColor = mdFin(vec4(velocity, 0.0, 1.0), vec4(0.0, 0.0, 0.0, 1.0));
 }
 """;
     static final String FS_FL_GRAD = FL_HEAD + FS_FL_GRAD_1;

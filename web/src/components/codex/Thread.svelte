@@ -112,6 +112,21 @@
       tick().then(() => toBottom(true));
     }
   });
+
+  // 跑着时你刚插了一句话：自动滚到底让你看到自己的气泡和后续进展
+  let lastSteerId = '';
+  $effect(() => {
+    const rows = lastT?.live ? (lastT.rows || []) : [];
+    let sid = '';
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].kind === 'steer' && !rows[i].relay && rows[i].pending) { sid = rows[i].id || ''; break; }
+    }
+    if (sid && sid !== lastSteerId) {
+      lastSteerId = sid;
+      follow = true;
+      tick().then(() => toBottom(true));
+    }
+  });
 </script>
 
 <section class="thread" bind:this={section}>
@@ -119,24 +134,24 @@
     {#if turns.length && thread.cursor}
       <div class="older">
         {#if thread.loading}
-          <svg class="spin" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.2" /></svg><span>{t('正在读更早的记录')}</span>
+          <svg class="spin" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.2" /></svg><span>{t('正在加载更早的记录…')}</span>
         {:else}
-          <button class="lnk" onclick={older}>{t('读更早的记录')}</button>
+          <button class="lnk" onclick={older}>{t('加载更早的记录')}</button>
         {/if}
       </div>
     {/if}
 
     {#if !turns.length}
       {#if thread.loading}
-        <div class="state"><svg class="spin" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.2" /></svg><span>{t('正在打开线程')}</span></div>
+        <div class="state"><svg class="spin" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.2" /></svg><span>{t('正在打开线程…')}</span></div>
       {:else if thread.error && thread.id}
         <div class="note sq">
           <span class="n-ico"><Icon name="warn" /></span>
-          <div class="n-txt sel-text"><b>{t('没能打开这条线程')}</b><div class="n-sub">{thread.error}</div></div>
+          <div class="n-txt sel-text"><b>{t('无法打开此线程')}</b><div class="n-sub">{thread.error}</div></div>
           <div class="n-act"><button class="tbtn" onclick={() => loadThread(thread.id)}>{t('重试')}</button></div>
         </div>
       {:else if thread.loaded}
-        <div class="state">{t('这条线程还没有内容')}</div>
+        <div class="state">{t('此线程暂无内容')}</div>
       {/if}
     {:else}
       {#each turns as turn, i (turn.key)}

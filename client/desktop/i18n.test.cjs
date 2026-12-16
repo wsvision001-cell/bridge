@@ -125,8 +125,8 @@ test('由数据决定的键（快捷键清单、危险动作问法、进行中�
   const sp = require('./server-process.cjs');
   inLang('en', () => {
     for (const g of shortcuts.GROUPS) assert.ok(g.label in EN, g.label);
-    for (const a of shortcuts.ACTIONS) { assert.ok(a.label in EN, a.label); assert.ok(a.hint in EN, a.hint); }
-    assert.ok('已被其它程序占用' in EN);   // main.cjs 占用失败原因，下发时 t()
+    for (const a of shortcuts.ACTIONS) { assert.ok(a.label in EN, a.label); assert.ok(!('hint' in a), a.id); }
+    assert.ok('已被其他程序占用' in EN);   // main.cjs 占用失败原因，下发时 t()
     for (const p of Object.values(sp.dangerPrompts())) {
       assert.ok(!CJK.test(p.title) && !CJK.test(p.detail), JSON.stringify(p));
     }
@@ -141,14 +141,14 @@ test('英文下纯逻辑模块的文案跟着变，中文逐字不变', () => {
   const sp = require('./server-process.cjs');
   const shortcuts = require('./shortcuts.cjs');
   const done = { kind: 'done', func: 'claude', text: '整理下载夹', elapsedMs: 185_000 };
-  assert.equal(notificationFor(done).title, 'Claude · 这一轮跑完了（用时 3 分钟）');
+  assert.equal(notificationFor(done).title, 'Claude · 本轮已结束（用时 3 分钟）');
   assert.equal(sp.formatUptime(90061), '1 天 1 小时');
   inLang('en', () => {
     assert.equal(notificationFor(done).title, 'Claude · Turn finished (took 3 min)');
-    assert.equal(notificationFor(done).body, '“整理下载夹” finished. Click here to see the result.');
-    assert.equal(notificationFor({ kind: 'ask', func: 'codex' }).title, 'Codex is waiting for your answer');
+    assert.equal(notificationFor(done).body, '“整理下载夹” finished');
+    assert.equal(notificationFor({ kind: 'ask', func: 'codex' }).title, 'Codex · Awaiting reply');
     assert.equal(summary({ runCount: 1, askCount: 0 }, 'The Bridge'), 'The Bridge · 1 task running');
-    assert.equal(summary({ runCount: 0, askCount: 2 }, 'The Bridge'), 'The Bridge · 2 questions waiting for your answer');
+    assert.equal(summary({ runCount: 0, askCount: 2 }, 'The Bridge'), 'The Bridge · 2 questions awaiting reply');
     assert.equal(sp.formatUptime(45), '45 sec');
     assert.equal(sp.formatUptime(3700), '1 hr 1 min');
     assert.equal(sp.formatUptime(90061), '1 day 1 hr');

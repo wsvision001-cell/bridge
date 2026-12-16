@@ -35,7 +35,7 @@ public class BridgeIME extends InputMethodService {
     @Override public void onDestroy() { instance = null; super.onDestroy(); }
 
     private TextView bar;   // 状态条：每次弹出时按当前界面语言重设文字（服务比语言切换活得久）
-    private String barText() { return L.t(this, "⌨  Claude 操控中 · 文本注入", "⌨  Claude is controlling your phone · Text input"); }
+    private String barText() { return L.t(this, "⌨  Claude 操控中 · 文本输入", "⌨  Claude is controlling your phone · Text input"); }
 
     @Override public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);

@@ -55,11 +55,11 @@ test('秒换分钟：0 是从不睡眠，至少 1 分钟，读不出为 null', (
 });
 
 test('托盘小字：开 / 用电池 / 关（按电源计划写清多久后睡）', () => {
-  assert.equal(ko.keepOnlineLine({ enabled: true }), '插着电不会闲置睡眠，屏幕照常关');
-  assert.equal(ko.keepOnlineLine({ enabled: true, onBattery: true }), '在用电池：照常睡眠，插上电再接着保持');
-  assert.equal(ko.keepOnlineLine({ enabled: false, acSleepMin: 30 }), '关着：插电闲置 30 分钟后电脑会睡眠');
-  assert.equal(ko.keepOnlineLine({ enabled: false, acSleepMin: 0 }), '关着：电源计划本来就不让电脑自动睡眠');
-  assert.equal(ko.keepOnlineLine({ enabled: false }), '关着：电脑按电源计划睡眠');
+  assert.equal(ko.keepOnlineLine({ enabled: true }), '接通电源时不会因闲置而睡眠，屏幕照常关闭');
+  assert.equal(ko.keepOnlineLine({ enabled: true, onBattery: true }), '使用电池时照常睡眠，接通电源后恢复保持在线');
+  assert.equal(ko.keepOnlineLine({ enabled: false, acSleepMin: 30 }), '关闭时，电脑将在插电闲置 30 分钟后进入睡眠');
+  assert.equal(ko.keepOnlineLine({ enabled: false, acSleepMin: 0 }), '关闭时，电源计划已设为不自动睡眠');
+  assert.equal(ko.keepOnlineLine({ enabled: false }), '关闭时，电脑按电源计划进入睡眠');
   i18n.setLang('en');
   try {
     assert.equal(ko.keepOnlineLine({ enabled: false, acSleepMin: 1 }), 'Off: plugged in, this computer sleeps after 1 minute idle');

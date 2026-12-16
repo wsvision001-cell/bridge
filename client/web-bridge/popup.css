@@ -78,9 +78,19 @@ button:disabled { opacity: .45; cursor: default; }
 .sessions .label { color: var(--ink-3); font-size: 11.5px; }
 .sessions ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .sessions li { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; background: var(--raised); border: 1px solid var(--line); }
-.sessions .who { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 550; }
+.sessions .info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+/* 放不下的标题右缘渐隐，不出省略号 */
+.sessions .who { white-space: nowrap; overflow: hidden; font-weight: 550; -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 18px), transparent); }
 .sessions .who.acting::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--live); vertical-align: 1px; }
-.sessions .count { color: var(--ink-3); font-size: 11.5px; flex: none; }
+.sessions .count { color: var(--ink-3); font-size: 11.5px; }
+.sessions .count:empty { display: none; }
+.wide { width: 100%; }
+
+.scope { display: flex; flex-direction: column; gap: 6px; }
+.scope .label { color: var(--ink-3); font-size: 11.5px; }
+.seg { display: flex; padding: 2px; gap: 2px; border-radius: 9px; background: var(--line); }
+.seg button { flex: 1; padding: 6px 8px; border-radius: 7px; background: transparent; color: var(--ink-2); font-size: 12.5px; }
+.seg button[aria-checked="true"] { background: var(--raised); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }
 
 .tab { display: flex; flex-direction: column; gap: 8px; }
 .tabTitle { color: var(--ink-2); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

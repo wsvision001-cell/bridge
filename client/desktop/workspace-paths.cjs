@@ -20,15 +20,15 @@ function isInside(root, target) {
 function resolveUnderRoot(root, rel = '', { writable = false, allowRoot = true } = {}) {
   const base = path.resolve(String(root || ''));
   const raw = String(rel || '').replace(/\0/g, '');
-  if (path.isAbsolute(raw) || /^[a-zA-Z]:/.test(raw) || /^\\\\/.test(raw)) throw new Error(t('只允许工作区内的相对路径'));
+  if (path.isAbsolute(raw) || /^[a-zA-Z]:/.test(raw) || /^\\\\/.test(raw)) throw new Error(t('仅允许工作空间内的相对路径'));
   const parts = raw.split(/[\\/]+/).filter(Boolean);
-  if (parts.some((part) => part === '.' || part === '..')) throw new Error(t('路径包含非法跳转'));
+  if (parts.some((part) => part === '.' || part === '..')) throw new Error(t('路径包含无效的「.」或「..」片段'));
   // 点开头的目录/文件是普通内容（Windows 的「隐藏」是文件属性、不是名字里的点），
   // 从前这里连写都不给，于是 .gam 这类目录在工作空间里能看不能动。授权边界是 isInside
   // 与上面那两条（禁绝对路径 / 禁 . 与 ..），跟名字开不开头带点无关。
   const target = path.resolve(base, ...parts);
-  if (!isInside(base, target)) throw new Error(t('路径越界'));
-  if (!allowRoot && fold(target) === fold(base)) throw new Error(t('不能操作工作区根目录'));
+  if (!isInside(base, target)) throw new Error(t('路径超出允许范围'));
+  if (!allowRoot && fold(target) === fold(base)) throw new Error(t('无法操作工作空间根目录'));
   return {
     root: base,
     target,
@@ -40,7 +40,7 @@ function safeName(value) {
   const name = String(value || '').trim();
   if (!name || name === '.' || name === '..') throw new Error(t('名称不能为空'));
   if (/[<>:"/\\|?*\0-\x1f]/.test(name) || /[. ]$/.test(name)) throw new Error(t('名称包含 Windows 不允许的字符'));
-  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) throw new Error(t('名称是 Windows 保留名称'));
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(name)) throw new Error(t('该名称为 Windows 保留名称'));
   return name;
 }
 
@@ -53,7 +53,7 @@ function uniqueDestination(target) {
     const candidate = path.join(dir, `${stem} (${index})${ext}`);
     if (!fs.existsSync(candidate)) return candidate;
   }
-  throw new Error(t('找不到可用的目标名称'));
+  throw new Error(t('未找到可用的目标名称'));
 }
 
 /**
@@ -85,7 +85,7 @@ async function placeExclusive(tmp, target, { maxTries = 50, ops = fsp } = {}) {
     await ops.rm(tmp, { force: true }).catch(() => {});
     return candidate;
   }
-  throw new Error(t('找不到可用的目标名称'));
+  throw new Error(t('未找到可用的目标名称'));
 }
 
 /**

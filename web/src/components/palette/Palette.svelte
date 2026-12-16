@@ -18,7 +18,7 @@
   import Mark from '../collab/Mark.svelte';
   import SqShadow from '../collab/SqShadow.svelte';
   import { backdrop, drive as glassDrive, glassFlush, glassState } from '../collab/glass/engine.svelte.js';
-  import { materialOf, CARD } from '../collab/glass/materials.js';
+  import { materialOf, CARD, PALETTE_CARD } from '../collab/glass/materials.js';
   import { SCOPES } from '../../lib/palette/view.js';
   import { createDrive, clamp, span, easeOut, easeIn } from '../../lib/palette/drive.js';
   import { t, tc } from '../../lib/i18n.js';
@@ -29,7 +29,7 @@
   setContext('ios27', { get dark() { return dark; }, ink: true });
 
   const NAME = { all: () => t('全部'), cmd: () => t('命令'), ses: () => t('会话'), file: () => t('文件'), set: () => t('设置'), help: () => t('手册') };
-  const PH = { all: () => t('搜索，或直接输入一句话'), cmd: () => t('搜索命令'), ses: () => t('搜索会话的标题与内容'), file: () => t('搜索工作空间里的文件'), set: () => t('搜索设置项'), help: () => t('搜索手册') };
+  const PH = { all: () => t('搜索或输入请求'), cmd: () => t('搜索命令'), ses: () => t('搜索会话的标题与内容'), file: () => t('搜索工作空间中的文件'), set: () => t('搜索设置项'), help: () => t('搜索手册') };
   const LEGEND = SCOPES.filter((s) => s.ch);
   let vw = $state(typeof window !== 'undefined' ? window.innerWidth : 1081), vh = $state(typeof window !== 'undefined' ? window.innerHeight : 704);
   const wide = $derived(!phone && !m.sys && vw >= 920);
@@ -37,7 +37,7 @@
   const placeholder = $derived(m.flow ? m.param.label + (m.param.hint ? ' · ' + m.param.hint : '') : PH[m.scope]());
   const layout = $derived.by(() => { let i = 0; return m.view.groups.map((g) => ({ ...g, rows: g.items.map((it) => ({ it, i: i++ })) })); });
   const primary = $derived(m.actions[0]);
-  const tabHint = $derived(m.cur?.kind === 'ask' || (m.cur?.kind === 'nl' && primary?.id === 'ask') ? (m.askAgents.length > 1 ? t('换 agent') : '') : m.actions.length > 1 && wide ? tc('palette', '动作') : '');
+  const tabHint = $derived(m.cur?.kind === 'ask' || (m.cur?.kind === 'nl' && primary?.id === 'ask') ? (m.askAgents.length > 1 ? t('切换 agent') : '') : m.actions.length > 1 && wide ? tc('palette', '操作') : '');
   const scopeCh = $derived(SCOPES.find((s) => s.id === m.scope)?.ch || '');
 
   // 版面的几个数（4 的倍数）：顶边 13%，输入条 60，块距 10，结果高度跟窗口走
@@ -56,10 +56,13 @@
   let bw = $state(0), bh = $state(0), lw = $state(0), lh = $state(0), pw = $state(0), ph = $state(0), sw = $state(0), sh = $state(0);
 
   // ———————————————— 驱动 ————————————————
-  let driving = false;
+  // drove：这一趟起步时有没有向玻璃引擎登记「有人在逐帧推」。停的时候按它撤，不看那一刻的 real——
+  // 面板开着时点一条结果进了分页，real 中途变成假，原来就撤不掉：引擎以为一直有人在推，自己的循环从此不再画
+  //（主页上协作块的玻璃不跟着壁纸更新、新来的块没有玻璃）
+  let driving = false, drove = false;
   const drive = createDrive(render, {
-    onStart() { if (!driving) { driving = true; if (real) glassDrive(true); } },
-    onStop() { if (driving) { driving = false; if (real) glassDrive(false); else settleTiles(); } },
+    onStart() { if (!driving) { driving = true; drove = real; if (drove) glassDrive(true); } },
+    onStop() { if (driving) { driving = false; if (drove) glassDrive(false); else settleTiles(); drove = false; } },
   });
   const sOpen = drive.spring(0, 260, 0.86, 0.0008);
   const closeTw = drive.tween();
@@ -79,7 +82,7 @@
   const JUMP = 76;   // 一次挪动超过这么多像素就算「越过了别的行」
   // 玻璃背后：虚化过的壁纸上盖一层薄黑，进度同遮罩（协作详情卡背后的做法）
   const under = () => ({ blur: CARD.fanBlur, layers: [{ blur: CARD.fanBlur, a: kNow }], fills: [{ color: 'k', a: dimA * kNow }], live: kNow < 0.999 });
-  const gopts = (z) => ({ radius: CARD.radius, clip: 'host', under, shadow: true, ink: 'block', z });
+  const gopts = (z) => ({ radius: PALETTE_CARD.radius, smooth: PALETTE_CARD.smooth, clip: 'host', under, shadow: true, ink: 'block', z });
   // 位置写在外层，不透明度写在它的每个孩子上（玻璃块自己、投影）
   const put = (el, o, x, y) => {
     if (!el) return;
@@ -401,7 +404,7 @@
                     <div class="ctxc">
                       <Pi name={g.ctx.kind === 'text' ? 'quote' : 'link'} size={16} />
                       <span class="ctxt" class:mono={g.ctx.kind !== 'text'}>{g.ctx.kind === 'text' ? g.ctx.text : g.ctx.url}</span>
-                      <button type="button" class="ctxx" tabindex="-1" aria-label={t('不带入')} onclick={(e) => { e.stopPropagation(); mutate(() => { m.ctx = null; m.hi = 0; }); }}><Pi name="x" size={13} /></button>
+                      <button type="button" class="ctxx" tabindex="-1" aria-label={t('移除')} onclick={(e) => { e.stopPropagation(); mutate(() => { m.ctx = null; m.hi = 0; }); }}><Pi name="x" size={13} /></button>
                     </div>
                   {/if}
                   {#each g.rows as { it, i } (it.key)}

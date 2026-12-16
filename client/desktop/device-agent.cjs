@@ -25,6 +25,7 @@ const { StringDecoder } = require('node:string_decoder');
 const { decide, isUserBrowser } = require('./local-pc-policy.cjs');
 const deviceShell = require('./platform/device-shell.cjs');
 const desktopControl = require('./platform/desktop-control.cjs');
+const { t } = require('./i18n.cjs');
 
 const SHELL_MAX_OUT = 200 * 1024;
 // Windows PowerShell 5.1 按 [Console]::OutputEncoding 写输出——中文系统默认是 OEM 码页 936（GBK），这边按 UTF-8 解就全成乱码。
@@ -111,24 +112,29 @@ function resolveAbs(p, label = 'path', platform = process.platform) {
   return path.resolve(raw);
 }
 
-// 给弹窗与状态条用的人话：这一步要在电脑上做什么
-function describeOp(op, args = {}, platform = process.platform) {
+// 给弹窗与状态条用的说明：这一步要在电脑上做什么。模板即词典键（i18n-en.cjs），tr 默认只填占位、保持中文
+// （回给 agent 的拒绝说明用中文）；弹窗与状态条传 i18n 的 t，按界面语言显示。
+const fillZh = (s, p) => String(s).replace(/\{(\w+)\}/g, (m, k) => (p?.[k] === undefined || p?.[k] === null ? m : String(p[k])));
+function describeOp(op, args = {}, platform = process.platform, tr = fillZh) {
+  const home = () => tr('主目录');
   switch (op) {
-    case 'shell': return `执行命令「${clip(args.command, 60)}」`;
-    case 'fs.read': return `读取文件 ${clip(args.path, 80)}`;
-    case 'fs.write': return `写入文件 ${clip(args.path, 80)}`;
-    case 'fs.list': return `查看文件夹 ${clip(args.path || '主目录', 80)}`;
-    case 'fs.glob': return `搜索文件 ${clip(args.pattern, 40)}（${clip(args.cwd || '主目录', 40)}）`;
-    case 'fs.grep': return `搜索文件内容「${clip(args.pattern, 30)}」（${clip(args.path, 50)}）`;
-    case 'fs.stat': return `查看文件信息 ${clip(args.path, 80)}`;
-    case 'fs.mkdir': return `新建文件夹 ${clip(args.path, 80)}`;
-    case 'fs.move': return `移动 ${clip(args.path, 50)} → ${clip(args.to, 50)}`;
-    case 'fs.delete': return `把 ${clip(args.path, 80)} 移到${deviceShell.trashName(platform)}`;
-    case 'desktop': return `操作桌面（${args.action || '?'}）`;
-    case 'browser': return isUserBrowser(args) ? `用你自己的浏览器「${clip(args.browser, 30)}」（${args.action || '?'}）` : `使用内置浏览器（${args.action || '?'}）`;
-    case 'browsers': return '列出这台电脑上装了 Web Bridge 的浏览器';
-    case 'pty.open': return '打开这台电脑的终端';
-    case 'http.request': return `访问本机端口 ${Number(args.port) || '?'}（${clip(args.method || 'GET', 8)} ${clip(args.path || '/', 60)}）`;
+    case 'shell': return tr('执行命令「{cmd}」', { cmd: clip(args.command, 60) });
+    case 'fs.read': return tr('读取文件 {path}', { path: clip(args.path, 80) });
+    case 'fs.write': return tr('写入文件 {path}', { path: clip(args.path, 80) });
+    case 'fs.list': return tr('查看文件夹 {path}', { path: clip(args.path || home(), 80) });
+    case 'fs.glob': return tr('搜索文件 {pattern}（{cwd}）', { pattern: clip(args.pattern, 40), cwd: clip(args.cwd || home(), 40) });
+    case 'fs.grep': return tr('搜索文件内容「{pattern}」（{path}）', { pattern: clip(args.pattern, 30), path: clip(args.path, 50) });
+    case 'fs.stat': return tr('查看文件信息 {path}', { path: clip(args.path, 80) });
+    case 'fs.mkdir': return tr('新建文件夹 {path}', { path: clip(args.path, 80) });
+    case 'fs.move': return tr('将 {from} 移动到 {to}', { from: clip(args.path, 50), to: clip(args.to, 50) });
+    case 'fs.delete': return tr(platform === 'darwin' ? '将 {path} 移到废纸篓' : '将 {path} 移到回收站', { path: clip(args.path, 80) });
+    case 'desktop': return tr('操作桌面（{action}）', { action: args.action || '?' });
+    case 'browser': return isUserBrowser(args)
+      ? tr('使用你的浏览器「{browser}」（{action}）', { browser: clip(args.browser, 30), action: args.action || '?' })
+      : tr('使用内置浏览器（{action}）', { action: args.action || '?' });
+    case 'browsers': return tr('列出安装了 Web Bridge 的浏览器');
+    case 'pty.open': return tr('打开终端');
+    case 'http.request': return tr('访问本机端口 {port}（{method} {path}）', { port: Number(args.port) || '?', method: clip(args.method || 'GET', 8), path: clip(args.path || '/', 60) });
     default: return op;
   }
 }
@@ -143,7 +149,7 @@ function describeOp(op, args = {}, platform = process.platform) {
  * @param {() => object} deps.clientInfo                  {version, machineId}
  * @param {(action:string, args:object, who:object) => Promise<any>} deps.runDesktop
  * @param {(args:object, who:object) => Promise<any>} [deps.runBrowser]
- * @param {() => Promise<object>} [deps.listBrowsers]       browsers：Web Bridge 连着的用户浏览器；有它才报 'webbridge' 能力
+ * @param {(args?:object) => Promise<object>} [deps.listBrowsers]       browsers：Web Bridge 连着的用户浏览器；有它才报 'webbridge' 能力
  * @param {(req:{op,args,label,who}) => Promise<'session'|'always'|'deny'>} deps.consent
  * @param {(p:string) => Promise<void>} [deps.trash]       删除走回收站
  * @param {() => Promise<object>} [deps.update]            client.update：检查并装新版
@@ -519,7 +525,7 @@ function createDeviceAgent(deps) {
   function httpRequest(args, stream) {
     return new Promise((resolve, reject) => {
       const port = Math.floor(Number(args.port));
-      if (!(port >= 1 && port <= 65535)) { reject(new Error('端口要在 1-65535 之间')); return; }
+      if (!(port >= 1 && port <= 65535)) { reject(new Error('端口需在 1–65535 之间')); return; }
       const method = String(args.method || 'GET').toUpperCase();
       if (!HTTP_METHODS.has(method)) { reject(new Error('不支持的方法：' + method)); return; }
       const reqPath = String(args.path || '/');
@@ -575,7 +581,7 @@ function createDeviceAgent(deps) {
     if (verdict === 'deny') throw new Error('这台电脑已关闭 agent 操作（设备档位为「关闭」）。');
     const key = who.session || who.by || 'agent';
     if ((sessionGrants.get(key) || 0) > Date.now()) return;
-    const ask = () => deps.consent({ op, args, label: describeOp(op, args, platform), who });
+    const ask = () => deps.consent({ op, args, label: describeOp(op, args, platform, t), who });
     const answer = await (consentChain = consentChain.then(async () => {
       if ((sessionGrants.get(key) || 0) > Date.now()) return 'session';
       return ask();
@@ -616,13 +622,13 @@ function createDeviceAgent(deps) {
       if (Date.now() - (forwardActivityAt.get(key) || 0) >= forwardActivityMs) {
         forwardActivityAt.set(key, Date.now());
         if (forwardActivityAt.size > 64) forwardActivityAt.delete(forwardActivityAt.keys().next().value);
-        try { deps.onActivity?.(who, describeOp(op, args, platform)); } catch {}
+        try { deps.onActivity?.(who, describeOp(op, args, platform, t)); } catch {}
       }
     } else if (op !== 'desktop') {
       const chunky = isChunkyOp(op, args);
       if (!chunky || Date.now() - chunkyActivityAt >= chunkyMs) {
         if (chunky) chunkyActivityAt = Date.now();
-        try { deps.onActivity?.(who, describeOp(op, args, platform)); } catch {}
+        try { deps.onActivity?.(who, describeOp(op, args, platform, t)); } catch {}
       }
     }
     if (op === 'pty.open') return ptyOpen(args, stream);
@@ -641,9 +647,10 @@ function createDeviceAgent(deps) {
     }
     if (op === 'browsers') {
       if (!deps.listBrowsers) throw new Error('这个客户端版本还不支持 Web Bridge（用你自己的浏览器）——请更新桌面客户端');
-      return deps.listBrowsers();
+      // args：{ owners: true } 带上每个浏览器里还留着标签的会话；{ release: [会话键] } 收掉已结束会话的标签组（服务端对账用）
+      return deps.listBrowsers(args || {});
     }
-    throw new Error('未知 op：' + op);
+    throw new Error(t('未知操作：{op}', { op }));
   }
 
   // 返回 HTTP 状态（0 = 网络不通 / 超时）。404 = 服务端已不认这个 opId（超时 / 被撤掉 / 服务端重启过）。

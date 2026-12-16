@@ -37,7 +37,7 @@ final class NhRenderer implements Choreographer.FrameCallback {
 
     static final class Scene {
         float dpr = 3; boolean dark = true, themeAnimate = true;
-        boolean clock; float sky = -1;
+        boolean clock, skyUp = true; float sky = -1;
         float dockX, dockY, dockW, dockH, dockR, dockStrength = 1; boolean dock;
         float pillX, pillY, pillW, pillH, pillR; boolean pill;
     }
@@ -174,8 +174,19 @@ final class NhRenderer implements Choreographer.FrameCallback {
             if (moved) glassValid = false;
             if (md != null) {
                 if (dprChanged && W > 0) md.resize(W, H, s.dpr);
-                if (!themeSet || curDark != s.dark) { md.setTheme(s.dark, themeSet && running && s.themeAnimate); curDark = s.dark; themeSet = true; mdDue = 0; }
-                if (s.clock && s.sky >= 0 && Math.abs(s.sky - lastSky) > 1e-4) { md.setSky(s.sky, lastSky < -1); lastSky = s.sky; mdDue = 0; }
+                boolean fresh = !themeSet, flip = fresh || curDark != s.dark;
+                if (flip) { md.setTheme(s.dark, !fresh && running && s.themeAnimate); curDark = s.dark; themeSet = true; mdDue = 0; }
+                boolean timed = s.clock && s.sky >= 0;
+                if (timed && (flip || Math.abs(s.sky - lastSky) > 1e-4)) {
+                    // 跟着时间：天色说了算。换明暗的那一包也要再摆一次天色，不然上面的 setTheme 会把太阳一路演到全黑 / 全亮。
+                    // 过半（换图标）照旧由 MoonDust 在天色越过 0.5 时回调
+                    md.setSky(s.sky, s.skyUp, fresh || !running || !s.themeAnimate);
+                    lastSky = s.sky; mdDue = 0;
+                } else if (!timed && lastSky >= 0) {
+                    // 刚关掉「跟着时间」：天色可能停在半路，按现在的明暗走到头（这一包本来就换了明暗的，上面已经在走了）
+                    if (!flip) md.setTheme(s.dark, running);
+                    lastSky = -2; mdDue = 0;
+                }
             }
             dirty = true;
             kick();
@@ -308,7 +319,14 @@ final class NhRenderer implements Choreographer.FrameCallback {
         collabDue = 0;
         if (cOn) {
             try { collabDue = collab.prepare(bg.tex, W, H, s.dpr, wallGen, System.nanoTime()); }
-            catch (Throwable e) { Log.e(NhGL.TAG, "collab", e); collab = null; cOn = false; }
+            catch (Throwable e) {
+                // 画到一半抛出来：剪裁、混合、采样器、帧缓冲都停在半路，不摆回来的话接下来的壁纸和 Dock 玻璃会跟着画坏
+                Log.e(NhGL.TAG, "collab", e); collab = null; cOn = false; restore(0);
+            }
+            // 协作卡在动的那一段每帧要重画好几块玻璃，这一段的帧慢不算壁纸的账：月尘的「跟不上就降一档分辨率」只降不升，
+            // 不拦着的话展开收起几次壁纸就一直糊下去
+            MoonDust m = md;
+            if (cOn && m != null && collab.live()) m.perfHold();
         }
         boolean occluded = cOn && collab.occludesAll();
         boolean pushed = pushS != 1 || pushD != 1;

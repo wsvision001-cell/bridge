@@ -37,7 +37,9 @@ import java.util.Map;
  * - 每块玻璃画进自己的一张图（只留形状外扩 3 像素那一圈），每帧上屏只是贴图；
  * - 位置 / 尺寸 / 背后的样子变了当场重画（动的过程中透出来的背景照样每帧更新，网页那条规矩）；
  * - 只是壁纸换了一帧：清楚壁纸上的块最快每 66ms 补一次、透的只是虚化壁纸的块最快每 250ms 一次，一帧最多补两块、久没补的先补；
- * - 整屏虚化（四分之一分辨率）最快每 90ms 重做一次（同网页 blurredWall）；
+ * - 整屏虚化（四分之一分辨率）停稳时最快每 90ms 重做一次（同网页 blurredWall）；网页那边有东西在动的那一段
+ *   （一叠展开 / 收起、详情卡开合，每帧都有新的一包来）壁纸每换一帧就重做——收起时前一半画面还是虚化壁纸为主，
+ *   它十来帧一秒，整段动画看着就是卡的（维护者 12-13）；
  * - 有一层不透明的整屏虚化（详情卡开稳了）时，它底下的东西（壁纸、Dock、别的块）一概不画；
  * - 中间纹理按瓦片尺寸留 6 套（块、两层卡边、「收起」键、详情卡各一套就够），详情卡变形时瓦片钉在固定容量里（同网页 padOf）。
  * 所有坐标：网页发来的是 CSS 像素，这里乘 dpr；中间纹理第 0 行 = 顶边（同 GlassGL），壁纸 / 屏幕 / 虚化图是 GL 原点左下。
@@ -49,6 +51,8 @@ final class CollabGL {
     private static final int CAP_STEP = 16;
     private static final int MAX_SETS = 6;
     private static final long REFRESH_SHARP = 66_000_000L, REFRESH_BLUR = 250_000_000L, BLUR_EVERY = 90_000_000L;
+    /** 最近这么久之内网页来过内容不一样的一包 = 有东西在动（动画期间每帧一包；多留这一截，收尾那几帧不掉回省电的节奏） */
+    private static final long LIVE_NS = 150_000_000L;
     private static final int BLEND_COLOR_DODGE = 9;
     private static final float SDM = 0.1f; // 角的距离场在角框外多覆盖的比例（抗锯齿那一圈在外面）
     private static final int SDF_N = 64;
@@ -79,12 +83,14 @@ final class CollabGL {
 
     static final class Scene {
         Mat mat = new Mat(); boolean light; Op[] ops = new Op[0];
+        String raw = "";                        // 网页发来的原文：用来认「和上一包是不是一样」（停稳后网页会把最后一包再发一次）
     }
 
     static Scene parse(String json) {
         try {
             JSONObject o = new JSONObject(json);
             Scene s = new Scene();
+            s.raw = json;
             s.light = o.optInt("L") == 1;
             JSONObject m = o.optJSONObject("m");
             if (m != null) {
@@ -154,7 +160,15 @@ final class CollabGL {
 
     boolean hasOps() { return scene.ops.length > 0; }
     boolean occludesAll() { return occ >= 0; }
-    void setScene(Scene s) { scene = s == null ? new Scene() : s; }
+    void setScene(Scene s) {
+        Scene n = s == null ? new Scene() : s;
+        if (!n.raw.equals(scene.raw)) sceneAt = System.nanoTime();
+        scene = n;
+    }
+    private long sceneAt;                       // 最近一次内容有变化的一包是什么时候到的
+    private boolean live;
+    /** 上一次 prepare 时网页那边有没有东西在动 */
+    boolean live() { return live; }
 
     // ———————————————————————————— GL 对象 ————————————————————————————
     private boolean inited;
@@ -227,6 +241,7 @@ final class CollabGL {
      */
     long prepare(int bgTex, int W, int H, float dpr, long wallGen, long now) {
         Op[] ops = scene.ops;
+        live = sceneAt != 0 && now - sceneAt < LIVE_NS;
         if (!inited || ops.length == 0 || W <= 0 || H <= 0) { occ = -1; return 0; }
         // 最上面那层不透明的整屏虚化：它底下的都不画
         occ = -1;
@@ -251,7 +266,7 @@ final class CollabGL {
             if (p.drop) qs.add(qKey(p.q));
             else for (int k = 0; k + 1 < p.layers.length; k += 2) if (p.layers[k + 1] > 0.001f && qKey(p.layers[k]) > 0) qs.add(qKey(p.layers[k]));
         }
-        updateBlurs(bgTex, W, H, dpr, qs, wallGen, now);
+        updateBlurs(bgTex, W, H, dpr, qs, wallGen, now, live);
 
         // 2) 玻璃：形状 / 位置 / 背后变了当场重画；只是壁纸换了的，按节流补
         final float S = Math.min(4f, dpr);
@@ -705,13 +720,13 @@ final class CollabGL {
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, n);
     }
 
-    // ———————————————————————————— 整屏虚化（四分之一分辨率，最快每 90ms 重做；同网页 blurredWall） ————————————————————————————
+    // ———————————————————————————— 整屏虚化（四分之一分辨率；停稳时最快每 90ms 重做，有东西在动时每个壁纸帧；同网页 blurredWall） ————————————————————————————
     private Tex half, quarter, gtmp;
     private final HashMap<Integer, Tex> blurs = new HashMap<>();
     private long blurWall = -1, blurAt;
     private float blurDpr;
 
-    private void updateBlurs(int bgTex, int W, int H, float dpr, HashSet<Integer> qs, long wallGen, long now) {
+    private void updateBlurs(int bgTex, int W, int H, float dpr, HashSet<Integer> qs, long wallGen, long now, boolean live) {
         // 不再用到的虚化量放掉
         for (Iterator<Map.Entry<Integer, Tex>> it = blurs.entrySet().iterator(); it.hasNext(); ) {
             Map.Entry<Integer, Tex> e = it.next();
@@ -722,7 +737,7 @@ final class CollabGL {
         boolean resized = half == null || half.w != hw || half.h != hh || dpr != blurDpr;
         boolean missing = false;
         for (int q : qs) if (!blurs.containsKey(q)) missing = true;
-        if (!resized && !missing && (blurWall == wallGen || now - blurAt < BLUR_EVERY)) return;
+        if (!resized && !missing && (blurWall == wallGen || (!live && now - blurAt < BLUR_EVERY))) return;
         if (resized) {
             deleteTex(half); deleteTex(quarter); deleteTex(gtmp);
             for (Tex t : blurs.values()) deleteTex(t);

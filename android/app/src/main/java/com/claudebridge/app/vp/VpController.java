@@ -1014,7 +1014,7 @@ public final class VpController implements VpSession.Cb {
         List<Sheet.Row> r = new ArrayList<>();
         Sheet.Row a = new Sheet.Row(Sheet.ITEM, "rate"); a.icon = "speed"; a.label = t("播放速度", "Speed"); a.value = Sheet.rateLabel(baseRate); a.chev = true; r.add(a);
         if (cur.stream.length > 0) { Sheet.Row q = new Sheet.Row(Sheet.ITEM, "quality"); q.icon = "quality"; q.label = t("画质", "Quality"); q.value = qLabel(quality); q.chev = true; r.add(q); }
-        if (!cur.subs.isEmpty() && "orig".equals(quality)) { Sheet.Row s = new Sheet.Row(Sheet.ITEM, "subs"); s.icon = "subtitles"; s.label = t("字幕", "Subtitles"); s.value = subIdx >= 0 ? cur.subs.get(subIdx).label : t("关", "Off"); s.chev = true; r.add(s); }
+        if (!cur.subs.isEmpty() && "orig".equals(quality)) { Sheet.Row s = new Sheet.Row(Sheet.ITEM, "subs"); s.icon = "subtitles"; s.label = t("字幕", "Subtitles"); s.value = subIdx >= 0 ? cur.subs.get(subIdx).label : t("关闭", "Off"); s.chev = true; r.add(s); }
         Sheet.Row l = new Sheet.Row(Sheet.TOGGLE, "loop"); l.icon = "loop"; l.label = t("循环播放", "Loop"); l.on = loop; r.add(l);
         return r;
     }
@@ -1037,7 +1037,7 @@ public final class VpController implements VpSession.Cb {
     private List<Sheet.Row> subsPage() {
         List<Sheet.Row> r = new ArrayList<>();
         r.add(new Sheet.Row(Sheet.BACK, "back"));
-        Sheet.Row off = new Sheet.Row(Sheet.OPT, "-1"); off.label = t("关", "Off"); off.checked = subIdx < 0; r.add(off);
+        Sheet.Row off = new Sheet.Row(Sheet.OPT, "-1"); off.label = t("关闭", "Off"); off.checked = subIdx < 0; r.add(off);
         for (int i = 0; i < cur.subs.size(); i++) { Sheet.Row s = new Sheet.Row(Sheet.OPT, String.valueOf(i)); s.label = cur.subs.get(i).label; s.checked = subIdx == i; r.add(s); }
         return r;
     }

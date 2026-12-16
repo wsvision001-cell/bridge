@@ -6,7 +6,7 @@
 <resources>
     <string name="app_name">Bridge</string>
     <!-- 无障碍服务（手机操控 Tier 3 读屏/点按）在系统设置里显示的说明 -->
-    <string name="accessibility_desc">When this is on, Claude can read what’s on your screen and tap, swipe, and type for you to handle tasks like opening an app and using it. It’s used only while “Phone control” is on. You can turn it off here at any time.</string>
+    <string name="accessibility_desc">When on, Claude can read your screen and tap, swipe, and type for you to complete tasks such as opening and using an app. Used only while “Phone control” is on. You can turn it off here at any time.</string>
     <!-- Bridge 隐形输入法（手机操控文本注入）在系统设置里显示的名称与子类型 -->
     <string name="ime_label">Bridge Keyboard</string>
     <string name="ime_subtype">Bridge text input</string>

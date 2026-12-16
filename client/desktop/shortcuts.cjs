@@ -9,7 +9,7 @@
 //
 // 本文件不 require electron，可直接 node --test。
 //
-// 动作 / 分组的 label、hint 保持中文（它们是字典键）：主进程 shortcutsPublicState() 下发前按当前语言翻译。
+// 动作 / 分组的 label 保持中文（它们是字典键）：主进程 shortcutsPublicState() 下发前按当前语言翻译。
 
 const { t } = require('./i18n.cjs');
 
@@ -56,40 +56,34 @@ const GROUPS = Object.freeze([
 const ACTIONS = Object.freeze([
   {
     id: 'quick-ask', group: 'ask', label: '快速提问',
-    hint: '任意时刻呼出输入条，打完直接进会话；回答就地浮出',
     // 不用 Ctrl+Alt+Space：2026-07-27 在本机实测被某个常驻程序占着（register 直接回
     // false）。Ctrl+Alt+A 同样不可用——那是 QQ 的截图键。整个 Ctrl+Alt+字母 段在装了
     // QQ/微信/华硕 Armoury 的机器上是雷区，别往那儿放默认值。
     default: 'CommandOrControl+Shift+Space',
   },
   {
-    id: 'toggle-window', group: 'nav', label: '显示 / 隐藏主窗',
-    hint: '再按一次收回托盘',
+    id: 'toggle-window', group: 'nav', label: '显示或隐藏主窗口',
     default: 'CommandOrControl+Alt+B',
     defaultMac: 'Control+Alt+B',
   },
   {
-    id: 'focus-pending', group: 'nav', label: '跳到在等你回答的那一轮',
-    hint: '多个在等时逐个轮换；没有在等的就只亮出主窗',
+    id: 'focus-pending', group: 'nav', label: '跳转到待回复的轮次',
     default: 'CommandOrControl+Alt+Q',
     defaultMac: 'Control+Alt+Q',
   },
   {
     id: 'new-session', group: 'nav', label: '新建会话',
-    hint: '亮出主窗并开一轮新的',
     default: 'CommandOrControl+Alt+N',
     defaultMac: 'Control+Alt+N',
   },
   {
     id: 'stop-local-pc', group: 'safety', label: '本机 Agent 急停',
-    hint: 'agent 正抢着鼠标时也能切断它的桌面能力',
     default: 'CommandOrControl+Alt+Shift+F11', danger: true,
     // 左手一把按得住：⌃⌥⌘ 加一个字母键（S = Stop）
     defaultMac: 'Control+Alt+Command+S',
   },
   {
-    id: 'stop-remote-control', group: 'safety', label: '远程被控急停',
-    hint: '切断主机对本机的远程操作',
+    id: 'stop-remote-control', group: 'safety', label: '远程控制急停',
     default: 'CommandOrControl+Alt+Shift+F12', danger: true,
     defaultMac: 'Control+Alt+Command+R',
   },
@@ -190,7 +184,7 @@ function osAccelerator(accelerator, platform = process.platform) {
 /**
  * 用户配置 + 默认表 → 可直接注册的清单。
  *
- * 每一项：{ id, group, label, hint, danger?, accelerator, enabled, isDefault,
+ * 每一项：{ id, group, label, danger?, accelerator, enabled, isDefault,
  *          invalid, duplicate }
  * - `enabled:false`（配置里显式存了空串）= 用户主动关掉这一条，不注册；
  * - `invalid` 非空 = 配置里那个值认不出来，已退回默认值，原值留着给设置页显示
@@ -240,14 +234,14 @@ function resolve(saved, platform = process.platform) {
  */
 function patch(saved, id, accelerator, platform = process.platform) {
   const action = ACTION_BY_ID.get(String(id || ''));
-  if (!action) return { ok: false, error: t('没有这个动作：{id}', { id: String(id) }) };
+  if (!action) return { ok: false, error: t('未知动作：{id}', { id: String(id) }) };
   const next = { ...(saved && typeof saved === 'object' ? saved : {}) };
   const fallback = defaultFor(action, platform);
   if (accelerator == null) { delete next[action.id]; return { ok: true, saved: next, accelerator: fallback }; }
   const wanted = String(accelerator);
   if (!wanted.trim()) { next[action.id] = ''; return { ok: true, saved: next, accelerator: '' }; }
   const accel = normalize(wanted);
-  if (!accel) return { ok: false, error: t('认不出这个组合键（至少要带一个 Ctrl / Alt / Shift）') };
+  if (!accel) return { ok: false, error: t('无法识别该快捷键，需包含 Ctrl、Alt 或 Shift') };
   // 与默认值等价就别存了，保持配置文件干净。
   if (conflictKey(accel, platform) === conflictKey(fallback, platform)) delete next[action.id];
   else next[action.id] = accel;

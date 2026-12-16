@@ -140,9 +140,9 @@ test('中文逐字不变；英文取词、占位、单复数', () => {
   assert.equal(zh.T('{n} 天 {h} 小时', { n: 1, h: 1 }), 1 + ' 天' + ' ' + 1 + ' 小时');
   assert.equal(zh.T('端口被 {name}（PID {pid}）占着', { name: 'node.exe', pid: 42 }), '端口被 ' + 'node.exe' + '（PID ' + 42 + '）占着');
   assert.equal(zh.T('{url}　·　{where}　·　admin.ps1：{error}', { url: 'u', where: 'w', error: 'e' }), 'u' + '　·　' + 'w' + '　·　admin.ps1：' + 'e');
-  assert.equal(zh.T('服务 {server}　隧道 {tunnel}　看门狗 {watchdog}', { server: '✓', tunnel: '✓', watchdog: '✗' }), '服务 ✓　隧道 ✓　看门狗 ✗');
-  assert.equal(zh.T('同一网络里的手机打开 {url}（{nic}）', { url: 'http://192.168.1.5:8787/', nic: 'WLAN' }), '同一网络里的手机打开 http://192.168.1.5:8787/（WLAN）');
-  assert.equal(zh.tr('工作空间建不出来或写不进去：Z:\\ws（ENOENT）'), '工作空间建不出来或写不进去：Z:\\ws（ENOENT）');
+  assert.equal(zh.T('服务 {server} · 隧道 {tunnel} · 看门狗 {watchdog}', { server: '✓', tunnel: '✓', watchdog: '✗' }), '服务 ✓ · 隧道 ✓ · 看门狗 ✗');
+  assert.equal(zh.T('同一网络中的手机可访问 {url}（{nic}）', { url: 'http://192.168.1.5:8787/', nic: 'WLAN' }), '同一网络中的手机可访问 http://192.168.1.5:8787/（WLAN）');
+  assert.equal(zh.tr('无法创建或写入工作空间：Z:\\ws（ENOENT）'), '无法创建或写入工作空间：Z:\\ws（ENOENT）');
   assert.equal(zh.tc('admin', '安装自启'), '安装自启');
 
   const en = load('en');
@@ -150,8 +150,8 @@ test('中文逐字不变；英文取词、占位、单复数', () => {
   assert.equal(en.T('开始设置'), 'Get started');
   assert.equal(en.T('{n} 天', { n: 1 }), '1 day');
   assert.equal(en.T('{n} 天 {h} 小时', { n: 3, h: 2 }), '3 days 2 hr');
-  assert.equal(en.T('同一网络里的手机打开 {url}（{nic}）', { url: 'http://192.168.1.5:8787/', nic: 'WLAN' }), 'Phones on the same network open http://192.168.1.5:8787/ (WLAN)');
-  assert.equal(en.T('号池里已有 {n} 个订阅令牌，当前用「{label}」。留空就保持不变。', { n: 2, label: 'A' }), 'The Subscription Pool has 2 tokens, and “A” is in use. Leave this blank to keep it.');
+  assert.equal(en.T('同一网络中的手机可访问 {url}（{nic}）', { url: 'http://192.168.1.5:8787/', nic: 'WLAN' }), 'Phones on the same network can open http://192.168.1.5:8787/ (WLAN)');
+  assert.equal(en.T('订阅账号池中已有 {n} 个令牌，当前使用「{label}」。留空则保持不变。', { n: 2, label: 'A' }), 'The subscription account pool has 2 tokens, and “A” is in use. Leave this blank to keep it.');
   assert.equal(en.T('没收录的一句'), '没收录的一句');
   assert.equal(en.tc('admin', '安装自启'), 'Install');
   assert.equal(en.tc('admin', '启动'), 'Start');   // 没有语境条目就回落普通键
@@ -162,16 +162,16 @@ test('中文逐字不变；英文取词、占位、单复数', () => {
 test('tr()：agent 模块 / 服务端原样抛的中文报错按模板翻，捕获片段再翻一层；认不出的原样', () => {
   const en = load('en');
   // client/agent/server-setup.mjs 写配置前的校验
-  assert.equal(en.tr('工作空间要填一个绝对路径（例如 D:\\bridge-vault）。'), 'Enter an absolute workspace path (e.g. D:\\bridge-vault).');
-  assert.equal(en.tr('工作空间不能放在系统目录里：C:\\Windows\\bridge'), 'The workspace can’t be in a system folder: C:\\Windows\\bridge');
-  assert.equal(en.tr('工作空间建不出来或写不进去：Z:\\ws（ENOENT）'), 'Couldn’t create or write to the workspace: Z:\\ws (ENOENT)');
+  assert.equal(en.tr('工作空间需填写绝对路径，例如：D:\\bridge-vault。'), 'Enter an absolute workspace path, for example D:\\bridge-vault.');
+  assert.equal(en.tr('工作空间不能位于系统目录中：C:\\Windows\\bridge'), 'The workspace can’t be in a system folder: C:\\Windows\\bridge');
+  assert.equal(en.tr('无法创建或写入工作空间：Z:\\ws（ENOENT）'), 'Couldn’t create or write to the workspace: Z:\\ws (ENOENT)');
   // 服务端 runtime/public-access.mjs 的提示：模板里的 {label} 也是中文，再翻一层
   assert.equal(
-    en.tr('这台机器的隧道由本机脚本（admin.ps1 / task-tunnel.vbs）托管，这里不再另起隧道。'),
-    'This machine’s tunnel is managed by local scripts (admin.ps1 / task-tunnel.vbs), so no extra tunnel is started here.',
+    en.tr('此服务器的隧道由本机脚本（admin.ps1 / task-tunnel.vbs）托管，不会在此另行启动隧道。'),
+    'This server’s tunnel is managed by local scripts (admin.ps1 / task-tunnel.vbs), so no extra tunnel is started here.',
   );
   assert.equal(en.tr('正在下载 cloudflared 2026.9.3（42%）…'), 'Downloading cloudflared 2026.9.3 (42%)…');
-  assert.equal(en.tr('命名隧道要先粘贴隧道令牌'), 'Paste the tunnel token first for a named tunnel');
+  assert.equal(en.tr('使用命名隧道需先粘贴隧道令牌'), 'Paste the tunnel token first for a named tunnel');
   assert.equal(en.tr('fetch failed'), 'fetch failed');
   assert.equal(en.tr('完全没见过的中文报错'), '完全没见过的中文报错');
   assert.equal(en.tr(''), '');
@@ -192,7 +192,8 @@ test('控制台 toast 与确认按钮：每个合法的 目标:动作 组合英�
     for (const op of ops) {
       combos++;
       assert.ok(OPS[op], `${target}:${op} 没有动作名`);
-      for (const key of ['正在' + OPS[op] + (NAMES[target] || '') + '…', '完成：' + OPS[op] + (NAMES[target] || '')]) {
+      const nm = NAMES[target] || '', sep = /^[A-Za-z]/.test(nm) ? ' ' : '';
+      for (const key of ['正在' + OPS[op] + sep + nm + '…', '已' + OPS[op] + sep + nm]) {
         assert.ok(key in EN, `缺整句：${key}`);
         assert.ok(!CJK.test(en.T(key)), key);
       }

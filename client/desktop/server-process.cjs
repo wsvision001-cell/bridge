@@ -47,7 +47,7 @@ function parseAdminStatus(raw) {
   const text = String(raw == null ? '' : raw).replace(/^\uFEFF/, '').trim();
   // malformed=true：输出本身不成形（空 / 非 JSON）。调用方据此改报退出码 / stderr，
   // 而不是去匹配这两句文案（文案随界面语言变）。
-  if (!text) return { ok: false, malformed: true, error: t('admin.ps1 没有输出') };
+  if (!text) return { ok: false, malformed: true, error: t('admin.ps1 未返回输出') };
   let json;
   try { json = JSON.parse(text); } catch { return { ok: false, malformed: true, error: t('admin.ps1 输出不是 JSON'), raw: text.slice(0, 200) }; }
   if (!json || typeof json !== 'object') return { ok: false, error: t('admin.ps1 输出不是对象') };
@@ -145,10 +145,10 @@ function formatUptime(sec) {
 // 停服务/停隧道/撤自启是有后果的动作，与网页控制台（SaControl.svelte）同一套问法。
 // 文案是中文字典键；对外一律经 dangerPrompt() / dangerPrompts() 按当前语言翻好再给。
 const DANGER = {
-  'server:stop': { title: '停止 bridge 服务？', detail: '手机、网页和这台电脑上的 app 会立刻断连；本窗口不受影响，可以随时再点「启动」。' },
-  'tunnel:stop': { title: '停止 Cloudflare 隧道？', detail: '外网将无法访问（同一 WiFi 的局域网仍可），可回本窗口重新启动。' },
-  'watchdog:stop': { title: '停止看门狗？', detail: '服务或隧道再挂就没人自动拉起了。' },
-  'autostart:remove': { title: '移除开机自启？', detail: '之后重启电脑不会自动拉起 bridge 与隧道。' },
+  'server:stop': { title: '停止 Bridge 服务？', detail: '手机、网页及此电脑上的应用将立即断开连接。本窗口不受影响，可随时点击「启动」恢复服务。' },
+  'tunnel:stop': { title: '停止 Cloudflare 隧道？', detail: '将无法从外网访问，同一局域网内的设备仍可连接。可在本窗口重新启动。' },
+  'watchdog:stop': { title: '停止看门狗？', detail: '服务或隧道异常退出后将不再自动重启。' },
+  'autostart:remove': { title: '移除开机自启？', detail: '移除后，电脑重启时将不再自动启动 Bridge 与隧道。' },
 };
 const localizePrompt = (p) => (p ? { title: t(p.title), detail: t(p.detail) } : null);
 function dangerPrompt(target, op) {
@@ -173,27 +173,28 @@ const QUIT_CHOICE = Object.freeze({ HIDE: 0, QUIT: 1, CANCEL: 2 });
 function quitPrompt({ name = '', usage = null, temporary = false } = {}) {
   const parts = [];
   if (usage && usage.runs > 0) parts.push(t('{n} 个任务正在运行', { n: usage.runs }));
-  if (usage && usage.asks > 0) parts.push(t('{n} 个提问等你回答', { n: usage.asks }));
-  if (usage && usage.devices > 0) parts.push(t('{n} 台其它设备连着它', { n: usage.devices }));
-  let consequence = t('隐藏到托盘：服务端照常运行，手机和别的设备随时连得上。退出：服务端一起停止，下次打开 App 才回来。');
-  if (temporary) consequence += '\n\n' + t('这台服务端用的是临时地址：退出后再启动会换新地址，在外面的手机要回家连上同一个 Wi-Fi 才能自动更新地址。');
+  if (usage && usage.asks > 0) parts.push(t('{n} 个问题待回复', { n: usage.asks }));
+  if (usage && usage.devices > 0) parts.push(t('{n} 台其他设备已连接', { n: usage.devices }));
+  let consequence = t('「隐藏到托盘」：服务端继续运行，手机和其他设备可随时连接。「退出并停止服务端」：服务端一并停止，下次打开应用时重新启动。');
+  if (temporary) consequence += '\n\n' + t('此服务端使用临时地址，退出后再次启动时将更换地址；位于其他网络的手机需连接到此电脑所在的 Wi-Fi 后才能自动更新地址。');
   return {
     type: parts.length ? 'warning' : 'question',
-    title: t('退出 {name}', { name }),
-    message: t('这台电脑正在当 bridge 服务器'),
-    detail: parts.length ? t('现在还有人在用它：{usage}。', { usage: parts.join(t('、')) }) + '\n\n' + consequence : consequence,
+    title: t('退出 {name}？', { name }),
+    message: t('此电脑正在作为 Bridge 服务器运行'),
+    detail: parts.length ? t('服务端仍在使用中：{usage}。', { usage: parts.join(t('、')) }) + '\n\n' + consequence : consequence,
     buttons: [t('隐藏到托盘'), t('退出并停止服务端'), t('取消')],
     defaultId: QUIT_CHOICE.HIDE,
     cancelId: QUIT_CHOICE.CANCEL,
     noLink: true,
     // 只对「退出并停止服务端」生效（选了隐藏到托盘就不记）：以后点「退出」直接退出、停服务端
-    checkboxLabel: t('以后直接退出，不再询问'),
+    checkboxLabel: t('此后直接退出，不再询问'),
   };
 }
 
 /** 动作 → 进行中的一句话（按钮禁用期间显示，省得每处各写一遍）。 */
 function actionLabel(target, op) {
-  const noun = { server: 'bridge 服务', tunnel: 'Cloudflare 隧道', watchdog: '看门狗', both: '服务与隧道', autostart: '开机自启' }[target] || target;
+  // 名词以拉丁字母开头时与「正在＋动词」之间空一格（「正在启动 Bridge 服务…」）
+  const noun = { server: ' Bridge 服务', tunnel: ' Cloudflare 隧道', watchdog: '看门狗', both: '服务与隧道', autostart: '开机自启' }[target] || target;
   const verb = { start: '启动', stop: '停止', restart: '重启', install: '安装', remove: '移除' }[op] || op;
   // 合法组合是有限的几种，整句各自进字典（i18n-en.cjs「正在…」一组）；非法组合原样回中文拼句。
   return t(`正在${verb}${noun}…`);

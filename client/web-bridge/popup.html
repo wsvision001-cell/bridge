@@ -27,9 +27,18 @@
   </section>
 
   <section class="sessions" id="sessionBox" hidden>
-    <div class="label">正在用这个浏览器的会话</div>
+    <div class="label">在这个浏览器里有标签的会话</div>
     <ul id="sessions"></ul>
     <button class="stop" id="stopAll" hidden>全部停止</button>
+    <button class="ghost wide" id="closeIdle" hidden>关闭闲置会话的标签组</button>
+  </section>
+
+  <section class="scope">
+    <div class="label">agent 可以接手的标签</div>
+    <div class="seg" role="radiogroup" aria-label="agent 可以接手的标签">
+      <button type="button" role="radio" id="scopeAll" data-v="all">全部打开的</button>
+      <button type="button" role="radio" id="scopeShared" data-v="shared">只有我分享的</button>
+    </div>
   </section>
 
   <section class="tab" id="tabBox" hidden>
@@ -48,7 +57,7 @@
     <div class="note" id="nameNote"></div>
   </form>
 
-  <p class="rule">agent 只碰两种标签：它自己开的（在以会话命名的标签组里），和你放进「Web Bridge」组的。拖出组＝收回。它在操作时，页面四边会亮起朱色的光，底部有「停止」。</p>
+  <p class="rule" id="rule"></p>
 
   <div class="meta" id="meta"></div>
 

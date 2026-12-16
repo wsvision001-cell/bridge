@@ -18,11 +18,11 @@ test('resolveUnderRoot keeps relative paths inside the authorized root', () => {
   const hit = resolveUnderRoot(root, 'docs/readme.md');
   assert.equal(hit.rel, 'docs/readme.md');
   assert.equal(isInside(root, hit.target), true);
-  assert.throws(() => resolveUnderRoot(root, '../secret.txt'), /非法跳转/);
+  assert.throws(() => resolveUnderRoot(root, '../secret.txt'), /无效的「.」或「..」片段/);
   assert.throws(() => resolveUnderRoot(root, 'C:\\secret.txt'), /相对路径/);
   // 点开头的路径是普通内容，写也该放行（越界与 . / .. 仍拦）
   assert.equal(resolveUnderRoot(root, '.git/config', { writable: true }).rel, '.git/config');
-  assert.throws(() => resolveUnderRoot(root, '../.git', { writable: true }), /非法跳转/);
+  assert.throws(() => resolveUnderRoot(root, '../.git', { writable: true }), /无效的「.」或「..」片段/);
   assert.throws(() => resolveUnderRoot(root, '', { allowRoot: false }), /根目录/);
 });
 

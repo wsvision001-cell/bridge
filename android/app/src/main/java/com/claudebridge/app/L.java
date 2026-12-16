@@ -14,7 +14,7 @@ import android.content.SharedPreferences;
  * 系统层面的标签（app 名、无障碍服务说明、输入法名称与子类型）不归这里管：它们由系统设置页读取，
  * 跟随【系统语言】，放在 res/values（中文，默认，与加多语言之前逐字一致）与 res/values-en（英文系统）。
  *
- * 用法：L.t(ctx, "中文原文", "English")；带数量的用 L.n(ctx, n, "{n} 个对话在跑", "{n} chat running", "{n} chats running")。
+ * 用法：L.t(ctx, "中文原文", "English")；带数量的用 L.n(ctx, n, "{n} 个对话运行中", "{n} chat running", "{n} chats running")。
  * 发给 AI 的提示词、日志、AI 工具结果里的报错不走这里（不是界面）。
  */
 final class L {

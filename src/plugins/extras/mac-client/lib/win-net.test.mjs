@@ -51,7 +51,8 @@ test('parseNetUse：没有条目、空输入都回空', () => {
 const REG = [
   '',
   'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Shares',
-  '    Users    REG_MULTI_SZ    CATimeout=0\\0CSCFlags=2048\\0MaxUses=4294967295\\0Path=C:\\Users\\0Permissions=860\\0Remark=\\0ShareName=Users\\0Type=0',
+  ['    Users    REG_MULTI_SZ    CATimeout=0', 'CSCFlags=2048', 'MaxUses=4294967295',
+    'Path=C:\\Users', 'Permissions=860', 'Remark=', 'ShareName=Users', 'Type=0'].join('\\0'),
   '    项目 共享    REG_MULTI_SZ    CATimeout=0\\0Path=D:\\带 空格\\项目\\0ShareName=项目 共享\\0Type=0',
   '    NoPath    REG_MULTI_SZ    CATimeout=0\\0ShareName=NoPath\\0Type=0',
   '    坏行没有类型 CATimeout=0',

@@ -98,10 +98,10 @@ export function loadPool() {
 }
 /** 号池区的提示：服务端在用 API Key 时说清楚号池令牌生不生效；不用 API Key 时回空串。 */
 export function apiKeyNote() {
-  if (ags.apiKeyMode === 'env') return t('现在用的是 API Key（环境变量 ANTHROPIC_API_KEY），号池里的令牌不会生效。');
-  if (ags.apiKeyMode === 'desktop') return t('现在用的是安装向导里填的 API Key，号池里的令牌不会生效；要改用订阅号，在那台电脑的托盘「本机服务端 › 重新配置…」里改选订阅令牌。');
-  if (ags.apiKeyMode === 'config') return t('现在用的是配置文件里的 API Key（按量计费）；给使用中的账号填上令牌，就改用订阅号。');
-  if (ags.apiKeyMode === 'config-unused') return t('config.json 里的 anthropicApiKey 没在用：号池里有订阅令牌时优先用订阅号。要改用 API Key，把它设成环境变量 ANTHROPIC_API_KEY 后重启服务。');
+  if (ags.apiKeyMode === 'env') return t('当前使用 API Key（环境变量 ANTHROPIC_API_KEY），账号池中的令牌不会生效。');
+  if (ags.apiKeyMode === 'desktop') return t('当前使用安装向导中填写的 API Key，账号池中的令牌不会生效。如需改用订阅账号，请在该电脑托盘菜单的「本机服务端 › 重新配置…」中选择订阅令牌。');
+  if (ags.apiKeyMode === 'config') return t('当前使用配置文件中的 API Key（按量计费）。为使用中的账号填写令牌后，将改用订阅账号。');
+  if (ags.apiKeyMode === 'config-unused') return t('config.json 中的 anthropicApiKey 未生效：账号池中有订阅令牌时优先使用订阅账号。如需改用 API Key，请将其设为环境变量 ANTHROPIC_API_KEY 后重启服务。');
   return '';
 }
 export async function loadUsage(force = false) {
@@ -111,6 +111,11 @@ export async function loadUsage(force = false) {
   ags.usageBusy = false;
 }
 export async function loadRouter() { try { ags.router = await api.get('/api/admin/claude-accounts/router'); keep(); } catch {} }
+/** Claude 号池页开着时定时重拉路由状态（「在跑」的对话与子 agent 一直在变）；页面在后台时不拉。返回停止函数，给 $effect 当清理。 */
+export function pollRouter(ms = 10_000) {
+  const id = setInterval(() => { if (typeof document === 'undefined' || document.visibilityState === 'visible') loadRouter(); }, ms);
+  return () => clearInterval(id);
+}
 // —— 重置卡（Anthropic 偶尔发给订阅号的限额重置；官方在 claude.ai 设置 › 用量 › Resets 里用）——
 // 读账号级信息要给这个号做一次「完整登录」（号池里的 setup-token 权限不够）；没登录的号服务端不发请求、回 needLogin。
 export async function loadResets({ force = false, id = '' } = {}) {
@@ -257,28 +262,59 @@ export function accLabel(l) {
   const m = AUTO_LABEL.exec(l || '');
   return !m ? l : m[1] ? t('账号 {n}', { n: m[1] }) : t('默认账号');
 }
-const BLOCK_WHY = { five_hour: () => t('5 小时额度已满'), seven_day: () => t('本周额度已满'), seven_day_opus: () => t('Opus 周额度已满'), seven_day_sonnet: () => t('Sonnet 周额度已满'), seven_day_overage_included: () => t('Fable 周额度已满'), auth: () => t('token 失效'), primary_back: () => t('首选号额度已恢复'),
+const BLOCK_WHY = { five_hour: () => t('5 小时额度已达上限'), seven_day: () => t('本周额度已达上限'), seven_day_opus: () => t('Opus 周额度已达上限'), seven_day_sonnet: () => t('Sonnet 周额度已达上限'), seven_day_overage_included: () => t('Fable 周额度已达上限'), auth: () => t('token 失效'), primary_back: () => t('首选账号额度已恢复'),
     // 会话中无缝换号：还没真用满、提前让位（account-router 的 near:<桶>）
-    'near:five_hour': () => t('5 小时额度快满了'), 'near:seven_day': () => t('本周额度快满了'), 'near:seven_day_opus': () => t('Opus 周额度快满了'), 'near:seven_day_sonnet': () => t('Sonnet 周额度快满了'), 'near:seven_day_overage_included': () => t('Fable 周额度快满了'),
+    'near:five_hour': () => t('5 小时额度接近上限'), 'near:seven_day': () => t('本周额度接近上限'), 'near:seven_day_opus': () => t('Opus 周额度接近上限'), 'near:seven_day_sonnet': () => t('Sonnet 周额度接近上限'), 'near:seven_day_overage_included': () => t('Fable 周额度接近上限'),
     // 智能分派的落位理由（account-router/placement.mjs reasonFor）
-    fit_only: () => t('只有这个号剩的额度装得下这段任务'), refit: () => t('原来的号剩的额度不够跑完这一段，开跑前先换'), room: () => t('这个号剩的额度最多'),
-    fable_room: () => t('这个号的 Fable 额度剩得最多'), keep_fable: () => t('放在这个号上不占 Fable 额度，留给 Fable 任务'), keep_opus: () => t('放在这个号上不占 Opus 额度'),
-    keep_sonnet: () => t('放在这个号上不占 Sonnet 额度'), expiring: () => t('这个号的额度快重置了，先用掉'), spread: () => t('和在跑的任务分开，各用各的号'),
-    with_parent: () => t('跟主任务在同一个号上'), fallback: () => t('各号都快满了，挑了最空的'), only: () => t('只有这个号能用'), limit: () => t('额度已满'),
-    frozen: () => t('原来的号被冻结了') };
-export const whyText = (k) => (BLOCK_WHY[k] || (() => t('额度已满')))();
+    fit_only: () => t('仅此账号的剩余额度足以完成本段任务'), refit: () => t('原账号剩余额度不足以完成本段任务，已在开始前切换'), room: () => t('此账号剩余额度最多'),
+    fable_room: () => t('此账号的 Fable 剩余额度最多'), keep_fable: () => t('使用此账号不占用 Fable 额度，为 Fable 任务保留余量'), keep_opus: () => t('使用此账号不占用 Opus 额度'),
+    keep_sonnet: () => t('使用此账号不占用 Sonnet 额度'), expiring: () => t('此账号的额度即将重置，优先使用'), spread: () => t('与运行中的任务分别使用不同账号'),
+    with_parent: () => t('与主任务使用同一账号'), fallback: () => t('所有账号额度均接近用尽，已选择剩余最多的账号'), only: () => t('仅此账号可用'), limit: () => t('额度已用尽'),
+    frozen: () => t('原账号已被冻结') };
+export const whyText = (k) => (BLOCK_WHY[k] || (() => t('额度已用尽')))();
 
 // —— 号池智能路由的分派方式（account-router.mjs 的 strategy）——
 export const routeStrategies = () => [
-  { value: 'smart', label: t('智能分派'), desc: t('每个任务各用一个号：按预计用量、剩余额度、Fable 余量和重置时间挑，并行的任务分到不同的号，一段活不拆到两个号上跑') },
-  { value: 'fill', label: t('用满再换'), desc: t('所有对话共用当前号，用满才一起换到余量最多的号') },
-  { value: 'primary', label: t('回到首选号'), desc: t('所有对话共用列表里最靠前的可用号：主号一恢复就切回，备用号只在主号用满时顶上') },
+  { value: 'smart', label: t('智能分派') },
+  { value: 'fill', label: t('用尽后切换') },
+  { value: 'primary', label: t('回到首选账号') },
 ];
 export const routerStrategy = () => ags.router?.settings?.strategy || (ags.router?.settings?.returnToPrimary ? 'primary' : 'fill');
 /** 智能分派在生效：号池行不再标「使用中」，改标这个号上在跑几个任务。 */
 export const smartRouting = () => !!ags.router?.settings?.enabled && routerStrategy() === 'smart';
-export const runningOn = (id) => ags.router?.dispatch?.accounts?.[id]?.tasks || 0;
+/** 这个号上在跑几个对话（主线程在发请求，或主线程绑在这个号、正等着自己的子 agent / 工作流）。 */
+export const runningOn = (id) => { const a = ags.router?.dispatch?.accounts?.[id]; return a ? (a.tasks || 0) + (a.waiting || 0) : 0; };
+/** 这个号上在跑几个子 agent（含工作流里的每个 agent）。 */
+export const subsOn = (id) => ags.router?.dispatch?.accounts?.[id]?.subs || 0;
+/** 号池行「在跑」那一格：对话数与子 agent 数；都没有回空串。dispatch = 路由状态里的 dispatch（控制台自己拉一份，不走 ags）。 */
+export function runningText(id, dispatch = ags.router?.dispatch) {
+  const a = dispatch?.accounts?.[id];
+  const n = a ? (a.tasks || 0) + (a.waiting || 0) : 0;
+  const m = a?.subs || 0;
+  if (n && m) return t('{n} 个任务运行中 · {m} 个子 agent', { n, m });
+  if (n) return t('{n} 个任务运行中', { n });
+  if (m) return t('{m} 个子 agent 运行中', { m });
+  return '';
+}
 const FAMILY_NAME = { fable: 'Fable', opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku' };
+/** 「在跑」列表一行的标题：哪个对话。 */
+export const runRowTitle = (r) => r.label || t('对话 {id}', { id: String(r.sid || '').slice(0, 8) });
+/**
+ * 「在跑」列表一行的说明：主线程的模型 · 号（只在等子 agent 时标「等待中」），再按号 × 模型数子 agent，例如
+ * 「Opus · bob · 子 agent 5：bob Opus ×3、alice Haiku ×2」。labelOf(id, 兜底名) 由调用方给。
+ */
+export function runRowSub(r, labelOf) {
+  const head = [r.idle ? t('等待中') : FAMILY_NAME[r.family] || '', r.acct ? labelOf(r.acct, '') : ''].filter(Boolean).join(' · ');
+  const subs = Array.isArray(r.subs) ? r.subs : [];
+  if (!subs.length) return head;
+  const groups = new Map();
+  for (const s of subs) {
+    const k = s.acct + '|' + s.family;
+    groups.set(k, { acct: s.acct, family: s.family, n: (groups.get(k)?.n || 0) + 1 });
+  }
+  const parts = [...groups.values()].map((g) => `${labelOf(g.acct, '')} ${FAMILY_NAME[g.family] || ''} ×${g.n}`.replace(/\s+/g, ' '));
+  return [head, t('子 agent {n}：{list}', { n: subs.length, list: parts.join('、') })].filter(Boolean).join(' · ');
+}
 /** 分派记录一行的标题：哪个对话（子 agent 另说一句）；老策略的切换记录回空串，照旧显示「A → B」。 */
 export function routeLogTitle(l) {
   if (!l?.kind) return '';

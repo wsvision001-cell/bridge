@@ -4,6 +4,7 @@
 config/capabilities.mjs
 config/deploy-profile.mjs
 config/index.mjs
+config/system-dir.mjs
 runtime/browser-actions.mjs
 runtime/browser-dprprobe.mjs
 runtime/browser-extra.mjs

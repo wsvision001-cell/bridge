@@ -2,6 +2,7 @@
 // caller's own codex-history dir. The runChat path lives in agents/codex.mjs.
 
 import { readBody } from '@bridge/core/runtime/body.mjs';
+import { tagSessions } from '@bridge/core/collab/list-tags.mjs';
 import * as codexHist from '../codex-history.mjs';
 import * as codexProjects from '../codex-projects.mjs';
 import * as pool from '../pool/index.mjs';
@@ -10,8 +11,8 @@ import { codexCtxOf, readJsonBody, replyJson } from './common.mjs';
 import { preloadThread } from '../threads/ops.mjs';
 import { prewarmNewThread } from '../agents/codex/spare.mjs';
 import { projectOf as chatProjectOf } from '../agents/codex/chat-entry.mjs';
-import { ownsThread, threadAccount, forgetThread } from '../ownership.mjs';
-import { forgetOwner } from '../agents/codex/adopt.mjs';
+import { ownsThread, threadAccount } from '../ownership.mjs';
+import { deleteCodexThread } from '../threads/delete.mjs';
 import { generatedDir } from '../agents/codex/artifacts.mjs';
 import { quoteCodexThread } from '../session-quote.mjs';
 import { writeSseHeaders } from '@bridge/core/runtime/sse.mjs';
@@ -98,7 +99,7 @@ export function registerCodexHistoryRoutes(router, { authOk, identify }) {
     genWrite(res, {
       type: 'attach', agent: 'codex', userText: gen.userText || '',
       sessionId: gen.sessionId || null, projectId: gen.projectId || null,
-      done: !!gen.done, elapsedMs: Math.max(0, Date.now() - (gen.startedAt || Date.now())),
+      done: !!gen.done, startedAt: gen.startedAt || 0, elapsedMs: Math.max(0, Date.now() - (gen.startedAt || Date.now())),
     });
     for (const event of gen.events) genWrite(res, event);
     if (gen.done) { res.end(); return; }
@@ -114,7 +115,7 @@ export function registerCodexHistoryRoutes(router, { authOk, identify }) {
     const pick = (v, max = 80) => (typeof v === 'string' && v ? v.slice(0, max) : null);
     let job;
     if (sessionId) {
-      if (!ownsThread(ctx, sessionId)) return replyJson(res, 404, { error: '没有这个会话' });
+      if (!ownsThread(ctx, sessionId)) return replyJson(res, 404, { error: '会话不存在' });
       job = preloadThread(ctx, { session: sessionId });
     } else {
       const p = chatProjectOf(ctx, null, body.projectId);
@@ -145,7 +146,8 @@ export function registerCodexHistoryRoutes(router, { authOk, identify }) {
     const ctx = codexCtx(req, res); if (!ctx) return;
     migrateLegacySessions(ctx);
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ sessions: codexHist.listConversations(ctx.codexHist) }));
+    // 工作组标记（12-15，核心 collab/list-tags.mjs）：协作空间里在组里的线程带 collab，侧栏第一帧就排出工作组块
+    res.end(JSON.stringify({ sessions: tagSessions(ctx, 'codex', codexHist.listConversations(ctx.codexHist)) }));
   });
 
   router.on('GET', '/api/codex/projects', (req, res) => {
@@ -243,7 +245,7 @@ export function registerCodexHistoryRoutes(router, { authOk, identify }) {
     let body; try { body = JSON.parse(await readBody(req)); } catch { res.writeHead(400); res.end('bad json'); return; }
     const id = String(body.id || '');
     const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
-    if (!ownsThread(ctx, id)) { send(404, { ok: false, error: '找不到这条线程' }); return; }
+    if (!ownsThread(ctx, id)) { send(404, { ok: false, error: '线程不存在' }); return; }
     try { send(200, await quoteCodexThread(ctx, { id, title: body.title || '' })); }
     catch (e) { send(e?.status || 500, { ok: false, error: e?.message || '引用失败' }); }
   });
@@ -251,21 +253,9 @@ export function registerCodexHistoryRoutes(router, { authOk, identify }) {
   router.on('POST', '/api/codex/session/delete', async (req, res) => {
     const ctx = codexCtx(req, res); if (!ctx) return;
     let body; try { body = JSON.parse(await readBody(req)); } catch { res.writeHead(400); res.end('bad json'); return; }
-    const id = String(body.id || '');
-    // 先核归属：以前只删 sidecar（不存在也回成功）再按本机账号删线程，成员按 id 就能删掉别人（含桌面版）的线程
-    if (!ownsThread(ctx, id)) { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '没有这个会话' })); return; }
-    // 在跑的会话先停再删：不然台账先清了、那一轮跑完又把 sidecar 写回来，留下一个删不掉也读不了的条目
-    const running = findGenBySession(`codex:${ctx.key}`, id);
-    if (running && !running.done) { res.writeHead(409, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: '这个会话还在跑，先停下再删' })); return; }
-    const route = pool.serverForThread(ctx, { accountId: threadAccount(id) });
-    const ok = codexHist.removeConversation(id, ctx.codexHist);
-    let codexDeleted = false;
-    if (ok) {
-      forgetThread(id);
-      forgetOwner(id);
-      try { if (route?.server) codexDeleted = await route.server.deleteThread(id); } catch {}
-    }
-    res.writeHead(ok ? 200 : 400, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok, codexDeleted }));
+    // 归属、在跑、删侧车与线程记录都在 threads/delete.mjs（协作驱动的 delete 操作共用）
+    const r = await deleteCodexThread(ctx, String(body.id || ''));
+    res.writeHead(r.ok ? 200 : r.status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(r.ok ? { ok: true, codexDeleted: r.codexDeleted } : { ok: false, error: r.error }));
   });
 }

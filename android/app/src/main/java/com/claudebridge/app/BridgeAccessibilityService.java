@@ -17,6 +17,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Base64;
 import android.util.DisplayMetrics;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
@@ -39,23 +40,33 @@ import java.util.concurrent.TimeUnit;
  *   · observe()        一次完整观察：所有窗口（上层弹窗在前）+ 元素清单（可点容器合并子文字当标签）+ 截图
  *                      （能读到元素时画同编号的框 = Set-of-Mark；读不到时画 0–100 坐标网格）
  *   · awaitIdle()      等界面静下来（别家 app 的无障碍事件静默 N ms），动作后再观察，省掉 wait→screen 来回
- *   · tapIndex/tapText/tapXY、longPress、swipe、scroll  dispatchGesture；按编号点之前先 refresh 核对元素
+ *   · locate → tapAt、swipePx、planScroll、dragPx、pinchPx  dispatchGesture；按编号点之前先 refresh 核对元素
  *                      还在、内容没被列表复用成别的东西，不对就报错而不是点空
  *   · setText / readText / imeEnter  无障碍写字、回读核对、对输入框按回车（API 30+）
  *   · global(back/home/recents/notifications)  performGlobalAction
  *
- * 范式：观察 → 按编号动手 → 观察。编号只对最近一次观察有效。
+ * 范式：观察 → 按编号动手 → 观察。编号在最近三次观察之内都认（见 gens）。
  * 用户必须在系统设置里手动打开本服务（无障碍是系统级闸）。instance 在连接时置、断开时清。
  */
 public class BridgeAccessibilityService extends AccessibilityService {
     public static volatile BridgeAccessibilityService instance;
     private final Handler main = new Handler(Looper.getMainLooper());
 
-    // —— 界面静默检测：最近一次【别家 app】的无障碍事件时间（自己的胶囊动画不算）——
+    // —— 界面静默检测：最近一次【别家 app】的无障碍事件时间（自己外壳的动画不算）——
     private volatile long lastUiEventAt = 0;
 
-    // 最近一次观察的元素：编号 → 记录。仅本次观察有效。
-    private final List<NodeRec> lastDump = new ArrayList<>();
+    // 编号表：最近三次观察各留一份。编号在 0–9999 里循环取，三次之内互不相同——模型拿上一屏的编号来点时，
+    // 要么找到当时那个元素、要么报过期，不会落到这一屏同序号的另一个元素上（每个动作都会自动再观察一次，
+    // 上一屏的编号被拿来用是常事）。
+    private static final int REF_MOD = 10000, GEN_KEEP = 3;
+    static final class Gen { int no; long at; final List<NodeRec> recs = new ArrayList<>(); }
+    private final List<Gen> gens = new ArrayList<>();
+    private int refNext = 0, genNo = 0;
+    // 按需附截图（observe=auto）要记的：上一张发出去的截图是哪个 app 的、之后又观察了几次
+    private String lastShotPkg = "";
+    private int obsSinceShot = 0;
+    // 用户自己碰屏幕的时刻（外壳触层的 ACTION_OUTSIDE 报来，扣掉我们自己发手势的那一段）
+    private volatile long userTouchAt = 0, ownFrom = 0, ownUntil = 0;
     private volatile String lastSig = null;
     // 画面指纹（截图的 dHash）：元素清单只覆盖无障碍元素，网页/画布/视频变了签名不变——带截图时用它补判「画面变没变」。
     private volatile String shotPix = null;                  // 最近一张截图的指纹（shotOnce 写，observe 取）
@@ -63,7 +74,7 @@ public class BridgeAccessibilityService extends AccessibilityService {
     private volatile long lastPixAt = 0;
     static class NodeRec {
         Rect bounds; AccessibilityNodeInfo node; String label = ""; String own = "";
-        boolean editable, clickable, scrollable, textOnly; int win;
+        boolean editable, clickable, scrollable, textOnly; int win; int ref;
     }
 
     @Override public void onServiceConnected() {
@@ -77,15 +88,96 @@ public class BridgeAccessibilityService extends AccessibilityService {
                 setServiceInfo(info);
             }
         } catch (Exception ignored) {}
+        applyKeyFilter();
+        FloatingShellService.onA11yChanged();
+    }
+
+    // ———————————————————————— 音量下键叫停 ————————————————————————
+    /** 系统有没有把按键交给本服务（xml 里声明了能力、且用户在那之后开过一次无障碍才有）。 */
+    public boolean keyFilterReady() {
+        try {
+            AccessibilityServiceInfo info = getServiceInfo();
+            return info != null && (info.getCapabilities() & AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS) != 0;
+        } catch (Exception e) { return false; }
+    }
+    /** 按设置开关请求 / 放弃按键过滤：关着时一个按键都不经过我们。 */
+    public void applyKeyFilter() {
+        try {
+            AccessibilityServiceInfo info = getServiceInfo();
+            if (info == null) return;
+            boolean want = PcPolicy.estopKey(this);
+            boolean has = (info.flags & AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS) != 0;
+            if (want == has) return;
+            if (want) info.flags |= AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS;
+            else info.flags &= ~AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS;
+            setServiceInfo(info);
+        } catch (Exception ignored) {}
+    }
+    private static final long ESTOP_HOLD_MS = 600;
+    private boolean volDown = false, volFired = false;
+    private final Runnable volHold = () -> {
+        if (!volDown || volFired) return;
+        volFired = true;
+        PhoneControlService.hardStop(this);
+    };
+    /**
+     * 只在有会话正在操作这台手机时接管音量下键：按住 0.6 秒 = 叫停；短按照常调音量（由我们代调一格，
+     * 因为按下那一刻还不知道是不是长按，只能先吃掉）。别的键、没在操作时一律原样放行。
+     */
+    @Override protected boolean onKeyEvent(KeyEvent e) {
+        if (e == null || e.getKeyCode() != KeyEvent.KEYCODE_VOLUME_DOWN) return false;
+        if (e.getAction() == KeyEvent.ACTION_DOWN) {
+            if (volDown) return true;                                   // 长按的自动重复
+            if (!PcPolicy.estopKey(this) || !PhoneControlService.operating()) return false;
+            volDown = true; volFired = false;
+            main.postDelayed(volHold, ESTOP_HOLD_MS);
+            return true;
+        }
+        if (e.getAction() == KeyEvent.ACTION_UP && volDown) {
+            volDown = false;
+            main.removeCallbacks(volHold);
+            if (!volFired) {
+                try {
+                    android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+                    if (am != null) am.adjustSuggestedStreamVolume(android.media.AudioManager.ADJUST_LOWER,
+                            android.media.AudioManager.USE_DEFAULT_STREAM_TYPE, android.media.AudioManager.FLAG_SHOW_UI);
+                } catch (Exception ignored) {}
+            }
+            return true;
+        }
+        return false;
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent e) {
         if (e == null) return;
         CharSequence p = e.getPackageName();
-        if (p != null && getPackageName().contentEquals(p)) return;   // 胶囊/输入法自己的动画不算「界面在动」
+        if (p != null && getPackageName().contentEquals(p)) return;   // 外壳/输入法自己的动画不算「界面在动」
         lastUiEventAt = SystemClock.uptimeMillis();
+        int ty = e.getEventType();
+        if ((ty == AccessibilityEvent.TYPE_WINDOWS_CHANGED || ty == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) && FloatingShellService.RUNNING) {
+            // 键盘升降、换了输入框：外壳要知道键盘上沿和正在输入的框在哪（卡不压它们）。窗口事件成串地来，合并成一次
+            main.removeCallbacks(imeProbe);
+            main.postDelayed(imeProbe, 90);
+        }
     }
+    private final Runnable imeProbe = () -> {
+        try {
+            Rect ime = null;
+            List<AccessibilityWindowInfo> ws = getWindows();
+            if (ws != null) for (AccessibilityWindowInfo w : ws) {
+                if (w == null || w.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
+                Rect b = new Rect(); w.getBoundsInScreen(b);
+                if (b.height() > 0) { ime = b; break; }
+            }
+            Rect focus = null;
+            if (ime != null) {
+                AccessibilityNodeInfo f = focusedInput();
+                if (f != null) { focus = new Rect(); f.getBoundsInScreen(focus); if (focus.height() <= 0) focus = null; }
+            }
+            FloatingShellService.onIme(ime, focus);
+        } catch (Exception ignored) {}
+    };
     @Override public void onInterrupt() { }
-    @Override public boolean onUnbind(Intent i) { instance = null; return super.onUnbind(i); }
+    @Override public boolean onUnbind(Intent i) { instance = null; FloatingShellService.onA11yChanged(); return super.onUnbind(i); }
     @Override public void onDestroy() { instance = null; super.onDestroy(); }
 
     /** 等界面静下来：quietMs 内没有别家 app 的无障碍事件即算稳定，最多等 maxMs。返回 {耗时ms, 是否静下来(1/0)}。 */
@@ -119,7 +211,7 @@ public class BridgeAccessibilityService extends AccessibilityService {
     }
 
     // ———————————————————————— 观察 ————————————————————————
-    /** 一次快照（不改 lastDump）：窗口、元素、前台包名、键盘、签名。 */
+    /** 一次快照（不发编号）：窗口、元素、前台包名、键盘、签名。 */
     static class Snap {
         JSONArray windows = new JSONArray();
         List<Elem> elems = new ArrayList<>();
@@ -127,11 +219,13 @@ public class BridgeAccessibilityService extends AccessibilityService {
         boolean imeVisible = false; Rect imeBounds = null;
         int total = 0; boolean truncated = false; String sig = "";
         String note = null;
+        boolean canvas = false;   // 画面里有占屏 30% 以上的网页 / 画布 / 视频类控件（清单说不全它里面的东西）
     }
     static class Elem {
         AccessibilityNodeInfo node; Rect b; String own = ""; StringBuilder absorbed = new StringBuilder();
         boolean inter, clickable, longClickable, editable, checkable, checked, scrollable, selected, focused, password, textOnly;
         String cls = "", id = "", hint = ""; int win;
+        PcNodes.Extra x;
         String label() {
             String abs = absorbed.toString().trim();
             String l = own;
@@ -171,7 +265,7 @@ public class BridgeAccessibilityService extends AccessibilityService {
             try { root = w.getRoot(); } catch (Exception ignored) {}
             if (root == null) continue;
             String pkg = root.getPackageName() == null ? "" : root.getPackageName().toString();
-            // 自己的悬浮胶囊（非应用窗口）不算；用户就在 bridge 里时（应用窗口）照常读。
+            // 自己的悬浮外壳（非应用窗口）不算；用户就在 bridge 里时（应用窗口）照常读。
             if (self.equals(pkg) && type != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
             // 状态栏/导航栏常驻，只在它是活动窗口（下拉了通知栏/快捷设置）时才读。
             if ("com.android.systemui".equals(pkg) && !w.isActive() && !w.isFocused()) continue;
@@ -193,8 +287,8 @@ public class BridgeAccessibilityService extends AccessibilityService {
             long winArea = (long) Math.max(1, wb.width()) * Math.max(1, wb.height());
             List<Elem> mine = new ArrayList<>();
             int[] total = { 0 };
-            walk(root, 0, wi, null, winArea, false, mine, total);
-            if (mine.isEmpty() && total[0] > 1) walk(root, 0, wi, null, winArea, true, mine, total);   // 有的 ROM 把 isVisibleToUser 误报 false → 按 bounds 宽松兜底
+            walk(root, 0, wi, null, winArea, false, mine, total, s);
+            if (mine.isEmpty() && total[0] > 1) walk(root, 0, wi, null, winArea, true, mine, total, s);   // 有的 ROM 把 isVisibleToUser 误报 false → 按 bounds 宽松兜底
             s.total += total[0];
             // 本窗口内：从上到下、从左到右
             mine.sort((a, b) -> Math.abs(a.b.top - b.b.top) > 12 ? Integer.compare(a.b.top, b.b.top) : Integer.compare(a.b.left, b.b.left));
@@ -215,7 +309,7 @@ public class BridgeAccessibilityService extends AccessibilityService {
                 activePkg = pkg;
                 int[] total = { 0 };
                 List<Elem> mine = new ArrayList<>();
-                walk(root, 0, 0, null, (long) wh[0] * wh[1], false, mine, total);
+                walk(root, 0, 0, null, (long) wh[0] * wh[1], false, mine, total, s);
                 s.total += total[0];
                 mine.sort((a, b) -> Math.abs(a.b.top - b.b.top) > 12 ? Integer.compare(a.b.top, b.b.top) : Integer.compare(a.b.left, b.b.left));
                 for (Elem e : mine) { if (s.elems.size() >= MAX_ELEMS) { s.truncated = true; break; } s.elems.add(e); }
@@ -224,7 +318,17 @@ public class BridgeAccessibilityService extends AccessibilityService {
         s.pkg = activePkg != null ? activePkg : (topAppPkg != null ? topAppPkg : "");
         // 签名：包名 + 每个元素的标签与位置 → 判「动作后画面变没变」
         StringBuilder sb = new StringBuilder(s.pkg);
-        for (Elem e : s.elems) sb.append('|').append(e.label()).append('@').append(e.b.left).append(',').append(e.b.top).append(',').append(e.b.right).append(',').append(e.b.bottom);
+        for (Elem e : s.elems) {
+            sb.append('|').append(e.label()).append('@').append(e.b.left).append(',').append(e.b.top).append(',').append(e.b.right).append(',').append(e.b.bottom);
+            // 开关拨了、按钮从置灰变可点、滑块挪了：位置和文字都没变，但画面确实变了
+            if (e.checked) sb.append('c');
+            if (e.selected) sb.append('s');
+            if (e.x != null) {
+                if (!e.x.enabled) sb.append('d');
+                if (!e.x.state.isEmpty()) sb.append('~').append(e.x.state);
+                if (e.x.hasRange) sb.append('=').append(Math.round(e.x.rCur * 100));
+            }
+        }
         sb.append("|ime=").append(s.imeVisible);
         s.sig = Integer.toHexString(sb.toString().hashCode()) + ":" + s.elems.size();
         if (s.elems.isEmpty()) {
@@ -235,7 +339,7 @@ public class BridgeAccessibilityService extends AccessibilityService {
     }
 
     /** 递归收集。owner = 最近的「可点容器」，其下纯文字并进它的标签（不单列）。 */
-    private void walk(AccessibilityNodeInfo node, int depth, int win, Elem owner, long winArea, boolean lenient, List<Elem> out, int[] total) {
+    private void walk(AccessibilityNodeInfo node, int depth, int win, Elem owner, long winArea, boolean lenient, List<Elem> out, int[] total, Snap snap) {
         if (node == null || depth > 60 || out.size() > 700) return;
         Elem nextOwner = owner;
         try {
@@ -243,6 +347,11 @@ public class BridgeAccessibilityService extends AccessibilityService {
             Rect r = new Rect(); node.getBoundsInScreen(r);
             boolean visible = lenient ? (r.width() > 0 && r.height() > 0) : node.isVisibleToUser();
             if (visible && r.width() > 0 && r.height() > 0) {
+                if (!snap.canvas && (long) r.width() * r.height() > winArea * 0.3) {
+                    CharSequence cn = node.getClassName();
+                    String c = cn == null ? "" : cn.toString();
+                    if (c.contains("WebView") || c.contains("SurfaceView") || c.contains("TextureView")) snap.canvas = true;
+                }
                 boolean password = node.isPassword();
                 String hint = "";
                 if (Build.VERSION.SDK_INT >= 26) hint = str(node.getHintText());
@@ -256,6 +365,7 @@ public class BridgeAccessibilityService extends AccessibilityService {
                     e.clickable = clickable; e.longClickable = lc; e.editable = ed; e.checkable = ck; e.checked = node.isChecked();
                     e.scrollable = sc; e.selected = node.isSelected(); e.focused = node.isFocused(); e.password = password;
                     e.cls = shortCls(node.getClassName()); e.hint = clip(hint, 40);
+                    e.x = PcNodes.read(node);
                     String rid = node.getViewIdResourceName();
                     if (rid != null) { int k = rid.indexOf(":id/"); e.id = k >= 0 ? rid.substring(k + 4) : rid; }
                     out.add(e);
@@ -273,28 +383,35 @@ public class BridgeAccessibilityService extends AccessibilityService {
                     }
                 }
             }
-            for (int i = 0; i < node.getChildCount(); i++) walk(node.getChild(i), depth + 1, win, nextOwner, winArea, lenient, out, total);
+            for (int i = 0; i < node.getChildCount(); i++) walk(node.getChild(i), depth + 1, win, nextOwner, winArea, lenient, out, total, snap);
         } catch (Exception ignored) {}
     }
 
+    /** 截图要不要带：不带 / 带 / 看情况（清单说得清就不带）。 */
+    static final int SHOT_NO = 0, SHOT_YES = 1, SHOT_AUTO = 2;
     /**
-     * 完整观察（会刷新编号）。wantEls/wantShot 决定带不带清单与截图；som=能读到元素时在截图上画编号框；
+     * 完整观察（发一批新编号）。wantEls 决定带不带清单；shot 见上；som=能读到元素时在截图上画编号框；
      * grid=读不到元素时画网格；clean=给用户看的干净截图（什么都不画）。
+     * sigBefore：动作前的画面签名，只给「看情况」那一档用——清单前后没变时这一下多半没生效，要附图让模型自己判断。
      */
-    public synchronized JSONObject observe(boolean wantEls, boolean wantShot, boolean som, boolean grid, boolean clean) throws Exception {
+    public synchronized JSONObject observe(boolean wantEls, int shot, boolean som, boolean grid, boolean clean, String sigBefore) throws Exception {
         Snap s = collect();
-        lastDump.clear();
+        Gen g = new Gen();
+        g.no = ++genNo; g.at = SystemClock.uptimeMillis();
+        long prevAt = 0;
+        synchronized (gens) { if (!gens.isEmpty()) prevAt = gens.get(gens.size() - 1).at; }
         JSONArray els = new JSONArray();
         List<int[]> boxes = new ArrayList<>();
-        int i = 0;
+        int unlabeled = 0;
         for (Elem e : s.elems) {
             NodeRec rec = new NodeRec();
             rec.bounds = e.b; rec.node = e.node; rec.label = e.label(); rec.own = e.own;
             rec.editable = e.editable; rec.clickable = e.clickable || e.longClickable || e.checkable; rec.scrollable = e.scrollable;
             rec.textOnly = e.textOnly; rec.win = e.win;
-            lastDump.add(rec);
+            rec.ref = refNext; refNext = (refNext + 1) % REF_MOD;
+            g.recs.add(rec);
             JSONObject o = new JSONObject();
-            o.put("i", i);
+            o.put("i", rec.ref);
             if (s.windows.length() > 1) o.put("w", e.win);
             String label = rec.label;
             if (!label.isEmpty()) o.put("label", label);
@@ -310,16 +427,27 @@ public class BridgeAccessibilityService extends AccessibilityService {
             if (e.selected) o.put("selected", true);
             if (e.focused && e.editable) o.put("focused", true);
             if (e.password) o.put("password", true);
+            PcNodes.Extra x = e.x;
+            if (x != null) {
+                if (!x.enabled) o.put("enabled", false);
+                if (!x.state.isEmpty()) o.put("state", x.state);
+                if (x.hasRange) { JSONObject r = new JSONObject(); r.put("min", x.rMin); r.put("max", x.rMax); r.put("cur", x.rCur); o.put("range", r); }
+                if (x.row >= 0) o.put("row", x.row);
+                if (x.col >= 0) o.put("col", x.col);
+                if (x.actions != null && !x.actions.isEmpty()) o.put("actions", new JSONArray(x.actions));
+            }
             els.put(o);
-            if (!e.textOnly) boxes.add(new int[] { i, e.b.left, e.b.top, e.b.right, e.b.bottom, e.scrollable && !e.clickable ? 1 : 0 });
-            i++;
+            if (!e.textOnly) boxes.add(new int[] { rec.ref, e.b.left, e.b.top, e.b.right, e.b.bottom, e.scrollable && !e.clickable ? 1 : 0 });
+            if (e.clickable && !e.editable && label.isEmpty() && e.hint.isEmpty()) unlabeled++;
         }
+        synchronized (gens) { gens.add(g); while (gens.size() > GEN_KEEP) gens.remove(0); }
         lastSig = s.sig;
         JSONObject out = new JSONObject();
         int[] wh = realWH();
         out.put("package", s.pkg);
         out.put("screenW", wh[0]); out.put("screenH", wh[1]);
         out.put("windows", s.windows);
+        out.put("gen", g.no);
         if (s.imeVisible) {
             JSONObject ime = new JSONObject(); ime.put("visible", true);
             if (s.imeBounds != null) ime.put("bounds", new JSONArray().put(s.imeBounds.left).put(s.imeBounds.top).put(s.imeBounds.right).put(s.imeBounds.bottom));
@@ -329,6 +457,23 @@ public class BridgeAccessibilityService extends AccessibilityService {
         if (s.truncated) out.put("truncated", true);
         if (s.note != null) out.put("note", s.note);
         out.put("sig", s.sig);
+        long ut = userTouchAt;
+        if (ut > 0 && prevAt > 0 && ut > prevAt) { JSONObject u = new JSONObject(); u.put("agoMs", SystemClock.uptimeMillis() - ut); out.put("userTouch", u); }
+
+        boolean wantShot = shot == SHOT_YES;
+        if (shot == SHOT_AUTO) {
+            // 清单说得清的界面不附图（省一次截图和一张图的流量）；下面任一条成立就说明清单不够，附上
+            String why = null;
+            if (s.elems.size() < 6) why = "few";
+            else if (s.truncated) why = "truncated";
+            else if (unlabeled >= 3) why = "unlabeled";
+            else if (s.canvas) why = "canvas";
+            else if (!s.pkg.equals(lastShotPkg)) why = "new_app";
+            else if (sigBefore != null && sigBefore.equals(s.sig)) why = "unchanged";
+            else if (obsSinceShot >= 8) why = "stale";
+            wantShot = why != null;
+            out.put("shot", why == null ? "skipped" : why);
+        }
         if (wantShot) {
             boolean useSom = som && !clean && !boxes.isEmpty();
             try {
@@ -338,11 +483,16 @@ public class BridgeAccessibilityService extends AccessibilityService {
                 out.put("grid", !clean && grid && !useSom);
                 String px = shotPix;
                 if (px != null) { out.put("pix", px); lastPix = px; lastPixSig = s.sig; lastPixAt = SystemClock.uptimeMillis(); }
+                lastShotPkg = s.pkg; obsSinceShot = 0;
             } catch (Exception e) {
                 out.put("shotError", String.valueOf(e.getMessage()));
             }
-        }
+        } else obsSinceShot++;
         return out;
+    }
+    /** 兼容旧调用：截图只有带 / 不带两档。 */
+    public JSONObject observe(boolean wantEls, boolean wantShot, boolean som, boolean grid, boolean clean) throws Exception {
+        return observe(wantEls, wantShot ? SHOT_YES : SHOT_NO, som, grid, clean, null);
     }
 
     /** 只算当前画面签名（不刷新编号），用于判断动作前后画面变没变。 */
@@ -444,8 +594,10 @@ public class BridgeAccessibilityService extends AccessibilityService {
 
     // ———————————————————————— 按编号取元素（带新鲜度核对）————————————————————————
     private NodeRec rec(int i) throws Exception {
-        if (i < 0 || i >= lastDump.size()) throw new Exception("编号 " + i + " 无效（最近一次画面只有 " + lastDump.size() + " 个元素）——请先看画面拿最新编号");
-        return lastDump.get(i);
+        synchronized (gens) {
+            for (int k = gens.size() - 1; k >= 0; k--) for (NodeRec r : gens.get(k).recs) if (r.ref == i) return r;
+        }
+        throw new Exception("编号 " + i + " 已过期或不存在（只认最近三次画面里的编号）——请先看画面拿最新编号");
     }
     private static String desc(int i, NodeRec r) { return "[" + i + "]" + (r.label.isEmpty() ? "" : "「" + r.label + "」"); }
     /** 核对编号 i 对应的元素还在、内容没变，返回它现在的位置。 */
@@ -470,25 +622,28 @@ public class BridgeAccessibilityService extends AccessibilityService {
         if (!v.intersect(0, 0, wh[0], wh[1])) v = b;
         return new float[] { v.exactCenterX(), v.exactCenterY() };
     }
-    public Rect boundsOfIndex(int i) { return (i >= 0 && i < lastDump.size()) ? lastDump.get(i).bounds : null; }
-    public AccessibilityNodeInfo nodeOfIndex(int i) { return (i >= 0 && i < lastDump.size()) ? lastDump.get(i).node : null; }
+    public Rect boundsOfIndex(int i) { try { return rec(i).bounds; } catch (Exception e) { return null; } }
+    public AccessibilityNodeInfo nodeOfIndex(int i) { try { return rec(i).node; } catch (Exception e) { return null; } }
+    /** 编号对应的元素此刻在屏幕上的位置（核对过它还在、没变）；找不到抛异常。 */
+    public Rect freshBoundsOf(int i) throws Exception { return freshBounds(i, rec(i)); }
 
     // ———————————————————————— 点按 / 手势 ————————————————————————
-    /** 按编号点（或长按）。返回描述「[i]「标签」」。 */
-    public String tapIndex(int i, boolean longPress, int durMs) throws Exception {
+    /** 一次点按的落点：先定位（外壳据此让路、画反馈），再动手。 */
+    static final class Tap {
+        String desc = ""; Rect bounds; float x, y; AccessibilityNodeInfo node;
+        String via = "gesture"; String covered;
+    }
+    /** 按编号定位：核对元素还在、没变，取它可见部分的中心。 */
+    public Tap locate(int i) throws Exception {
         NodeRec r = rec(i);
         Rect b = freshBounds(i, r);
         float[] c = centerOnScreen(b);
-        boolean ok = longPress ? gesture(tapPath(c[0], c[1], Math.max(450, durMs)), Math.max(450, durMs) + 1500L)
-                               : gesture(tapPath(c[0], c[1], 60), 1500);
-        if (!ok && !longPress && r.node != null) {   // 手势被取消（极少数界面）→ 退无障碍点击
-            try { ok = r.node.performAction(AccessibilityNodeInfo.ACTION_CLICK); } catch (Exception ignored) {}
-        }
-        if (!ok) throw new Exception((longPress ? "长按 " : "点按 ") + desc(i, r) + " 被系统拒绝");
-        return desc(i, r);
+        Tap t = new Tap();
+        t.desc = desc(i, r); t.bounds = b; t.x = c[0]; t.y = c[1]; t.node = r.node;
+        return t;
     }
-    /** 按可见文字点：所有窗口里找，上层优先；精确 > 包含；有歧义报错并列出候选。 */
-    public String tapText(String text) throws Exception {
+    /** 按可见文字定位：所有窗口里找，上层优先；精确 > 包含；有歧义报错并列出候选。 */
+    public Tap locateText(String text) throws Exception {
         String key = text == null ? "" : text.trim().toLowerCase();
         if (key.isEmpty()) throw new Exception("没给文字");
         Snap s = collect();
@@ -512,8 +667,68 @@ public class BridgeAccessibilityService extends AccessibilityService {
         }
         Elem e = hits.get(0);
         float[] c = centerOnScreen(e.b);
-        if (!gesture(tapPath(c[0], c[1], 60), 1500)) throw new Exception("点按被系统拒绝");
-        return "「" + e.label() + "」";
+        Tap t = new Tap();
+        t.desc = "「" + e.label() + "」"; t.bounds = e.b; t.x = c[0]; t.y = c[1]; t.node = e.node;
+        return t;
+    }
+    public Tap locateXY(double x, double y, String desc) {
+        Tap t = new Tap();
+        t.x = rx(x); t.y = ry(y); t.desc = desc;
+        return t;
+    }
+    /**
+     * 在定位好的落点上点 / 长按。落点被上层窗口（别的 app 的浮层、弹出的通知、键盘）盖住时，手势会落到那一层上：
+     * 元素自己接受点击就改走它的点击动作（不要求它在最上层）；不接受就照常发手势，并把「可能被盖住」带回去。
+     */
+    public void tapAt(Tap t, boolean longPress, int durMs) throws Exception {
+        String cover = t.node != null ? coveredBy(t.node, t.x, t.y) : null;
+        if (cover != null) {
+            t.covered = cover;
+            AccessibilityNodeInfo c = actionable(t.node, longPress);
+            boolean done = false;
+            try { done = c != null && c.performAction(longPress ? AccessibilityNodeInfo.ACTION_LONG_CLICK : AccessibilityNodeInfo.ACTION_CLICK); } catch (Exception ignored) {}
+            if (done) { t.via = "action"; return; }
+        }
+        int d = Math.max(450, durMs);
+        boolean ok = longPress ? gesture(tapPath(t.x, t.y, d), d + 1500L) : gesture(tapPath(t.x, t.y, 60), 1500);
+        if (!ok && !longPress && t.node != null) {   // 手势被取消（极少数界面）→ 退无障碍点击
+            try { ok = t.node.performAction(AccessibilityNodeInfo.ACTION_CLICK); if (ok) t.via = "action"; } catch (Exception ignored) {}
+        }
+        if (!ok) throw new Exception((longPress ? "长按 " : "点按 ") + t.desc + " 被系统拒绝");
+    }
+    private AccessibilityNodeInfo actionable(AccessibilityNodeInfo n, boolean longPress) {
+        AccessibilityNodeInfo cur = n; int up = 0;
+        while (cur != null && up < 8) {
+            if (longPress ? cur.isLongClickable() : cur.isClickable()) return cur;
+            cur = cur.getParent(); up++;
+        }
+        return null;
+    }
+    /** 落点上方有没有别的窗口盖着；有就返回那一层的名字，没有返回 null。自己的悬浮层不算（动手时触层已收起）。 */
+    private String coveredBy(AccessibilityNodeInfo node, float x, float y) {
+        try {
+            AccessibilityWindowInfo mine = node.getWindow();
+            if (mine == null) return null;
+            int layer = mine.getLayer(), px = Math.round(x), py = Math.round(y);
+            List<AccessibilityWindowInfo> ws = getWindows();
+            if (ws == null) return null;
+            String self = getPackageName();
+            for (AccessibilityWindowInfo w : ws) {
+                if (w == null || w.getId() == mine.getId() || w.getLayer() <= layer) continue;
+                int type = w.getType();
+                if (type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY || type == 5 || type == 6) continue;
+                Rect b = new Rect(); w.getBoundsInScreen(b);
+                if (!b.contains(px, py)) continue;
+                if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) return "键盘";
+                AccessibilityNodeInfo root = null;
+                try { root = w.getRoot(); } catch (Exception ignored) {}
+                String pkg = root != null && root.getPackageName() != null ? root.getPackageName().toString() : "";
+                if (self.equals(pkg)) continue;
+                CharSequence title = Build.VERSION.SDK_INT >= 24 ? w.getTitle() : null;
+                return title != null && title.length() > 0 ? clip(title.toString(), 24) : (pkg.isEmpty() ? "系统窗口" : pkg);
+            }
+        } catch (Exception ignored) {}
+        return null;
     }
     // 坐标解析：值在 [0,1] 视为屏幕比例，否则当像素。比例按【真实物理屏尺寸】(getRealMetrics，与截图一致) 映射。
     private int[] realWH() {
@@ -529,32 +744,28 @@ public class BridgeAccessibilityService extends AccessibilityService {
     public int[] screenWH() { return realWH(); }
     private float rx(double v) { return (v >= 0 && v <= 1.0) ? (float) (v * realWH()[0]) : (float) v; }
     private float ry(double v) { return (v >= 0 && v <= 1.0) ? (float) (v * realWH()[1]) : (float) v; }
-    public boolean tapXY(double x, double y) {
-        if (x < 0 || y < 0) return false;
-        return gesture(tapPath(rx(x), ry(y), 60), 1500);
-    }
-    public boolean longPressXY(double x, double y, int durMs) {
-        if (x < 0 || y < 0) return false;
-        int d = Math.max(450, durMs);
-        return gesture(tapPath(rx(x), ry(y), d), d + 1500L);
-    }
-    public boolean swipe(double x1, double y1, double x2, double y2, int dur) {
-        Path p = new Path(); p.moveTo(rx(x1), ry(y1)); p.lineTo(rx(x2), ry(y2));
+    /** 0–1 比例或像素 → 屏幕像素。 */
+    public float[] px(double x, double y) { return new float[] { rx(x), ry(y) }; }
+    /** 沿直线划（像素）。 */
+    public boolean swipePx(float x1, float y1, float x2, float y2, int dur) {
+        Path p = new Path(); p.moveTo(Math.max(0, x1), Math.max(0, y1)); p.lineTo(Math.max(0, x2), Math.max(0, y2));
         int d = Math.max(1, dur);
         GestureDescription g = new GestureDescription.Builder()
                 .addStroke(new GestureDescription.StrokeDescription(p, 0, d)).build();
         return gesture(g, d + 1500L);
     }
+    /** 一次滚动要划的那一笔（像素）和被滚区域的描述。 */
+    static final class ScrollPlan { String what; float x1, y1, x2, y2; }
     /**
      * 滚动一块区域：index 给了就滚那块（清单里的可滚区域），否则挑画面里最大的可滚区域（上层窗口优先）；
-     * 一个可滚区域都没有（微信这类读不到元素的）才退回整屏中间。返回被滚区域的描述。
+     * 一个可滚区域都没有（微信这类读不到元素的）才退回整屏中间。
      */
-    public String scroll(String dir, float amount, int index) throws Exception {
-        Rect area = null; String what;
+    public ScrollPlan planScroll(String dir, float amount, int index) throws Exception {
+        Rect area; ScrollPlan sp = new ScrollPlan();
         if (index >= 0) {
             NodeRec r = rec(index);
             area = freshBounds(index, r);
-            what = desc(index, r) + " @" + area.left + "," + area.top + "," + area.right + "," + area.bottom;
+            sp.what = desc(index, r) + " @" + area.left + "," + area.top + "," + area.right + "," + area.bottom;
         } else {
             Snap s = collect();
             Elem best = null; long bestArea = 0; int bestWin = Integer.MAX_VALUE;
@@ -565,26 +776,52 @@ public class BridgeAccessibilityService extends AccessibilityService {
             }
             if (best != null) {
                 area = best.b;
-                what = "最大的可滚区域" + (best.label().isEmpty() ? "" : "「" + best.label() + "」") + " @" + area.left + "," + area.top + "," + area.right + "," + area.bottom;
+                sp.what = "最大的可滚区域" + (best.label().isEmpty() ? "" : "「" + best.label() + "」") + " @" + area.left + "," + area.top + "," + area.right + "," + area.bottom;
             } else {
                 int[] wh = realWH();
                 area = new Rect(0, (int) (wh[1] * 0.12), wh[0], (int) (wh[1] * 0.88));
-                what = "整屏（没读到可滚区域）";
+                sp.what = "整屏（没读到可滚区域）";
             }
         }
         float a = Math.max(0.1f, Math.min(amount, 0.9f));
         float cx = area.exactCenterX(), cy = area.exactCenterY();
         float halfH = area.height() * a * 0.4f, halfW = area.width() * a * 0.4f;
-        boolean ok;
+        sp.x1 = sp.x2 = cx; sp.y1 = sp.y2 = cy;
         switch (dir) {
-            case "down":  ok = swipe(cx, cy + halfH, cx, cy - halfH, 400); break;   // 看下面 = 手指上划
-            case "up":    ok = swipe(cx, cy - halfH, cx, cy + halfH, 400); break;
-            case "left":  ok = swipe(cx + halfW, cy, cx - halfW, cy, 400); break;
-            case "right": ok = swipe(cx - halfW, cy, cx + halfW, cy, 400); break;
+            case "down":  sp.y1 = cy + halfH; sp.y2 = cy - halfH; break;   // 看下面 = 手指上划
+            case "up":    sp.y1 = cy - halfH; sp.y2 = cy + halfH; break;
+            case "left":  sp.x1 = cx + halfW; sp.x2 = cx - halfW; break;
+            case "right": sp.x1 = cx - halfW; sp.x2 = cx + halfW; break;
             default: throw new Exception("方向只能 up/down/left/right");
         }
-        if (!ok) throw new Exception("滚动手势被系统拒绝");
-        return what;
+        return sp;
+    }
+    /** 拖动：先在起点按住 holdMs（让 app 认出这是拖不是划），再挪到终点。 */
+    public boolean dragPx(float x1, float y1, float x2, float y2, int holdMs, int durMs) {
+        int hold = Math.max(120, holdMs), dur = Math.max(120, durMs);
+        if (Build.VERSION.SDK_INT < 26) return swipePx(x1, y1, x2, y2, hold + dur);
+        Path p0 = new Path(); p0.moveTo(Math.max(0, x1), Math.max(0, y1));
+        GestureDescription.StrokeDescription s0 = new GestureDescription.StrokeDescription(p0, 0, hold, true);
+        if (!gesture(new GestureDescription.Builder().addStroke(s0).build(), hold + 1500L)) return false;
+        Path p1 = new Path(); p1.moveTo(Math.max(0, x1), Math.max(0, y1)); p1.lineTo(Math.max(0, x2), Math.max(0, y2));
+        GestureDescription.StrokeDescription s1 = s0.continueStroke(p1, 0, dur, false);
+        return gesture(new GestureDescription.Builder().addStroke(s1).build(), dur + 1500L);
+    }
+    /** 双指缩放：scale > 1 两指张开（放大），< 1 捏合（缩小）。返回两指各自的起止点 {ax1,ay1,ax2,ay2,bx1,by1,bx2,by2}，手势没发出去返回 null。 */
+    public float[] pinchPx(float cx, float cy, float scale, int durMs) {
+        int[] wh = realWH();
+        float near = Math.min(wh[0], wh[1]) * 0.09f;
+        float k = Math.max(1.3f, Math.min(4f, scale >= 1 ? scale : 1f / Math.max(0.05f, scale)));
+        float far = Math.min(near * k, Math.min(cx, wh[0] - cx) - 24);
+        if (far <= near + 8) return null;
+        float d0 = scale >= 1 ? near : far, d1 = scale >= 1 ? far : near;
+        int dur = Math.max(150, durMs);
+        Path a = new Path(); a.moveTo(cx - d0, cy); a.lineTo(cx - d1, cy);
+        Path b = new Path(); b.moveTo(cx + d0, cy); b.lineTo(cx + d1, cy);
+        GestureDescription g = new GestureDescription.Builder()
+                .addStroke(new GestureDescription.StrokeDescription(a, 0, dur))
+                .addStroke(new GestureDescription.StrokeDescription(b, 0, dur)).build();
+        return gesture(g, dur + 1500L) ? new float[] { cx - d0, cy, cx - d1, cy, cx + d0, cy, cx + d1, cy } : null;
     }
     private GestureDescription tapPath(float x, float y, int durMs) {
         Path p = new Path(); p.moveTo(Math.max(0, x), Math.max(0, y));
@@ -594,13 +831,64 @@ public class BridgeAccessibilityService extends AccessibilityService {
     private boolean gesture(GestureDescription g, long timeoutMs) {
         final CountDownLatch latch = new CountDownLatch(1);
         final boolean[] ok = { false };
-        boolean dispatched = dispatchGesture(g, new GestureResultCallback() {
-            @Override public void onCompleted(GestureDescription d) { ok[0] = true; latch.countDown(); }
-            @Override public void onCancelled(GestureDescription d) { ok[0] = false; latch.countDown(); }
-        }, main);
-        if (!dispatched) return false;
-        try { latch.await(timeoutMs, TimeUnit.MILLISECONDS); } catch (InterruptedException e) { return false; }
-        return ok[0];
+        // 外壳的触层先收起：注入的手势和真手指一样，会落到最上面那个可触摸的窗口上
+        FloatingShellService.gestureGuard(true);
+        long now = SystemClock.uptimeMillis();
+        ownFrom = now; ownUntil = now + timeoutMs;
+        try {
+            boolean dispatched = dispatchGesture(g, new GestureResultCallback() {
+                @Override public void onCompleted(GestureDescription d) { ok[0] = true; latch.countDown(); }
+                @Override public void onCancelled(GestureDescription d) { ok[0] = false; latch.countDown(); }
+            }, main);
+            if (!dispatched) return false;
+            try { latch.await(timeoutMs, TimeUnit.MILLISECONDS); } catch (InterruptedException e) { return false; }
+            return ok[0];
+        } finally {
+            ownUntil = SystemClock.uptimeMillis() + 250;
+            FloatingShellService.gestureGuard(false);
+        }
+    }
+    /** 外壳触层报来「屏幕上有一下触摸落在别处」：不在我们自己发手势的那一段里，就是用户自己碰的。 */
+    public void noteOutsideTouch() {
+        long now = SystemClock.uptimeMillis();
+        if (now < ownFrom - 80 || now > ownUntil) userTouchAt = now;
+    }
+    public long userTouchAt() { return userTouchAt; }
+
+    // ———————————————————————— 等到条件成立 ————————————————————————
+    /** 画面上（任一窗口）有没有看得见的、文字含 key 的元素（不分大小写）。 */
+    public boolean screenHas(String key) {
+        if (key == null || key.isEmpty()) return false;
+        try {
+            List<AccessibilityWindowInfo> ws = getWindows();
+            if (ws != null) for (AccessibilityWindowInfo w : ws) {
+                if (w == null) continue;
+                int type = w.getType();
+                if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD || type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue;
+                AccessibilityNodeInfo root = null;
+                try { root = w.getRoot(); } catch (Exception ignored) {}
+                if (root == null) continue;
+                List<AccessibilityNodeInfo> hits = root.findAccessibilityNodeInfosByText(key);
+                if (hits != null) for (AccessibilityNodeInfo n : hits) if (n != null && n.isVisibleToUser()) return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+    /** 等到：出现 text、gone 消失、前台（含分屏的任一侧）包名含 pkg。给了几项就几项都要成立。返回 {耗时 ms, 成立 1/0}。 */
+    public long[] waitFor(String text, String gone, String pkg, long timeoutMs) {
+        long t0 = SystemClock.uptimeMillis();
+        String t = text == null ? "" : text.trim(), g = gone == null ? "" : gone.trim(), p = pkg == null ? "" : pkg.trim().toLowerCase();
+        while (true) {
+            boolean ok = (t.isEmpty() || screenHas(t)) && (g.isEmpty() || !screenHas(g));
+            if (ok && !p.isEmpty()) {
+                ok = false;
+                for (String x : appWindowPkgs()) if (x.toLowerCase().contains(p)) { ok = true; break; }
+            }
+            long el = SystemClock.uptimeMillis() - t0;
+            if (ok) return new long[] { el, 1 };
+            if (el >= timeoutMs) return new long[] { el, 0 };
+            try { Thread.sleep(200); } catch (InterruptedException e) { return new long[] { el, 0 }; }
+        }
     }
 
     // ———————————————————————— 输入 ————————————————————————
@@ -667,8 +955,8 @@ public class BridgeAccessibilityService extends AccessibilityService {
     // boxes：Set-of-Mark 编号框（[编号, l, t, r, b, 是否纯滚动区]，屏幕像素）；grid：满屏网格；rulers：四边 0–100 刻度。
     // 限频重试：takeScreenshot 每秒最多 1 张，撞上就等 1.1s 再试一次。
     public String screenshotBase64(int maxW, int maxH, int quality, boolean grid, List<int[]> boxes, boolean rulers) throws Exception {
-        FloatingShellService.setDrawVisible(false);   // 截图不含悬浮胶囊（takeScreenshot 截合成屏，会带上 overlay）
-        try { Thread.sleep(60); } catch (InterruptedException ignored) {}
+        // takeScreenshot 截的是合成屏，会带上外壳：先让外壳隐去一帧，截完再回来（外壳把这一下画成取景的快门）
+        FloatingShellService.captureBegin();
         try {
             Exception last = null;
             for (int attempt = 0; attempt < 2; attempt++) {
@@ -681,7 +969,7 @@ public class BridgeAccessibilityService extends AccessibilityService {
             }
             throw last;
         } finally {
-            FloatingShellService.setDrawVisible(true);
+            FloatingShellService.captureEnd();
         }
     }
     /** 兼容旧调用：只要网格/干净截图。 */
@@ -834,7 +1122,7 @@ public class BridgeAccessibilityService extends AccessibilityService {
                     AccessibilityNodeInfo c = clickableSelfOrAncestor(hit);
                     if (c != null && c.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true;
                     Rect r = new Rect(); hit.getBoundsInScreen(r);
-                    if (r.width() > 0 && r.height() > 0) return tapXY(r.exactCenterX(), r.exactCenterY());
+                    if (r.width() > 0 && r.height() > 0) return gesture(tapPath(r.exactCenterX(), r.exactCenterY(), 60), 1500);
                 }
                 Thread.sleep(150);
             } catch (Exception ignored) {}
@@ -859,7 +1147,7 @@ public class BridgeAccessibilityService extends AccessibilityService {
         return null;
     }
 
-    // ———————————————————————— 借无障碍挂高层级 overlay（悬浮胶囊触层卡挖孔用）————————————————————————
+    // ———————————————————————— 借无障碍挂高层级 overlay（悬浮外壳的画层与触层用）————————————————————————
     public boolean addOverlayView(View v, WindowManager.LayoutParams lp) {
         try {
             WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);

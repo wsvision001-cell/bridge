@@ -183,10 +183,10 @@ const label = (func) => FUNC_LABEL[func] || 'Agent';
 // 通知文案。刻意不说「成功」——/api/active 只知道这一轮不在跑了，
 // 分不出是答完还是报错，谎报成功比不说更糟。
 const NOTICE_LABEL = {
-  question: (n) => (n.sub === 'offer' ? t('想另开一个会话') : t('在等你回答')),
-  permission: (n) => (n.sub === 'plan' ? t('计划等你批准') : t('需要你批准')),
+  question: (n) => (n.sub === 'offer' ? t('建议新建会话') : t('待回复')),
+  permission: (n) => (n.sub === 'plan' ? t('计划待批准') : t('待批准')),
   done: () => t('已完成'),
-  error: () => t('出错了'),
+  error: () => t('发生错误'),
   push: () => t('提醒'),
 };
 function noticeNotification(n) {
@@ -200,8 +200,8 @@ function notificationFor(event) {
   if (event.notice) return noticeNotification(event.notice);
   if (event.kind === 'ask') {
     return {
-      title: t('{agent} 在等你回答', { agent: label(event.func) }),
-      body: event.question || event.header || t('有一个选择题等你确认，点这里去回答。'),
+      title: t('{agent} · 待回复', { agent: label(event.func) }),
+      body: event.question || event.header || '',
       urgent: true,
     };
   }
@@ -210,9 +210,9 @@ function notificationFor(event) {
     const minutes = Math.round(event.elapsedMs / 60_000);
     return {
       title: event.elapsedMs >= 60_000
-        ? t('{agent} · 这一轮跑完了（用时 {n} 分钟）', { agent, n: minutes })
-        : t('{agent} · 这一轮跑完了', { agent }),
-      body: event.text ? t('「{text}」已结束，点这里看结果。', { text: event.text }) : t('点这里看结果。'),
+        ? t('{agent} · 本轮已结束（用时 {n} 分钟）', { agent, n: minutes })
+        : t('{agent} · 本轮已结束', { agent }),
+      body: event.text ? t('「{text}」已结束', { text: event.text }) : '',
       urgent: false,
     };
   }
@@ -221,7 +221,7 @@ function notificationFor(event) {
 
 // 托盘 tooltip / 任务栏角标共用的一句话。
 function summary({ runCount = 0, askCount = 0 } = {}, base = 'bridge') {
-  if (askCount > 0) return t('{base} · {n} 个提问等你回答', { base, n: askCount });
+  if (askCount > 0) return t('{base} · {n} 个问题待回复', { base, n: askCount });
   if (runCount > 0) return t('{base} · {n} 个任务进行中', { base, n: runCount });
   return base;
 }

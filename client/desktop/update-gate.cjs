@@ -23,7 +23,7 @@ const i18n = require('./i18n.cjs');
 const UPDATE_EN = {
   '更新 {name}': 'Update {name}',
   '现在有 {n} 个对话在跑': { one: '{n} conversation is running right now', other: '{n} conversations are running right now' },
-  '这台电脑正在当 bridge 服务器': 'This computer is acting as a bridge server',
+  '此电脑正在作为 Bridge 服务器运行': 'This computer is running as a Bridge server',
   '「空闲后自动更新」：等这些对话都跑完再装，装完服务端自动回来，手机和网页会自己重连。「立即更新」会打断它们（记录会保留，可以接着问）。':
     '“Update when idle” waits for these conversations to finish, then installs. The server comes back on its own afterwards, and phones and browsers reconnect automatically. “Update now” interrupts them (the history is kept, so they can pick up where they left off).',
   '装更新时服务端会停一两分钟，装完自动回来，手机和网页会自己重连。':
@@ -44,21 +44,21 @@ const UPDATE_EN = {
     'This server uses a temporary URL. Reconfiguring restarts the server with a new URL, and phones away from home only pick it up once they’re back on the same Wi‑Fi.',
   '继续': 'Continue',
   '已取消：服务端照旧按原配置运行。': 'Canceled. The server keeps running with its current settings.',
-  '这台电脑托管着 bridge 服务端，用的是临时地址：更新后地址会变，远程连着的手机和网页会连不回来。请在这台电脑上更新，或先换成固定地址。':
-    'This computer hosts the bridge server on a temporary URL. Updating changes the URL, so phones and browsers connected remotely can’t reconnect. Update on this computer instead, or switch to a fixed URL first.',
-  '等了 30 分钟一直有对话在跑，这次没有装。空闲时再点「一键更新」，或选「立即更新」。':
-    'Conversations kept running for 30 minutes, so the update wasn’t installed. Click “Update” again when things are quiet, or choose “Update now”.',
-  '服务端那边取消了等待，这次没有装。': 'The wait was canceled on the server, so the update wasn’t installed.',
-  '已取消等待，这次没有装。': 'Stopped waiting. The update wasn’t installed.',
-  '服务端没接下「空闲后自动更新」，这次没有装。可以选「立即更新」。':
+  '该电脑托管的 Bridge 服务端使用临时地址，更新后地址将变化，远程连接的手机与网页将无法重新连接。请在该电脑上更新，或先改用固定地址。':
+    'This computer hosts the Bridge server on a temporary URL. Updating changes the URL, so remotely connected phones and browsers can’t reconnect. Update on this computer, or switch to a fixed URL first.',
+  '等待 30 分钟后仍有对话在运行，本次未安装更新。请在空闲时再次点击「一键更新」，或选择「立即更新」。':
+    'Conversations were still running after 30 minutes, so the update wasn’t installed. Click “Update” again when idle, or choose “Update now”.',
+  '服务端已取消等待，本次未安装更新。': 'The wait was canceled on the server, so the update wasn’t installed.',
+  '已取消等待，本次未安装更新。': 'Stopped waiting. The update wasn’t installed.',
+  '服务端未接受「空闲后自动更新」，本次未安装更新。可选择「立即更新」。':
     'The server didn’t accept “Update when idle”, so the update wasn’t installed. You can choose “Update now” instead.',
-  '服务端没应答，这次没有装。稍后再点「一键更新」。': 'The server didn’t respond, so the update wasn’t installed. Click “Update” again in a moment.',
-  '已下载的更新不见了（可能被杀毒软件隔离），这次没有装；服务端照常重启。':
-    'The downloaded update is gone (an antivirus program may have quarantined it), so it wasn’t installed. The server restarts as usual.',
-  '安装程序没能启动，这次没有装。': 'The installer couldn’t start, so the update wasn’t installed.',
-  '服务端已经在退出去装更新了，取消不了。': 'The server is already shutting down to install the update, so this can’t be canceled.',
-  '这台电脑已在等对话跑完后安装更新': 'This computer is already waiting for conversations to finish before installing an update',
-  '这台电脑正在下载或安装更新': 'This computer is already downloading or installing an update',
+  '服务端无响应，本次未安装更新。请稍后再次点击「一键更新」。': 'The server didn’t respond, so the update wasn’t installed. Click “Update” again in a moment.',
+  '已下载的更新文件丢失，可能已被杀毒软件隔离。本次未安装更新，服务端将照常重启。':
+    'The downloaded update is missing. Antivirus software may have quarantined it. The update wasn’t installed, and the server will restart as usual.',
+  '安装程序启动失败，本次未安装更新。': 'The installer couldn’t start, so the update wasn’t installed.',
+  '服务端正在退出以安装更新，无法取消。': 'The server is already shutting down to install the update, so this can’t be canceled.',
+  '该电脑已在等待对话完成后安装更新': 'This computer is already waiting for conversations to finish before installing an update',
+  '该电脑正在下载或安装更新': 'This computer is already downloading or installing an update',
   '已更新到 {version}': 'Updated to {version}',
   '本机服务端已经回来了，手机和网页会自己重连。': 'The local server is back. Phones and browsers reconnect automatically.',
   '{name} 已更新到新版本。': '{name} is up to date.',
@@ -125,7 +125,7 @@ function installPrompt({ name = '', live = 0, temporary = false } = {}) {
     options: {
       type: 'question',
       title: ut('更新 {name}', { name }),
-      message: ut('这台电脑正在当 bridge 服务器'),
+      message: ut('此电脑正在作为 Bridge 服务器运行'),
       detail: ut('装更新时服务端会停一两分钟，装完自动回来，手机和网页会自己重连。') + '\n\n' + temporaryNote(),
       buttons: [ut('继续更新'), ut('取消')],
       defaultId: 0,
@@ -165,7 +165,7 @@ function reconfigurePrompt({ live = 0, temporary = false } = {}) {
  */
 function remoteDecision({ hosting = false, temporary = false } = {}) {
   if (!hosting) return { action: 'now' };
-  if (temporary) return { action: 'refuse', reason: ut('这台电脑托管着 bridge 服务端，用的是临时地址：更新后地址会变，远程连着的手机和网页会连不回来。请在这台电脑上更新，或先换成固定地址。') };
+  if (temporary) return { action: 'refuse', reason: ut('该电脑托管的 Bridge 服务端使用临时地址，更新后地址将变化，远程连接的手机与网页将无法重新连接。请在该电脑上更新，或先改用固定地址。') };
   return { action: 'idle' };
 }
 

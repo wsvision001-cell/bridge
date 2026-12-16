@@ -88,7 +88,7 @@ public class ClaudeStream {
     private void run(String message, Listener cb) {
         String base = sp.getString("bridge-server", "");
         String token = sp.getString("bridge-token", null);
-        if (base == null || base.isEmpty()) { if (!cancelled) cb.onError(L.t(ctx, "没连接电脑（先在 app 里设好电脑地址）", "Not connected to your computer. Set up the connection in the app first.")); return; }
+        if (base == null || base.isEmpty()) { if (!cancelled) cb.onError(L.t(ctx, "未连接电脑，请先在应用中设置电脑地址。", "Not connected to your computer. Set the computer address in the app first.")); return; }
         base = base.replaceAll("/+$", "");
         StringBuilder full = new StringBuilder();
         HttpURLConnection c = null;
@@ -119,8 +119,8 @@ public class ClaudeStream {
             os.close();
 
             int code = c.getResponseCode();
-            if (code == 401) { if (!cancelled) cb.onError(L.t(ctx, "未登录/鉴权失败", "Not signed in, or sign-in failed")); return; }
-            if (code != 200) { if (!cancelled) cb.onError(L.t(ctx, "服务器错误 HTTP ", "Server error: HTTP ") + code); return; }
+            if (code == 401) { if (!cancelled) cb.onError(L.t(ctx, "未登录或身份验证失败", "Not signed in, or sign-in failed")); return; }
+            if (code != 200) { if (!cancelled) cb.onError(L.t(ctx, "服务器错误：HTTP ", "Server error: HTTP ") + code); return; }
 
             BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
             StringBuilder data = new StringBuilder();
@@ -145,8 +145,8 @@ public class ClaudeStream {
         } catch (java.net.SocketTimeoutException e) {
             // 45s 没收到任何字节（连心跳都没有）= 链路已死。这一轮在电脑上很可能还在跑：
             // 让用户知道是连接断了而不是任务没了，重开 app / 拉胶囊会经 /api/active 重新挂上。
-            if (!cancelled) cb.onError(L.t(ctx, "连接已断（45 秒无数据）。任务可能仍在电脑上运行，回 app 查看",
-                    "Connection lost (no data for 45 sec). The task may still be running on your computer. Check in the app."));
+            if (!cancelled) cb.onError(L.t(ctx, "连接已断开：45 秒内未收到数据。任务可能仍在电脑上运行，请在应用中查看。",
+                    "Connection lost: no data for 45 sec. The task may still be running on your computer. Check in the app."));
         } catch (Exception e) {
             if (!cancelled) cb.onError(msgOf(e));
         } finally {
@@ -184,7 +184,7 @@ public class ClaudeStream {
                     return 1;
                 }
                 case "error":
-                    if (!cancelled) cb.onError(ev.optString("message", ev.optString("title", L.t(ctx, "出错了", "Something went wrong"))));
+                    if (!cancelled) cb.onError(ev.optString("message", ev.optString("title", L.t(ctx, "发生错误", "Something went wrong"))));
                     return 2;
                 default:
                     return 0;   // tool/usage/context/gen_media… 胶囊不渲染，忽略

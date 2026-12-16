@@ -245,7 +245,7 @@ public class MainActivity extends Activity {
         try {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             NotificationChannel ch = new NotificationChannel("bridge_done", L.t(this, "任务完成", "Completed tasks"), NotificationManager.IMPORTANCE_DEFAULT);
-            ch.setDescription(L.t(this, "Claude 任务跑完时提醒（app 在后台才会发）", "Alerts when a Claude task finishes (only while the app is in the background)"));
+            ch.setDescription(L.t(this, "Claude 任务完成时发送通知，仅在应用处于后台时生效。", "Notifies you when a Claude task completes, only while the app is in the background."));
             nm.createNotificationChannel(ch);
             // agent 进度快照通道：静默、低优先级（常驻显示「处理中/回复中」，不响铃不顶屏）。
             NotificationChannel ach = new NotificationChannel("bridge_agent", L.t(this, "Agent 进度", "Agent progress"), NotificationManager.IMPORTANCE_LOW);
@@ -2793,7 +2793,7 @@ public class MainActivity extends Activity {
             if (i == null || i.resolveActivity(getPackageManager()) == null) return false;
             runOnUiThread(() -> {
                 try { startActivity(i); }
-                catch (Exception e) { Toast.makeText(MainActivity.this, L.t(MainActivity.this, "打不开文件管理器", "Couldn’t open the file manager"), Toast.LENGTH_SHORT).show(); }
+                catch (Exception e) { Toast.makeText(MainActivity.this, L.t(MainActivity.this, "无法打开文件管理器", "Couldn’t open the file manager"), Toast.LENGTH_SHORT).show(); }
             });
             return true;
         }
@@ -3594,39 +3594,18 @@ public class MainActivity extends Activity {
             if (w <= 0) return "{}";
             return "{\"x\":" + x + ",\"y\":" + y + ",\"w\":" + w + ",\"h\":" + h + "}";
         }
-        /** 挖孔定位诊断包（设置页「挖孔定位诊断」叠层用）：SP 缓存(raw px+采集时窗口尺寸) + 当前窗口/密度 +
-            悬浮壳此刻实际在用的几何(来源 live/cache/default、窗口原点偏移)。全 raw px，前端除 dpr 自行换算。 */
-        @JavascriptInterface public String getCutoutDebug() {
-            int x = sp.getInt("cutout_px_x", -1), y = sp.getInt("cutout_px_y", -1),
-                w = sp.getInt("cutout_px_w", -1), h = sp.getInt("cutout_px_h", -1),
-                sw = sp.getInt("cutout_px_sw", -1), sh = sp.getInt("cutout_px_sh", -1);
-            String cache = w > 0
-                    ? "{\"x\":" + x + ",\"y\":" + y + ",\"w\":" + w + ",\"h\":" + h + ",\"sw\":" + sw + ",\"sh\":" + sh + "}"
-                    : "null";
-            int cw, chh;
-            if (Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Rect wb = getWindowManager().getCurrentWindowMetrics().getBounds();
-                cw = wb.width(); chh = wb.height();
-            } else {
-                android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
-                cw = dm.widthPixels; chh = dm.heightPixels;
-            }
-            return "{\"cache\":" + cache
-                    + ",\"screen\":{\"w\":" + cw + ",\"h\":" + chh + "}"
-                    + ",\"density\":" + getResources().getDisplayMetrics().density
-                    + ",\"cal\":" + getCutoutCal()
-                    + ",\"shell\":" + FloatingShellService.debugJson() + "}";
+        // —— 手机操控在这台手机上的两项本地设置（音量下键叫停、可操作的 app）——
+        @JavascriptInterface public String getPhonePolicy() {
+            BridgeAccessibilityService acc = BridgeAccessibilityService.instance;
+            // 无障碍没连上时按键能力无从判断：报 true，不让设置页提示「去关开一次」（那时该提示的是打开无障碍）
+            return PcPolicy.json(MainActivity.this, acc == null || acc.keyFilterReady());
         }
-        /** 挖孔手动校准差值（raw px，相对还原真圆：dx/dy=圆心平移、ds=直径增减）。未校准全 0。 */
-        @JavascriptInterface public String getCutoutCal() {
-            return "{\"dx\":" + sp.getInt("cutout_cal_dx", 0) + ",\"dy\":" + sp.getInt("cutout_cal_dy", 0)
-                    + ",\"ds\":" + sp.getInt("cutout_cal_ds", 0) + "}";
+        @JavascriptInterface public void setPhoneEstopKey(boolean on) {
+            PcPolicy.setEstopKey(MainActivity.this, on);
+            runOnUiThread(() -> { BridgeAccessibilityService acc = BridgeAccessibilityService.instance; if (acc != null) acc.applyKeyFilter(); });
         }
-        /** 存挖孔校准（设置页「校准挖孔位置」保存时调）并让悬浮胶囊即时按新差值挪位。 */
-        @JavascriptInterface public void setCutoutCal(int dx, int dy, int ds) {
-            sp.edit().putInt("cutout_cal_dx", dx).putInt("cutout_cal_dy", dy).putInt("cutout_cal_ds", ds).apply();
-            FloatingShellService.refreshCutoutCal();
-        }
+        @JavascriptInterface public void setPhoneAppScope(String scope) { PcPolicy.setAppScope(MainActivity.this, scope); }
+        @JavascriptInterface public void removePhoneAllowedApp(String pkg) { if (pkg != null) PcPolicy.removeAllowed(MainActivity.this, pkg); }
 
         @JavascriptInterface public int updateProgress() {
             if (dlId < 0) return (int) dlId;

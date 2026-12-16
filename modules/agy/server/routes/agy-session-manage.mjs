@@ -2,11 +2,10 @@
 // 隐藏（/api/agy/session/delete，可恢复）仍在 routes/agy.mjs；这里的「彻底删除」走 /api/agy/session/purge，不可恢复。
 
 import { setSessionFavorite } from '../sessions.mjs';
-import { deleteAgySession } from '../session-purge.mjs';
+import { purgeAgySession } from '../session-actions.mjs';
 import { quoteAgySession } from '../session-quote.mjs';
 import { searchAgySessions } from '../transcript-search.mjs';
 import { publishAgySessions } from '../presence.mjs';
-import { stopSubagentMonitor } from '../subagent-monitor.mjs';
 
 export function registerAgySessionManageRoutes(router, { agyCtx, parseJsonBody, sendJson }) {
   router.on('POST', '/api/agy/session/favorite', async (req, res) => {
@@ -16,7 +15,7 @@ export function registerAgySessionManageRoutes(router, { agyCtx, parseJsonBody, 
     if (!id) { sendJson(res, 400, { error: '缺少会话 id' }); return; }
     const favorite = body.favorite !== false;
     const meta = setSessionFavorite(ctx.agyDir, id, favorite);
-    if (!meta) { sendJson(res, 404, { error: '这个对话已经删除' }); return; }
+    if (!meta) { sendJson(res, 404, { error: '该对话已删除' }); return; }
     publishAgySessions(ctx, { sessionId: id, why: 'favorite' });
     sendJson(res, 200, { ok: true, favorite: !!meta.favorite });
   });
@@ -26,9 +25,7 @@ export function registerAgySessionManageRoutes(router, { agyCtx, parseJsonBody, 
     const body = await parseJsonBody(req, res); if (!body) return;
     const id = String(body.id || body.sessionId || '').trim();
     try {
-      stopSubagentMonitor(ctx.key, id);
-      const r = await deleteAgySession(ctx, id);
-      publishAgySessions(ctx, { sessionId: r.sessionId, why: 'delete' });
+      const r = await purgeAgySession(ctx, id);
       sendJson(res, 200, { ok: true, deleted: true, stopped: r.stopped, pendingFiles: r.pending.length });
     } catch (err) {
       sendJson(res, err?.status || 500, { ok: false, error: err?.message || '删除失败' });

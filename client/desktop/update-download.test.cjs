@@ -13,7 +13,69 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 
-const { downloadInstaller, probeRange, fileSha256, maskUrl } = require('./update-download.cjs');
+const net = require('node:net');
+const { downloadInstaller, probeRange, fileSha256, maskUrl, parseProxy } = require('./update-download.cjs');
+
+// 最小 CONNECT 代理：记隧道数、目标、往下游转发的字节；可配「每条隧道转发多少字节后掐断」「前 N 条之后一律 502」。
+function startProxy({ cutAfterBytes = 0, maxGoodTunnels = Infinity } = {}) {
+  const stats = { tunnels: 0, targets: [], bytesDown: 0, cut: 0, refused: 0 };
+  const sockets = new Set();
+  const server = net.createServer((client) => {
+    sockets.add(client);
+    client.on('close', () => sockets.delete(client));
+    client.on('error', () => {});
+    let head = Buffer.alloc(0);
+    const onData = (chunk) => {
+      head = Buffer.concat([head, chunk]);
+      const at = head.indexOf('\r\n\r\n');
+      if (at < 0) return;
+      client.removeListener('data', onData);
+      const m = /^CONNECT\s+(\S+):(\d+)\s+HTTP/i.exec(head.subarray(0, at).toString('latin1'));
+      if (!m) { client.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return; }
+      if (stats.tunnels >= maxGoodTunnels) { stats.refused += 1; client.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); return; }
+      stats.tunnels += 1;
+      stats.targets.push(`${m[1]}:${m[2]}`);
+      const upstream = net.connect({ host: m[1], port: Number(m[2]) }, () => {
+        client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        const rest = head.subarray(at + 4);
+        if (rest.length) upstream.write(rest);
+        client.pipe(upstream);
+      });
+      sockets.add(upstream);
+      upstream.on('close', () => { sockets.delete(upstream); client.destroy(); });
+      upstream.on('error', () => client.destroy());
+      client.on('close', () => upstream.destroy());
+      let sent = 0;
+      upstream.on('data', (buf) => {
+        if (cutAfterBytes && sent + buf.length > cutAfterBytes) {
+          client.write(buf.subarray(0, Math.max(0, cutAfterBytes - sent)));
+          stats.cut += 1;
+          client.destroy(); upstream.destroy();
+          return;
+        }
+        sent += buf.length;
+        stats.bytesDown += buf.length;
+        if (!client.write(buf)) { upstream.pause(); client.once('drain', () => upstream.resume()); }
+      });
+    };
+    client.on('data', onData);
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      resolve({
+        port, url: `http://127.0.0.1:${port}`, stats,
+        close: () => new Promise((r) => { for (const s of sockets) s.destroy(); server.close(r); }),
+      });
+    });
+  });
+}
+
+function freePort() {
+  return new Promise((resolve) => {
+    const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+  });
+}
 
 const SIZE = 5 * 1024 * 1024 + 12345;          // 故意不是整块的整数倍
 const CHUNK = 512 * 1024;                       // 测试里用小块，跑得快
@@ -161,7 +223,7 @@ async function run() {
     const dead = await startServer('dead');
     await assert.rejects(
       downloadInstaller({ url: dead.url, partial, total: SIZE, latest: LATEST, chunkBytes: CHUNK, workers: 2, tries: 1, retryDelayMs: 1, onProgress: () => {} }),
-      /分块响应 429/,
+      /下载分块返回 429/,
     );
     await dead.close();
     // 全挂时不该留下假的"已完成"记录
@@ -287,7 +349,7 @@ async function run() {
     await assert.rejects(downloadInstaller({
       urls: [a.url, b.url], partial, total: SIZE, latest: LATEST,
       chunkBytes: CHUNK, workers: 2, tries: 1, retryDelayMs: 1, onProgress: () => {},
-    }), /分块响应 429/);
+    }), /下载分块返回 429/);
     assert.equal(fs.existsSync(partial), true, '网络类失败要保留 .partial');
     await a.close(); await b.close();
     console.log('  ✓ 全部源失败：报错且保留续传进度');
@@ -318,6 +380,100 @@ async function run() {
     assert.equal(out.digest, SHA);
     await srv.close();
     console.log('  ✓ 跳转超限 → 回落单流下完');
+  });
+
+  // ── 15. 代理地址解析：http://、h:p、Chromium 的 PAC 串；SOCKS / DIRECT 认不出 ────────
+  {
+    assert.deepEqual(parseProxy('http://127.0.0.1:7897'), { host: '127.0.0.1', port: 7897 });
+    assert.deepEqual(parseProxy('127.0.0.1:7890'), { host: '127.0.0.1', port: 7890 });
+    assert.deepEqual(parseProxy('PROXY 127.0.0.1:7897; DIRECT'), { host: '127.0.0.1', port: 7897 });
+    assert.equal(parseProxy('DIRECT'), null);
+    assert.equal(parseProxy('SOCKS5 127.0.0.1:1080'), null);
+    assert.equal(parseProxy(''), null);
+    console.log('  ✓ 代理地址解析');
+  }
+
+  // ── 16. 经 CONNECT 代理分块下载：每一路都走隧道，仍然并发、内容正确 ─────────────
+  await withTmp(async (partial) => {
+    const srv = await startServer('ok', 40);
+    const proxy = await startProxy();
+    const out = await downloadInstaller({
+      url: srv.url, partial, total: SIZE, latest: LATEST, chunkBytes: CHUNK, workers: 4,
+      proxy: proxy.url, onProgress: () => {},
+    });
+    assert.equal(out.ranged, true);
+    assert.equal(out.digest, SHA);
+    assert.ok(proxy.stats.tunnels >= 2, `探针 + 分块都该走隧道，实际 ${proxy.stats.tunnels} 条`);
+    assert.ok(srv.counts.maxConcurrent > 1, '经代理也要真的并发');
+    assert.ok(proxy.stats.bytesDown >= SIZE, '整包都该从代理隧道里过');
+    assert.ok(proxy.stats.tunnels <= 4 + 1, '每路一条常驻隧道（+1 探针），不能每块重开连接');
+    await srv.close(); await proxy.close();
+    console.log(`  ✓ 经代理分块（${proxy.stats.tunnels} 条隧道，峰值并发 ${srv.counts.maxConcurrent}）`);
+  });
+
+  // ── 17. 经代理 + 302 跳转 / 不支持 Range 回落单流 ─────────────────────────────
+  for (const mode of ['redirect', 'norange']) {
+    await withTmp(async (partial) => {
+      const srv = await startServer(mode);
+      const proxy = await startProxy();
+      const out = await downloadInstaller({
+        url: srv.url, partial, total: SIZE, latest: LATEST, chunkBytes: CHUNK, workers: 4,
+        proxyFor: async () => `PROXY 127.0.0.1:${proxy.port}`, onProgress: () => {},
+      });
+      assert.equal(out.ranged, mode === 'redirect');
+      assert.equal(out.digest, SHA);
+      assert.ok(proxy.stats.tunnels >= 1);
+      await srv.close(); await proxy.close();
+      console.log(`  ✓ 经代理 ${mode === 'redirect' ? '302 跟随分块' : '单流回落'}，内容正确`);
+    });
+  }
+
+  // ── 18. 代理不通（端口没人听）→ 退回直连下完 ────────────────────────────────────
+  await withTmp(async (partial) => {
+    const srv = await startServer('ok');
+    const deadPort = await freePort();
+    const logs = [];
+    const out = await downloadInstaller({
+      url: srv.url, partial, total: SIZE, latest: LATEST, chunkBytes: CHUNK, workers: 4,
+      proxy: `http://127.0.0.1:${deadPort}`, log: (s) => logs.push(s), onProgress: () => {},
+    });
+    assert.equal(out.digest, SHA);
+    assert.ok(logs.some((s) => s.includes('改直连')), '要记下退回直连');
+    await srv.close();
+    console.log('  ✓ 代理端口不通 → 直连兜底');
+  });
+
+  // ── 19. 代理中途掐隧道（下了一部分）→ 直连从断点接着下，不从头来 ────────────────
+  await withTmp(async (partial) => {
+    const srv = await startServer('ok');
+    const proxy = await startProxy({ cutAfterBytes: CHUNK + 4096, maxGoodTunnels: 3 });
+    const out = await downloadInstaller({
+      url: srv.url, partial, total: SIZE, latest: LATEST, chunkBytes: CHUNK, workers: 2,
+      tries: 2, retryDelayMs: 1, proxy: proxy.url, onProgress: () => {},
+    });
+    assert.equal(out.digest, SHA);
+    assert.ok(proxy.stats.cut >= 1, '测试本身要真的掐过隧道');
+    assert.ok(proxy.stats.refused >= 1, '后来的隧道要被拒，逼出直连兜底');
+    assert.ok(out.resumedBytes >= CHUNK, `直连该接着代理下好的块续传，实际续了 ${out.resumedBytes}`);
+    await srv.close(); await proxy.close();
+    console.log(`  ✓ 代理中途断（掐 ${proxy.stats.cut} 条）→ 直连续传完成`);
+  });
+
+  // ── 20. proxyFor 按源判：镜像走代理、本机中继给空就直连 ──────────────────────────
+  await withTmp(async (partial) => {
+    const mirror = await startServer('rotten');
+    const relay = await startServer('ok');
+    const proxy = await startProxy();
+    const asked = [];
+    const out = await downloadInstaller({
+      urls: [mirror.url, relay.url], partial, total: SIZE, latest: LATEST, chunkBytes: CHUNK, workers: 4,
+      proxyFor: async (u) => { asked.push(u); return u === mirror.url ? proxy.url : ''; }, onProgress: () => {},
+    });
+    assert.equal(out.source, relay.url);
+    assert.deepEqual(asked, [mirror.url, relay.url], '每个源都该问一次代理');
+    assert.ok(proxy.stats.targets.every((t) => t.endsWith(':' + new URL(mirror.url).port)), '中继不该经代理');
+    await mirror.close(); await relay.close(); await proxy.close();
+    console.log('  ✓ proxyFor 按源分流（镜像经代理、中继直连）');
   });
 
   // ── 14. 日志里不许出现设备令牌 ─────────────────────────────────────────────

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title data-i18n>bridge 服务控制台</title>
+<title data-i18n>Bridge 服务控制台</title>
 <!-- 界面语言（简体中文 / English）：字典与 PageI18n，见 page-i18n.js（同目录本地文件，不破「零网络请求」） -->
 <script src="page-i18n.js"></script>
 <!-- 窗口底色跟深浅色走、?theme= 预览：见 ink.js（这页不引 ink.css，样式自成一套） -->
@@ -107,6 +107,7 @@ main::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: 9
 .row .meta { font-size: 12px; color: var(--ink-3); user-select: text; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .sp { flex: 1; min-width: 0; }
 .foot { font-size: 12px; color: var(--ink-3); padding: 0 14px 12px; line-height: 1.55; }
+.foot:empty { display: none; }
 
 .badge { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 99px; flex: none; }
 .badge.up { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
@@ -171,7 +172,7 @@ label.sw input { width: 15px; height: 15px; accent-color: var(--accent); cursor:
     <span class="dot down" id="dot"></span>
     <div>
       <h1 id="headline" data-i18n>正在查看服务状态…</h1>
-      <p id="subline" data-i18n>bridge 服务控制台</p>
+      <p id="subline" data-i18n>Bridge 服务控制台</p>
     </div>
     <span class="sp"></span>
     <button class="btn" id="refresh" data-i18n>刷新</button>
@@ -180,7 +181,7 @@ label.sw input { width: 15px; height: 15px; accent-color: var(--accent); cursor:
   <section class="card">
     <h2 data-i18n>进程</h2>
     <div class="rows" id="procRows"></div>
-    <div class="foot" id="procFoot" data-i18n>重启服务只换 node 进程、不动隧道（外网地址不变）。</div>
+    <div class="foot" id="procFoot"></div>
   </section>
 
   <section class="card" id="autoCard" hidden>
@@ -191,7 +192,7 @@ label.sw input { width: 15px; height: 15px; accent-color: var(--accent); cursor:
   <section class="card">
     <h2 data-i18n>日志</h2>
     <div class="logtabs" id="logTabs"></div>
-    <pre class="log" id="logBody"><span class="empty" data-i18n>读取中…</span></pre>
+    <pre class="log" id="logBody"><span class="empty" data-i18n>正在读取…</span></pre>
   </section>
 
   <section class="card">
@@ -201,9 +202,9 @@ label.sw input { width: 15px; height: 15px; accent-color: var(--accent); cursor:
 </main>
 
 <footer>
-  <label class="sw"><input type="checkbox" id="autoOpen"><span data-i18n>服务掉线时自动打开本窗口</span></label>
+  <label class="sw"><input type="checkbox" id="autoOpen"><span data-i18n>服务离线时自动打开此窗口</span></label>
   <span class="sp"></span>
-  <button class="btn" id="backApp" data-i18n>回到 app</button>
+  <button class="btn" id="backApp" data-i18n>返回应用</button>
   <button class="btn" id="closeWin" data-i18n>关闭</button>
 </footer>
 
@@ -244,10 +245,10 @@ if (location.protocol !== 'file:' && new URLSearchParams(location.search).has('m
         adminError: '',
       }),
       logs: async () => [
-        { label: T('桌面壳'), lines: ['2026-08-25T12:00:00.000Z [runtime] ready: 本机 bridge 已就绪', '2026-08-25T12:04:10.000Z [health] bridge 不再应答 http://127.0.0.1:8787/'] },   // i18n-ignore（日志行不翻）
-        { label: T('bridge 输出'), lines: ['bridge listening on 0.0.0.0:8787'] },
+        { label: T('桌面客户端'), lines: ['2026-08-25T12:00:00.000Z [runtime] ready: 本机 bridge 已就绪', '2026-08-25T12:04:10.000Z [health] bridge 不再应答 http://127.0.0.1:8787/'] },   // i18n-ignore（日志行不翻）
+        { label: T('Bridge 输出'), lines: ['bridge listening on 0.0.0.0:8787'] },
       ],
-      prefs: async () => ({ autoOpen: true, prompts: { 'server:stop': { title: T('停止 bridge 服务？'), detail: T('手机、网页会立刻断连。') } } }),
+      prefs: async () => ({ autoOpen: true, prompts: { 'server:stop': { title: T('停止 Bridge 服务？'), detail: T('手机与网页端将立即断开连接。') } } }),
       setPrefs: async () => ({ autoOpen: true }),
       action: async () => ({ ok: true }),
       focusApp: async () => ({ ok: true, reachable: kind === 'up' }),
@@ -290,19 +291,19 @@ function uptime(sec) {
   return h % 24 ? T('{n} 天 {h} 小时', { n: d, h: h % 24 }) : T('{n} 天', { n: d });
 }
 
-// 值是字典键（中文原文），显示处 T()。进行中 / 完成的 toast 沿用「正在」+ 动作 + 对象的拼法当整句键，
+// 值是字典键（中文原文），显示处 T()。进行中 / 完成的 toast 用「正在 / 已」+ 动作 + 对象的拼法当整句键，
 // 英文逐句在 page-i18n.js 里（合法组合由 page-i18n.test.cjs 全部核对）。
 const OPS = { start: L.N('启动'), stop: L.N('停止'), restart: L.N('重启'), install: L.N('安装自启'), remove: L.N('移除自启') };
-const NAMES = { server: L.N('bridge 服务'), tunnel: L.N('Cloudflare 隧道'), watchdog: L.N('看门狗'), both: L.N('服务与隧道') };
+const NAMES = { server: L.N('Bridge 服务'), tunnel: L.N('Cloudflare 隧道'), watchdog: L.N('看门狗'), both: L.N('服务与隧道') };
 
 function procMeta(proc) {
   if (!proc) return '';
-  if (proc.occupied) return T('端口被 {name}（PID {pid}）占着', { name: proc.processName || T('别的程序'), pid: proc.pid });
+  if (proc.occupied) return T('端口已被 {name}（PID {pid}）占用', { name: proc.processName || T('其他程序'), pid: proc.pid });
   if (!proc.running) return '';
   const parts = [];
   if (proc.pid) parts.push('PID ' + proc.pid);
   const up = uptime(proc.uptimeSec);
-  if (up) parts.push(T('已跑 {t}', { t: up }));
+  if (up) parts.push(T('已运行 {t}', { t: up }));
   return parts.join(' · ');
 }
 
@@ -311,7 +312,7 @@ function badgeFor(target, proc) {
   if (target === 'server' && status && status.health === 'unresponsive') {
     return '<span class="badge warn">' + T('无响应') + '</span>';
   }
-  if (proc && proc.occupied) return '<span class="badge warn">' + T('端口被占') + '</span>';
+  if (proc && proc.occupied) return '<span class="badge warn">' + T('端口被占用') + '</span>';
   if (proc && proc.running) return '<span class="badge up">' + T('运行中') + '</span>';
   return '<span class="badge down">' + T('已停止') + '</span>';
 }
@@ -338,10 +339,10 @@ function render() {
   const st = status;
   const health = st.health;
   $('dot').className = 'dot ' + (health === 'up' ? 'up' : health === 'unresponsive' ? 'warn' : 'down');
-  if (health === 'up') L.text($('headline'), 'bridge 服务运行中');
-  else if (health === 'unresponsive') L.text($('headline'), 'bridge 进程在，但没有应答');
-  else L.text($('headline'), 'bridge 服务已停止');
-  const where = st.mode === 'attach' ? (st.paths.root || '') : T('本机运行时');
+  if (health === 'up') L.text($('headline'), 'Bridge 服务运行中');
+  else if (health === 'unresponsive') L.text($('headline'), 'Bridge 进程运行中，但无响应');
+  else L.text($('headline'), 'Bridge 服务已停止');
+  const where = st.mode === 'attach' ? (st.paths.root || '') : T('本地运行时');
   // adminError 是主进程按当前语言翻好的
   const sub = st.adminError
     ? T('{url}　·　{where}　·　admin.ps1：{error}', { url: st.url || '', where, error: st.adminError })
@@ -349,25 +350,25 @@ function render() {
   L.textRaw($('subline'), sub);
   $('subline').title = sub;
 
-  let html = row(T('bridge 服务'), 'server', st.server);
+  let html = row(T('Bridge 服务'), 'server', st.server);
   if (st.tunnel) html += row(T('Cloudflare 隧道'), 'tunnel', st.tunnel);
   if (st.watchdog) html += row(T('看门狗'), 'watchdog', st.watchdog);
-  if ((st.capabilities.both || []).length) html += row(T('服务与隧道'), 'both', null, T('两个一起换，先服务后隧道'));
+  if ((st.capabilities.both || []).length) html += row(T('服务与隧道'), 'both', null);
   if (!st.scriptAvailable && st.mode === 'attach') {
-    html += '<div class="row"><span class="meta">' + T('这台机器上没有 admin.ps1，只能代为拉起服务；停止/重启请在 bridge 工程侧维护。') + '</span></div>';
+    html += '<div class="row"><span class="meta">' + T('此电脑上未找到 admin.ps1，仅可启动服务；如需停止或重启，请在 Bridge 工程中操作。') + '</span></div>';
   }
   $('procRows').innerHTML = html;
-  if (st.mode === 'attach') L.text($('procFoot'), '重启服务只换 node 进程、不动隧道（外网地址不变）；重启隧道会换 trycloudflare 地址（固定域名不受影响）。');
-  else L.text($('procFoot'), '本地运行时由这个 app 亲自托管：关掉 app 服务也会停。');
+  if (st.mode === 'attach') L.text($('procFoot'), '重启服务仅重启 node 进程，不影响隧道与公网地址。重启隧道将更换 trycloudflare 地址，固定域名不受影响。');
+  else L.text($('procFoot'), '本地运行时由此应用托管，退出应用后服务也将停止。');
 
   const auto = st.autostart;
   $('autoCard').hidden = !auto;
   if (auto) {
     const mark = (v) => v ? '✓' : '✗';
     $('autoRows').innerHTML =
-      '<div class="row"><span class="name">' + T('登录时自动拉起') + '</span>'
-      + (auto.server && auto.tunnel ? '<span class="badge up">' + T('已装') + '</span>' : '<span class="badge down">' + T('未装') + '</span>')
-      + '<span class="meta">' + T('服务 {server}　隧道 {tunnel}　看门狗 {watchdog}', { server: mark(auto.server), tunnel: mark(auto.tunnel), watchdog: mark(auto.watchdog) }) + '</span>'
+      '<div class="row"><span class="name">' + T('登录时自动启动') + '</span>'
+      + (auto.server && auto.tunnel ? '<span class="badge up">' + T('已安装') + '</span>' : '<span class="badge down">' + T('未安装') + '</span>')
+      + '<span class="meta">' + T('服务 {server} · 隧道 {tunnel} · 看门狗 {watchdog}', { server: mark(auto.server), tunnel: mark(auto.tunnel), watchdog: mark(auto.watchdog) }) + '</span>'
       + '<span class="sp"></span>'
       + '<button class="btn" data-act="autostart:install">' + L.tc('admin', '安装自启') + '</button>'
       + '<button class="btn dgr" data-act="autostart:remove">' + L.tc('admin', '移除自启') + '</button></div>';
@@ -375,8 +376,8 @@ function render() {
 
   const paths = st.paths || {};
   const entries = [
-    [T('bridge 工程'), paths.root],
-    [T('桌面壳日志'), paths.logFile],
+    [T('Bridge 工程'), paths.root],
+    [T('桌面客户端日志'), paths.logFile],
     [T('服务输出日志'), paths.serverLog],
     [T('维护脚本'), paths.adminScript],
   ].filter(([, p]) => p);
@@ -393,8 +394,8 @@ function renderLogs() {
     '<button class="tab' + (i === logTab ? ' on' : '') + '" data-tab="' + i + '">' + entry.label + '</button>').join('');
   const cur = logs[logTab];
   const body = $('logBody');
-  if (!cur) { body.innerHTML = '<span class="empty">' + T('没有日志') + '</span>'; return; }
-  if (!cur.lines.length) { body.innerHTML = '<span class="empty">' + (cur.error ? T('读不到：{error}', { error: cur.error }) : T('（空）')) + '</span>'; return; }
+  if (!cur) { body.innerHTML = '<span class="empty">' + T('暂无日志') + '</span>'; return; }
+  if (!cur.lines.length) { body.innerHTML = '<span class="empty">' + (cur.error ? T('读取失败：{error}', { error: cur.error }) : T('（空）')) + '</span>'; return; }
   body.textContent = cur.lines.join('\n');
   body.scrollTop = body.scrollHeight;
 }
@@ -402,7 +403,7 @@ function renderLogs() {
 // fresh：用户点了「刷新」——主进程的进程状态（admin.ps1）有缓存（本窗口看得见时 8 秒），这一下要现查
 async function refresh(fresh = false) {
   if (!sp) return;
-  try { status = await sp.status({ fresh }); render(); } catch (e) { toast(T('读状态失败：{error}', { error: String(e && e.message || e) }), true); }
+  try { status = await sp.status({ fresh }); render(); } catch (e) { toast(T('读取状态失败：{error}', { error: String(e && e.message || e) }), true); }
   try { logs = await sp.logs(); renderLogs(); } catch { /* 日志读不到不挡主功能 */ }
 }
 
@@ -421,10 +422,11 @@ async function act(target, op) {
   }
   busy = true;
   render();
-  toast(T('正在' + (OPS[op] || op) + (NAMES[target] || '') + '…'));   // i18n-ignore（整句键，见 OPS 注释）
+  const nm = NAMES[target] || '', sep = /^[A-Za-z]/.test(nm) ? ' ' : '';   // 中文与拉丁字母之间空一格
+  toast(T('正在' + (OPS[op] || op) + sep + nm + '…'));   // i18n-ignore（整句键，见 OPS 注释）
   try {
     const result = await sp.action(target, op);
-    if (result && result.ok) toast(T('完成：' + (OPS[op] || op) + (NAMES[target] || '')));   // i18n-ignore（同上）
+    if (result && result.ok) toast(T('已' + (OPS[op] || op) + sep + nm));   // i18n-ignore（同上）
     else toast(T('失败：{error}', { error: (result && result.error) || T('未知错误') }), true);
   } catch (e) {
     toast(T('失败：{error}', { error: String(e && e.message || e) }), true);
@@ -447,7 +449,7 @@ $('closeWin').onclick = () => sp && sp.close();
 $('backApp').onclick = async () => {
   if (!sp) return;
   const r = await sp.focusApp();
-  if (r && r.reachable === false) toast(T('服务还没起来，app 会停在离线缓存上'), true);
+  if (r && r.reachable === false) toast(T('服务尚未启动，应用将显示离线缓存'), true);
 };
 $('autoOpen').onchange = (e) => { sp && sp.setPrefs({ autoOpen: e.target.checked }); };
 
@@ -467,8 +469,7 @@ if (sp) {
   timer = setInterval(tick, 4000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 } else {
-  L.text($('headline'), '这个页面要在 bridge 桌面 app 里打开');
-  L.text($('subline'), '它依赖桌面壳的原生能力桥（BridgeDesktop）。');
+  L.text($('headline'), '请在 Bridge 桌面客户端中打开此页面');
 }
 </script>
 </body>

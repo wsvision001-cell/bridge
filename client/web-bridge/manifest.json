@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Web Bridge",
-  "version": "1.0.0",
-  "description": "让 bridge 里的 agent（Claude、Codex、dimensio）在你自己的 Edge / Chrome 里操作你交给它们的标签页——只碰它们自己标签组里的标签和你分享的标签。",
+  "version": "1.1.0",
+  "description": "让 bridge 里的 agent（Claude、Codex、Antigravity、dimensio）在你自己的 Edge / Chrome 里操作标签页：它们自己开的在以会话命名的标签组里，你打开着的可以原地接手；范围在弹窗里设。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyu6Pt3BBYC+IVGsBS+XtX33CsL1OEBEO+YxChhy/gjZnsXuWn/bwUHwaN9KdtNZu008CRVCO5BqjCmd1WkUk1f9R42KCGfgYwNy3N7FLwEXQ9n14G0ZVqGMRwuEnnmQZ9+A5AZAn2crKzvXZn2VNWlythtoT1jYRCNtq15MHF6kaytyO5G1AqRLa05n3HmUoxRb123NxRRpvAtdllPc0ZRkfmbiVX0XMpw3TV6t9ZLmrE75OTpxNZlLEfpTKWMA/rlaN29eJSaIkjXq2LeyrSTQWLyYq5Tw5M29VSuHkMkpGdM9eFlHb0ityp4VTZQt+MLduGaP8PFtj5ihGCzoXOwIDAQAB",
   "minimum_chrome_version": "120",
   "permissions": [

@@ -83,7 +83,7 @@ Name: "custom"; Description: "自定义"; Flags: iscustom
 
 [Components]
 Name: "client"; Description: "桌面客户端"; Types: client full custom; Flags: fixed
-Name: "server"; Description: "同时在本机装 bridge 服务端（Claude 跑在这台电脑上，手机和别的电脑连过来；只连 VPS 的话不用装）"; Types: full
+Name: "server"; Description: "同时在本机安装 Bridge 服务端"; Types: full
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式:"

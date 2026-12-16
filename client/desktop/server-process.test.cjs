@@ -100,9 +100,9 @@ test('运行时长写成人话', () => {
 
 test('有后果的动作才问一次，启动类不问', () => {
   assert.equal(dangerPrompt('server', 'start'), null);
-  assert.match(dangerPrompt('server', 'stop').title, /停止 bridge 服务/);
+  assert.match(dangerPrompt('server', 'stop').title, /停止 Bridge 服务/);
   assert.match(dangerPrompt('autostart', 'remove').title, /开机自启/);
-  assert.equal(actionLabel('server', 'restart'), '正在重启bridge 服务…');
+  assert.equal(actionLabel('server', 'restart'), '正在重启 Bridge 服务…');
 });
 
 test('缓存里的 status 拿出来用时运行时长跟着走：在跑的补上经过的秒数，没在跑的、失败的原样', () => {
@@ -136,13 +136,13 @@ test('退出确认（S1-3）：默认按钮是「隐藏到托盘」，停服务�
   assert.equal(idle.defaultId, QUIT_CHOICE.HIDE, '回车 = 隐藏到托盘，服务端照常在线');
   assert.equal(idle.cancelId, QUIT_CHOICE.CANCEL);
   assert.equal(idle.type, 'question');
-  assert.equal(idle.title, '退出 bridge 服务端');
-  assert.doesNotMatch(idle.detail, /还有人在用/);
+  assert.equal(idle.title, '退出 bridge 服务端？');
+  assert.doesNotMatch(idle.detail, /仍在使用中/);
 
   const busy = quitPrompt({ name: 'x', usage: { runs: 2, asks: 0, devices: 1 } });
   assert.equal(busy.type, 'warning');
-  assert.match(busy.detail, /^现在还有人在用它：2 个任务正在运行、1 台其它设备连着它。/);
-  assert.match(busy.detail, /隐藏到托盘：服务端照常运行/);
+  assert.match(busy.detail, /^服务端仍在使用中：2 个任务正在运行、1 台其他设备已连接。/);
+  assert.match(busy.detail, /「隐藏到托盘」：服务端继续运行/);
   // 读不到用量（null）只说后果，不报错
   assert.equal(quitPrompt({ usage: null }).type, 'question');
 

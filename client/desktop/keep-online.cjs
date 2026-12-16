@@ -51,10 +51,10 @@ function toMinutes(sec) {
 
 /** 托盘里「插电时保持在线」下面那行小字（设置页的同一句在网页那边按同样的分支写）。acSleepMin 读不出时为 null。 */
 function keepOnlineLine({ enabled = true, onBattery = false, acSleepMin = null } = {}) {
-  if (enabled) return onBattery ? t('在用电池：照常睡眠，插上电再接着保持') : t('插着电不会闲置睡眠，屏幕照常关');
-  if (acSleepMin > 0) return t('关着：插电闲置 {n} 分钟后电脑会睡眠', { n: acSleepMin });
-  if (acSleepMin === 0) return t('关着：电源计划本来就不让电脑自动睡眠');
-  return t('关着：电脑按电源计划睡眠');
+  if (enabled) return onBattery ? t('使用电池时照常睡眠，接通电源后恢复保持在线') : t('接通电源时不会因闲置而睡眠，屏幕照常关闭');
+  if (acSleepMin > 0) return t('关闭时，电脑将在插电闲置 {n} 分钟后进入睡眠', { n: acSleepMin });
+  if (acSleepMin === 0) return t('关闭时，电源计划已设为不自动睡眠');
+  return t('关闭时，电脑按电源计划进入睡眠');
 }
 
 /**

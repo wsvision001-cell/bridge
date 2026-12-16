@@ -14,7 +14,7 @@ const D = window.BridgeDesktop || makeMock();
 const setup = D.serverSetup || {};
 const errText = (e) => String((e && e.message) || e || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '');
 const api = async (op, body) => {
-  if (typeof setup.api !== 'function') throw new Error(L.T('这个版本的客户端还不能在这里设置分页'));
+  if (typeof setup.api !== 'function') throw new Error(L.T('当前版本的客户端不支持在此设置分页'));
   const r = await setup.api({ op, body: body || {} });
   if (r && r.error && r.ok !== true) throw new Error(L.tr(String(r.error)));
   return r || {};
@@ -55,8 +55,8 @@ const OB = {
 };
 const MOD_ID = { codex: 'codex', agy: 'agy', dimensio: 'dimensio', studio: 'studio' };
 const S_PAGES = 1, S_PUB = 2, S_PHONE = 3;
-const stepNames = () => [L.T('你好'), L.T('分页'), L.T('出门在外'), L.T('手机')];
-const pinfo = (p) => ({ claude: L.T('Anthropic 的编程 agent'), codex: L.T('OpenAI 的编程 agent'), agy: L.T('Google 的 agent 平台'), dimensio: L.T('接各家模型的 agent'), studio: L.T('生图、视频、配音、音乐') }[p]);
+const stepNames = () => [L.T('欢迎'), L.T('分页'), L.T('公网访问'), L.T('手机')];
+const pinfo = (p) => ({ claude: L.T('Anthropic 的编程 agent'), codex: L.T('OpenAI 的编程 agent'), agy: L.T('Google 的 agent 平台'), dimensio: L.T('支持多家模型服务的 agent'), studio: L.T('图像、视频、配音与音乐') }[p]);
 // dimensio 能接的几家（OpenAI 兼容地址；模型中心识别后按它自己的适配走）
 const DM = [
   { id: 'deepseek', name: () => 'DeepSeek', url: 'https://api.deepseek.com/v1' },
@@ -173,7 +173,7 @@ function setBootChip(state) {
   const ct = c.querySelector('.ct');
   c.classList.toggle('bad', state === 'error');
   if (state === 'starting') { c.classList.remove('on'); setText(ct, OB.restarting ? L.T('正在重启本机服务端…') : L.T('正在启动本机服务端…')); return; }
-  if (state === 'error') { c.classList.remove('on'); setText(ct, L.T('本机服务端没有起来')); return; }
+  if (state === 'error') { c.classList.remove('on'); setText(ct, L.T('本机服务端启动失败')); return; }
   setText(ct, L.T('本机服务端 · {port}', { port: OB.port }));
   if (!c.classList.contains('on')) { c.classList.add('on'); anim(c.querySelector('.dot'), [{ transform: 'scale(0)' }, { transform: 'scale(1)' }], { dur: SP.pop.dur, ease: SP.pop.easing }); }
 }
@@ -186,19 +186,19 @@ function helloHTML() {
   // macOS 版只是瘦客户端（platform/layout.cjs thinClientOnly）：不提本机服务端，也不引导去装安装包
   const thin = Boolean(OB.conn && OB.conn.thinClientOnly);
   const local = attach || thin ? '' : !OB.comp
-    ? `<div class="choice off"><span class="ic">${ico('localpc')}</span><b>${L.T('用这台电脑当服务器')}</b><span>${L.T('这台电脑没装服务端组件。重新运行安装包，安装类型选「桌面客户端 + 本机服务端」，已有的设置都会保留。')}</span><span class="cact"><button class="btn sm" data-ob="getInstaller">${ico('external', 's14')}<span class="lb">${L.T('下载安装包')}</span></button></span></div>`
+    ? `<div class="choice off"><span class="ic">${ico('localpc')}</span><b>${L.T('将此电脑用作服务器')}</b><span>${L.T('此电脑未安装服务端组件。请重新运行安装包，并将安装类型选为「桌面客户端 + 本机服务端」，现有设置将保留。')}</span><span class="cact"><button class="btn sm" data-ob="getInstaller">${ico('external', 's14')}<span class="lb">${L.T('下载安装包')}</span></button></span></div>`
     : isInit() && OB.booted === false
-      ? `<button class="choice" data-ob="local"><span class="ic">${ico('localpc')}</span><b>${L.T('继续用这台电脑')}</b><span>${L.T('本机服务端已经设置好了，回到 bridge。')}</span></button>`
-      : `<button class="choice" data-ob="local"><span class="ic">${ico('localpc')}</span><b>${L.T('用这台电脑当服务器')}</b><span>${L.T('agent 跑在这台电脑上。第一次用 bridge，选这个。')}</span></button>`;
+      ? `<button class="choice" data-ob="local"><span class="ic">${ico('localpc')}</span><b>${L.T('继续使用此电脑')}</b><span>${L.T('本机服务端已设置完成。')}</span></button>`
+      : `<button class="choice" data-ob="local"><span class="ic">${ico('localpc')}</span><b>${L.T('将此电脑用作服务器')}</b><span>${L.T('agent 运行于此电脑。首次使用 Bridge 时推荐选择此项。')}</span></button>`;
   const adv = !attach && OB.comp && !(isInit() && !OB.booted) ? `<div class="hadv-w"><button class="hadv" data-ob="advPop" aria-haspopup="dialog"><span>${L.T('高级')}</span><span data-advsum>${esc(advSum())}</span>${CHEV}</button></div>` : '<div class="hadv-w"></div>';
-  const back = OB.conn && OB.conn.configured && !OB.booted ? `<div class="hback"><button class="lnk" data-ob="connBack">${L.T('不换了，返回')}</button></div>` : '';
+  const back = OB.conn && OB.conn.configured && !OB.booted ? `<div class="hback"><button class="lnk" data-ob="connBack">${L.T('保留当前服务器')}</button></div>` : '';
   return `<div class="hello">
       <div class="slot"></div>
-      <h1>${L.T('电脑上的 agent，随身带着')}</h1>
-      <p class="lead">${L.T('Claude Code、Codex、Antigravity 跑在你自己的电脑上；<br>手机、平板和别的电脑连过来，看着它们干活，接着往下说。')}</p>
+      <h1>${L.T('随时随地访问电脑上的 agent')}</h1>
+      <p class="lead">${L.T('Claude Code、Codex 与 Antigravity 运行于你的电脑上；<br>可通过手机、平板或其他电脑查看进度并继续对话。')}</p>
       <div class="choices">
         ${local}
-        <button class="choice" data-ob="remote"><span class="ic">${ico('connect')}</span><b>${L.T('连接已有的服务器')}</b><span>${L.T('服务器在 VPS 或另一台电脑上，有地址就行。')}</span></button>
+        <button class="choice" data-ob="remote"><span class="ic">${ico('connect')}</span><b>${L.T('连接已有的服务器')}</b><span>${L.T('适用于部署在 VPS 或其他电脑上的服务器。')}</span></button>
         ${adv}${back}
       </div>
       <div class="ferr" data-helloerr hidden></div>
@@ -315,7 +315,7 @@ function onRuntime(s) {
     serverUp();
   } else if (s.state === 'error') {
     if (OB.awaiting) OB.awaiting = false;
-    OB.runtime = 'error'; OB.restarting = false; OB.bootErr = s.message || L.T('本机服务端没有起来');
+    OB.runtime = 'error'; OB.restarting = false; OB.bootErr = s.message || L.T('本机服务端启动失败');
     if (MODE !== 'setup') { onEditReady(); return; }
     if (OB.started || OB.booted) setBootChip('error');
   } else return;
@@ -331,9 +331,9 @@ async function serverUp() {
 function renderBootNote() {
   const box = $('[data-bootnote]', W.stage); if (!box) return;
   if (OB.runtime !== 'error') { if (!box.hidden) closeH(box); return; }
-  box.innerHTML = `<div class="note bad"><b>${L.T('本机服务端没有起来')}</b><div class="msg">${esc(OB.bootErr)}</div><div class="acts">
+  box.innerHTML = `<div class="note bad"><b>${L.T('本机服务端启动失败')}</b><div class="msg">${esc(OB.bootErr)}</div><div class="acts">
     ${OB.initFailed ? '' : `<button class="btn sm" data-ob="bootRetry"><span class="lb">${L.T('重试启动')}</span></button><button class="btn sm ghost" data-ob="bootLog">${L.T('打开日志位置')}</button>`}
-    ${MODE === 'setup' ? `<button class="btn sm ghost" data-ob="bootBack">${L.T('回到上一步改端口')}</button>` : ''}</div></div>`;
+    ${MODE === 'setup' ? `<button class="btn sm ghost" data-ob="bootBack">${L.T('返回修改端口')}</button>` : ''}</div></div>`;
   if (box.hidden) openH(box);
 }
 
@@ -343,7 +343,7 @@ function goRemote() {
   const box = $('.choices', W.hello);
   const j = document.createElement('div'); j.className = 'join rg';
   box.replaceWith(j);
-  swap(j, `<h3>${ico('connect')}${L.T('连接已有的服务器')}</h3><p>${L.T('填服务器地址。公网地址用 https，局域网 IP 用 http；不写会自动补上。')}</p>
+  swap(j, `<h3>${ico('connect')}${L.T('连接已有的服务器')}</h3><p>${L.T('输入服务器地址。公网地址使用 https，局域网 IP 使用 http；未填写协议时将自动补全。')}</p>
     <div class="row2"><input class="fld mono" data-jaddr placeholder="bridge.example.com" spellcheck="false" autocomplete="url" value="${esc(OB.conn && OB.conn.kind === 'remote' ? OB.conn.origin || '' : '')}"><button class="btn pri lg" data-ob="joinGo" data-enter><span class="lb">${L.T('连接')}</span></button></div>
     <div class="ferr" data-jerr hidden></div>
     <div class="ok"><button class="lnk" data-ob="joinBack">${L.T('返回')}</button></div>`, { stagger: 30 });
@@ -368,7 +368,7 @@ async function joinGo(btn) {
   const i = $('[data-jaddr]', W.hello), errEl = $('[data-jerr]', W.hello);
   const v = i.value.trim();
   const fail = (msg) => { i.classList.add('err'); errEl.textContent = msg; if (errEl.hidden) openH(errEl); };
-  if (!v) { fail(L.T('先填服务器地址')); i.focus(); return; }
+  if (!v) { fail(L.T('请输入服务器地址')); i.focus(); return; }
   i.classList.remove('err'); if (!errEl.hidden) closeH(errEl);
   busyOn(btn);
   try {
@@ -382,29 +382,29 @@ async function joinGo(btn) {
 /* ── 「高级」：锚在链接上的一张卡（端口、谁能连接、开机启动、插电在线），每项改了就生效，点外面或 Esc 收起 ── */
 let AP = null;
 const lanHint = () => {
-  if (!OB.lan) return L.T('只有这台电脑自己能打开');
+  if (!OB.lan) return '';
   const first = OB.server && (OB.server.lan || [])[0];
-  return first ? L.T('同一网络的手机打开 {url}', { url: `http://${first.address}:${OB.port}` }) : L.T('这台电脑现在没连上局域网');
+  return first ? L.T('同一网络中的手机可访问 {url}', { url: `http://${first.address}:${OB.port}` }) : L.T('此电脑未连接局域网');
 };
-const advSum = () => [L.T('端口 {port}', { port: OB.port }), OB.lan ? L.T('同一网络') : L.T('只有这台'), ...(OB.autoSupported ? [OB.autostart ? L.T('开机启动') : L.T('不自启')] : [])].join(' · ');
+const advSum = () => [L.T('端口 {port}', { port: OB.port }), OB.lan ? L.T('同一网络') : L.T('仅此电脑'), ...(OB.autoSupported ? [OB.autostart ? L.T('开机启动') : L.T('不自动启动')] : [])].join(' · ');
 function portLine() {
   if (OB.portErr) return `<div class="s bad" data-portline>${esc(OB.portErr)}</div>`;
   if (OB.portNote) return `<div class="s" data-portline>${esc(OB.portNote)}</div>`;
   return `<div class="s" data-portline>${esc(portStatusText())}</div>`;
 }
 function portStatusText() {
-  return { checking: L.T('正在检查…'), free: L.T('空闲，可以用'), self: L.T('本机服务端正在用它'), bridge: L.T('这台电脑上已有另一套 bridge 在用这个端口'), other: L.T('被别的程序占用了'), invalid: L.T('端口要在 1024–65535 之间。') }[OB.portSt] || '';
+  return { checking: L.T('正在检查…'), free: L.T('端口可用'), self: L.T('本机服务端正在使用'), bridge: L.T('此电脑上的另一个 Bridge 服务端正在使用此端口'), other: L.T('已被其他程序占用'), invalid: L.T('端口需在 1024–65535 之间。') }[OB.portSt] || '';
 }
 const advRowsHTML = () => `
   <div class="frow"><div class="tx2"><div class="t">${L.T('端口')}</div>${portLine()}</div><input class="fld port${OB.portErr ? ' err' : ''}" data-port value="${esc(OB.port)}" inputmode="numeric" aria-label="${esc(L.T('端口'))}"></div>
-  <div class="frow"><div class="tx2"><div class="t">${L.T('谁能连接')}</div><div class="s" data-lanhint>${esc(lanHint())}</div></div><div class="seg" data-hl data-lanseg role="radiogroup"><button role="radio" class="${OB.lan ? 'on' : ''}" aria-checked="${OB.lan}" data-ob="lan:1">${L.T('同一网络')}</button><button role="radio" class="${OB.lan ? '' : 'on'}" aria-checked="${!OB.lan}" data-ob="lan:0">${L.T('只有这台')}</button></div></div>
-  ${OB.autoSupported ? `<div class="frow"><div class="tx2"><div class="t">${L.T('开机自动启动')}</div><div class="s">${L.T('登录 Windows 后在托盘里启动')}</div></div><button class="sw" role="switch" data-obsw="autostart" aria-checked="${OB.autostart}" aria-label="${esc(L.T('开机自动启动'))}"><i></i></button></div>` : ''}
-  ${OB.keepSupported ? `<div class="frow"><div class="tx2"><div class="t">${L.T('插电时保持在线')}</div><div class="s">${L.T('不让电脑睡着，手机随时连得上')}</div></div><button class="sw" role="switch" data-obsw="keep" aria-checked="${OB.keep}" aria-label="${esc(L.T('插电时保持在线'))}"><i></i></button></div>` : ''}`;
+  <div class="frow"><div class="tx2"><div class="t">${L.T('连接范围')}</div><div class="s" data-lanhint${lanHint() ? '' : ' hidden'}>${esc(lanHint())}</div></div><div class="seg" data-hl data-lanseg role="radiogroup"><button role="radio" class="${OB.lan ? 'on' : ''}" aria-checked="${OB.lan}" data-ob="lan:1">${L.T('同一网络')}</button><button role="radio" class="${OB.lan ? '' : 'on'}" aria-checked="${!OB.lan}" data-ob="lan:0">${L.T('仅此电脑')}</button></div></div>
+  ${OB.autoSupported ? `<div class="frow"><div class="tx2"><div class="t">${L.T('开机自动启动')}</div></div><button class="sw" role="switch" data-obsw="autostart" aria-checked="${OB.autostart}" aria-label="${esc(L.T('开机自动启动'))}"><i></i></button></div>` : ''}
+  ${OB.keepSupported ? `<div class="frow"><div class="tx2"><div class="t">${L.T('插电时保持在线')}</div></div><button class="sw" role="switch" data-obsw="keep" aria-checked="${OB.keep}" aria-label="${esc(L.T('插电时保持在线'))}"><i></i></button></div>` : ''}`;
 function openAdvPop(anchor) {
   if (!anchor) return;
   if (AP) return closeAdvPop();
   const el = document.createElement('div');
-  el.className = 'advpop'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', L.T('这台电脑当服务器时'));
+  el.className = 'advpop'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', L.T('本机服务端设置'));
   el.innerHTML = advRowsHTML();
   const cr = localRect($('.choices', W.hello), W.ob);
   el.style.left = cr.x + 'px'; el.style.width = cr.w + 'px';
@@ -438,7 +438,7 @@ function closeAdvPop(instant) {
 }
 function syncAdv() {
   $$('[data-advsum]').forEach((x) => setText(x, advSum()));
-  $$('[data-lanhint]').forEach((x) => setText(x, lanHint(), { noWidth: true }));
+  $$('[data-lanhint]').forEach((x) => { const h = lanHint(); x.hidden = !h; setText(x, h, { noWidth: true }); });
   $$('[data-portline]').forEach((x) => {
     x.classList.toggle('bad', Boolean(OB.portErr));
     setText(x, OB.portErr || OB.portNote || portStatusText(), { noWidth: true });
@@ -451,7 +451,7 @@ async function probePort(auto) {
   clearTimeout(portTimer);
   const port = Number(OB.port), seq = ++portSeq;
   OB.portErr = '';
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) { OB.portSt = 'invalid'; OB.portErr = L.T('端口要在 1024–65535 之间。'); syncAdv(); return; }
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) { OB.portSt = 'invalid'; OB.portErr = L.T('端口需在 1024–65535 之间。'); syncAdv(); return; }
   if (typeof setup.probePort !== 'function') { OB.portSt = ''; syncAdv(); return; }
   OB.portSt = 'checking'; syncAdv();
   let r = null;
@@ -461,12 +461,12 @@ async function probePort(auto) {
   if ((OB.portSt === 'bridge' || OB.portSt === 'other') && r.suggest) {
     if (auto && !OB.portEdited) {
       OB.portNote = OB.portSt === 'bridge'
-        ? L.T('{port} 被另一套 bridge 占着，已经自动换成 {next}', { port, next: r.suggest })
-        : L.T('{port} 被别的程序占着，已经自动换成 {next}', { port, next: r.suggest });
+        ? L.T('端口 {port} 已被另一个 Bridge 服务端占用，已自动改用 {next}', { port, next: r.suggest })
+        : L.T('端口 {port} 已被其他程序占用，已自动改用 {next}', { port, next: r.suggest });
       OB.port = r.suggest; OB.portSt = 'free';
       $$('[data-port]').forEach((x) => { x.value = String(OB.port); });
-    } else OB.portErr = L.T('端口 {port} 已经被占用，换一个（比如 {suggest}）。', { port, suggest: r.suggest });
-  } else if (OB.portSt === 'bridge' || OB.portSt === 'other') OB.portErr = L.T('端口 {port} 已经被占用，换一个。', { port });
+    } else OB.portErr = L.T('端口 {port} 已被占用，请更换端口，例如：{suggest}。', { port, suggest: r.suggest });
+  } else if (OB.portSt === 'bridge' || OB.portSt === 'other') OB.portErr = L.T('端口 {port} 已被占用，请更换端口。', { port });
   syncAdv();
 }
 
@@ -495,7 +495,7 @@ function footFor(n) {
   const up = OB.runtime === 'ready';
   W.next.disabled = !!f.disabled || !up;
   W.back.disabled = false;
-  setText(W.sum, !up ? (OB.runtime === 'error' ? L.T('本机服务端没有起来') : OB.restarting ? L.T('正在重启本机服务端…') : L.T('正在启动本机服务端…')) : (f.sum || ''));
+  setText(W.sum, !up ? (OB.runtime === 'error' ? L.T('本机服务端启动失败') : OB.restarting ? L.T('正在重启本机服务端…') : L.T('正在启动本机服务端…')) : (f.sum || ''));
 }
 async function obNext() {
   if (W.busy || W.next.disabled) return;
@@ -535,26 +535,26 @@ function obBack() {
 const STEPS = [
   null,
   // ① 分页：五块一排，点哪块，它的登录就在下面长出来
-  { html: () => `<div data-bootnote hidden></div><div class="st-h"><h2>${L.T('要用哪几个')}</h2><p>${L.T('点要用的那几个，每个都在这里单独登录；没准备好的先「稍后」，之后在设置里接着配。')}</p></div>
+  { html: () => `<div data-bootnote hidden></div><div class="st-h"><h2>${L.T('选择要使用的分页')}</h2><p>${L.T('选中后逐一登录；暂不配置的可选择「稍后」，之后在设置中完成。')}</p></div>
       <div class="st-b"><div class="shelf">${PAGE_IDS.map((p) => obTile(p)).join('')}</div><div class="signin"></div></div>`,
     mount: () => renderSignin(true),
-    foot: () => ({ next: anySel() ? L.T('下一步') : L.T('先跳过'), sum: sumLine(), pri: anySel() }) },
+    foot: () => ({ next: anySel() ? L.T('下一步') : L.T('暂时跳过'), sum: sumLine(), pri: anySel() }) },
   // ② 出门在外：两个大选项，其余收起来
-  { html: () => `<div data-bootnote hidden></div><div class="st-h"><h2>${L.T('出门在外也要用吗')}</h2><p>${L.T('不在同一个网络时，手机要经一个公网地址连回这台电脑。')}</p></div>
+  { html: () => `<div data-bootnote hidden></div><div class="st-h"><h2>${L.T('公网访问')}</h2><p>${L.T('手机与此电脑不在同一网络时，需通过公网地址连接。')}</p></div>
       <div class="st-b">${pubHTML()}</div>`,
     mount: () => { if (OB.runtime === 'ready') loadPublic(); },
     foot: () => ({ next: L.T('下一步'), disabled: OB.paBusy }) },
   // ③ 连上手机：只留一件事——扫码；令牌和地址收进「访问信息」
-  { html: () => `<div data-bootnote hidden></div><div class="st-h"><h2>${L.T('用手机扫一下')}</h2><p>${L.T('打开 bridge App，首屏点「扫码连接」；没装 App 就用相机扫，会打开网页版。')}</p></div>
+  { html: () => `<div data-bootnote hidden></div><div class="st-h"><h2>${L.T('使用手机扫码')}</h2><p>${L.T('打开 Bridge App，在首屏点击「扫码连接」。未安装 App 时，可用相机扫码打开网页版。')}</p></div>
       <div class="st-b">${pairHTML()}${accessAdvHTML()}</div>`,
     mount: () => { if (OB.paired) pairedInstant(); else if (OB.runtime === 'ready') pairStart(); },
-    foot: () => ({ next: OB.paired ? L.T('进入 bridge') : L.T('先不连，进入 bridge') }) },
+    foot: () => ({ next: OB.paired ? L.T('进入 Bridge') : L.T('跳过并进入 Bridge') }) },
 ];
 const anySel = () => PAGE_IDS.some((p) => OB.sel[p]);
 const sumLine = () => {
-  if (!anySel()) return L.T('还没选');
+  if (!anySel()) return L.T('尚未选择');
   const r = PAGE_IDS.filter((p) => OB.sel[p] && OB.st[p] === 'ready').length, l = PAGE_IDS.filter((p) => OB.sel[p] && OB.st[p] !== 'ready').length;
-  return l ? L.T('已就绪 {r} 个 · 还没好 {l} 个', { r, l }) : L.T('已就绪 {r} 个', { r });
+  return l ? L.T('已就绪 {r} 个 · 未就绪 {l} 个', { r, l }) : L.T('已就绪 {r} 个', { r });
 };
 
 /* ── 分页卡片与它下面的登录 ── */
@@ -563,22 +563,22 @@ function stText(p) {
   const s = OB.st[p], m = OB.mods && OB.mods[p];
   switch (s) {
     case 'wait': return L.T('正在检查…');
-    case 'na': return L.T('这里装不了');
+    case 'na': return L.T('无法在此安装');
     case 'none': { const sz = fmtMB(m && m.remote && m.remote.size); return sz ? L.T('未安装 · {size}', { size: sz }) : L.T('未安装'); }
     case 'inst': return L.T('安装中…');
-    case 'restart': return OB.restarting ? L.T('装好了，正在重启…') : L.T('装好了，重启后能用');
-    case 'boot': return L.T('装好了，正在重启…');
-    case 'need': return OB.sel[p] ? L.T('待登录') : L.T('已装好');
-    case 'busy': return L.T('登录中…');
+    case 'restart': return OB.restarting ? L.T('已安装，正在重启…') : L.T('已安装，重启后可用');
+    case 'boot': return L.T('已安装，正在重启…');
+    case 'need': return OB.sel[p] ? L.T('待登录') : L.T('已安装');
+    case 'busy': return L.T('正在登录…');
     case 'ready': return OB.info[p] && OB.info[p].short ? L.T('可用 · {who}', { who: OB.info[p].short }) : L.T('可用');
-    case 'later': return L.T('稍后再配');
+    case 'later': return L.T('稍后配置');
     default: return '';
   }
 }
 function obTile(p) {
   const s = OB.st[p], sel = OB.sel[p];
   return `<button class="pt${sel ? ' sel' : ''}${OB.active === p && sel ? ' act' : ''}${s === 'inst' ? ' inst' : ''}" data-pt="${p}" aria-pressed="${sel}"><span class="mw">${mark(p)}<svg class="pr" viewBox="0 0 46 46"><circle cx="23" cy="23" r="21" pathLength="1" style="stroke-dasharray:1 2;stroke-dashoffset:${HIDE}"/></svg></span>
-    <span class="ck" data-ck="${p}" role="checkbox" aria-checked="${sel}" aria-label="${esc(L.T('要用 {name}', { name: PAGE_NAME[p] }))}"><svg viewBox="0 0 12 12"><path d="M2.5 6.2 5 8.6 9.6 3.6"/></svg></span>
+    <span class="ck" data-ck="${p}" role="checkbox" aria-checked="${sel}" aria-label="${esc(L.T('使用 {name}', { name: PAGE_NAME[p] }))}"><svg viewBox="0 0 12 12"><path d="M2.5 6.2 5 8.6 9.6 3.6"/></svg></span>
     <b>${PAGE_NAME[p]}</b><span class="stt${s === 'ready' ? ' ok' : ''}" data-ptst="${p}">${s === 'ready' ? '<svg class="okc" viewBox="0 0 13 13"><path d="M2.5 6.8 5.3 9.4 10.5 3.8" pathLength="1" style="stroke-dashoffset:0"/></svg>' : ''}<span>${esc(stText(p))}</span></span></button>`;
 }
 function refreshTile(p) {
@@ -599,64 +599,64 @@ function signinHTML(p) {
   const s = OB.st[p], m = OB.mods && OB.mods[p];
   const head = `<h4>${mark(p)}${PAGE_NAME[p]}<span class="hd2">${esc(pinfo(p))}</span></h4>`;
   const later = `<button class="btn ghost" data-ob="later">${L.T('稍后')}</button>`;
-  if (s === 'wait') return head + `<p class="pd"><span class="stline"><svg class="spin" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>${OB.runtime === 'ready' ? L.T('正在读它现在的状态…') : L.T('本机服务端起来以后，就在这里接着装和登录。')}</span></p><div class="acts"><span class="sp"></span>${later}</div>`;
+  if (s === 'wait') return head + `<p class="pd"><span class="stline"><svg class="spin" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>${OB.runtime === 'ready' ? L.T('正在获取状态…') : L.T('本机服务端启动后，可在此安装并登录。')}</span></p><div class="acts"><span class="sp"></span>${later}</div>`;
   if (s === 'ready') {
     const i = OB.info[p] || {};
-    return head + `<div class="done">${ico('check')}<span>${esc(i.long || L.T('已接好'))}</span><span class="sp"></span>${p === 'claude' || p === 'dimensio' || p === 'studio' ? `<button class="lnk" data-ob="redo:${p}">${L.T('换一个')}</button>` : ''}</div>${errLine(p)}`;
+    return head + `<div class="done">${ico('check')}<span>${esc(i.long || L.T('已连接'))}</span><span class="sp"></span>${p === 'claude' || p === 'dimensio' || p === 'studio' ? `<button class="lnk" data-ob="redo:${p}">${L.T('更换')}</button>` : ''}</div>${errLine(p)}`;
   }
   if (s === 'na') {
-    const why = (m && (m.error || (m.remote && m.remote.reason))) || L.T('这一版的 bridge 不带它');
-    return head + `<p class="pd">${L.T('这台服务端不能在这里装它：{why}。之后在「设置 › 扩展」里看看。', { why: esc(L.tr(why)) })}</p><div class="acts"><span class="sp"></span>${later}</div>`;
+    const why = (m && (m.error || (m.remote && m.remote.reason))) || L.T('当前版本的 Bridge 未包含此扩展');
+    return head + `<p class="pd">${L.T('无法在此服务器上安装该扩展：{why}。可稍后在「设置 › 扩展」中查看。', { why: esc(L.tr(why)) })}</p><div class="acts"><span class="sp"></span>${later}</div>`;
   }
   if (s === 'none' || s === 'inst') {
     const sz = fmtMB(m && m.remote && m.remote.size);
-    const desc = { codex: L.T('先装 Codex 扩展，再用 ChatGPT 账号登录。'), agy: L.T('先装 Antigravity 扩展（不含 agy 程序本身），再用 Google 账号登录。'), dimensio: L.T('先装 dimensio 扩展，再给它一个模型服务的 Key。'), studio: L.T('先装 Media Studio 扩展，再接一个 Gemini API Key 或 Google 云。') }[p];
+    const desc = { codex: L.T('请先安装 Codex 扩展，再使用 ChatGPT 账号登录。'), agy: L.T('请先安装 Antigravity 扩展（不含 agy 程序），再使用 Google 账号登录。'), dimensio: L.T('请先安装 dimensio 扩展，再填写模型服务的 API Key。'), studio: L.T('请先安装 Media Studio 扩展，再连接 Gemini API Key 或 Google 云。') }[p];
     return head + `<p class="pd">${desc}</p>
       ${s === 'inst' ? `<div class="prog"><i data-ibar style="--v:${OB.prog[p] || 0}"></i></div>` : ''}${errLine(p)}
       <div class="acts">${later}<span class="sp"></span><button class="btn pri" data-ob="install:${p}" ${s === 'inst' ? 'disabled' : ''}><span class="lb">${s === 'inst' ? L.T('正在安装…') : sz ? L.T('安装扩展 · {size}', { size: sz }) : L.T('安装扩展')}</span></button></div>`;
   }
-  if ((s === 'restart' && OB.restarting) || s === 'boot') return head + `<p class="pd"><span class="stline"><svg class="spin" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>${L.T('扩展装好了，本机服务端重启一次就能用（十几秒）。')}</span></p><div class="acts"><span class="sp"></span>${later}</div>`;
-  if (s === 'restart') return head + `<p class="pd">${L.T('扩展装好了，本机服务端重启一次就能用（十几秒）。')}</p><div class="acts">${later}<span class="sp"></span><button class="btn pri" data-ob="restartNow"><span class="lb">${L.T('重启本机服务端')}</span></button></div>`;
+  if ((s === 'restart' && OB.restarting) || s === 'boot') return head + `<p class="pd"><span class="stline"><svg class="spin" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>${L.T('扩展已安装，本机服务端重启后即可使用（约 15 秒）。')}</span></p><div class="acts"><span class="sp"></span>${later}</div>`;
+  if (s === 'restart') return head + `<p class="pd">${L.T('扩展已安装，本机服务端重启后即可使用（约 15 秒）。')}</p><div class="acts">${later}<span class="sp"></span><button class="btn pri" data-ob="restartNow"><span class="lb">${L.T('重启本机服务端')}</span></button></div>`;
   const busyNow = s === 'busy';
   if (p === 'claude') {
     const login = OB.server && OB.server.claude && OB.server.claude.login;
-    return head + `<p class="pd">${L.T('二选一：Claude 订阅（Pro / Max）的令牌，或 Anthropic API Key（按用量计费）。')}</p>
+    return head + `<p class="pd">${L.T('可使用 Claude 订阅（Pro / Max）令牌或 Anthropic API Key（按用量计费）。')}</p>
       <div class="seg" data-hl data-clhow role="radiogroup" style="margin-top:12px"><button role="radio" class="${OB.claudeHow === 'token' ? 'on' : ''}" aria-checked="${OB.claudeHow === 'token'}" data-ob="clHow:token">${L.T('订阅令牌')}</button><button role="radio" class="${OB.claudeHow === 'apiKey' ? 'on' : ''}" aria-checked="${OB.claudeHow === 'apiKey'}" data-ob="clHow:apiKey">${L.T('API Key')}</button></div>
       <div class="pr2"><input class="fld mono${OB.err.claude ? ' err' : ''}" data-clin placeholder="${OB.claudeHow === 'token' ? 'sk-ant-oat01-…' : 'sk-ant-api03-…'}" spellcheck="false" autocomplete="off" aria-label="${esc(OB.claudeHow === 'token' ? L.T('Claude 订阅令牌') : L.T('Anthropic API Key'))}"></div>
       ${errLine(p)}
-      ${OB.claudeHow === 'apiKey' ? `<p class="pd">${L.T('换成 API Key 时本机服务端会重启一次。')}</p>` : ''}
-      ${login ? `<p class="pd">${L.T('这台电脑登录过 Claude Code，不填也能用（用的就是那个账号）。')} <button class="lnk" data-ob="useLogin">${L.T('就用它')}</button></p>` : ''}
+      ${OB.claudeHow === 'apiKey' ? `<p class="pd">${L.T('改用 API Key 时，本机服务端将重启一次。')}</p>` : ''}
+      ${login ? `<p class="pd">${L.T('此电脑已登录 Claude Code，留空时将使用该账号。')} <button class="lnk" data-ob="useLogin">${L.T('使用此账号')}</button></p>` : ''}
       <div class="acts">${OB.claudeHow === 'token' ? `<span class="cmd">claude setup-token<button data-copy2="claude setup-token" aria-label="${esc(L.T('复制命令'))}">${ico('copy', 's14')}</button></span>` : `<button class="lnk" data-ob="openConsole">${L.T('打开 Anthropic 控制台')}</button>`}<span class="sp"></span>${later}<button class="btn pri" data-ob="sign:claude" data-enter ${busyNow ? 'disabled' : ''}><span class="lb">${L.T('验证')}</span></button></div>`;
   }
   if (p === 'codex') {
     const f = OB.flow.codex;
-    if (f && f.userCode) return head + `<p class="pd">${L.T('在打开的网页里登 ChatGPT，再输入下面这串码。打不开时先在 ChatGPT「设置 › 安全」里打开「设备码登录」。')}</p>
+    if (f && f.userCode) return head + `<p class="pd">${L.T('在打开的网页中登录 ChatGPT，然后输入下方的登录码。如无法登录，请先在 ChatGPT「设置 › 安全」中开启「设备码登录」。')}</p>
       <div class="pr2"><span class="addr" style="flex:1"><span class="u"><i>${esc(f.userCode)}</i></span><button class="btn sm" data-copy2="${esc(f.userCode)}"><span class="lb">${L.T('复制')}</span></button></span></div>
       <div class="linkline">${esc(f.verificationUrl || '')}</div>${errLine(p)}
-      <div class="acts"><span class="stline"><svg class="spin" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>${L.T('等你在浏览器里登录完…')}</span><span class="sp"></span><button class="btn ghost" data-ob="later">${L.T('稍后')}</button><button class="btn" data-ob="openFlow:codex">${ico('external', 's14')}<span class="lb">${L.T('打开登录页')}</span></button></div>`;
-    return head + `<p class="pd">${L.T('在浏览器里登一下 ChatGPT 账号，回来就能用。之后在设置里能再加几个号轮换。')}</p>${errLine(p)}
-      <div class="acts">${later}<span class="sp"></span><button class="btn pri" data-ob="sign:codex" ${busyNow ? 'disabled' : ''}><span class="lb">${L.T('用 ChatGPT 登录')}</span></button></div>`;
+      <div class="acts"><span class="stline"><svg class="spin" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>${L.T('正在等待浏览器登录…')}</span><span class="sp"></span><button class="btn ghost" data-ob="later">${L.T('稍后')}</button><button class="btn" data-ob="openFlow:codex">${ico('external', 's14')}<span class="lb">${L.T('打开登录页')}</span></button></div>`;
+    return head + `<p class="pd">${L.T('在浏览器中登录 ChatGPT 账号。之后可在设置中添加更多账号轮换使用。')}</p>${errLine(p)}
+      <div class="acts">${later}<span class="sp"></span><button class="btn pri" data-ob="sign:codex" ${busyNow ? 'disabled' : ''}><span class="lb">${L.T('使用 ChatGPT 登录')}</span></button></div>`;
   }
   if (p === 'agy') {
     const f = OB.flow.agy;
-    if (f && f.url) return head + `<p class="pd">${f.mode === 'cli' ? L.T('在打开的网页里登 Google 账号，授权完把浏览器最后跳到的地址（或页面上的授权码）粘到下面。') : L.T('在打开的网页里登 Google 账号，授权完这里会自己接上。')}</p>
+    if (f && f.url) return head + `${f.mode === 'cli' ? `<p class="pd">${L.T('在打开的网页中登录 Google 账号并授权，然后将浏览器最终跳转的地址或页面上的授权码粘贴到下方。')}</p>` : ''}
       <div class="linkline">${esc(f.url)}</div>
       ${f.mode === 'cli' ? `<div class="pr2"><input class="fld mono${OB.err.agy ? ' err' : ''}" data-agyin placeholder="http://localhost/…?code=…" spellcheck="false" autocomplete="off" aria-label="${esc(L.T('回调地址或授权码'))}"><button class="btn pri" data-ob="agyFinish" data-enter><span class="lb">${L.T('完成')}</span></button></div>` : ''}${errLine(p)}
-      <div class="acts">${f.mode === 'cli' ? '' : `<span class="stline"><svg class="spin" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>${L.T('等你在浏览器里登录完…')}</span>`}<span class="sp"></span>${later}<button class="btn" data-ob="openFlow:agy">${ico('external', 's14')}<span class="lb">${L.T('再打开一次')}</span></button></div>`;
-    return head + `<p class="pd">${L.T('在浏览器里登一下 Google 账号，回来就能用。之后在设置里能再加几个号轮换。')}</p>${errLine(p)}
-      <div class="acts">${later}<span class="sp"></span><button class="btn pri" data-ob="sign:agy" ${busyNow ? 'disabled' : ''}><span class="lb">${L.T('用 Google 登录')}</span></button></div>`;
+      <div class="acts">${f.mode === 'cli' ? '' : `<span class="stline"><svg class="spin" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>${L.T('正在等待浏览器登录…')}</span>`}<span class="sp"></span>${later}<button class="btn" data-ob="openFlow:agy">${ico('external', 's14')}<span class="lb">${L.T('重新打开')}</span></button></div>`;
+    return head + `<p class="pd">${L.T('在浏览器中登录 Google 账号。之后可在设置中添加更多账号轮换使用。')}</p>${errLine(p)}
+      <div class="acts">${later}<span class="sp"></span><button class="btn pri" data-ob="sign:agy" ${busyNow ? 'disabled' : ''}><span class="lb">${L.T('使用 Google 登录')}</span></button></div>`;
   }
-  if (p === 'dimensio') return head + `<p class="pd">${L.T('挑一家模型服务，填它的 API Key。之后在模型中心能再加别家。')}</p>
+  if (p === 'dimensio') return head + `<p class="pd">${L.T('选择模型服务并填写 API Key。之后可在模型中心添加其他服务。')}</p>
       <div class="chips" data-hl data-dmchips>${DM.map((x) => `<button class="${OB.dmPick === x.id ? 'on' : ''}" data-ob="dm:${x.id}">${esc(x.name())}</button>`).join('')}</div>
       <div class="pr2"><input class="fld mono${OB.err.dimensio ? ' err' : ''}" placeholder="${esc(L.T('{name} 的 API Key', { name: dmOf(OB.dmPick).name() }))}" data-dmin spellcheck="false" autocomplete="off"></div>${errLine(p)}
       <div class="acts"><span class="sp"></span>${later}<button class="btn pri" data-ob="sign:dimensio" data-enter ${busyNow ? 'disabled' : ''}><span class="lb">${L.T('验证')}</span></button></div>`;
-  return head + `<p class="pd">${L.T('图像、视频、配音、音乐都从这里出。两种接法选一个。')}</p>
+  return head + `<p class="pd">${L.T('选择一种连接方式。')}</p>
       <div class="seg" data-hl data-sthow role="radiogroup" style="margin-top:12px"><button role="radio" class="${OB.studioHow === 'key' ? 'on' : ''}" aria-checked="${OB.studioHow === 'key'}" data-ob="stHow:key">${L.T('Gemini API Key')}</button><button role="radio" class="${OB.studioHow === 'vertex' ? 'on' : ''}" aria-checked="${OB.studioHow === 'vertex'}" data-ob="stHow:vertex">${L.T('Google 云（Vertex）')}</button></div>
       ${OB.studioHow === 'key'
         ? `<div class="pr2"><input class="fld mono${OB.err.studio ? ' err' : ''}" placeholder="AIza…" data-stin spellcheck="false" autocomplete="off" aria-label="${esc(L.T('Gemini API Key'))}"></div>`
-        : `<p class="pd">${L.T('选一份 Google 云服务账号的 JSON 密钥文件（项目 ID 就在里面）。')}</p><input type="file" accept=".json,application/json" data-stfile hidden>`}
+        : `<p class="pd">${L.T('选择 Google 云服务账号的 JSON 密钥文件，项目 ID 将从文件中读取。')}</p><input type="file" accept=".json,application/json" data-stfile hidden>`}
       ${errLine(p)}
-      <div class="acts">${OB.studioHow === 'key' ? `<button class="lnk" data-ob="openAiStudio">${L.T('去 Google AI Studio 拿 Key')}</button>` : ''}<span class="sp"></span>${later}<button class="btn pri" data-ob="sign:studio" data-enter ${busyNow ? 'disabled' : ''}><span class="lb">${OB.studioHow === 'key' ? L.T('验证') : L.T('选择 JSON 文件…')}</span></button></div>`;
+      <div class="acts">${OB.studioHow === 'key' ? `<button class="lnk" data-ob="openAiStudio">${L.T('在 Google AI Studio 获取 API Key')}</button>` : ''}<span class="sp"></span>${later}<button class="btn pri" data-ob="sign:studio" data-enter ${busyNow ? 'disabled' : ''}><span class="lb">${OB.studioHow === 'key' ? L.T('验证') : L.T('选择 JSON 文件…')}</span></button></div>`;
 }
 const caretX = (tile) => tile.offsetLeft + tile.offsetWidth / 2;
 // 登录面板：第一次从卡片下面长出来（小三角对着那块卡）；换卡时三角滑过去、面板内容原地换
@@ -720,8 +720,8 @@ async function loadPages() {
     const accs = (acc && acc.accounts) || [];
     const tok = accs.find((a) => a.active && a.hasToken) || accs.find((a) => a.hasToken);
     const login = OB.server && OB.server.claude && OB.server.claude.login;
-    if (tok) { OB.st.claude = 'ready'; OB.info.claude = { short: L.T('订阅'), long: L.T('号池里有订阅令牌（尾号 {tail}）', { tail: tok.tokenTail || '—' }) }; }
-    else if (acc && /^(config|env|desktop)$/.test(acc.apiKeyMode || '')) { OB.st.claude = 'ready'; OB.info.claude = { short: 'API', long: L.T('用的是 Anthropic API Key') }; }
+    if (tok) { OB.st.claude = 'ready'; OB.info.claude = { short: L.T('订阅'), long: L.T('账号池中已有订阅令牌（尾号 {tail}）', { tail: tok.tokenTail || '—' }) }; }
+    else if (acc && /^(config|env|desktop)$/.test(acc.apiKeyMode || '')) { OB.st.claude = 'ready'; OB.info.claude = { short: 'API', long: L.T('当前使用 Anthropic API Key') }; }
     else if (login && OB.info.claude && OB.info.claude.login) { OB.st.claude = 'ready'; }
     else OB.st.claude = 'need';
   }
@@ -751,9 +751,9 @@ async function loadPages() {
 async function signedIn(p, agents) {
   try {
     if (p === 'codex') { const r = await api('codex.pool'); const a = (r.accounts || []).find((x) => x.loggedIn); return a ? { short: a.email || 'ChatGPT', long: L.T('已登录 ChatGPT（{who}）', { who: a.email || a.label || '—' }) } : null; }
-    if (p === 'agy') { const r = await api('agy.pool'); const a = (r.accounts || [])[0]; return a || r.localAuthed ? { short: (a && (a.email || a.label)) || 'Google', long: L.T('已登录 Google 账号（{who}）', { who: (a && (a.email || a.label)) || L.T('这台电脑上的') }) } : null; }
-    if (p === 'dimensio') { const r = await api('hub.get'); const s = (r.services || []).find((x) => (x.agents || []).includes('dimensio')); return s ? { short: s.name, long: L.T('已接上 {name}', { name: s.name }) } : null; }
-    if (p === 'studio') { const a = ((agents && agents.agents) || []).find((x) => x.id === 'studio'); return a && a.authed ? { short: '', long: L.T('已接上媒体服务') } : null; }
+    if (p === 'agy') { const r = await api('agy.pool'); const a = (r.accounts || [])[0]; return a || r.localAuthed ? { short: (a && (a.email || a.label)) || 'Google', long: L.T('已登录 Google 账号（{who}）', { who: (a && (a.email || a.label)) || L.T('此电脑') }) } : null; }
+    if (p === 'dimensio') { const r = await api('hub.get'); const s = (r.services || []).find((x) => (x.agents || []).includes('dimensio')); return s ? { short: s.name, long: L.T('已连接 {name}', { name: s.name }) } : null; }
+    if (p === 'studio') { const a = ((agents && agents.agents) || []).find((x) => x.id === 'studio'); return a && a.authed ? { short: '', long: L.T('已连接媒体服务') } : null; }
   } catch {}
   return null;
 }
@@ -781,10 +781,10 @@ async function installPage(p, btn) {
       const m = (list.modules || []).find((x) => x.id === MOD_ID[p]);
       OB.mods[p] = m || OB.mods[p];
       const j = m && m.job;
-      if (j && j.phase === 'error') { OB.err[p] = L.tr(j.error || L.T('没装上')); setSt(p, 'none'); refreshPanel(p); return; }
+      if (j && j.phase === 'error') { OB.err[p] = L.tr(j.error || L.T('安装失败')); setSt(p, 'none'); refreshPanel(p); return; }
       if (j) { show(j.phase === 'prepare' ? .06 : j.phase === 'install' ? .94 : j.total ? clamp(.06 + .86 * (j.received / j.total), .06, .92) : .3); continue; }
       if (m && (m.loaded || (m.pending && m.pending.action === 'install'))) break;
-      OB.err[p] = L.T('没装上'); setSt(p, 'none'); refreshPanel(p); return;
+      OB.err[p] = L.T('安装失败'); setSt(p, 'none'); refreshPanel(p); return;
     }
   }
   show(1);
@@ -823,35 +823,35 @@ async function signPage(p, btn) {
   if (p === 'claude') {
     const value = ($('[data-clin]', W.stage)?.value || '').trim().replace(/\s+/g, '');
     const kind = OB.claudeHow;
-    const shape = !value ? L.T('先填上订阅令牌或 API Key')
-      : kind === 'token' ? (/^sk-ant-api/i.test(value) ? L.T('这是 API Key，不是订阅令牌：切到「API Key」再填。') : !/^sk-ant-oat/i.test(value) ? L.T('这不像订阅令牌：应该以 sk-ant-oat01- 开头（claude setup-token 生成的那一长串）。') : '')
-      : (/^sk-ant-oat/i.test(value) ? L.T('这是订阅令牌，不是 API Key：切到「订阅令牌」再填。') : !/^sk-ant-/i.test(value) ? L.T('这不像 Anthropic API Key：应该以 sk-ant-api 开头。') : '');
+    const shape = !value ? L.T('请先填写订阅令牌或 API Key')
+      : kind === 'token' ? (/^sk-ant-api/i.test(value) ? L.T('这是 API Key，不是订阅令牌。请切换到「API Key」后填写。') : !/^sk-ant-oat/i.test(value) ? L.T('订阅令牌格式无效，应以 sk-ant-oat01- 开头（由 claude setup-token 生成）。') : '')
+      : (/^sk-ant-oat/i.test(value) ? L.T('这是订阅令牌，不是 API Key。请切换到「订阅令牌」后填写。') : !/^sk-ant-/i.test(value) ? L.T('Anthropic API Key 格式无效，应以 sk-ant-api 开头。') : '');
     if (shape) return fail(shape);
     busyOn(btn); setSt(p, 'busy');
     let chk = null;
     try { chk = await setup.checkClaude({ kind, value }); } catch (e) { chk = { verdict: 'unknown', error: errText(e) }; }
-    if (chk && chk.verdict === 'invalid') return fail(L.tr(chk.error || L.T('Anthropic 不认这个凭据')));
-    const warn = chk && chk.verdict === 'unknown' ? L.T('没能联网验证（{reason}），已先保存。进 bridge 后发一条消息试试。', { reason: L.tr(chk.error || '') }) : '';
+    if (chk && chk.verdict === 'invalid') return fail(L.tr(chk.error || L.T('Anthropic 未接受此凭据')));
+    const warn = chk && chk.verdict === 'unknown' ? L.T('在线验证失败：{reason}。凭据已保存，可进入 Bridge 后发送一条消息测试。', { reason: L.tr(chk.error || '') }) : '';
     try {
       if (kind === 'token') {
         const r = await api('claude.add', { label: 'Claude', token: value });
         if (r.id && !r.active) await api('claude.active', { id: r.id });
         OB.warn[p] = warn;
-        return ok({ short: L.T('订阅'), long: L.T('订阅令牌已加进号池（尾号 {tail}）', { tail: value.slice(-4) }) });
+        return ok({ short: L.T('订阅'), long: L.T('订阅令牌已添加到账号池（尾号 {tail}）', { tail: value.slice(-4) }) });
       }
       // API Key 只在配置文件里，改了要重启一次服务端
       const r = await setup.init({ claude: { kind: 'apiKey', value } });
       if (r && r.cancelled) return fail(L.tr(r.message || ''));
       OB.restarting = true; OB.awaiting = true; setBootChip('starting'); footFor(OB.step);
       OB.warn[p] = warn;
-      return ok({ short: 'API', long: L.T('已接上 Anthropic API Key（尾号 {tail}）', { tail: value.slice(-4) }) });
+      return ok({ short: 'API', long: L.T('已连接 Anthropic API Key（尾号 {tail}）', { tail: value.slice(-4) }) });
     } catch (e) { return fail(errText(e)); }
   }
   if (p === 'codex') {
     busyOn(btn); setSt(p, 'busy');
     let f;
     try { f = (await api('codex.loginStart', {})).flow; } catch (e) { return fail(errText(e)); }
-    if (!f || !f.flowId) return fail(L.T('没拿到登录码'));
+    if (!f || !f.flowId) return fail(L.T('无法获取登录码'));
     OB.flow.codex = f; unbusy(btn); refreshPanel(p);
     if (f.verificationUrl) openUrl(f.verificationUrl);
     return pollCodex(f.flowId);
@@ -860,7 +860,7 @@ async function signPage(p, btn) {
     busyOn(btn); setSt(p, 'busy');
     let r;
     try { r = await api('agy.oauthStart', {}); } catch (e) { return fail(errText(e)); }
-    if (!r.flowId || !r.url) return fail(L.T('没拿到登录地址'));
+    if (!r.flowId || !r.url) return fail(L.T('无法获取登录地址'));
     OB.flow.agy = r; unbusy(btn); refreshPanel(p);
     openUrl(r.url);
     if (r.mode !== 'cli') pollAgy(r.flowId);
@@ -868,14 +868,14 @@ async function signPage(p, btn) {
   }
   if (p === 'dimensio') {
     const key = ($('[data-dmin]', W.stage)?.value || '').trim();
-    if (!key) return fail(L.T('先填 API Key'));
+    if (!key) return fail(L.T('请先填写 API Key'));
     const pv = dmOf(OB.dmPick);
     busyOn(btn); setSt(p, 'busy');
     try {
       const det = await api('hub.detect', { draft: { baseUrl: pv.url, key } });
       const c = det.conn || {};
       const text = (det.models || []).filter((m) => m.kind === 'text');
-      if (!text.length) return fail(L.T('这个 Key 没列出可用的文本模型'));
+      if (!text.length) return fail(L.T('此 API Key 未返回可用的文本模型'));
       const r = await api('hub.create', {
         name: c.name || pv.name(), baseUrl: c.baseUrl || pv.url, kind: c.kind || 'openai',
         ...(c.authStyle ? { authStyle: c.authStyle } : {}), ...(Array.isArray(c.headers) && c.headers.length ? { headers: c.headers } : {}),
@@ -883,25 +883,25 @@ async function signPage(p, btn) {
         assign: text.slice(0, 24).map((m) => ({ id: m.id, agents: ['dimensio'] })),
       });
       const name = (r.service && r.service.name) || c.name || pv.name();
-      return ok({ short: name, long: L.T('已接上 {name} · {n} 个模型', { name, n: Math.min(text.length, 24) }) });
+      return ok({ short: name, long: L.T('已连接 {name} · {n} 个模型', { name, n: Math.min(text.length, 24) }) });
     } catch (e) { return fail(errText(e)); }
   }
   if (p === 'studio') {
     if (OB.studioHow === 'vertex') { $('[data-stfile]', W.stage)?.click(); return; }
     const key = ($('[data-stin]', W.stage)?.value || '').trim();
-    if (!key) return fail(L.T('先填 API Key'));
+    if (!key) return fail(L.T('请先填写 API Key'));
     busyOn(btn); setSt(p, 'busy');
-    return studioSave({ apiKey: key, test: true }, btn, ok, fail, L.T('已接上 Gemini API Key（尾号 {tail}）', { tail: key.slice(-4) }));
+    return studioSave({ apiKey: key, test: true }, btn, ok, fail, L.T('已连接 Gemini API Key（尾号 {tail}）', { tail: key.slice(-4) }));
   }
 }
 async function studioSave(body, btn, ok, fail, long) {
   try {
     const r = await api('vertex.set', body);
     const tr = r.test && (body.apiKey ? r.test.apiKey : r.test.vertex);
-    if (tr && tr.ok === false) return fail(L.tr(tr.error || tr.reason || L.T('Google 不认这个凭据')));
+    if (tr && tr.ok === false) return fail(L.tr(tr.error || tr.reason || L.T('Google 未接受此凭据')));
     const im = await api('studio.importVertex', {}).catch(() => null);
     const items = (im && im.items) || [];
-    if (items.length && !items.some((x) => x.ok)) return fail(L.tr(items[0].reason || L.T('媒体服务没导入成功')));
+    if (items.length && !items.some((x) => x.ok)) return fail(L.tr(items[0].reason || L.T('媒体服务导入失败')));
     return ok({ short: '', long });
   } catch (e) { return fail(errText(e)); }
 }
@@ -911,9 +911,9 @@ async function studioFile(file) {
   const fail = (msg) => { OB.err[p] = msg; unbusy(btn); setSt(p, 'need'); refreshPanel(p); };
   const ok = async (info) => { OB.info[p] = info; await busyDone(btn); setSt(p, 'ready'); const nx = nextPending(p); if (nx) { await sleep(360); setActive(nx); } else refreshPanel(p); };
   let text = '', proj = '';
-  try { text = await file.text(); proj = JSON.parse(text).project_id || ''; } catch { return fail(L.T('这不是一份服务账号 JSON')); }
+  try { text = await file.text(); proj = JSON.parse(text).project_id || ''; } catch { return fail(L.T('此文件不是服务账号 JSON')); }
   busyOn(btn); setSt(p, 'busy');
-  return studioSave({ credentials: text, ...(proj ? { project: proj } : {}), test: true }, btn, ok, fail, L.T('已接上 Google 云（{project}）', { project: proj || '—' }));
+  return studioSave({ credentials: text, ...(proj ? { project: proj } : {}), test: true }, btn, ok, fail, L.T('已连接 Google 云（{project}）', { project: proj || '—' }));
 }
 async function pollCodex(flowId) {
   for (;;) {
@@ -930,7 +930,7 @@ async function pollCodex(flowId) {
       return;
     }
     if (['failed', 'cancelled', 'expired'].includes(f.state)) {
-      OB.flow.codex = null; OB.err.codex = f.state === 'expired' ? L.T('登录码过期了，再点一次') : L.tr(f.error || L.T('没登上'));
+      OB.flow.codex = null; OB.err.codex = f.state === 'expired' ? L.T('登录码已过期，请重试') : L.tr(f.error || L.T('登录失败'));
       setSt('codex', 'need'); refreshPanel('codex');
       return;
     }
@@ -943,7 +943,7 @@ async function pollAgy(flowId) {
     let s;
     try { s = await api('agy.oauthStatus', { id: flowId }); } catch { continue; }
     if (s.status === 'done') { OB.flow.agy = null; agyDone(s.account); return; }
-    if (s.status === 'error' || s.status === 'expired') { OB.flow.agy = null; OB.err.agy = s.status === 'expired' ? L.T('授权过期了，再点一次') : L.tr(s.error || L.T('没登上')); setSt('agy', 'need'); refreshPanel('agy'); return; }
+    if (s.status === 'error' || s.status === 'expired') { OB.flow.agy = null; OB.err.agy = s.status === 'expired' ? L.T('授权已过期，请重试') : L.tr(s.error || L.T('登录失败')); setSt('agy', 'need'); refreshPanel('agy'); return; }
   }
 }
 function agyDone(a) {
@@ -954,7 +954,7 @@ function agyDone(a) {
 async function agyFinish(btn) {
   const f = OB.flow.agy, input = ($('[data-agyin]', W.stage)?.value || '').trim();
   if (!f) return;
-  if (!input) { OB.err.agy = L.T('先把地址或授权码粘进来'); refreshPanel('agy'); return; }
+  if (!input) { OB.err.agy = L.T('请先粘贴地址或授权码'); refreshPanel('agy'); return; }
   busyOn(btn);
   try { const r = await api('agy.oauthFinish', { flowId: f.flowId, input }); OB.flow.agy = null; await busyDone(btn); agyDone(r.account); }
   catch (e) { unbusy(btn); OB.err.agy = errText(e); refreshPanel('agy'); }
@@ -968,7 +968,7 @@ function cancelFlow(p) {
 
 /* ── 出门在外：临时地址当场申请；不知道要多久，就越走越慢，拿到了地址从模糊里显出来 ── */
 const paCall = (op, body) => {
-  if (typeof setup.publicAccess !== 'function') return Promise.reject(new Error(L.T('这个版本的客户端还不支持在这里设置公网访问')));
+  if (typeof setup.publicAccess !== 'function') return Promise.reject(new Error(L.T('当前版本的客户端不支持在此设置公网访问')));
   return setup.publicAccess({ op, body }).then((r) => { if (r && r.error && !r.mode) throw new Error(L.tr(r.error)); return r; });
 };
 const paLocked = () => Boolean(OB.pa && OB.pa.managedBy && OB.pa.managedBy.locked);
@@ -978,23 +978,23 @@ function pubHTML() {
   const opt = (m, b, s, extra = '', dis = false) => `<div class="opt${OB.pub === m ? ' on' : ''}" role="radio" tabindex="${dis ? -1 : 0}" aria-checked="${OB.pub === m}" aria-disabled="${dis}" data-ob="pub:${m}"><span class="rd"></span><span class="b"><b>${b}</b><span>${s}</span>${extra}</span></div>`;
   const quickRes = `<span class="res" data-pubres ${OB.pub === 'quick' && (OB.paBusy || (pa && pa.mode === 'quick')) ? '' : 'hidden'}>${quickResHTML()}</span>`;
   return `<div class="opts" data-opts role="radiogroup">
-      ${opt('quick', L.T('要，给我一个临时地址'), L.T('马上能用、不用注册；服务端重启后地址会变。'), quickRes, quickOff())}
-      ${opt('off', L.T('先不用，只在家里用'), L.T('手机和这台电脑在同一个网络里才连得上。之后在设置里随时打开。'))}
+      ${opt('quick', L.T('使用临时地址'), L.T('无需注册，即时可用；服务端重启后地址将变更。'), quickRes, quickOff())}
+      ${opt('off', L.T('仅在同一网络使用'), L.T('手机需与此电脑处于同一网络才能连接。可随时在设置中开启公网访问。'))}
     </div>
     ${paLocked() ? `<div class="fwarn" style="margin:10px 4px 0">${esc(L.tr(pa.hint || ''))}</div>` : ''}
     <div class="ferr" data-paerr ${OB.paErr ? '' : 'hidden'} style="margin:10px 4px 0">${esc(OB.paErr)}</div>
-    <div class="adv${OB.otherOpen ? ' open' : ''}"><button data-ob="other">${CHEV}<span>${L.T('其它方式')}</span><span class="v">${L.T('自己的域名、反向代理')}</span></button>
+    <div class="adv${OB.otherOpen ? ' open' : ''}"><button data-ob="other">${CHEV}<span>${L.T('其他方式')}</span></button>
       <div class="in" ${OB.otherOpen ? '' : 'hidden'}><div><div class="opts">
-        ${opt('token', L.T('自己的域名（Cloudflare 隧道）'), L.T('地址固定，需要一个托管在 Cloudflare 的域名。'),
-          `<span class="res" data-tokres ${OB.pub === 'token' ? '' : 'hidden'}><textarea class="fld mono" rows="2" data-tunneltok placeholder="${esc(L.T('隧道令牌 eyJ…'))}" spellcheck="false"></textarea><input class="fld mono" data-tunnelurl placeholder="https://bridge.example.com" style="margin-top:8px" spellcheck="false" value="${esc((pa && pa.configuredUrl) || '')}"><span class="stline" style="margin-top:8px">${L.T('隧道的 Public Hostname 服务填 http://localhost:{port}。', { port })}</span><span class="acts" style="display:flex;margin-top:10px"><span class="sp"></span><button class="btn sm pri" data-ob="pubSave:token"><span class="lb">${L.T('保存')}</span></button></span></span>`, paLocked())}
-        ${opt('manual', L.T('已有反向代理'), L.T('Nginx、Caddy 之类已经把你的域名转到这台电脑的 {port} 端口。', { port }),
+        ${opt('token', L.T('自有域名（Cloudflare 隧道）'), L.T('地址固定，需要托管在 Cloudflare 的域名。'),
+          `<span class="res" data-tokres ${OB.pub === 'token' ? '' : 'hidden'}><textarea class="fld mono" rows="2" data-tunneltok placeholder="${esc(L.T('隧道令牌 eyJ…'))}" spellcheck="false"></textarea><input class="fld mono" data-tunnelurl placeholder="https://bridge.example.com" style="margin-top:8px" spellcheck="false" value="${esc((pa && pa.configuredUrl) || '')}"><span class="stline" style="margin-top:8px">${L.T('请将隧道 Public Hostname 的服务设为 http://localhost:{port}。', { port })}</span><span class="acts" style="display:flex;margin-top:10px"><span class="sp"></span><button class="btn sm pri" data-ob="pubSave:token"><span class="lb">${L.T('保存')}</span></button></span></span>`, paLocked())}
+        ${opt('manual', L.T('已有反向代理'), L.T('已通过 Nginx、Caddy 等将域名转发到此电脑的 {port} 端口。', { port }),
           `<span class="res" data-manres ${OB.pub === 'manual' ? '' : 'hidden'}><input class="fld mono" data-manurl placeholder="https://bridge.example.com" spellcheck="false" value="${esc((pa && pa.configuredUrl) || '')}"><span class="acts" style="display:flex;margin-top:10px"><span class="sp"></span><button class="btn sm pri" data-ob="pubSave:manual"><span class="lb">${L.T('保存')}</span></button></span></span>`)}
       </div></div></div></div>`;
 }
 function quickResHTML() {
   const pa = OB.pa;
   if (pa && pa.mode === 'quick' && pa.status === 'running' && pa.url) return pubAddr(pa.url);
-  if (pa && pa.mode === 'quick' && pa.status === 'error' && !OB.paBusy) return `<span class="stline" style="color:var(--red)">${esc(L.tr(pa.hint || L.T('还没连上')))}</span>`;
+  if (pa && pa.mode === 'quick' && pa.status === 'error' && !OB.paBusy) return `<span class="stline" style="color:var(--red)">${esc(L.tr(pa.hint || L.T('未连接')))}</span>`;
   return `<span class="stline"><svg class="spin" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>${esc(pa && pa.hint && /cloudflared/.test(pa.hint) ? L.tr(pa.hint) : L.T('正在申请地址…'))}</span><span class="creep"><i></i></span>`;
 }
 const pubAddr = (url) => {
@@ -1032,7 +1032,7 @@ async function applyPub(body, btn) {
   if (btn) unbusy(btn);
   OB.paBusy = false;
   const ok = OB.pa && OB.pa.mode === body.mode && (body.mode === 'off' || OB.pa.status === 'running');
-  if (!ok && !OB.paErr && OB.pa && OB.pa.status === 'error') OB.paErr = L.tr(OB.pa.hint || L.T('还没连上'));
+  if (!ok && !OB.paErr && OB.pa && OB.pa.status === 'error') OB.paErr = L.tr(OB.pa.hint || L.T('未连接'));
   renderPubErr(); footFor(OB.step);
   if (res && res.isConnected) revealAddr(res);
   if (MODE === 'access') renderAccessAddrs();
@@ -1067,11 +1067,11 @@ async function waitPublic(inline) {
 async function savePubOther(kind, btn) {
   if (kind === 'token') {
     const tok = ($('[data-tunneltok]', W.stage)?.value || '').trim(), url = ($('[data-tunnelurl]', W.stage)?.value || '').trim();
-    if (!tok && !(OB.pa && OB.pa.hasToken)) { OB.paErr = L.T('先粘贴隧道令牌'); renderPubErr(); return; }
+    if (!tok && !(OB.pa && OB.pa.hasToken)) { OB.paErr = L.T('请先粘贴隧道令牌'); renderPubErr(); return; }
     return applyPub({ mode: 'token', ...(tok ? { token: tok } : {}), url }, btn);
   }
   const url = ($('[data-manurl]', W.stage)?.value || '').trim();
-  if (!url) { OB.paErr = L.T('先填对外地址'); renderPubErr(); return; }
+  if (!url) { OB.paErr = L.T('请先填写对外地址'); renderPubErr(); return; }
   return applyPub({ mode: 'manual', url }, btn);
 }
 
@@ -1093,28 +1093,28 @@ function pairHTML() {
 }
 function pairInfoHTML() {
   const tk = pair.tk, s = pair.status;
-  if (s === 'unsupported') return `<div class="lab">${L.T('扫码连接')}</div><div class="s">${L.T('这个版本的服务端还不支持扫码连接：用下面「访问信息」里的访问令牌登录。')}</div>`;
+  if (s === 'unsupported') return `<div class="lab">${L.T('扫码连接')}</div><div class="s">${L.T('当前版本的服务端不支持扫码连接，请使用下方「访问信息」中的访问令牌登录。')}</div>`;
   if (s === 'redeemed') {
     const who = pair.info && pair.info.kind === 'user' ? L.T('以成员身份登录 · 刚刚') : L.T('以管理员身份登录 · 刚刚');
     const canRevoke = pair.info && pair.info.revocable && Date.now() - pair.redeemedAt < PAIR_REVOKE_MS;
     return `<div class="lab">${L.T('已连接')}</div><div class="dev" style="margin-top:8px"><span class="ic">${ico('phone')}</span><span><b>${esc(L.tr((pair.info && pair.info.device) || '') || L.T('未知设备'))}</b><span>${who}</span></span></div>
-      <div class="acts"><button class="btn sm" data-ob="again"><span class="lb">${L.T('再连一台')}</span></button>${canRevoke ? `<button class="btn sm ghost" data-ob="revoke"><span class="lb">${L.T('不是你？撤销')}</span></button>` : ''}</div>`;
+      <div class="acts"><button class="btn sm" data-ob="again"><span class="lb">${L.T('连接其他设备')}</span></button>${canRevoke ? `<button class="btn sm ghost" data-ob="revoke"><span class="lb">${L.T('撤销连接')}</span></button>` : ''}</div>`;
   }
   const code = tk && s === 'pending' ? (tk.codeText || tk.code || '') : '···· ····';
   let line = '', cls = '';
-  if (s === 'loading' || !s) line = L.T('正在出码…');
+  if (s === 'loading' || !s) line = L.T('正在生成二维码…');
   else if (s === 'pending') {
     const left = Math.max(0, Math.round((pair.at + (tk.ttl || 180000) - Date.now()) / 1000));
-    line = L.T('{t} 后换新码，只能用一次。只给你自己的手机扫。', { t: left >= 60 ? Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') : String(left) });
-  } else if (s === 'revoked') line = L.T('已撤销这次连接');
-  else if (s === 'expired') line = L.T('二维码已过期，点「换一个」');
-  else if (s === 'error') { line = L.tr(pair.error || '') || L.T('没出成二维码'); cls = 'bad'; }
+    line = L.T('{t} 后更新配对码，仅可使用一次。请仅用本人手机扫描。', { t: Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') });
+  } else if (s === 'revoked') line = L.T('已撤销此连接');
+  else if (s === 'expired') line = L.T('二维码已过期，请点击「换一个」');
+  else if (s === 'error') { line = L.tr(pair.error || '') || L.T('生成二维码失败'); cls = 'bad'; }
   let host = '';
-  if (tk && s === 'pending' && tk.reachable === false) host = `<div class="s wrn">${L.T('这台服务器只允许本机访问，手机连不上：先打开公网访问，或允许局域网连接，再出码。')}</div>`;
-  else if (tk && s === 'pending' && tk.origin) host = `<div class="s">${L.T('手机会连到 {host}', { host: esc(String(tk.origin).replace(/^https?:\/\//, '')) })}</div>`;
+  if (tk && s === 'pending' && tk.reachable === false) host = `<div class="s wrn">${L.T('此服务器仅允许本机访问，手机无法连接。请开启公网访问或允许局域网连接后，再生成二维码。')}</div>`;
+  else if (tk && s === 'pending' && tk.origin) host = `<div class="s">${L.T('手机将连接到 {host}', { host: esc(String(tk.origin).replace(/^https?:\/\//, '')) })}</div>`;
   return `<div class="lab">${L.T('配对码')}</div><div class="code num" data-pcode>${esc(code)}</div><div class="s ${cls}" data-pline>${esc(line)}</div>${host}
     <div class="acts"><button class="btn sm" data-ob="newCode"><span class="lb">${L.T('换一个')}</span></button></div>
-    ${s === 'pending' ? `<div class="wait"><span class="dots"><i></i><i></i><i></i></span>${L.T('等手机扫码')}</div>` : ''}`;
+    ${s === 'pending' ? `<div class="wait"><span class="dots"><i></i><i></i><i></i></span>${L.T('等待手机扫码')}</div>` : ''}`;
 }
 function pairRender(soft) {
   const qr = $('[data-qr]'), info = $('[data-pinfo]');
@@ -1231,23 +1231,23 @@ async function pairRevoke(btn) {
 
 /* ── 访问信息：令牌、地址、别的电脑（收在「手机」一步的折叠里；「访问信息」小窗里直接摊开）── */
 function accessAdvHTML() {
-  return `<div class="adv" data-accadv style="margin-top:20px"><button data-ob="acc">${CHEV}<span>${L.T('访问信息')}</span><span class="v">${L.T('令牌、地址、别的电脑')}</span></button>
+  return `<div class="adv" data-accadv style="margin-top:20px"><button data-ob="acc">${CHEV}<span>${L.T('访问信息')}</span></button>
     <div class="in" hidden><div><div class="card kv" data-kv></div></div></div></div>`;
 }
 function kvHTML() {
   const a = OB.access;
-  if (!a) return `<div class="frow"><span class="k">${L.T('访问令牌')}</span><span class="v txt">${L.T('本机服务端还没设置好')}</span></div>`;
+  if (!a) return `<div class="frow"><span class="k">${L.T('访问令牌')}</span><span class="v txt">${L.T('本机服务端尚未配置')}</span></div>`;
   const row = (k, v, copy, extra = '') => `<div class="frow"><span class="k">${k}</span><span class="v"${extra}>${esc(v)}</span>${copy ? `<button class="btn sm" data-copy2="${esc(copy)}"><span class="lb">${L.T('复制')}</span></button>` : ''}</div>`;
   const pub = OB.pa && OB.pa.url;
   const lan = a.lan || [];
   const base = ((lan[0] && lan[0].url) || pub || a.local || '').replace(/\/+$/, '');
   return `<div class="frow"><span class="k">${L.T('访问令牌')}</span><span class="v" data-tokv>${OB.tokShown ? esc(a.token) : '••••••••••••••••••••'}</span><button class="btn sm" data-ob="tokShow"><span class="lb">${OB.tokShown ? L.T('隐藏') : L.T('显示')}</span></button><button class="btn sm" data-copy2="${esc(a.token)}"><span class="lb">${L.T('复制')}</span></button></div>
-    ${row(L.T('这台电脑'), a.local, a.local)}
+    ${row(L.T('此电脑'), a.local, a.local)}
     ${lan.map((x) => row(L.T('局域网'), x.url, x.url, ` title="${esc(x.name)}"`)).join('')}
     ${pub ? row(L.T('公网'), pub, pub) : ''}
     ${base ? row(L.T('安卓 App'), base + '/download/android', base + '/download/android') : ''}
-    <div class="frow"><span class="k">${L.T('别的电脑')}</span><span class="v txt">${L.T('装桌面客户端，第一次打开选「连接已有的服务器」，用访问令牌登录。')}</span></div>
-    ${!a.allowLan ? `<div class="frow"><span class="k"></span><span class="v txt">${L.T('只允许这台电脑连接：手机在同一网络里也打不开。要改，托盘「本机服务端 › 重新配置…」。')}</span></div>` : ''}`;
+    <div class="frow"><span class="k">${L.T('其他电脑')}</span><span class="v txt">${L.T('安装桌面客户端，首次打开时选择「连接已有的服务器」，并使用访问令牌登录。')}</span></div>
+    ${!a.allowLan ? `<div class="frow"><span class="k"></span><span class="v txt">${L.T('仅允许此电脑连接，同一网络中的手机也无法访问。如需更改，请在系统托盘中选择「本机服务端 › 重新配置…」。')}</span></div>` : ''}`;
 }
 async function loadAccess() {
   try { OB.access = await setup.access(); } catch { OB.access = null; }
@@ -1296,8 +1296,8 @@ function staticBridge() {
 function renderEdit(instant) {
   W.stage.innerHTML = `<div class="v">
     <div data-bootnote hidden></div>
-    <div class="st-h"><h2>${L.T('重新配置本机服务端')}</h2><p>${L.T('改完点「保存并重启服务」；没改的保持原样。分页的登录在 bridge 的设置里管。')}</p></div>
-    <div class="form-sec"><h3>${L.T('这台电脑当服务器')}</h3><div class="card">${advRowsHTML()}</div></div>
+    <div class="st-h"><h2>${L.T('重新配置本机服务端')}</h2></div>
+    <div class="form-sec"><h3>${L.T('本机服务端')}</h3><div class="card">${advRowsHTML()}</div></div>
     <div class="form-sec"><h3>Claude Code</h3><div class="signin" style="margin-top:0"><div class="panel">
       <div class="pd" style="margin-top:0">${esc(claudeNowText())}</div>
       <div class="seg" data-hl data-clhow role="radiogroup" style="margin-top:12px"><button role="radio" class="${OB.claudeHow === 'token' ? 'on' : ''}" aria-checked="${OB.claudeHow === 'token'}" data-ob="clHow:token">${L.T('订阅令牌')}</button><button role="radio" class="${OB.claudeHow === 'apiKey' ? 'on' : ''}" aria-checked="${OB.claudeHow === 'apiKey'}" data-ob="clHow:apiKey">${L.T('API Key')}</button></div>
@@ -1313,11 +1313,11 @@ function renderEdit(instant) {
 }
 function claudeNowText() {
   const c = OB.server && OB.server.claude;
-  if (!c) return L.T('留空就保持现在的 Claude 认证。');
-  if (c.apiKeyTail) return L.T('现在用的是 Anthropic API Key（尾号 {tail}）。留空就保持不变。', { tail: c.apiKeyTail });
-  if (c.tokens && c.activeHasToken) return L.T('号池里已有 {n} 个订阅令牌，当前用「{label}」。留空就保持不变。', { n: c.tokens, label: c.activeLabel || '—' });
-  if (c.login) return L.T('这台电脑登录过 Claude Code，不填也能用（用的就是那个账号）。');
-  return L.T('还没配 Claude 认证：填一个订阅令牌或 API Key。');
+  if (!c) return L.T('留空则保留当前的 Claude 认证。');
+  if (c.apiKeyTail) return L.T('当前使用 Anthropic API Key（尾号 {tail}）。留空则保持不变。', { tail: c.apiKeyTail });
+  if (c.tokens && c.activeHasToken) return L.T('订阅账号池中已有 {n} 个令牌，当前使用「{label}」。留空则保持不变。', { n: c.tokens, label: c.activeLabel || '—' });
+  if (c.login) return L.T('此电脑已登录 Claude Code，留空时将使用该账号。');
+  return L.T('尚未配置 Claude 认证，请输入订阅令牌或 API Key。');
 }
 function editFoot() {
   W.back.hidden = false; btnLabel(W.back, L.T('取消'));
@@ -1336,8 +1336,8 @@ async function saveEdit() {
   const changed = Number(OB.port) !== Number(def.port) || OB.lan !== (def.allowLan !== false) || Boolean(value);
   if (!changed) { try { await setup.enter(); } catch {} return; }
   if (value) {
-    const shape = kind === 'token' ? (/^sk-ant-api/i.test(value) ? L.T('这是 API Key，不是订阅令牌：切到「API Key」再填。') : !/^sk-ant-oat/i.test(value) ? L.T('这不像订阅令牌：应该以 sk-ant-oat01- 开头（claude setup-token 生成的那一长串）。') : '')
-      : (/^sk-ant-oat/i.test(value) ? L.T('这是订阅令牌，不是 API Key：切到「订阅令牌」再填。') : !/^sk-ant-/i.test(value) ? L.T('这不像 Anthropic API Key：应该以 sk-ant-api 开头。') : '');
+    const shape = kind === 'token' ? (/^sk-ant-api/i.test(value) ? L.T('这是 API Key，不是订阅令牌。请切换到「API Key」后填写。') : !/^sk-ant-oat/i.test(value) ? L.T('订阅令牌格式无效，应以 sk-ant-oat01- 开头（由 claude setup-token 生成）。') : '')
+      : (/^sk-ant-oat/i.test(value) ? L.T('这是订阅令牌，不是 API Key。请切换到「订阅令牌」后填写。') : !/^sk-ant-/i.test(value) ? L.T('Anthropic API Key 格式无效，应以 sk-ant-api 开头。') : '');
     if (shape) { OB.err.claude = shape; renderEdit(true); return; }
   }
   if (Number(OB.port) !== Number(def.port)) { await probePort(false); if (OB.portErr) return; }
@@ -1345,7 +1345,7 @@ async function saveEdit() {
   if (value) {
     let chk = null;
     try { chk = await setup.checkClaude({ kind, value }); } catch (e) { chk = { verdict: 'unknown', error: errText(e) }; }
-    if (chk && chk.verdict === 'invalid') { OB.editBusy = false; unbusy(W.next); OB.err.claude = L.tr(chk.error || L.T('Anthropic 不认这个凭据')); renderEdit(true); return; }
+    if (chk && chk.verdict === 'invalid') { OB.editBusy = false; unbusy(W.next); OB.err.claude = L.tr(chk.error || L.T('Anthropic 未接受此凭据')); renderEdit(true); return; }
   }
   OB.awaiting = true; OB.runtime = 'starting'; OB.bootErr = '';
   try {
@@ -1366,9 +1366,9 @@ function onEditReady() {
 
 function renderAccess(instant) {
   W.stage.innerHTML = `<div class="v">
-    <div class="st-h"><h2>${L.T('访问信息')}</h2><p>${L.T('把这些告诉要连过来的手机和电脑。')}</p></div>
+    <div class="st-h"><h2>${L.T('访问信息')}</h2></div>
     <div class="form-sec"><h3>${L.T('手机扫码连接')}</h3>${pairHTML()}</div>
-    <div class="form-sec"><h3>${L.T('出门在外')}</h3>${pubHTML()}</div>
+    <div class="form-sec"><h3>${L.T('公网访问')}</h3>${pubHTML()}</div>
     <div class="form-sec"><h3>${L.T('令牌与地址')}</h3><div class="card kv" data-kv>${kvHTML()}</div></div>
   </div>`;
   if (!instant) [...W.stage.firstElementChild.children].forEach((c, i) => anim(c, [{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], { dur: SP.move.dur, delay: 60 + i * 40, ease: SP.move.easing }));
@@ -1455,7 +1455,7 @@ async function obClick(e) {
     case 'restartNow': return scheduleRestart();
     case 'sign': return signPage(arg, b);
     case 'redo': OB.st[arg] = 'need'; OB.err[arg] = ''; OB.warn[arg] = ''; refreshTile(arg); return refreshPanel(arg);
-    case 'useLogin': OB.info.claude = { short: L.T('本机账号'), long: L.T('用这台电脑登录的 Claude Code 账号'), login: true }; setSt('claude', 'ready'); { const nx = nextPending('claude'); if (nx) setActive(nx); else refreshPanel('claude'); } return;
+    case 'useLogin': OB.info.claude = { short: L.T('本机账号'), long: L.T('使用此电脑已登录的 Claude Code 账号'), login: true }; setSt('claude', 'ready'); { const nx = nextPending('claude'); if (nx) setActive(nx); else refreshPanel('claude'); } return;
     case 'clHow': OB.claudeHow = arg; OB.err.claude = ''; return MODE === 'edit' ? renderEdit(true) : refreshPanel('claude');
     case 'stHow': OB.studioHow = arg; OB.err.studio = ''; return refreshPanel('studio');
     case 'dm': { OB.dmPick = arg; pick($('[data-dmchips]', W.stage), b); const i = $('[data-dmin]', W.stage); if (i) i.placeholder = L.T('{name} 的 API Key', { name: dmOf(arg).name() }); return; }
@@ -1564,11 +1564,11 @@ function makeMock() {
     'studio.importVertex': () => ({ items: [{ id: 'x', ok: true }] }),
   };
   return {
-    connection: { state: async () => ({ kind: '', configured: false, serverComponent: true, initialized: false }), set: async (p) => { await wait(600); return p.kind === 'remote' ? { ok: false, error: '连不上：getaddrinfo ENOTFOUND' } : { ok: true }; }, back: async () => ({ ok: true }) },   // i18n-ignore
+    connection: { state: async () => ({ kind: '', configured: false, serverComponent: true, initialized: false }), set: async (p) => { await wait(600); return p.kind === 'remote' ? { ok: false, error: '无法连接：getaddrinfo ENOTFOUND' } : { ok: true }; }, back: async () => ({ ok: true }) },   // i18n-ignore
     serverSetup: {
       state: async () => ({ initialized: MODE !== 'setup', lan: [{ address: '192.168.1.23', name: 'WLAN' }], defaults: { port: 8787, allowLan: true }, claude: { tokens: 0, login: false }, autostartDefault: true }),
       probePort: async ({ port }) => (Number(port) === 8787 ? { status: 'bridge', suggest: 8788 } : { status: 'free' }),
-      checkClaude: async ({ kind, value }) => (kind === 'apiKey' && /bad/.test(value) ? { verdict: 'invalid', error: 'Anthropic 不认这个 API Key（HTTP 401）：检查有没有复制完整、是不是已经删掉了。' } : { verdict: kind === 'token' ? 'unchecked' : 'valid' }),   // i18n-ignore
+      checkClaude: async ({ kind, value }) => (kind === 'apiKey' && /bad/.test(value) ? { verdict: 'invalid', error: 'Anthropic 拒绝了此 API Key（HTTP 401）。请检查是否完整复制，以及该 Key 是否已删除。' } : { verdict: kind === 'token' ? 'unchecked' : 'valid' }),   // i18n-ignore
       init: async (p) => { await wait(500); setTimeout(() => emit({ state: 'starting' }), 50); setTimeout(() => { if (p.port) pa.port = p.port; emit({ state: 'ready' }); }, 2400); return { token: 'DEMO', port: p.port || 8788 }; },
       access: async () => ({ token: 'bk_9f3c2a7e1d4b8a06c5e2', port: 8788, allowLan: true, local: 'http://127.0.0.1:8788/', lan: [{ address: '192.168.1.23', name: 'WLAN', url: 'http://192.168.1.23:8788/' }] }),
       publicAccess: async ({ op, body }) => { if (op === 'set') { await wait(400); pa = { ...pa, mode: body.mode, status: body.mode === 'off' ? 'stopped' : 'starting', url: '' }; if (body.mode === 'quick') setTimeout(() => { pa = { ...pa, status: 'running', url: 'https://calm-river-42.trycloudflare.com' }; }, 2200); else if (body.mode !== 'off') pa.status = 'running'; } return { ...pa }; },
