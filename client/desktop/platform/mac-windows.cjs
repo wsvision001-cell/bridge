@@ -26,6 +26,9 @@ const TITLE_PROBE_TIMEOUT_MS = 220;
 const TITLE_PROBE_MAX_MS = 300;
 const PROBE_DELAY_MS = 350;
 const MAX_DETAIL_LEN = 40;
+const CRASH_LOOP_WINDOW_MS = 120_000;
+const CRASH_LOOP_THRESHOLD = 2;
+const CRASH_RESTORE_TTL_MS = 30_000;
 const SESSION_ID_RE = /^[A-Za-z0-9._:-]{4,128}$/;
 
 // 仅匹配当前页面 / 会话线索所需的接口路径，避免截获 /api/stream SSE、静态资源或内置浏览器外网请求；
@@ -300,6 +303,111 @@ function routeActionFromSnapshot({
   return { action: 'open-page', page: effective };
 }
 
+/** 将 route-action 规整为稳定目标键，用于判定同一页面/会话是否在短时间内连崩。 */
+function routeActionKey(routeAction) {
+  if (!routeAction || typeof routeAction !== 'object') return 'home';
+  if (routeAction.action === 'open-session' && routeAction.func && routeAction.sessionId) {
+    return `session:${routeAction.func}:${routeAction.sessionId}`;
+  }
+  if (routeAction.action === 'open-page' && routeAction.page) {
+    return `page:${routeAction.page}`;
+  }
+  if (routeAction.action === 'open-routines') return 'routines';
+  return `action:${String(routeAction.action || 'home')}`;
+}
+
+/** macOS ARM64 上 V8 OOM 常表现为 reason='oom' 或 SIGTRAP（reason='crashed', exitCode=5）。 */
+function isLikelyMemoryCrash(details) {
+  if (!details || typeof details !== 'object') return false;
+  if (details.reason === 'oom') return true;
+  return details.reason === 'crashed' && Number(details.exitCode) === 5;
+}
+
+/**
+ * 渲染进程崩溃后的恢复策略（纯函数）：
+ *   · 窗口期内首次崩溃且崩溃前在非首页：重载后自动恢复到崩溃前的页面/会话（mode='restore'）；
+ *   · 窗口期内连续崩溃 ≥ threshold 次（含同目标或连续重入）：放弃原地恢复，安全停在首页防死循环（mode='stay-home'）；
+ *   · 原本就在首页且首次崩溃：直接留在首页不弹打扰通知（mode='home-only'）。
+ */
+function decideCrashRecovery(history = [], {
+  routeAction = null,
+  targetLabel = '',
+  details = null,
+  now = Date.now(),
+  windowMs = CRASH_LOOP_WINDOW_MS,
+  threshold = CRASH_LOOP_THRESHOLD,
+} = {}) {
+  const winMs = Math.max(1000, Number(windowMs) || CRASH_LOOP_WINDOW_MS);
+  const limit = Math.max(2, Number(threshold) || CRASH_LOOP_THRESHOLD);
+  const targetKey = routeActionKey(routeAction);
+  const pruned = (Array.isArray(history) ? history : []).filter((e) => e && typeof e.at === 'number' && now - e.at <= winMs);
+  const nextHistory = [
+    ...pruned,
+    { at: now, targetKey, reason: String(details?.reason || ''), exitCode: details?.exitCode ?? null },
+  ];
+  const recentCount = nextHistory.length;
+  const sameTargetCount = nextHistory.filter((e) => e.targetKey === targetKey).length;
+  const memorySuspected = isLikelyMemoryCrash(details);
+  const label = String(targetLabel || '').trim();
+
+  if (recentCount >= limit || sameTargetCount >= limit) {
+    return {
+      mode: 'stay-home',
+      targetKey,
+      routeAction: null,
+      label,
+      memorySuspected,
+      recentCount,
+      sameTargetCount,
+      nextHistory,
+    };
+  }
+  if (!routeAction) {
+    return {
+      mode: 'home-only',
+      targetKey: 'home',
+      routeAction: null,
+      label,
+      memorySuspected,
+      recentCount,
+      sameTargetCount,
+      nextHistory,
+    };
+  }
+  return {
+    mode: 'restore',
+    targetKey,
+    routeAction,
+    label,
+    memorySuspected,
+    recentCount,
+    sameTargetCount,
+    nextHistory,
+  };
+}
+
+/** 按崩溃恢复决策生成面向用户的系统通知文案（home-only 返回空串不打扰）。 */
+function crashNoticeText(decision) {
+  if (!decision || decision.mode === 'home-only') return '';
+  const target = String(decision.label || '').trim();
+  if (decision.mode === 'restore') {
+    return target
+      ? mt('页面异常重启，已自动恢复到「{target}」', { target })
+      : mt('页面异常重启，已自动恢复到崩溃前位置');
+  }
+  if (decision.mode === 'stay-home') {
+    if (decision.targetKey && decision.targetKey !== 'home' && target) {
+      return decision.memorySuspected
+        ? mt('「{target}」短时间内多次异常退出（可能因超长对话触发内存上限），已安全退回首页。建议新建对话继续。', { target })
+        : mt('「{target}」短时间内连续异常退出，已安全退回首页。', { target });
+    }
+    return decision.memorySuspected
+      ? mt('窗口短时间内多次异常退出（可能触发内存上限），已安全重新加载到首页。')
+      : mt('窗口短时间内连续异常退出，已重新加载到首页。');
+  }
+  return '';
+}
+
 /**
  * macOS Dock 点击激活策略：
  *   · 若主窗可见未最小化 → 让系统激活已有可见窗（不强抢焦点）；
@@ -398,6 +506,7 @@ const noopMacWindows = () => ({
   windowMenuItems: () => [],
   refreshDockMenu: () => false,
   onWindowsChanged: () => {},
+  onRendererGone: () => null,
   handleActivate: () => false,
   handleChromeAction: () => false,
   getTrackedState: () => null,
@@ -408,16 +517,24 @@ function createMacWindows({
   pageWinMgr, mainWin, serverOrigin, surfaceMain,
   onScreenshot = null,
   onMenuChange = () => {},
+  notify = () => {},
   log = () => {},
+  now = () => Date.now(),
   platform = process.platform,
   titleProbeTimeoutMs = TITLE_PROBE_TIMEOUT_MS,
   probeDelayMs = PROBE_DELAY_MS,
+  crashLoopWindowMs = CRASH_LOOP_WINDOW_MS,
+  crashLoopThreshold = CRASH_LOOP_THRESHOLD,
+  crashRestoreTtlMs = CRASH_RESTORE_TTL_MS,
 } = {}) {
   if (!shell.isMac(platform)) return noopMacWindows();
 
   const tracked = new Map();       // webContentsId -> { page, claudeSessionId, agySessionId, sessionTitle, appTitle, at }
   const attached = new WeakSet();  // BrowserWindow -> 已挂接标题同步与清理监听
   const probeTimers = new Map();   // webContentsId -> timer
+  const crashHistory = new Map();  // webContentsId -> Array<{ at, targetKey, reason, exitCode }>
+  const pendingRestore = new Map();// webContentsId -> { routeAction, targetKey, label, seedState, at }
+  const lastRestored = new Map();  // webContentsId -> { routeAction, targetKey, label, seedState, at }
   let observerInstalled = false;
   let menuTimer = null;
 
@@ -623,6 +740,9 @@ function createMacWindows({
         if (Number.isInteger(wcId) && wcId > 0) {
           clearProbeTimer(wcId);
           tracked.delete(wcId);
+          crashHistory.delete(wcId);
+          pendingRestore.delete(wcId);
+          lastRestored.delete(wcId);
         }
         onWindowsChanged();
       });
@@ -631,6 +751,25 @@ function createMacWindows({
     if (wc && typeof wc.on === 'function') {
       wc.on('did-finish-load', () => {
         if (!alive(w) || !isWindowOnServer(w)) return;
+        if (Number.isInteger(wcId) && wcId > 0) {
+          const pending = pendingRestore.get(wcId);
+          if (pending) {
+            pendingRestore.delete(wcId);
+            const t = now();
+            if (t - pending.at <= crashRestoreTtlMs && pending.routeAction) {
+              if (pending.seedState) tracked.set(wcId, { ...pending.seedState, at: t });
+              lastRestored.set(wcId, { ...pending, at: t });
+              try {
+                wc.send('window:route-action', pending.routeAction);
+                log(`[mac-windows] 渲染进程重载完成，已自动恢复到 ${pending.targetKey}`);
+                const msg = crashNoticeText({ mode: 'restore', label: pending.label });
+                if (msg) notify(msg);
+              } catch (error) {
+                log('[mac-windows] 投递崩溃恢复路由失败：' + (error?.message || error));
+              }
+            }
+          }
+        }
         syncWindowTitles();
         if (Number.isInteger(wcId) && wcId > 0) scheduleProbeByWcId(wcId);
         onWindowsChanged();
@@ -866,6 +1005,81 @@ function createMacWindows({
     }
   }
 
+  function onRendererGone(targetWin, details = null) {
+    if (!alive(targetWin) || !isWindowOnServer(targetWin)) return null;
+    if (details?.reason === 'clean-exit') return null;
+    const wcId = targetWin.webContents?.id;
+    if (!Number.isInteger(wcId) || wcId <= 0) return null;
+
+    const t = now();
+    const st = tracked.get(wcId) || null;
+    const pageKey = typeof targetWin.__pageKey === 'string' ? targetWin.__pageKey : '';
+    let routeAction = routeActionFromSnapshot({
+      page: st?.page || '',
+      pageKey,
+      claudeSessionId: st?.claudeSessionId || '',
+      agySessionId: st?.agySessionId || '',
+    });
+    let label = routeAction
+      ? formatWindowTitle({
+        page: st?.page || '',
+        pageKey,
+        sessionTitle: st?.sessionTitle || '',
+        appTitle: st?.appTitle || '',
+        isMain: false,
+      })
+      : '';
+    let seedState = routeAction ? {
+      page: normalizeRoutePage(st?.page) || normalizeRoutePage(pageKey) || 'home',
+      claudeSessionId: st?.claudeSessionId || '',
+      agySessionId: st?.agySessionId || '',
+      sessionTitle: st?.sessionTitle || '',
+      appTitle: st?.appTitle || '',
+    } : null;
+
+    // 若刚执行过自动恢复、页面还没来得及上报 /api/ui/state 就再次崩溃，归因到刚恢复的目标防止死循环
+    if (!routeAction) {
+      const recent = lastRestored.get(wcId);
+      if (recent && t - recent.at <= crashRestoreTtlMs) {
+        routeAction = recent.routeAction;
+        label = recent.label;
+        seedState = recent.seedState;
+      }
+    }
+
+    const decision = decideCrashRecovery(crashHistory.get(wcId) || [], {
+      routeAction,
+      targetLabel: label,
+      details,
+      now: t,
+      windowMs: crashLoopWindowMs,
+      threshold: crashLoopThreshold,
+    });
+    crashHistory.set(wcId, decision.nextHistory);
+
+    if (decision.mode === 'restore') {
+      pendingRestore.set(wcId, {
+        routeAction: decision.routeAction,
+        targetKey: decision.targetKey,
+        label: decision.label,
+        seedState,
+        at: t,
+      });
+      log(`[mac-windows] 渲染进程异常退出（${details?.reason || 'unknown'}），重载后将自动恢复到 ${decision.targetKey}`);
+    } else if (decision.mode === 'stay-home') {
+      pendingRestore.delete(wcId);
+      lastRestored.delete(wcId);
+      tracked.set(wcId, { page: 'home', claudeSessionId: '', agySessionId: '', sessionTitle: '', appTitle: '', at: t });
+      syncWindowTitles();
+      log(`[mac-windows] 渲染进程短时间内连续崩溃（${decision.recentCount} 次，目标=${decision.targetKey}），放弃原地恢复并退回首页`);
+      const msg = crashNoticeText(decision);
+      if (msg) {
+        try { notify(msg); } catch {}
+      }
+    }
+    return decision;
+  }
+
   function handleActivate() {
     const mgr = getMgr();
     const records = mgr && typeof mgr.getRecords === 'function'
@@ -910,6 +1124,7 @@ function createMacWindows({
     windowMenuItems,
     refreshDockMenu,
     onWindowsChanged,
+    onRendererGone,
     handleActivate,
     handleChromeAction,
     getTrackedState: (wcId) => tracked.get(wcId) || null,
@@ -930,6 +1145,13 @@ module.exports = {
   parseUiStateBody,
   extractRequestHint,
   routeActionFromSnapshot,
+  routeActionKey,
+  isLikelyMemoryCrash,
+  decideCrashRecovery,
+  crashNoticeText,
+  CRASH_LOOP_WINDOW_MS,
+  CRASH_LOOP_THRESHOLD,
+  CRASH_RESTORE_TTL_MS,
   decideActivate,
   windowListItems,
   dockMenuTemplate,

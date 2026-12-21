@@ -193,6 +193,14 @@ macWindows = macWindowsMod.createMacWindows({
   surfaceMain: () => surfaceWindow(),
   onScreenshot: () => { macScreenshot?.capture({ mode: 'region' }).catch((error) => log('[mac-screenshot] 截图失败：' + (error?.message || error))); },
   onMenuChange: () => installMacMenu(),
+  notify: (text) => {
+    if (!text) return;
+    try {
+      if (Notification.isSupported()) new Notification({ title: shellTitle(), body: String(text), silent: true }).show();
+    } catch (error) {
+      log('[mac-windows] 系统通知失败：' + (error?.message || error));
+    }
+  },
   log: (line) => log(line),
 });
 macScreenshot = macScreenshotMod.createMacScreenshot({
@@ -5270,6 +5278,7 @@ function createWindow(opts = null) {
     while (mainCrashTimes.length && now - mainCrashTimes[0] > 60_000) mainCrashTimes.shift();
     if (mainCrashTimes.length >= 3) { log('[window] 一分钟内已崩溃 3 次，不再自动重载（托盘「显示」或重新连接后再试）'); return; }
     mainCrashTimes.push(now);
+    macWindows.onRendererGone(win, details);
     const timer = setTimeout(() => { try { if (win && !win.isDestroyed()) win.webContents.reload(); } catch {} }, 1000);
     timer.unref?.();
   });

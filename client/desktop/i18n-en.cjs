@@ -593,6 +593,12 @@ module.exports = Object.freeze({
   'mac-menu::绿色': 'Green',
   'mac-menu::蓝色': 'Blue',
   'mac-menu::白色': 'White',
+  'mac-menu::页面异常重启，已自动恢复到「{target}」': 'Page restarted unexpectedly and was restored to “{target}”.',
+  'mac-menu::页面异常重启，已自动恢复到崩溃前位置': 'Page restarted unexpectedly and was restored to where you left off.',
+  'mac-menu::「{target}」短时间内多次异常退出（可能因超长对话触发内存上限），已安全退回首页。建议新建对话继续。': '“{target}” exited repeatedly (likely hitting the memory limit on a very long conversation). Returned safely to Home; consider starting a new conversation.',
+  'mac-menu::「{target}」短时间内连续异常退出，已安全退回首页。': '“{target}” exited repeatedly. Returned safely to Home.',
+  'mac-menu::窗口短时间内多次异常退出（可能触发内存上限），已安全重新加载到首页。': 'The window exited repeatedly (likely hitting the memory limit) and has been safely reloaded to Home.',
+  'mac-menu::窗口短时间内连续异常退出，已重新加载到首页。': 'The window exited repeatedly and has been reloaded to Home.',
 
   // —— macOS 自绘窗控的悬停提示（platform/window-chrome.cjs）——
   'window-controls::最小化': 'Minimize',

@@ -619,3 +619,151 @@ test('createMacWindows 动态标题：切页同步 setTitle、阻止服务端 pa
   sec1.emit('closed');
   assert.equal(ctrl.getTrackedState(20), null);
 });
+
+// —— 渲染进程崩溃自动恢复与连崩退回首页 ——
+
+test('decideCrashRecovery 与 crashNoticeText：首次崩溃恢复原页，窗口期内连崩退回首页并区分内存崩溃与中英文', () => {
+  assert.equal(mw.routeActionKey({ action: 'open-session', func: 'agy', sessionId: 'conv-1234' }), 'session:agy:conv-1234');
+  assert.equal(mw.routeActionKey({ action: 'open-page', page: 'studio' }), 'page:studio');
+  assert.equal(mw.routeActionKey({ action: 'open-routines' }), 'routines');
+  assert.equal(mw.routeActionKey(null), 'home');
+
+  assert.equal(mw.isLikelyMemoryCrash({ reason: 'oom' }), true);
+  assert.equal(mw.isLikelyMemoryCrash({ reason: 'crashed', exitCode: 5 }), true);
+  assert.equal(mw.isLikelyMemoryCrash({ reason: 'crashed', exitCode: 11 }), false);
+  assert.equal(mw.isLikelyMemoryCrash({ reason: 'killed', exitCode: 9 }), false);
+
+  const action = { action: 'open-session', func: 'agy', sessionId: 'conv-huge' };
+  // 首次崩溃 → 原地恢复
+  const d1 = mw.decideCrashRecovery([], {
+    routeAction: action,
+    targetLabel: 'Antigravity · 长会话',
+    details: { reason: 'crashed', exitCode: 5 },
+    now: 100_000,
+  });
+  assert.equal(d1.mode, 'restore');
+  assert.deepEqual(d1.routeAction, action);
+  assert.equal(d1.memorySuspected, true);
+  assert.equal(d1.recentCount, 1);
+
+  // 2 分钟内二次崩溃 → 触发连崩保护，退回首页
+  const d2 = mw.decideCrashRecovery(d1.nextHistory, {
+    routeAction: action,
+    targetLabel: 'Antigravity · 长会话',
+    details: { reason: 'crashed', exitCode: 5 },
+    now: 210_000,
+  });
+  assert.equal(d2.mode, 'stay-home');
+  assert.equal(d2.routeAction, null);
+  assert.equal(d2.memorySuspected, true);
+  assert.equal(d2.recentCount, 2);
+
+  // 超过 2 分钟窗口后再次崩溃 → 旧记录已过期，重新允许恢复
+  const d3 = mw.decideCrashRecovery(d2.nextHistory, {
+    routeAction: action,
+    targetLabel: 'Antigravity · 长会话',
+    details: { reason: 'crashed', exitCode: 11 },
+    now: 400_000,
+  });
+  assert.equal(d3.mode, 'restore');
+  assert.equal(d3.memorySuspected, false);
+  assert.equal(d3.recentCount, 1);
+
+  // 首页首次崩溃不打扰，连续崩溃给提示
+  const h1 = mw.decideCrashRecovery([], { routeAction: null, details: { reason: 'oom' }, now: 10_000 });
+  assert.equal(h1.mode, 'home-only');
+  assert.equal(mw.crashNoticeText(h1), '');
+  const h2 = mw.decideCrashRecovery(h1.nextHistory, { routeAction: null, details: { reason: 'oom' }, now: 20_000 });
+  assert.equal(h2.mode, 'stay-home');
+  assert.ok(mw.crashNoticeText(h2).includes('内存上限'));
+
+  // 英文文案不含漏翻中文
+  inLang('en', () => {
+    const enRestore = mw.crashNoticeText(d1);
+    const enLoopMem = mw.crashNoticeText(d2);
+    const enLoopGen = mw.crashNoticeText({ ...d2, memorySuspected: false });
+    const enHomeMem = mw.crashNoticeText(h2);
+    const enHomeGen = mw.crashNoticeText({ ...h2, memorySuspected: false });
+    for (const s of [enRestore, enLoopMem, enLoopGen, enHomeMem, enHomeGen]) {
+      assert.ok(s.length > 0);
+      assert.equal(CJK.test(s.replace(/长会话/g, '')), false, `unexpected CJK in: ${s}`);
+    }
+  });
+});
+
+test('createMacWindows.onRendererGone：首次崩溃重载后投递原路由，连崩退回首页并通知，非 macOS 无动作', () => {
+  let clock = 1_000_000;
+  const main = fakeWin({ id: 50, url: `${ORIGIN}/`, title: 'Bridge' });
+  let beforeReq = null;
+  const fakeSession = { webRequest: { onBeforeRequest: (_f, fn) => { beforeReq = fn; } } };
+  const notices = [];
+  const logs = [];
+  const ctrl = mw.createMacWindows({
+    app: { dock: { setMenu() {} } },
+    BrowserWindow: { getFocusedWindow: () => main },
+    Menu: { buildFromTemplate: (t) => ({ t }) },
+    session: () => fakeSession,
+    pageWinMgr: () => ({ getRecords: () => [], list: () => ({ items: [] }) }),
+    mainWin: () => main,
+    serverOrigin: () => ORIGIN,
+    notify: (msg) => notices.push(msg),
+    log: (line) => logs.push(line),
+    now: () => clock,
+    platform: 'darwin',
+    crashLoopWindowMs: 120_000,
+    crashRestoreTtlMs: 30_000,
+  });
+
+  ctrl.install();
+  ctrl.attachWindow(main, { isMain: true });
+
+  // 主窗进入 Antigravity 会话并写入标题线索
+  beforeReq({ webContentsId: 50, url: `${ORIGIN}/api/ui/state`, method: 'POST', uploadData: jsonUpload({ state: { page: 'agy' } }) }, () => {});
+  beforeReq({ webContentsId: 50, url: `${ORIGIN}/api/agy/session/conv-huge-01`, method: 'GET' }, () => {});
+
+  // clean-exit 忽略
+  assert.equal(ctrl.onRendererGone(main, { reason: 'clean-exit', exitCode: 0 }), null);
+
+  // 第一次崩溃（exitCode 5）→ 标记重载后恢复
+  const r1 = ctrl.onRendererGone(main, { reason: 'crashed', exitCode: 5 });
+  assert.equal(r1.mode, 'restore');
+  assert.deepEqual(r1.routeAction, { action: 'open-session', func: 'agy', sessionId: 'conv-huge-01' });
+
+  // 1 秒后重载完成 → 自动经 window:route-action 恢复原会话并通知
+  clock += 1500;
+  main.webContents.emit('did-finish-load');
+  assert.deepEqual(main.webContents.sent, [
+    ['window:route-action', { action: 'open-session', func: 'agy', sessionId: 'conv-huge-01' }],
+  ]);
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0].includes('自动恢复'));
+
+  // 模拟恢复中途页面短暂上报 home，紧接着 10 秒后又崩（仍在 30s 归因窗口与 120s 连崩窗口内）
+  clock += 10_000;
+  beforeReq({ webContentsId: 50, url: `${ORIGIN}/api/ui/state`, method: 'POST', uploadData: jsonUpload({ state: { page: 'home' } }) }, () => {});
+  const r2 = ctrl.onRendererGone(main, { reason: 'crashed', exitCode: 5 });
+  assert.equal(r2.mode, 'stay-home');
+  assert.equal(r2.targetKey, 'session:agy:conv-huge-01');
+  assert.equal(main.getTitle(), '首页（主窗口）');
+  assert.equal(notices.length, 2);
+  assert.ok(notices[1].includes('安全退回首页'));
+  assert.ok(notices[1].includes('内存上限'));
+
+  // 再次重载完成 → 不再投递 route-action，稳妥停在首页
+  clock += 1500;
+  main.webContents.emit('did-finish-load');
+  assert.equal(main.webContents.sent.length, 1);
+
+  // 过期的待恢复令牌不会误触发
+  clock += 200_000;
+  beforeReq({ webContentsId: 50, url: `${ORIGIN}/api/ui/state`, method: 'POST', uploadData: jsonUpload({ state: { page: 'claude' } }) }, () => {});
+  const r3 = ctrl.onRendererGone(main, { reason: 'crashed', exitCode: 11 });
+  assert.equal(r3.mode, 'restore');
+  clock += 35_000; // 超过 30s TTL
+  main.webContents.emit('did-finish-load');
+  assert.equal(main.webContents.sent.length, 1);
+
+  // 非 macOS 空操作
+  const winCtrl = mw.createMacWindows({ platform: 'win32' });
+  assert.equal(winCtrl.onRendererGone(main, { reason: 'crashed', exitCode: 5 }), null);
+});
