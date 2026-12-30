@@ -24,7 +24,6 @@
   import ClaudeResets from '../../components/ClaudeResets.svelte';   // 号池「重置卡」弹窗（与手机设置的账号页共用）
   import { SI, agentMark } from '../../lib/settingsIcons.js';
   import { pushBackLayer } from '../../lib/nav.js';
-  import { hasSilentUpdate } from '../../lib/appUpdate.js';
   import { wcoActive, wcoHeight } from '../chrome/wco.svelte.js';
   import DGroup from '../kit/DGroup.svelte';
   import DRow from '../kit/DRow.svelte';
@@ -46,7 +45,6 @@
   import '../../components/ClaudeCliStatus.svelte';
   // 设置 › Media Studio 的正文归 studio 扩展（components/studio/settings/），只经懒加载入口取，不许静态 import（2026-11-04）
   import { loadPage } from '../../modules/pages.js';
-  import { serverOnThisMachine } from '../../lib/nativeDesktop.js';
   import Customize from '../../components/ext/Customize.svelte';
   import HomeLayoutPanel, { HOME_GLYPH } from '../../components/settings/HomeLayoutPanel.svelte';   // 「主页」分区：Dock / 主页入口的顺序与显隐
   import PageGrantsPanel, { PAGE_GRANTS_GLYPH } from '../../components/settings/PageGrantsPanel.svelte';   // 「页面权限」分区：插件页面拿到的权限，逐项撤销
@@ -77,6 +75,8 @@
   import { createDeskGeneral, createDeskClaudePrefs, createDeskShortcuts, createDeskWallpaper } from './prefs.svelte.js';
   import { createDeskDispatch } from './dispatch.svelte.js';
   import { createDeskConnect } from './connect.svelte.js';
+  import { deviceRows, findable } from './rowConditions.js';
+  import { thisComputer } from '../../lib/devices.svelte.js';
   import { createDeskFeedback } from './feedback.svelte.js';
   import AccountSection from './AccountSection.svelte';
   import AgentSection from './AgentSection.svelte';
@@ -131,9 +131,9 @@
   const scCtl = typeof window !== 'undefined' ? window.BridgeDesktop?.shortcuts : null;
   const asCtl = typeof window !== 'undefined' ? window.BridgeDesktop?.autostart : null;
   // 服务进程桥（新壳才有）：走 IPC 不走 /api，**bridge 停着这一行照样能用**——
-  // 网页版服务端控制台那时连入口探针都过不去，这里是唯一还能把服务拉起来的入口。
+  // 网页里的「服务器管理」那时连入口探针都过不去，这里是唯一还能把服务拉起来的入口。
   const spCtl = typeof window !== 'undefined' ? window.BridgeDesktop?.serverProcess : null;
-  // 本机服务端的「访问信息」（访问令牌、局域网与公网地址）与「重新配置」：壳打开它自己的本地页，网页这边不碰令牌（新壳才有）
+  // 本机服务器的「访问信息」（访问令牌、局域网与公网地址）与「重新配置」：壳打开它自己的本地页，网页这边不碰令牌（新壳才有）
   const ssCtl = typeof window !== 'undefined' && typeof window.BridgeDesktop?.serverSetup?.open === 'function' ? window.BridgeDesktop.serverSetup : null;
   const dark = $derived(ui.theme !== 'light');
   const markSrc = (id) => agentMark(id, dark);
@@ -144,12 +144,12 @@
   const D = {
     get sec() { return sec; }, get clSub() { return clSub; }, navigate, subUp, get fl() { return fl; }, get dark() { return dark; }, get single() { return single; }, markSrc,
     get SEC_NAME() { return SEC_NAME; }, get SEC_TITLE() { return SEC_TITLE; }, openExtType, openRoutinesPage,
-    agCtl, scCtl, asCtl, spCtl, ssCtl, get verLine() { return ver.line; },
+    agCtl, scCtl, asCtl, spCtl, ssCtl, get verLine() { return ver.line; }, get finding() { return !!query.trim(); },
   };
   provideDesk(D);
   D.ag = createDeskAgents(D);
-  // 弹窗总闸：号池的添加 / 编辑 / 删除 / 重置卡、关最后一个 agent、退出登录、允许绕过权限模式（Claude 页「安全」组，打开前确认）
-  const anyModal = $derived(!!D.ag.acctForm || !!D.ag.acctDel || !!D.ag.acctResets || !!D.ag.agLast || D.acc.logoutAsk || D.clp.bypassAsk);
+  // 弹窗总闸：号池的添加 / 编辑 / 删除 / 重置卡、关最后一个 agent、退出登录、设置项放宽前的确认（允许绕过权限模式、关闭敏感操作须本人批准）
+  const anyModal = $derived(!!D.ag.acctForm || !!D.ag.acctDel || !!D.ag.acctResets || !!D.ag.agLast || D.acc.logoutAsk || !!D.clp.csAsk);
 
   // ═══ 侧栏导航：线稿图标（ico）或品牌标（brand），没有色块 ═══
   // 第三方插件的控制面板（清单 ui.panel）：侧栏单独一组，内容是插件自己的页面（PluginFrame，不透明源 iframe）
@@ -177,7 +177,7 @@
     [
       ...(D.ag.extOk ? [{ key: 'extensions', label: t('扩展'), ico: 'extensions', badge: me.pluginUpdates }] : []),
       ...(ags.policyOk && ags.multiUser ? [{ key: 'policy', label: t('额度与注册'), ico: 'policy' }] : []),
-      ...(pluginOn('devices') ? [{ key: 'devices', label: t('设备'), ico: 'localpc' }] : []),
+      ...(pluginOn('devices') ? [{ key: 'devices', label: t('我的设备'), ico: 'localpc' }] : []),
     ],
     pluginPanels.list.map((p) => ({ key: 'plg-' + p.id, label: panelTitle(p), ico: 'extensions' })),
     [
@@ -215,6 +215,9 @@
   // ═══ 设置搜索：扁平索引 → 过滤 → 跳区 + 行闪烁 ═══
   // 外观页下半截「壁纸」里的搜索条目：单页模式、壁纸插件关着时外观页不画那一截，这几条也不给搜
   const WP_FIND = new Set(['wallpaper', 'flux', 'wp-light', 'wp-dark', 'spatial', 'wp-clock', 'wp-tune']);
+  const NAV_KEYS = $derived(NAV_GROUPS.flat().map((n) => n.key));
+  // 各行此刻存不存在（rowConditions.js，与页面同一份判断）
+  const ROWS = $derived({ ...D.conn.rows, ...deviceRows(thisComputer) });
   const INDEX = $derived([
     // 搜索关键词（keys）也过 t()：英文界面换成英文关键词表，中英各自能搜到
     { sec: 'account', id: 'acct', label: t('账户'), keys: t('登录 注册 令牌 退出 用户 account') },
@@ -237,12 +240,14 @@
     // Claude 设置（注册表项；key 用来按身份过滤：管理员项 / shell 项别人搜不到）。keys 带官方英文词
     { sec: 'ag-claude', id: 'climit', key: 'autoContinueOnLimit', label: t('限额重置后自动继续'), keys: t('限额 续跑 auto-continue usage limit') },
     { sec: 'ag-claude', id: 'crestart', key: 'autoResumeOnRestart', label: t('自动恢复中断的对话'), keys: t('重启 崩溃 中断 续跑 自动继续 自动恢复 restart crash resume interrupted') },
+    { sec: 'ag-claude', id: 'cnetwork', key: 'autoResumeOnNetwork', label: t('网络恢复后自动继续'), keys: t('断网 网络 中断 续跑 自动继续 自动恢复 network offline resume') },
     { sec: 'ag-claude', id: 'cdef-perm', key: 'permissionMode', label: t('权限模式'), keys: t('手动 接受编辑 计划 自动 permission mode') },
     { sec: 'ag-claude', id: 'cdef-style', key: 'outputStyle', label: t('输出风格'), keys: t('简洁 讲解 学习 主动 output style concise') },
     { sec: 'ag-claude', id: 'cviz', key: 'inlineVisualizations', label: t('对话内交互图表'), keys: t('图表 示意图 inline visualizations') },
     { sec: 'ag-claude', id: 'cwf', key: 'enableWorkflows', label: t('动态工作流'), keys: t('工作流 并行 Ultracode dynamic workflows') },
     // 子 agent 调用策略：Claude 分区里的就地子页（sub），点了直达子页
     { sec: 'ag-claude', sub: 'dispatch', id: 'cdispatch', label: t('子 agent 调用策略'), keys: t('子 agent 模型 推理强度 effort 性价比 图谱 判定线 策略 档位 工作流 Ultracode 新会话 subagent dispatch policy') },
+    { sec: 'ag-claude', id: 'csteps', key: 'phoneOperatorMaxTurns', label: t('手机操作员步数上限'), keys: t('手机操控 子 agent 轮次 phone operator max turns') },
     { sec: 'ag-claude', id: 'cflag', key: 'switchModelsOnFlag', label: t('消息被拦截时自动切换模型'), keys: t('安全栅门 拒答 暂停 拦截 切换模型 switch models flagged') },
     { sec: 'ag-claude', id: 'cplan', key: 'planClearContext', label: t('批准计划时可清空上下文'), keys: t('计划 清空上下文 plan clear context') },
     { sec: 'ag-claude', id: 'cqto', key: 'questionTimeout', label: t('Claude 提问无人回答时'), keys: t('提问 超时 question timeout') },
@@ -332,15 +337,25 @@
       { sec: 'ag-codex', id: 'cx-summary', label: t('Codex 推理摘要'), keys: t('Codex 思考 推理 摘要 reasoning summary') },
       { sec: 'ag-codex', id: 'cx-member', label: t('Codex 成员默认设置'), keys: t('Codex 成员 注册用户 默认设置 审批 沙盒 member defaults') },
       { sec: 'ag-codex', id: 'cx-ask', label: t('Codex 请求用户输入'), keys: t('Codex 提问 问我 request user input question') },
+      { sec: 'ag-codex', id: 'cx-askwait', label: t('Codex 提问后等待回答'), keys: t('Codex 提问 暂停 等待回答 wait for answer') },
       { sec: 'ag-codex', id: 'cx-goals', label: t('Codex 目标'), keys: t('Codex 目标 无人值守 续跑 goal') },
+      { sec: 'ag-codex', id: 'cx-memory', label: t('Codex 记忆'), keys: t('从工具对话中生成记忆') + ' ' + t('查看记忆') + ' memory MCP' },
+      { sec: 'ag-codex', id: 'cx-desktop', label: t('桌面端导入与同步'), keys: t('自动同步') + ' ' + t('从 Codex 桌面端导入') },
+      ...[['baseStyle', t('基础风格和语气')], ['warmth', t('亲和力')], ['enthusiasm', t('热情程度')], ['formatting', t('标题和列表')], ['emoji', t('表情符号')]]
+        .map(([id, title]) => ({ sec: 'ag-codex', id: 'cx-' + id, label: 'Codex ' + title, keys: t('个性化') + ' ' + id })),
       { sec: 'ag-codex', id: 'cx-instructions', label: t('Codex 自定义指令'), keys: t('Codex 指令 提示词 系统提示 AGENTS.md custom instructions') },
       { sec: 'ag-codex', id: 'cx-idle', label: t('Codex 空闲进程回收'), keys: t('Codex 进程 空闲 停止 内存 idle app-server') },
       { sec: 'ag-codex', id: 'cx-maxruns', label: t('Codex 单人并发轮次上限'), keys: t('Codex 成员 单人 并发 并发轮次 上限 同时 max runs') },
       { sec: 'ag-codex', id: 'cx-ext', label: t('Codex 技能与连接器'), keys: t('Codex 技能 连接器 MCP 扩展 skills connectors') },
     ] : []),
     { sec: 'ag-codex', id: 'cx-pet', label: t('Codex 吉祥物'), keys: t('Codex 外观 吉祥物 宠物 角色 精灵 pet mascot appearance') },
+    { sec: 'ag-codex', id: 'cx-splitUltra', label: t('独立显示 Ultra 开关'), keys: 'Codex ' + t('推理强度') + ' ' + t('自动并行处理') },
     { sec: 'ag-codex', id: 'cx-sound', label: t('Codex 完成提示音'), keys: t('Codex 外观 提示音 声音 通知 试听 sound chime notification') },
     { sec: 'ag-codex', id: 'cx-haptics', label: t('Codex 输出时触感反馈'), keys: t('Codex 外观 震动 触感 触感反馈 流式输出 手机 haptics vibration') },
+    { sec: 'ag-codex', id: 'cx-promptSuggestions', label: 'Codex ' + t('输入建议'), keys: t('提示词 预测 下一句 Tab 补全 填入') },
+    { sec: 'ag-codex', id: 'cx-brief', label: t('Codex 简略信息流'), keys: t('工具调用 分组 折叠 工作记录') },
+    { sec: 'ag-codex', id: 'cx-tokenUsage', label: t('本轮 Token 消耗'), keys: 'Codex ' + t('用量') },
+    { sec: 'ag-codex', id: 'cx-tokenSpeed', label: t('Token 平均输出速度'), keys: 'Codex tok/s' },
     { sec: 'ag-codex', id: 'cx-archived', label: t('Codex 已归档的对话'), keys: t('Codex 归档 恢复 删除 archived chats') },
     // Media Studio（正文是懒加载的 studio 扩展；id 对应它里面的行，搜索跳过去闪一下）。Gemini 设置分区删了，搜 Gemini / Vertex 落到这里
     { sec: 'studio', id: 'st-import', label: t('从 Vertex 导入'), keys: t('Gemini Vertex Google 云凭据 服务账号 API Key OpenRouter 本机图像模型 导入 import') },
@@ -387,39 +402,30 @@
     { sec: 'appearance', id: 'wp-clock', label: t('随时间变化'), keys: t('明暗 自动 时间 昼夜 白天 夜里') },
     { sec: 'appearance', id: 'wp-tune', label: t('壁纸参数'), keys: t('月尘 颗粒 扩散 旋涡 光束 雾 丁达尔 调节') },
     { sec: 'connect', id: 'addr', label: t('服务器地址'), keys: t('连接 电脑 域名') },
-    { sec: 'connect', id: 'pairconnect', label: t('手机扫码连接'), keys: t('二维码 配对码 手机 扫码 连接 App') },
+    { sec: 'connect', id: 'pairconnect', label: t('添加设备'), keys: t('二维码 配对码 手机 扫码连接 扫码登录 连接 App') },
     { sec: 'connect', id: 'route', label: t('当前线路'), keys: t('隧道 局域网 lan') },
+    { sec: 'connect', id: 'lines', label: t('线路管理'), keys: t('线路 备用线路 公网 域名 反向代理 证书 测速 分享链接') },
     { sec: 'connect', id: 'update', label: t('检查更新'), keys: t('版本 升级') },
     { sec: 'connect', sub: 'changelog', id: 'changelog', label: t('更新日志'), keys: t('版本 更新内容 改了什么 新功能 版本历史') },
-    { sec: 'connect', id: 'server-update', label: t('服务端更新'), keys: t('服务器 版本 升级 GitHub') },
+    { sec: 'connect', id: 'server-update', label: t('服务器更新'), keys: t('服务端 服务器 版本 升级 GitHub') },
     { sec: 'connect', id: 'auto-update', label: t('自动检查更新'), keys: t('自动 更新') },
     { sec: 'connect', id: 'public', label: t('公网地址'), keys: t('外网 域名 example') },
-    { sec: 'connect', id: 'srvadmin', label: t('服务端控制台'), keys: t('admin 管理') },
-    { sec: 'connect', id: 'srvproc', label: t('Bridge 服务进程'), keys: t('启动 停止 重启 服务 进程 掉线 隧道') },
-    { sec: 'connect', id: 'quitconfirm', label: t('退出前确认'), keys: t('退出 关闭 停止 本机服务端 quit') },
-    { sec: 'connect', id: 'keeponline', label: t('插电时保持在线'), keys: t('睡眠 休眠 唤醒 电源 常驻 在线 本机服务端 sleep awake') },
-    { sec: 'connect', id: 'srvaccess', label: t('本机服务端访问信息'), keys: t('访问令牌 token 局域网 地址 公网 重新配置 端口') },
+    { sec: 'connect', id: 'srvadmin', label: t('服务器管理'), keys: t('服务端 控制台 管理台 admin 管理') },
+    { sec: 'connect', id: 'srvproc', label: t('本机服务器运行状态'), keys: t('Bridge 服务 服务端 启动 停止 重启 进程 日志 掉线 隧道') },
+    { sec: 'connect', id: 'quitconfirm', label: t('退出前确认'), keys: t('退出 关闭 停止 本机服务器 服务端 quit') },
+    { sec: 'connect', id: 'keeponline', label: t('插电时保持在线'), keys: t('睡眠 休眠 唤醒 电源 常驻 在线 本机服务器 服务端 sleep awake') },
+    { sec: 'connect', id: 'srvaccess', label: t('本机服务器访问信息'), keys: t('服务端 访问令牌 token 局域网 地址 公网 重新配置 端口') },
     { sec: 'help', id: 'feedback', label: t('提交反馈'), keys: t('问题 建议 截图') },
     { sec: 'help', id: 'fbup', label: t('同时向 {to} 发送用户反馈', { to: D.fb.fbDest.to }), keys: t('反馈 推送 开发者 汇总 关闭') },
-  ].filter((e) => !e.sec.startsWith('ag-') || D.ag.agentRows.some((a) => 'ag-' + a.id === e.sec))
-   .filter((e) => e.sec !== 'studio' || D.ag.studioOn)
-   .filter((e) => e.sec !== 'model-hub' || D.ag.mhOn)
-   .filter((e) => e.id !== 'st-providers' || !(hub.ok && hub.v2 && !hub.studioErr))   // 有总览时这两样在模型中心管，并进了上面 mh 那条
+  ].filter((e) => findable(e, { sections: NAV_KEYS, rows: ROWS, shortcuts: D.sc.scState.items.map((i) => i.id) }))
+   .filter((e) => e.id !== 'st-providers' || hub.member || !(hub.ok && hub.v2 && !hub.studioErr))   // 管理员有总览时这两样在模型中心管，并进了上面 mh 那条；成员的照旧在 Media Studio 页里
    .filter((e) => e.id !== 'fbup' || (D.fb.fbUp?.admin && D.fb.fbUp.mode !== 'inbox' && !D.fb.fbUp.reason))   // 跟反馈页上开关的出现条件一致
    .filter((e) => e.id !== 'admin-access' || me.kind === 'user')
-   .filter((e) => e.sec !== 'page-grants' || me.kind !== 'none')   // 跟侧栏入口的出现条件一致，不然搜得到、点进去又被弹回通用
-   .filter((e) => e.sec !== 'extensions' || (D.ag.extOk && (!D.ag.extMember || e.id === 'ext-skill')))   // 成员只有技能
-   .filter((e) => !single || e.sec !== 'home')
+   .filter((e) => e.sec !== 'extensions' || !D.ag.extMember || e.id === 'ext-skill')   // 成员只有技能
    .filter((e) => !(single || !pluginOn('wallpapers')) || !WP_FIND.has(e.id))   // 跟外观页里「壁纸」那一截的出现条件一致
-   .filter((e) => e.id !== 'auto-update' || hasSilentUpdate())
-   .filter((e) => e.id !== 'server-update' || (me.kind === 'admin' && !(hasSilentUpdate() && serverOnThisMachine())))   // 跟「服务端更新」那一组的出现条件一致
-   .filter((e) => e.id !== 'quitconfirm' || (D.conn.spPrefs?.managed && typeof D.conn.spPrefs.confirmQuit === 'boolean'))   // 跟「连接与更新」里那一行的出现条件一致
-   .filter((e) => e.id !== 'keeponline' || (D.conn.spPrefs?.managed && typeof D.conn.spPrefs.keepOnline === 'boolean'))
-   .filter((e) => e.id !== 'srvaccess' || (D.conn.spPrefs?.managed && ssCtl))
    .filter((e) => !e.key || visible(e.key))
    .filter((e) => e.id !== 'cdispatch' || D.dsp.dpShown)   // 跟「对话」组里那一行的出现条件一致
    .filter((e) => e.id !== 'ddispatch' || dimReady())   // 跟 dimensio 分区里那一行的出现条件一致
-   .filter((e) => e.sec !== 'policy' || (ags.policyOk && ags.multiUser))
    .filter((e) => !e.id.startsWith('ak-') || pluginOn('agent-api'))   // 跟「Agent 接入」页里两块各自的出现条件一致
    .filter((e) => !e.id.startsWith('mc-') || pluginOn('connector')));
   const SECNAME = $derived(Object.fromEntries([['account', t('账户')], ...NAV_GROUPS.flat().map((n) => [n.key, n.label])]));
@@ -493,7 +499,7 @@
   // home = 侧栏左上角那枚「主页 / 返回」钮：人在子页里也直接关设置，不先退一层（Esc 与系统返回才逐层退）
   function back(home = false) {
     if (closing) return;
-    if (anyModal) { D.ag.acctForm = null; D.ag.acctDel = null; D.ag.acctResets = null; D.ag.agLast = null; D.acc.logoutAsk = false; D.clp.bypassAsk = false; return; }
+    if (anyModal) { D.ag.acctForm = null; D.ag.acctDel = null; D.ag.acctResets = null; D.ag.agLast = null; D.acc.logoutAsk = false; D.clp.csAsk = null; return; }
     // 模型中心的浮层（App 根上，盖在设置上）开着：它自己登记了返回层就轮不到这里；没登记（还在懒加载）时兜底先关它，别把底下的设置一起关掉
     if (hubUi.sheet) { closeHubSheet(); return; }
     // 就地子页（子 agent 调用策略、更新日志）开着：先退回所在分区
@@ -761,12 +767,12 @@
             <DButton variant="ghost" onclick={() => { D.ag.agLast = null; }}>{t('取消')}</DButton>
             <DButton variant="danger" onclick={async () => { const x = D.ag.agLast; D.ag.agLast = null; await setAgentOn(x, false); }}>{tc('开关', '关闭')}</DButton>
           </div>
-        {:else if D.clp.bypassAsk}
-          <h3>{t('允许绕过权限模式？')}</h3>
-          <p>{t('跳过所有权限检查，使 Claude 不间断地工作，适用于修复 lint 错误、生成样板代码等任务。允许 Claude 执行任意命令存在风险，可能导致数据丢失、系统损坏或数据泄露（例如提示注入攻击）。')}</p>
+        {:else if D.clp.csAsk}
+          <h3>{D.clp.csAsk.title}</h3>
+          <p>{D.clp.csAsk.body}</p>
           <div class="dacts">
-            <DButton variant="ghost" onclick={() => { D.clp.bypassAsk = false; }}>{t('取消')}</DButton>
-            <DButton variant="danger" onclick={D.clp.confirmBypass}>{t('允许')}</DButton>
+            <DButton variant="ghost" onclick={() => { D.clp.csAsk = null; }}>{t('取消')}</DButton>
+            <DButton variant="danger" onclick={D.clp.confirmCs}>{D.clp.csAsk.yes}</DButton>
           </div>
         {:else if D.acc.logoutAsk}
           <h3>{t('退出登录？')}</h3>

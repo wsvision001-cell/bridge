@@ -18,9 +18,12 @@
   import { isFrozenNow } from '../../lib/poolFreeze.svelte.js';
   import { loadPage } from '../../modules/pages.js';
   import { S as CS, changed, label as csLabel, options as csOptions, resetVal, setVal, val, valueLabel, visible } from '../../lib/claudeSettingsView.js';
-  import { accLabel, activateAccount, agentById, ags, apiKeyNote, hhmm, loadUsage, moveAccount, setAccountFreeze, planPill, poolResetAt, poolResetIn, resetsLeft, routeLogSub, routeLogTitle, routeStrategies, routerStrategy, runRowSub, runRowTitle, runningText, setRouter, smartRouting, usageTone, visibleClaudeAccounts, whyText } from '../../lib/agentSettings.svelte.js';
+  import { accLabel, activateAccount, agentById, ags, apiKeyNote, hhmm, loadUsage, moveAccount, setAccountFreeze, planPill, poolResetAt, poolResetIn, resetsLeft, routeLogSub, routeLogTitle, routeStrategies, routerStrategy, runRowSub, runRowTitle, runningText, setRouter, smartRouting, termsPending, usageTone, visibleClaudeAccounts, whyText } from '../../lib/agentSettings.svelte.js';
   import { cs } from '../../lib/claudeSettings.svelte.js';
-  import { pluginOn, prefs, savePrefs } from '../../lib/state.svelte.js';
+  import { me, pluginOn, prefs, savePrefs } from '../../lib/state.svelte.js';
+  import { fetchMyUsage } from '../../lib/me.js';
+  import { canOwnAccount } from '../../lib/quotaLimit.js';
+  import { host as shellHost, openInNew } from '../../settings/index.js';
   import { t, tr } from '../../lib/i18n.js';
   import { SI } from '../../lib/settingsIcons.js';
 
@@ -30,6 +33,10 @@
   const id = $derived(D.sec.slice(3));
   const a = $derived(agentById(id));
   const clAccounts = $derived(visibleClaudeAccounts());
+  // 成员：服务器允许时能登录自己的账号，那一页只在新版设置里
+  let mine = $state.raw(/** @type {any} */ (null));
+  const ownOk = $derived(canOwnAccount(mine, id));
+  if (me.kind === 'user') fetchMyUsage().then((r) => { mine = r; }).catch(() => {});
   // 枚举项的控件：短的用分段，其余下拉（宽度照官方：一般 160，无关任务 220）
   const SEGMENTED = new Set(['worktreeBaseRef', 'attribution']);
   const SELECT_W = { newSessionPolicy: '220px', crossSessionInbound: '180px' };
@@ -75,8 +82,10 @@
   </DGroup>
 {/if}
 
+{#if id === 'claude'}<ClaudeCliStatus />{/if}
+{#if ownOk}<DGroup><DRow title={t('自己的账号')} sub={shellHost.fetching ? t('正在加载…') : ''} onclick={() => openInNew(`agents/${id}/accounts`)} /></DGroup>{/if}
+
 {#if id === 'claude'}
-  <ClaudeCliStatus />
   {#if ags.poolOk}
     <div class="ghd">
       <h3>{t('订阅账号池')}</h3>
@@ -94,6 +103,8 @@
               <div class="pname">
                 <b>{accLabel(acc.label)}</b>
                 {#if planPill(u?.plan)}<span class="pill">{planPill(u.plan)}</span>{/if}
+                <!-- 没同意更新后的消费者条款、被 CLI 拒绝启动的号（号池自动避开它）：去 claude.ai 同意后跑通一轮或「设为当前」即消失 -->
+                {#if termsPending(acc.id)}<span class="pill" title={t('需在 claude.ai 同意新版条款')}>{t('待同意条款')}</span>{/if}
                 <!-- 冻结的号：只标冻结（它不接新请求，也就没有「使用中」「在跑」可言） -->
                 {#if frz}<FrozenTag {acc} />
                 <!-- 智能分派下没有「全局在用的号」：标这个号上在跑几个任务 -->
@@ -180,9 +191,14 @@
     </DGroup>
   {/if}
 
-  <!-- 服务意外重启时：上一条命没跑完的轮，服务恢复后自动接着做（src/runtime/restart-resume.mjs） -->
-  <DGroup label={t('服务意外重启时')}>
+  <!-- 服务器意外重启时：上一条命没跑完的轮，服务恢复后自动接着做（src/runtime/restart-resume.mjs） -->
+  <DGroup label={t('服务器意外重启时')}>
     {@render crow('autoResumeOnRestart', 'crestart')}
+  </DGroup>
+
+  <!-- 网络中断时：断在网络上的轮，网络恢复后自动接着做（src/runtime/net-resume.mjs） -->
+  <DGroup label={t('网络中断时')}>
+    {@render crow('autoResumeOnNetwork', 'cnetwork')}
   </DGroup>
 
   <!-- 新会话默认：会话里可以单独改（模式菜单 / 加号菜单的输出风格） -->
@@ -219,6 +235,7 @@
         </svg>
       </div>
     {/if}
+    {@render crow('phoneOperatorMaxTurns', 'csteps')}
     {@render crow('switchModelsOnFlag', 'cflag')}
     {@render crow('planClearContext', 'cplan')}
     {@render crow('questionTimeout', 'cqto')}
@@ -306,7 +323,7 @@
     </DGroup>
     <!-- 安全：危险项置底；打开「绕过」走确认框（{#key} 让取消后开关弹回原位） -->
     <DGroup label={t('安全')}>
-      {#key clp.bypassAsk}{@render crow('allowBypass', 'cbypass')}{/key}
+      {#key clp.csAsk}{@render crow('allowBypass', 'cbypass')}{/key}
       {@render crow('allowAutoMode', 'cauto')}
       {@render crow('allowMemberAutoMode', 'cmauto')}
     </DGroup>

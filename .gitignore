@@ -7,8 +7,14 @@ web/dist/
 
 # secrets & local config (token / oauthToken / geminiApiKey live here)
 config.json
+# 安装时写的渠道声明（scripts/server/channel.mjs）
+/bridge-build.json
+/bridge-build.json.*.tmp
 # config.json 的手工备份（键名同 config.json：令牌、oauthToken、各家 key、号池）
 config.json.bak*
+# 写配置时的临时文件（内容同 config.json）：进程恰好在改名之前被结束会留下
+config.json.tmp
+config.json.*.tmp
 .env
 # 贡献者自己的 agent 规则（CONTRIBUTING / AGENTS.md：只对自己有用的写这里，不提交）
 CLAUDE.local.md
@@ -61,6 +67,7 @@ agy-history/
 agy-calls/
 vertex-history/
 codex-history/
+# 公开聊天快照已移除；旧数据根里可能还留着访客的对话，别让它进提交
 chat-snapshots/
 chat-snapshots.json
 claude-projects.json
@@ -91,7 +98,7 @@ collab-agents.json
 collab-agents.json.tmp
 # 共用记忆的台账与清单（按账号、按记忆目录落盘，见 src/collab/memory/ledger.mjs）
 collab-memory/
-# 快照对话：当前那只一次性桶的指针 + 桶本身（用户数据，见 src/claude-quick.mjs）
+# 临时对话：当前那只一次性桶的指针 + 桶本身（用户数据，见 src/claude-quick.mjs）
 claude-quick.json
 quickchat/
 agy-response.md
@@ -106,11 +113,14 @@ status.json
 # 5 小时限额重置后自动继续的待续会话（含重放用的身份头，见 src/runtime/limit-resume.mjs）
 claude-limit-resume.json
 claude-limit-resume.json.tmp
-# 设置 › Claude › 运行组件的更新进度与结果（空闲安装脚本 scripts/idle-restart.ps1 -SdkVersion 写，见 src/runtime/harness-version/claude.mjs）
+# 设置 › Claude Code › 高级 › 运行组件的更新进度与结果（空闲安装脚本 scripts/idle-restart.ps1 -SdkVersion 写，见 src/runtime/harness-version/claude.mjs）
 /harness-update/
 # 服务意外重启后待自动继续的会话（同样含重放用的身份头，见 src/runtime/restart-resume.mjs）
 claude-restart-resume.json
 claude-restart-resume.json.tmp
+# 网络中断后待自动继续的会话（同样含重放用的身份头，见 src/runtime/net-resume.mjs）
+claude-net-resume.json
+claude-net-resume.json.tmp
 # 会话 ↔ 拉取请求绑定台账（含 Auto-fix 唤醒用的身份头，见 src/runtime/pr-monitor.mjs）
 claude-session-prs.json
 claude-session-prs.json.tmp
@@ -127,10 +137,13 @@ claude-session-prs.json.tmp
 # Media Studio 的媒体服务：配置 + 加密的 Key / 服务账号、个人设置、任务记录（modules/studio/server/providers.mjs）
 /studio-providers/
 ctx-usage.json
+/draft-context.json
 code-stats-cache.json
 code-stats-cache.json.tmp
 usage-stats-cache.json
 usage-stats-cache.json.tmp
+usage-ledger.sqlite*
+usage-ledger.json*
 local-pc-broker.json
 desktop-host.json
 remote-control.state.json
@@ -164,6 +177,8 @@ memory/.workspace-isolation-migrated
 /devices.json
 /device-forwards.json
 /phone-clients.json
+# 手机性能监控传上来的记录（src/runtime/perf/）
+/perf-log/
 cloudflared-bridge.yml.bak-*
 
 # runtime state: checkpoint-rewind pending marker
@@ -193,3 +208,27 @@ crashdumps/
 *.heapsnapshot
 # 无头浏览器的持久配置档（runtime/claude-browser.mjs profileDirFor：主机身份的网站登录态）；数据根 = 程序根时落在这里
 /browser-profile/
+
+# 数据根 = 程序根时落在仓库里的运行数据（凭据、会话与策略状态、dimensio 记忆）。不是源码；
+# 主目录是几条会话共用的工作树，按目录 add 时这些文件不能被带进提交。
+/secrets/
+/agent-device-links.json
+/browser-isolated.json
+/claude-rates/
+/connector/
+/desktop-mirror.json
+/dispatch-chart/
+/dispatch-policy.json
+/dispatch-policy.dimensio.json
+/dispatch-policy.codex.json
+/dispatch-policy.agy.json
+/plugin-sessions.json
+/background-sessions.json
+/plugins.json.bak-*
+/project-memory/
+/harness/session-family.json
+/harness/prefs.json
+/harness/memory/
+
+# 发版执行者拷包时的临时文件：拷到一半被结束会留在主目录，不能被按目录 add 带进提交
+*.apk.release-tmp

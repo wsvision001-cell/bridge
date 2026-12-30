@@ -102,6 +102,7 @@ test('安装器退出码说人话；成功（0）与未知码不额外说', () =
   assert.equal(gate.installerExitText(0), '');
   assert.equal(gate.installerExitText(99), '');
   assert.match(gate.installerExitText(7), /占着安装目录/);
+  assert.match(gate.installerExitText(5), /被其他程序占用/);
   assert.match(gate.installerExitText(-2), /没能按时退出/);
 });
 
@@ -291,3 +292,285 @@ test('小助手真跑：看见作废标记（壳已退回老路自己起了安�
     assert.equal(fs.existsSync(relaunched), false, '作废了还拉起');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+// —— 更新状态：落盘的只用来展示，「有没有下载在跑」只认本进程内存 ——
+const cmpVer = (a, b) => {
+  const n = (s) => String(s || '').split('.').map(Number);
+  const x = n(a); const y = n(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
+  return 0;
+};
+const leftover = (state, facts = {}) => gate.leftoverState(state, { current: '1.0.0', compare: cmpVer, fileExists: () => true, receipt: null, now: 1_000_000_000, ...facts });
+
+test('启动对账：上个进程留下的「下载中」一律作废，主包与扩展都是', () => {
+  assert.deepEqual(leftover({ state: 'downloading', version: '1.1.0', module: 'agy', pct: 0 }), { action: 'reset', state: 'none' });
+  assert.deepEqual(leftover({ state: 'downloading', version: '1.1.0', pct: 43 }), { action: 'reset', state: 'none' });
+  // 认不出的状态（更新版的客户端写的、文件坏了）也不留
+  assert.deepEqual(leftover({ state: 'verifying' }), { action: 'reset', state: 'none' });
+  assert.deepEqual(leftover(null), { action: 'reset', state: 'none' });
+  for (const state of ['none', 'error', 'failed']) assert.equal(leftover({ state }), null);
+  // 没装成之后用户自己下安装包装上了：不再挂着「安装已中止」；还没装上的照留
+  assert.deepEqual(leftover({ state: 'failed', attempted: '1.0.0' }), { action: 'reset', state: 'none' });
+  assert.equal(leftover({ state: 'failed', attempted: '1.1.0' }), null);
+});
+
+test('启动对账：可以装 / 等空闲 / 交接中，都看安装包还在不在', () => {
+  const file = 'C:/x/setup.exe';
+  assert.equal(leftover({ state: 'ready', file }), null);
+  assert.deepEqual(leftover({ state: 'ready', file }, { fileExists: () => false }), { action: 'reset', state: 'none' });
+  assert.deepEqual(leftover({ state: 'ready' }), { action: 'reset', state: 'none' });
+  for (const state of ['waiting-idle', 'handing-off']) {
+    assert.deepEqual(leftover({ state, file }), { action: 'reset', state: 'ready' });
+    assert.deepEqual(leftover({ state, file }, { fileExists: () => false }), { action: 'reset', state: 'none' });
+  }
+});
+
+test('启动对账：安装中——版本到了算装成；回执没到先等，满 10 分钟才判没装成', () => {
+  const now = 1_000_000_000;
+  const st = { state: 'installing', attempted: '1.1.0', receipt: 'C:/x/receipt.json', launchedAt: now - 2 * 60_000 };
+  assert.deepEqual(leftover(st, { current: '1.1.0' }), { action: 'installed' });
+  assert.deepEqual(leftover(st, { receipt: { exit: 7 } }), { action: 'failed' });
+  assert.deepEqual(leftover(st), { action: 'wait' });
+  assert.deepEqual(leftover({ ...st, launchedAt: now - 10 * 60_000 }), { action: 'failed' });
+  // 系统时间往回拨过：等多久说不准，不等
+  assert.deepEqual(leftover({ ...st, launchedAt: now + 60_000 }), { action: 'failed' });
+  // 旧版写的（没有 launchedAt）、没经小助手的（没有回执路径）：当场判
+  assert.deepEqual(leftover({ ...st, launchedAt: undefined }), { action: 'failed' });
+  assert.deepEqual(leftover({ ...st, receipt: '' }), { action: 'failed' });
+  assert.deepEqual(leftover({ state: 'installing' }), { action: 'reset', state: 'none' });
+});
+
+test('判忙只看内存：光有落盘的「下载中」不算忙', () => {
+  assert.equal(gate.updateBusy({ state: 'downloading' }), '');
+  assert.equal(gate.updateBusy({ state: 'none' }), '');
+  for (const flag of ['downloading', 'remoteBusy', 'pendingInstall', 'installLaunching', 'settling']) {
+    assert.equal(gate.updateBusy({ [flag]: true, state: 'none' }), 'working', flag);
+  }
+  assert.equal(gate.updateBusy({ pendingInstall: {}, state: 'waiting-idle' }), 'waiting');
+  assert.equal(gate.updateBusy({ pendingInstall: {}, state: 'handing-off' }), 'working');
+});
+
+test('单飞：并发两次只跑一次；抛错先收尾再放锁，之后还能再来', async () => {
+  let runs = 0; let settle;
+  const errors = [];
+  const flight = gate.singleFlight(() => { runs++; return new Promise((resolve, reject) => { settle = { resolve, reject }; }); },
+    (error) => errors.push([error.message, flight.active]));
+  assert.equal(flight.active, false);
+  const first = flight.start();
+  assert.equal(flight.active, true);
+  assert.equal(flight.start(), first);
+  assert.equal(runs, 1);
+  settle.reject(new Error('EPERM'));
+  await assert.rejects(first, /EPERM/);
+  assert.deepEqual(errors, [['EPERM', true]]);
+  assert.equal(flight.active, false);
+  const second = flight.start();
+  settle.resolve('ok');
+  assert.equal(await second, 'ok');
+  assert.equal(runs, 2);
+  // 同步抛的也一样
+  const sync = gate.singleFlight(() => { throw new Error('boom'); });
+  await assert.rejects(sync.start(), /boom/);
+  assert.equal(sync.active, false);
+});
+
+// main.cjs 整份 require 要 Electron，这里把更新那几段原文取出来，放进假环境里跑一遍接线
+function mainUpdater(home, { state, mods = {}, rename = fs.promises.rename, download, latest = '1.1.0', fetchVersion, setTimer = setTimeout } = {}) {
+  const src = fs.readFileSync(path.join(__dirname, 'main.cjs'), 'utf8').replace(/\r\n/g, '\n');
+  const cut = (name, re) => {
+    const m = re.exec(src);
+    assert.ok(m, `main.cjs 里找不到 ${name}`);
+    return m[0];
+  };
+  const fn = (name) => cut(name, new RegExp(`^(?:async )?function ${name}\\([\\s\\S]*?^}`, 'm'));
+  const top = (name) => cut(name, new RegExp(`^(?:let|const) ${name} = (?:.*;(?: *//.*)?$|[\\s\\S]*?^}\\)*;)`, 'm'));
+  const calls = { downloads: 0, installs: [], logs: [], spawned: [], quits: 0 };
+  const file = path.join(home, 'updates', 'state.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(state));
+  const env = {
+    fs, path, UPDATE_STATE_PATH: file, CLIENT_HOME: home,
+    // 起安装器那一段：小助手与子进程都是假的，一起就报「好了」
+    updateGate: { ...gate, relaunchHelper: () => ({ file: 'helper', args: [], cancel: path.join(home, 'cancel') }), writeHelperFiles: () => {} },
+    process: { platform: 'win32', pid: 1, env: {}, execPath: 'shell.exe' },
+    macShell: { selfUpdates: () => true },
+    app: { isPackaged: true, quit: () => { calls.quits++; } }, serverSpec: () => ({ kind: 'remote' }), stopBridge: () => {}, clearPendingInstall: () => {},
+    spawn: (exe) => { calls.spawned.push(exe); return { once: (event, cb) => { if (event === 'exit') setImmediate(cb, 0); }, on: () => {}, kill: () => {} }; },
+    fsp: { ...fs.promises, rename },
+    setTimeout: setTimer,
+    log: (line) => calls.logs.push(line),
+    t: (s) => s, broadcast: () => {}, notifyUpdated: () => {}, isAttach: () => false, hostsLocalServer: () => false, publicAddr: { kind: '' },
+    capabilityBase: () => 'http://relay.test/d/x', currentVersion: () => ({ version: '1.0.0' }), updateProxyFor: () => '',
+    fetch: async () => ({ ok: true, json: async () => ({ version: (await fetchVersion?.()) || latest, size: 4, sha256: 'aa', modules: mods }) }),
+    installedModuleIds: () => Object.keys(mods), stageModulePackage: () => {},
+    installUpdate: async (opts) => { calls.installs.push(opts); return { ok: true }; },
+    updateDownload: {
+      fileSha256: async () => 'aa', maskUrl: (u) => u,
+      downloadInstaller: async (o) => {
+        calls.downloads++;
+        if (download) await download(o);
+        fs.writeFileSync(o.partial, 'data');
+        return { total: 4, ranged: true, resumedBytes: 0, digest: 'aa', source: o.urls[0] };
+      },
+    },
+  };
+  const body = [
+    fn('lazyObject'), 'let isQuitting = false;', `let updateState = JSON.parse(fs.readFileSync(UPDATE_STATE_PATH, 'utf8'));`,
+    ...['remoteUpdateBusy', 'updateSettling', 'RECEIPT_POLL_MS', 'pendingInstall', 'installLaunching', 'UPDATE_WORKERS', 'UPDATE_CHUNK_BYTES', 'installReady', 'downloadFlight'].map(top),
+    ...['setUpdate', 'handoffFree', 'compareVersions', 'updateBusyNow', 'reconcileInstall', 'checkUpdate', 'downloadUpdate', 'runDownloadUpdate', 'downloadModuleUpdates', 'remoteUpdate', 'launchInstallerNow'].map(fn),
+    'return { reconcileInstall, checkUpdate, downloadUpdate, remoteUpdate, launchInstallerNow, state: () => updateState };',
+  ].join('\n');
+  return { ...new Function(...Object.keys(env), body)(...Object.values(env)), calls, onDisk: () => JSON.parse(fs.readFileSync(file, 'utf8')) };
+}
+async function withHome(run) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-upd-'));
+  try { await run(home); } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}
+
+test('下载到一半退出：再启动时复位，本机与远程都能重新下完', () => withHome(async (home) => {
+  const state = { state: 'downloading', version: '1.1.0', module: 'agy', pct: 0, received: 0, total: 9 };
+  const u = mainUpdater(home, { state, mods: { agy: { file: 'agy.zip', size: 4, sha256: 'aa' } } });
+  u.reconcileInstall();
+  assert.equal(u.onDisk().state, 'none');
+  assert.equal((await u.downloadUpdate()).state, 'ready');
+  assert.equal(u.calls.downloads, 2);
+
+  const r = mainUpdater(home, { state });
+  r.reconcileInstall();
+  assert.equal((await r.remoteUpdate()).status, 'downloading');
+  for (let i = 0; i < 200 && !r.calls.installs.length; i++) await new Promise((done) => setTimeout(done, 5));
+  assert.equal(r.calls.installs.length, 1);
+}));
+
+test('下完之后那几步抛错：状态落到 error，同一进程里能接着重试', () => withHome(async (home) => {
+  let broken = true;
+  const u = mainUpdater(home, {
+    state: { state: 'none' },
+    rename: async (...a) => { if (broken) throw new Error('EPERM: rename'); return fs.promises.rename(...a); },
+  });
+  await assert.rejects(u.downloadUpdate(), /EPERM/);
+  assert.equal(u.onDisk().state, 'error');
+  assert.match(u.onDisk().error, /EPERM/);
+  broken = false;
+  assert.equal((await u.downloadUpdate()).state, 'ready');
+}));
+
+test('真在下载时：再点不重下、远程回 busy、查更新不冲掉进度', () => withHome(async (home) => {
+  let release; let started; let version = '1.1.0';
+  const begun = new Promise((r) => { started = r; });
+  const u = mainUpdater(home, { state: { state: 'none' }, fetchVersion: () => version, download: () => { started(); return new Promise((r) => { release = r; }); } });
+  const first = u.downloadUpdate();
+  await begun;
+  assert.equal((await u.downloadUpdate()).state, 'downloading');
+  assert.equal((await u.remoteUpdate()).status, 'busy');
+  // 清单一时回退到装着的这一版：查出来「没有新版」，进度照留
+  version = '1.0.0';
+  assert.equal((await u.checkUpdate()).available, false);
+  assert.equal(u.state().state, 'downloading');
+  assert.equal(u.onDisk().version, '1.1.0');
+  release();
+  assert.equal((await first).state, 'ready');
+  assert.equal(u.calls.downloads, 1);
+}));
+
+test('还在查版本时就算「下载中」：设置页按状态判成败，不能读到上一次的 none / error / failed', () => withHome(async (home) => {
+  for (const before of [{ state: 'none' }, { state: 'error', error: '断网', version: '1.1.0' }, { state: 'failed', error: '被占用', attempted: '1.1.0' }]) {
+    let answer;
+    const u = mainUpdater(home, { state: before, fetchVersion: () => new Promise((r) => { answer = r; }) });
+    const first = u.downloadUpdate();
+    assert.equal(u.state().state, 'downloading', before.state);
+    assert.equal(u.state().error, undefined);
+    assert.equal((await u.downloadUpdate()).state, 'downloading', before.state);
+    while (!answer) await new Promise(setImmediate);
+    answer('1.1.0');
+    assert.equal((await first).state, 'ready');
+    assert.equal(u.calls.downloads, 1);
+    fs.rmSync(path.join(home, 'updates'), { recursive: true });
+  }
+}));
+
+test('版本没查成或没有新版：不留在「下载中」，上次安装失败的说明与已下好的包都还在', () => withHome(async (home) => {
+  const file = path.join(home, 'setup.exe');
+  fs.writeFileSync(file, 'x');
+  const offline = () => { throw new Error('offline'); };
+  for (const before of [{ state: 'none' }, { state: 'failed', error: '被占用', attempted: '1.1.0' }, { state: 'ready', version: '1.1.0', file }]) {
+    const u = mainUpdater(home, { state: before, fetchVersion: offline });
+    const run = u.downloadUpdate();
+    // 已下好的包随时可装，重查期间不把它藏起来
+    assert.equal(u.state().state, before.state === 'ready' ? 'ready' : 'downloading');
+    await assert.rejects(run, /offline/);
+    const { updatedAt: _at, ...left } = u.onDisk();
+    assert.deepEqual(left, before);
+  }
+  const same = mainUpdater(home, { state: { state: 'none' }, latest: '1.0.0' });
+  assert.equal((await same.downloadUpdate()).state, 'none');
+}));
+
+test('远程更新查版本的工夫里本机点了下载：回 busy，不再排一次安装', () => withHome(async (home) => {
+  const answers = [];
+  const u = mainUpdater(home, { state: { state: 'none' }, fetchVersion: () => new Promise((r) => { answers.push(r); }) });
+  const remote = u.remoteUpdate();
+  const local = u.downloadUpdate();
+  while (answers.length < 2) await new Promise(setImmediate);
+  answers[0]('1.1.0');
+  assert.equal((await remote).status, 'busy');
+  answers[1]('1.1.0');
+  assert.equal((await local).state, 'ready');
+  assert.equal(u.calls.downloads, 1);
+  assert.equal(u.calls.installs.length, 0);
+}));
+
+test('安装包下好后被清掉：远程更新重新下，不拿着不存在的包去装', () => withHome(async (home) => {
+  const file = path.join(home, 'gone.exe');
+  fs.writeFileSync(file, 'x');
+  const u = mainUpdater(home, { state: { state: 'ready', version: '1.1.0', file } });
+  u.reconcileInstall();
+  assert.equal(u.onDisk().state, 'ready');
+  fs.rmSync(file);
+  await u.remoteUpdate();
+  for (let i = 0; i < 200 && !u.calls.installs.length; i++) await new Promise((done) => setTimeout(done, 5));
+  assert.equal(u.calls.downloads, 1);
+  assert.equal(u.calls.installs.length, 1);
+}));
+
+test('安装器还在跑时壳又被打开：保持「安装中」并挡住下载，回执到了再判', () => withHome(async (home) => {
+  const receipt = path.join(home, 'receipt.json');
+  const timers = [];
+  const u = mainUpdater(home, {
+    state: { state: 'installing', version: '1.1.0', attempted: '1.1.0', receipt, launchedAt: Date.now() - 1000 },
+    setTimer: (cb) => { timers.push(cb); },
+  });
+  u.reconcileInstall();
+  assert.equal(u.state().state, 'installing');
+  assert.equal((await u.downloadUpdate()).state, 'installing');
+  assert.equal((await u.remoteUpdate()).status, 'busy');
+  timers.shift()();
+  assert.equal(u.state().state, 'installing');
+  fs.writeFileSync(receipt, '{"exit":7,"version":"1.1.0"}');
+  timers.shift()();
+  assert.equal(u.onDisk().state, 'failed');
+  assert.equal(timers.length, 0);
+  assert.equal(u.calls.downloads, 0);
+  assert.equal((await u.downloadUpdate()).state, 'ready');
+}));
+
+test('起安装器时写下的状态，下次启动认得出安装器可能还在跑', () => withHome(async (home) => {
+  const file = path.join(home, 'setup.exe');
+  fs.writeFileSync(file, 'x');
+  // 800 / 450 毫秒的等待直接过，25 秒的超时不触发
+  const u = mainUpdater(home, { state: { state: 'ready', version: '1.1.0', file }, setTimer: (cb, ms) => { if (ms < 1000) setImmediate(cb); } });
+  const from = Date.now();
+  assert.deepEqual(await u.launchInstallerNow({}, {}, (reason) => ({ ok: false, error: reason })), { ok: true });
+  await new Promise(setImmediate);
+  assert.equal(u.calls.quits, 1);
+  assert.deepEqual(u.calls.spawned, ['helper']);
+  const st = u.onDisk();
+  assert.equal(st.state, 'installing');
+  assert.equal(st.attempted, '1.1.0');
+  assert.ok(st.launchedAt >= from && st.launchedAt <= Date.now());
+  const timers = [];
+  const next = mainUpdater(home, { state: st, setTimer: (cb) => { timers.push(cb); } });
+  next.reconcileInstall();
+  assert.equal(next.state().state, 'installing');
+  assert.equal(timers.length, 1);
+}));

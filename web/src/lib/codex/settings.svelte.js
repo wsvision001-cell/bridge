@@ -10,6 +10,7 @@ import { me } from '../state.svelte.js';
 import { t, tr } from '../i18n.js';
 import { recall, remember, forget } from '../lastKnown.js';
 import { visibleCodexAccounts } from './settings-logic.js';
+import { spendResetCard } from './reset-cards.js';
 
 // 上次看到的设置、号池（带额度）与已归档列表（lib/lastKnown）：冷开设置推进 Codex 页时第一帧就是完整的各组，
 // 不先出「读取中…」再整页换掉。只记拉到的数据，忙闲、报错与登录流程不记。要声明在 $state 之前（下面展开时就要用）
@@ -28,7 +29,7 @@ export const cx = $state({
   loading: false,
   admin: false,
   effective: null,     // 我自己的有效档 { approvalPolicy, sandbox, approvals, sandboxes, maxRuns, goalsEnabled }
-  settings: null,      // 管理员：{ approval:{admin,member}, idleStopMinutes, memberMaxRuns, goalsEnabled, behavior:{webSearch,reasoningSummary,verbosity,askUser,networkAccess,instructions} }
+  settings: null,      // 管理员：{ approval:{admin,member}, idleStopMinutes, memberMaxRuns, goalsEnabled, behavior:{webSearch,reasoningSummary,verbosity,askUser,askWait,networkAccess,instructions} }
   choices: null,       // 管理员：{ approvals, sandboxes, member:{approvals,sandboxes,approvalPolicy,sandbox}, behavior, instructionsMax }
   platform: '',
   cli: null,           // 管理员：{ file, command, source, version }
@@ -74,6 +75,23 @@ function applySettingsView(r) {
   }
 }
 
+// 新设置外壳（settings/ext/codex）自己发请求、自己判断成败，读到的、写完服务器回的都从这几个口子记进来：旧外壳与分页看的是同一份
+/** @param {any} r /api/codex/settings 的回包；看不懂的（旧服务器只回 ok）不动手上这份 */
+export function adoptCodexSettings(r) {
+  if (!r?.settings && !r?.effective) return false;
+  applySettingsView(r);
+  cx.loaded = true; cx.snap = false;
+  keep();
+  return true;
+}
+/** 这个身份读不了 Codex（没开、没授权）：快照作废 */
+export function dropCodex() {
+  forget('codex');
+  Object.assign(cx, { admin: false, effective: null, settings: null, choices: null, cli: null, pool: null, archived: [], archivedLoaded: false });
+}
+export const adoptCodexPool = (pool) => mergePool(pool);
+export function adoptArchived(r) { cx.archived = archivedOf(r); cx.archivedLoaded = true; keep(); }
+
 /** 读设置（两套外壳进 Codex 分区时调；成员也能调，只拿到自己的有效档）。 */
 export function loadCodexSettings() {
   if (me.kind === 'none') return Promise.resolve();
@@ -81,10 +99,7 @@ export function loadCodexSettings() {
     cx.loading = true;
     try { applySettingsView(await api.get('/api/codex/settings')); setErr('settings', null); keep(); }
     catch (e) {
-      if (gone(e)) {
-        forget('codex');
-        Object.assign(cx, { admin: false, effective: null, settings: null, choices: null, cli: null, pool: null, archived: [], archivedLoaded: false });
-      }
+      if (gone(e)) dropCodex();
       setErr('settings', e, t('无法读取 Codex 设置'));
     }
     finally { cx.loading = false; cx.loaded = true; cx.snap = false; }
@@ -95,7 +110,18 @@ export function loadCodexSettings() {
  * 改设置。patch 照 POST /api/codex/settings：{ approval?, idleStopMinutes?, memberMaxRuns?, goalsEnabled?, behavior? }。
  * 先就地改（界面不等网络），失败退回原值并在 errors[area] 里说。
  */
-export async function saveCodexSettings(patch, area = 'settings') {
+// 同一区域的连续修改按顺序提交，避免前一次保存尚未返回时丢弃后一项。
+let saving = null;
+export function saveCodexSettings(patch, area = 'settings') {
+  const write = () => writeSettings(patch, area);
+  const job = saving ? saving.then(write, write) : write();
+  saving = job;
+  const clear = () => { if (saving === job) saving = null; };
+  job.then(clear, clear);
+  return job;
+}
+
+async function writeSettings(patch, area) {
   if (!cx.settings) return false;
   const before = $state.snapshot(cx.settings);
   const next = { ...before, ...patch };
@@ -181,7 +207,7 @@ export const deleteAccount = (id) => poolOp('acct:' + id + ':delete', 'acct:' + 
 /** 上移 / 下移一位（primary / fill 策略按这个顺序取号；按可见列表跨过隐藏的未登录本机号）。 */
 export function moveAccount(id, delta) {
   const list = cx.pool?.accounts || [];
-  const vis = visibleCodexAccounts(list);
+  const vis = visibleCodexAccounts(list, cx.pool?.activeId);
   const vi = vis.findIndex((a) => a.id === id);
   if (vi < 0 || !delta) return null;
   const vj = Math.max(0, Math.min(vis.length - 1, vi + (delta < 0 ? -1 : 1)));
@@ -192,8 +218,7 @@ export function moveAccount(id, delta) {
 }
 /** 用掉一张重置卡（不可撤回：调用方先确认）。 */
 export async function useResetCredit(id) {
-  const key = (globalThis.crypto?.randomUUID?.() || String(Date.now()) + Math.random().toString(36).slice(2));
-  const r = await run('acct:' + id + ':reset', 'acct:' + id, () => api.post('/api/codex/pool/reset-credit', { id, confirm: true, idempotencyKey: key }), t('使用重置卡失败'));
+  const r = await run('acct:' + id + ':reset', 'acct:' + id, () => spendResetCard(id), t('使用重置卡失败'));
   if (r) await loadCodexPool({ usage: true, force: true });
   return r;
 }
@@ -240,14 +265,14 @@ export async function addApiKeyAccount({ apiKey, label = '' }) {
 
 // ── 已归档的对话 ──────────────────────────────────────────────────────────────
 
+// 列表行只用这几项，别把整条会话记录塞进快照
+const archivedOf = (r) => (r?.sessions || []).filter((s) => s.archived).sort((a, b) => (b.mtime || 0) - (a.mtime || 0))
+  .map(({ id, title, mtime, projectName }) => ({ id, title, mtime, projectName }));
 export function loadArchived() {
   if (me.kind === 'none') return Promise.resolve();
   return once('archived', async () => {
     try {
-      const r = await api.get('/api/codex/sessions');
-      // 列表行只用这几项，别把整条会话记录塞进快照
-      cx.archived = (r?.sessions || []).filter((s) => s.archived).sort((a, b) => (b.mtime || 0) - (a.mtime || 0))
-        .map(({ id, title, mtime, projectName }) => ({ id, title, mtime, projectName }));
+      cx.archived = archivedOf(await api.get('/api/codex/sessions'));
       setErr('archived', null);
       keep();
     } catch (e) { setErr('archived', e, t('无法读取已归档的对话')); }
@@ -267,7 +292,7 @@ export async function deleteArchivedSession(id) {
 
 // ── 总线：号池与登录流程的变化（只推管理员）──────────────────────────────────
 busOn((ev) => {
-  if (!ev || !cx.loaded) return;
+  if (!ev || !(cx.loaded || cx.pool)) return;
   if (ev.type === 'codex.pool' && ev.pool) mergePool(ev.pool);
   else if (ev.type === 'codex.login' && ev.flow?.flowId) cx.flows = { ...cx.flows, [ev.flow.flowId]: ev.flow };
 });

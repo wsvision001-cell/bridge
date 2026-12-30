@@ -4,17 +4,19 @@
   // 操作（重画 / 下载 / 接着做 / 更多）。视频就地播（简单控件，全屏走查看器）。返回 / Esc / 点空白关闭并飞回墙上原处。
   // 系统返回键由外壳接（浮层 → 焦点 → 挑选态 → 抽屉 → 主页）；Esc 在这里接（上面有浮层时让外壳先关浮层）。
   import { tick, untrack, onDestroy } from 'svelte';
-  import { t, tc } from '../../../lib/i18n.js';
+  import { t, tc, tr } from '../../../lib/i18n.js';
   import { layout } from '../../../lib/layout.svelte.js';
   import { openPreview, previewIsOpen, vertexAssetItem as vxItem } from '../../../lib/preview.svelte.js';
-  import { studio, mediaSrc, closeFocus, rerun, continueActions, modelLabelOf } from '../../../modules/studio/media.svelte.js';
+  import { studio, mediaSrc, assetDragSrc, closeFocus, rerun, continueActions, modelLabelOf, isActive, jobTiming, jobStateText } from '../../../modules/studio/media.svelte.js';
   import { layerCount } from '../../../modules/studio/layers.js';
+  import { saveInPage } from '../../../lib/save.js';
   import { showToast } from '../../../lib/toast.svelte.js';
   import { edgeFade } from '../../../modules/studio/edge.js';
   import { heal } from '../../../modules/studio/heal.js';
   import { icon } from '../../../modules/studio/icons.js';
   import { RATIO_GUESS, ratioOf } from '../../../modules/studio/masonry.js';
   import { anim, quiet, ease, EIN, EOUT, SPRING, SPRING_SOFT, glyph } from './fx.js';
+  import Sources from './Sources.svelte';
   import { mmss, stamp, tookOf } from './when.js';
 
   let { page, scroller = null, onlift = null, onmenu = null } = $props();
@@ -41,10 +43,11 @@
     mo.observe(cf, { attributes: true, attributeFilter: ['style'] });
     return () => mo.disconnect();
   });
+  const SRCS_H = 90;   // 素材那一行（56 的块 + 角色小字 + 行距）
   const box = $derived.by(() => {
     const maxW = Math.max(120, Math.min(colW || 0, 920));
     const H = stageH || 600;
-    const maxH = Math.max(160, Math.min(H * (compact ? 0.52 : 0.62), H - dockH - (compact ? 150 : 170)));
+    const maxH = Math.max(160, Math.min(H * (compact ? 0.52 : 0.62), H - dockH - (compact ? 212 : 234) - (shown?.inputs?.length ? SRCS_H : 0)));
     let w = maxW, h = w * ratio;
     if (h > maxH) { h = maxH; w = h / ratio; }
     return { w: Math.round(w), h: Math.round(h) };
@@ -62,7 +65,10 @@
     const a = f?.asset;
     untrack(() => {
       if (f && !open) begin(f);
-      else if (f && open && a && a.id !== shown?.id) shown = a;
+      else if (f && open && a && a.id !== shown?.id) {
+        open = f; shown = a; tileSrc = '';
+        tick().then(() => { if (open === f && !closing) vid?.play().catch(() => {}); });
+      }
       else if (!f && open && !closing) end();
     });
   });
@@ -150,7 +156,7 @@
     const bar = e.currentTarget;
     const go = (ev) => { const r = bar.getBoundingClientRect(); if (vid && vDur) vid.currentTime = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * vDur; };
     go(e);
-    bar.setPointerCapture?.(e.pointerId);
+    try { bar.setPointerCapture(e.pointerId); } catch {}
     const mv = (ev) => go(ev), up = () => { bar.removeEventListener('pointermove', mv); bar.removeEventListener('pointerup', up); bar.removeEventListener('pointercancel', up); };
     bar.addEventListener('pointermove', mv); bar.addEventListener('pointerup', up); bar.addEventListener('pointercancel', up);
   }
@@ -175,8 +181,10 @@
     tookOf(job),
     stamp(shown.createdAt),
   ].filter(Boolean) : []);
+  const pending = $derived(studio.focus?.pendingId && studio.focus.asset.id === shown?.id ? studio.jobs.find((j) => j.id === studio.focus.pendingId) : null);
   const conts = $derived(shown ? continueActions(shown) : []);
   function download() {
+    if (saveInPage(assetDragSrc(shown))) return;
     const el = document.createElement('a');
     el.href = mediaSrc(shown); el.download = String(shown.prompt || 'studio').slice(0, 40);
     document.body.appendChild(el); el.click(); el.remove();
@@ -221,7 +229,13 @@
         <div class="sf-info" bind:this={infoEl}>
           {#if shown.prompt}<div class="sf-prompt sel-text" class:open={promptOpen} role="button" tabindex="0" aria-expanded={promptOpen}
             onclick={() => (promptOpen = !promptOpen)} onkeydown={(e) => { if (e.key === 'Enter') promptOpen = !promptOpen; }}>{shown.prompt}</div>{/if}
+          <Sources asset={shown} />
           <div class="sf-meta mono">{#each bits as b, i (i)}<span>{b}</span>{/each}</div>
+          {#if pending}
+            <div class="sf-meta" role="status"><span>{jobStateText(pending)}</span>
+              {#if isActive(pending)}{#if jobTiming(pending)}<span>{jobTiming(pending)}</span>{/if}{:else if pending.error}<span>{tr(pending.error)}</span>{/if}
+            </div>
+          {/if}
           <div class="sf-acts">
             <button class="sf-b" type="button" onclick={redo}>{@html icon('reuse')}<span>{t('重新生成')}</span></button>
             <button class="sf-b" type="button" onclick={download}>{@html icon('download')}<span>{t('下载')}</span></button>

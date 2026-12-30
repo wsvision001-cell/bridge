@@ -163,7 +163,7 @@ public class PhoneControlService extends Service {
 
     @Override public IBinder onBind(Intent i) { return null; }
 
-    @Override public void onCreate() { super.onCreate(); installCrashReporter(this); ensureChannel(this); }
+    @Override public void onCreate() { super.onCreate(); installCrashReporter(this); PerfWatch.ensure(this); ensureChannel(this); }
 
     /** 通道幂等创建：服务被系统单独重建（Activity 没起过）时也要有通道，否则 26+ 发不出通知。 */
     static void ensureChannel(Context ctx) { ensureChannel(ctx, false); }
@@ -1031,7 +1031,7 @@ public class PhoneControlService extends Service {
         if (!done) {
             throw new Exception("写不进去。Bridge 输入法：" + (out.imeReason == null ? "没试" : out.imeReason)
                     + "；无障碍：" + (a11yWhy.length() == 0 ? "没试" : a11yWhy)
-                    + "。可改用 phone_clipboard_set + 长按输入框 + 点「粘贴」；或让用户在 bridge 设置 › 手机操控 里启用 Bridge 输入法。");
+                    + "。可改用 phone_clipboard_set + 长按输入框 + 点「粘贴」；或让用户在 bridge 设置 › 让 agent 操作此手机 里启用 Bridge 输入法。");
         }
         JSONObject o = observeAfter(args, sigBefore, 2000);
         o.put("path", out.path);
@@ -1051,7 +1051,7 @@ public class PhoneControlService extends Service {
     }
     /** 确保 Bridge 输入法是当前输入法。返回 null=可以 commit；否则返回为什么不行（如实告诉 Claude/用户）。 */
     private String ensureBridgeImeReason() {
-        if (!imeEnabled()) return "Bridge 输入法没在系统设置里启用（bridge 设置 › 手机操控 › Bridge 输入法）";
+        if (!imeEnabled()) return "Bridge 输入法没在系统设置里启用（bridge 设置 › 让 agent 操作此手机 › Bridge 输入法）";
         if (isBridgeDefaultNow()) {
             for (int i = 0; i < 20 && BridgeIME.instance == null; i++) { try { Thread.sleep(100); } catch (Exception ignored) {} }
             return BridgeIME.instance != null ? null : "Bridge 输入法是当前输入法但没有启动（输入框没聚焦？）";

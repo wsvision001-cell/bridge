@@ -2,7 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { placeMenu, toNativeTemplate, PAD } = require('./tray-menu.cjs');
+const EventEmitter = require('node:events');
+const { createTrayMenu, placeMenu, toNativeTemplate, PAD } = require('./tray-menu.cjs');
 
 // 1920×1080、任务栏在下 48px
 const WA = { x: 0, y: 0, width: 1920, height: 1032 };
@@ -131,4 +132,74 @@ test('createTrayMenu：面板窗口建好、开始加载之前交给 onWindow（
   assert.deepEqual(seen, [false]);
   assert.equal(wins.at(-1).loaded, true);
   menu.dispose();
+});
+
+test('托盘面板生命周期：收起后立即开启后台节流，闲置到期自动销毁进程，再次打开无缝重建', async () => {
+  const wins = [];
+  class FakeTrayWin extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.destroyed = false;
+      this.visible = false;
+      this.throttled = Boolean(opts.webPreferences?.backgroundThrottling);
+      this.bounds = { x: 0, y: 0, width: opts.width, height: opts.height };
+      this.webContents = new EventEmitter();
+      this.webContents.send = () => {};
+      this.webContents.setWindowOpenHandler = () => {};
+      this.webContents.setBackgroundThrottling = (v) => { this.throttled = Boolean(v); };
+      wins.push(this);
+    }
+    isDestroyed() { return this.destroyed; }
+    isVisible() { return this.visible && !this.destroyed; }
+    setAlwaysOnTop() {}
+    setContentBounds(b) { this.bounds = { ...b }; }
+    getContentBounds() { return { ...this.bounds }; }
+    show() { this.visible = true; }
+    focus() {}
+    hide() { this.visible = false; }
+    loadFile() {
+      queueMicrotask(() => { if (!this.destroyed) this.webContents.emit('did-finish-load'); });
+      return Promise.resolve();
+    }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      this.visible = false;
+      this.emit('closed');
+    }
+  }
+  const ipcMain = new EventEmitter();
+  const screen = {
+    getCursorScreenPoint: () => ({ x: 900, y: 1050 }),
+    getDisplayNearestPoint: () => ({ workArea: WA }),
+  };
+  const menu = createTrayMenu({
+    BrowserWindow: FakeTrayWin,
+    screen,
+    ipcMain,
+    buildModel: () => ({ head: { title: 'Bridge' }, sections: [] }),
+    onAction: () => {},
+    idleDestroyMs: 50,
+  });
+  try {
+    assert.equal(menu.open(), true);
+    assert.equal(menu.isAlive(), true);
+    assert.equal(wins.length, 1);
+    assert.equal(wins[0].throttled, false);
+
+    menu.hide();
+    assert.equal(wins[0].throttled, true, '隐藏后应开启后台节流');
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(menu.isAlive(), false, '闲置超时后应销毁隐藏的托盘窗口');
+    assert.equal(wins[0].isDestroyed(), true);
+
+    // 过防重开窗口（220ms）后再次打开：自动新建
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(menu.open(), true);
+    assert.equal(menu.isAlive(), true);
+    assert.equal(wins.length, 2);
+  } finally {
+    menu.dispose();
+  }
 });

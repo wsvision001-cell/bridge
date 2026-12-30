@@ -1,22 +1,27 @@
 <script>
+  import UserAttachments from './UserAttachments.svelte';
   // 工作记录里的一条（种类见 lib/codex/turns.js 的头注释）。写法照 demo 的 rowHtml：图标 · 动词 · 宾语 · 后缀 … 右边结果，
   // 能展开的那几种（查看、命令、编辑、工具结果、子智能体、看过的图、审查）点这一行展开。
   // fresh = 这一条是在你眼前长出来的：从零高度弹开、字上扫一道光；原地换内容（等你批准 → 正在运行）时这一行从淡回到实。
-  import { untrack } from 'svelte';
+  import { getContext, untrack } from 'svelte';
+  import { codexPrefs } from '../../lib/codex/prefs.svelte.js';
+  import { commandPreview, failureCount } from '../../lib/codex/thread/activity.js';
   import Icon from './Icon.svelte';
-  import { t } from '../../lib/i18n.js';
+  import { t, tr } from '../../lib/i18n.js';
   import { renderMarkdown, renderStreamingMarkdown } from '../../lib/md.js';
   import { codexArtifactUrl } from '../../lib/preview.svelte.js';
-  import { codexMdClick, openCodexFile } from '../../lib/codex/thread/links.js';
-  import { openCodexDock } from '../../lib/dock.svelte.js';
+  import { codexImages, codexMdClick, openCodexFile, viewCodexFile } from '../../lib/codex/thread/links.js';
+  import { openCodexDock, openCodexAgents } from '../../lib/dock.svelte.js';
+  import { OPEN_AGENT } from './agents/context.js';
   import { codex, openThread, findModel, refreshSessions, steer } from '../../lib/codex/store.svelte.js';
   import { accLabel } from '../../lib/codex/settings-logic.js';
   import { rolled, roll, anim, EASE, reduced } from '../../lib/codex/motion.js';
   import { diffLines } from '../../lib/codex/thread/diff.js';
   import {
-    fmtSecs, exploreText, approvalTag, outLines, toolView, mediaKindOf, isWidgetRow, agentVerb, reviewOf,
-    firstLine, isMultiline, fillParts, sessionTargetOf,
+    fmtSecs, exploreText, approvalTag, outLines, toolView, mediaKindOf, isWidgetRow, agentLine, agentName, reviewOf,
+    firstLine, isMultiline, fillParts, sessionTargetOf, switchText,
   } from '../../lib/codex/thread/words.js';
+  import { thinkHead, thinkHasBody } from '../../lib/codex/thread/thought.js';
   import { streamFade } from '../../lib/codex/thread/streamFade.js';
   import { grow, sweep, settleLine } from '../../lib/codex/thread/fx.js';
   import { copyText as copyToClipboard } from '../../lib/clipboard.js';
@@ -26,30 +31,29 @@
   import { relayHeadParts } from '../../lib/collabRelayText.js';
   import RelayCard from '../collab/inpage/RelayCard.svelte';
 
-  let { row, turn, sid = '', fresh = false, answered = false } = $props();
+  let { row, turn, sid = '', fresh = false, answered = false, onDetail } = $props();
 
   let el = $state(null);
   let lineEl = $state(null);
   let verbEl = $state(null);
   let open = $state(false);
+  $effect(() => { if (turn.focusItem && (turn.focusItem === row.id || row.ids?.includes(turn.focusItem))) open = true; });
   let everOpen = $state(false);   // 展开过就留着里面的东西：收起时要有内容可收（网格行高过渡），也免得反复建大段 diff
   let touched = false;          // 你自己点过展开 / 收起：之后不再替你自动开合
   let rawOpen = $state(false);
+  let shotBad = $state(false);
+  // 全局自愈（mediaHeal）会先换线路、换凭据，最后带 _heal 再试一次；那次也失败才算真的加载不出来
+  const shotError = (e) => { if (/[?&]_heal=/.test(e.currentTarget.src)) shotBad = true; };
 
-  const st = $derived(row.status || '');
+  const st = $derived(row.kind === 'explore' && row.status === 'ok' && failureCount([row]) ? 'fail' : row.status || '');
   $effect(() => { if (open) everOpen = true; });
   const baseName = (p) => String(p || '').split(/[\\/]/).filter(Boolean).pop() || String(p || '');
 
-  // 思考摘要的小标题：最后一个「**…**」；没有就取最后一段的第一行
-  function thinkHead(text) {
-    const s = String(text || '');
-    const heads = [...s.matchAll(/\*\*([^*\n]+)\*\*/g)];
-    if (heads.length) return heads[heads.length - 1][1].trim();
-    const paras = s.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
-    return firstLine(paras[paras.length - 1] || '', 100);
-  }
-  // 除了小标题还有没有正文（有才让展开）
-  const thinkBody = (text, head) => String(text || '').replace(/\*\*[^*\n]+\*\*/g, '').replace(head, '').trim().length > 0;
+  /* ---------------- 子智能体 ---------------- */
+
+  // 这一条说的是哪几个（主智能体自己不算）：点了打开它的转录；在转录里点则往下钻一层
+  const openAgent = getContext(OPEN_AGENT) || openCodexAgents;
+  const agents = $derived(row.kind !== 'agent' ? [] : (row.threads || []).map((id, i) => ({ id, path: row.paths?.[i] || '' })).filter((a) => a.id && a.path !== '/root'));
 
   /* ---------------- 每种的样子 ---------------- */
 
@@ -61,7 +65,8 @@
       case 'cmd': {
         const tag = r.status === 'deny' ? t('已拒绝') : approvalTag(r.approval);
         const verb = r.status === 'run' ? t('正在运行') : r.status === 'wait' ? t('待批准') : r.status === 'deny' ? t('未运行命令') : t('已运行命令');
-        return { ico: r.status === 'wait' || r.status === 'deny' ? 'shield' : 'term', verb, obj: r.cmd, mono: true, tag, more: r.status !== 'wait' && r.status !== 'deny' };
+        const more = r.status !== 'wait' && r.status !== 'deny';
+        return { ico: more ? 'term' : 'shield', verb, obj: more && codexPrefs.brief ? commandPreview(r.cmd) : r.cmd, mono: true, tag, more };
       }
       case 'edit': {
         const files = r.files || [];
@@ -82,7 +87,7 @@
         return { ...v, more: !inline && !!String(outText || '').trim(), out: outText };
       }
       case 'agent':
-        return { ico: 'codex', verb: agentVerb(r.tool), obj: firstLine(r.prompt, 120), more: !!(r.prompt || r.threads?.length) };
+        return { ico: 'codex', ...agentLine(r), more: !!r.prompt || agents.length > 1 };
       case 'image':
         if (r.gen && !r.path) return { ico: 'image', verb: st === 'run' && turn.live ? t('正在生成图片') : t('图片生成失败') };
         return { ico: 'image', verb: r.gen ? t('已生成图片') : t('已查看图片'), obj: baseName(r.path), mono: true, title: r.path, more: !r.gen && !!r.path };
@@ -92,7 +97,7 @@
         // 正在写的那一行：动词扫光，宾语是最新一段的小标题（Codex 的摘要习惯「**标题**」打头）
         const live = turn.live && turn.rows[turn.rows.length - 1] === r && turn.status !== 'write';
         const head = thinkHead(r.text);
-        return { ico: 'eye', verb: live ? t('正在思考') : t('已完成思考'), obj: head, shimmer: live, more: thinkBody(r.text, head) };
+        return { ico: 'eye', verb: live ? t('正在思考') : t('已完成思考'), obj: head, shimmer: live, more: thinkHasBody(r.text, head) };
       }
       default:
         return null;
@@ -113,8 +118,9 @@
 
   const switchTo = $derived.by(() => {
     if (row.kind !== 'note' || row.code !== 'switch') return '';
+    if (row.data?.to === 'hub') return t('模型中心');
     const acc = (codex.pool?.accounts || []).find((a) => a.id === row.data?.to);
-    return acc ? accLabel(acc) : row.data?.to || '';
+    return acc ? accLabel(acc) : tr(row.data?.label || '') || row.data?.to || '';   // 名单里已经没有它了：用当时记下的名字
   });
 
   const modelName = (id) => findModel(id)?.name || id || '';
@@ -149,7 +155,7 @@
   // 一下就跑完的不弹开——不然每条快命令都是「弹开、0.7 秒后收起」一跳。你点过就听你的
   let auto = false;
   $effect(() => {
-    if (row.kind !== 'cmd' || touched) return;
+    if (row.kind !== 'cmd' || touched || codexPrefs.brief) return;
     const s = row.status;
     if (s === 'run' && turn.live) {
       if (open) return;
@@ -162,13 +168,17 @@
     }
   });
 
-  function toggle(e) {
-    if (!view?.more || e.target.closest('button, a')) return;
+  function toggleDetail() {
     touched = true;
     open = !open;
+    onDetail?.(open);
+  }
+  function toggle(e) {
+    if (!view?.more || e.target.closest('button, a')) return;
+    toggleDetail();
   }
   function onKey(e) {
-    if ((e.key === 'Enter' || e.key === ' ') && view?.more && e.target === e.currentTarget) { e.preventDefault(); touched = true; open = !open; }
+    if ((e.key === 'Enter' || e.key === ' ') && view?.more && e.target === e.currentTarget) { e.preventDefault(); toggleDetail(); }
   }
 
   // 输出小窗口：贴着底部跟着滚；你往上翻了就停在那里
@@ -198,6 +208,7 @@
   /* ---------------- 进出场 ---------------- */
 
   function enter(node) {
+    node.dataset.item = row.itemId || row.id || '';
     if (!fresh) return;
     if (row.kind === 'compact') {
       if (!reduced()) anim(node, [{ opacity: 0, letterSpacing: '.3em' }, { opacity: 1, letterSpacing: '0' }], { dur: 520 });
@@ -211,10 +222,7 @@
 
   // 只有绝对路径能交给产物接口（相对路径不知道相对谁），相对的就只列出来
   const ABS = /^([A-Za-z]:[\\/]|\/)/;
-  const openFile = (path, name) => openCodexFile(sid, path, name);
   const mdLink = (e) => codexMdClick(e, sid);
-
-  const sessionOf = (id) => codex.sessions.find((s) => s.id === id) || null;
 
   /* ---------------- 会话协作 ---------------- */
 
@@ -261,12 +269,12 @@
 {#if row.kind === 'say'}
   <div class="row" use:enter>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="note-p md sel-text" use:streamFade={{ live: turn.live }} onclick={mdLink}>{@html turn.live ? renderStreamingMarkdown(row.text) : renderMarkdown(row.text)}</div>
+    <div class="note-p md sel-text" use:streamFade={{ live: turn.live }} use:codexImages={sid} onclick={mdLink}>{@html turn.live ? renderStreamingMarkdown(row.text) : renderMarkdown(row.text)}</div>
   </div>
 {:else if row.kind === 'mid'}
   <div class="row mid-row" use:enter>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="md mid-msg sel-text" use:streamFade={{ live: turn.live }} onclick={mdLink}>{@html turn.live ? renderStreamingMarkdown(row.text) : renderMarkdown(row.text)}</div>
+    <div class="md mid-msg sel-text" use:streamFade={{ live: turn.live }} use:codexImages={sid} onclick={mdLink}>{@html turn.live ? renderStreamingMarkdown(row.text) : renderMarkdown(row.text)}</div>
     {#if quickOpts.length}
       <div class="mid-opts">
         {#each quickOpts as opt (opt)}
@@ -297,7 +305,8 @@
   {:else}
     <div class="row steer-row" use:enter>
       <div class="steer-in">
-        <div class="msg-steer sq sel-text" class:pending={row.pending} class:failed={!!row.failed} title={row.pending ? t('正在发送…') : undefined}>{row.text}</div>
+        {#if row.attachments?.length}<UserAttachments attachments={row.attachments} {sid} {openOwn} compact />{/if}
+        {#if row.text}<div class="msg-steer sq sel-text" class:pending={row.pending} class:failed={!!row.failed} title={row.pending ? t('正在发送…') : undefined}>{row.text}</div>{/if}
         {#if row.failed}<div class="steer-fail sel-text">{t('插话失败')} · {row.failed}</div>{/if}
       </div>
     </div>
@@ -327,7 +336,14 @@
     <div class="row" use:enter>
       <div class="row-line">
         <span class="row-ico"><Icon name="swap" /></span>
-        <span class="row-txt"><span class="v">{row.data?.reason === 'rate-limit' || !row.data?.reason ? t('额度已用尽，已切换至 {to} 继续运行', { to: switchTo }) : row.data?.reason === 'frozen' ? t('原账号已被冻结，已切换至 {to} 继续运行', { to: switchTo }) : t('已切换至 {to} 继续运行', { to: switchTo })}</span></span>
+        <span class="row-txt"><span class="v">{switchText(row.data, switchTo)}</span></span>
+      </div>
+    </div>
+  {:else if row.code === 'continued'}
+    <div class="row" use:enter>
+      <div class="row-line">
+        <span class="row-ico"><Icon name="play" /></span>
+        <span class="row-txt"><span class="v">{t('已从中断处继续')}</span></span>
       </div>
     </div>
   {:else if row.code === 'answered'}
@@ -386,6 +402,7 @@
           {:else if st === 'ok'}{@render okMark()}<span>{t('完成')}</span>
           {:else if st === 'fail'}{@render badMark()}<span class="bad">{t('失败')}</span>
           {:else if st === 'stop'}{@render stopped()}{/if}
+          {#if agents.length === 1}<button class="lnk" onclick={() => openAgent(agents[0].id)}>{t('查看过程')}</button>{/if}
         {:else if row.kind === 'tool' || row.kind === 'mcp' || row.kind === 'web' || row.kind === 'explore'}
           {#if st === 'run'}{@render spin()}
           {:else if st === 'fail'}{@render badMark()}<span class="bad">{t('失败')}</span>
@@ -406,7 +423,7 @@
           {#if row.kind === 'explore'}
             <div class="files">
               {#each row.items as it}
-                {#if it.type === 'read' && ABS.test(it.path || '')}<button class="fl" title={it.path} onclick={() => openFile(it.path, it.name)}>{it.path}</button>
+                {#if it.type === 'read' && ABS.test(it.path || '')}<button class="fl" title={it.path} onclick={() => openCodexFile(sid, it.path)}>{it.path}</button>
                 {:else if it.type === 'read'}<span>{it.path || it.name}</span>
                 {:else if it.type === 'list'}<span>{(it.path || '.') + '/'}</span>
                 {:else}<span>{t('已搜索')} “{it.query}”{it.path ? ' · ' + it.path : ''}</span>{/if}
@@ -446,16 +463,18 @@
           {:else if row.kind === 'agent'}
             <div class="sub-log">
               {#if row.prompt}<div class="ln plain sel-text">{row.prompt}</div>{/if}
-              {#each row.threads || [] as tid}
-                {#if sessionOf(tid)}<button class="lnk sub-open" onclick={() => openThread(tid)}>{t('打开对应线程')} ›</button>{/if}
+              {#each agents.length > 1 ? agents : [] as a (a.id)}
+                <button class="lnk sub-open" onclick={() => openAgent(a.id)}>{agentName(a)} ›</button>
               {/each}
             </div>
           {:else if row.kind === 'image'}
-            <button class="thumb sq" onclick={() => openFile(row.path)} title={row.path}><img src={codexArtifactUrl(sid, row.path, { name: baseName(row.path) })} alt="" loading="lazy" /></button>
+            {#if shotBad}<p class="plain">{t('图片加载失败')} · <button class="lnk" onclick={() => (shotBad = false)}>{t('重试')}</button></p>
+            {:else}<button class="thumb sq" onclick={() => viewCodexFile(sid, row.path)} title={row.path}><img src={codexArtifactUrl(sid, row.path, { thumb: 'grid' })} alt="" loading="lazy" onerror={shotError} /></button>{/if}
           {:else if row.kind === 'review'}
             <p class="plain sel-text">{row.text}</p>
           {:else if row.kind === 'think'}
-            <div class="think-md sel-text">{@html renderMarkdown(row.text)}</div>
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <div class="think-md sel-text" use:codexImages={sid} onclick={mdLink}>{@html renderMarkdown(row.text)}</div>
           {:else if view.out}
             <pre class="tool-out sel-text">{view.out}</pre>
           {/if}

@@ -2,14 +2,14 @@
 
 import { tr, t } from '../../i18n.js';
 import { codexApi } from '../api.js';
-import { mergeHistory } from '../turns.js';
+import { joinTurns, mergeHistory, replayed } from '../turns.js';
 import { codex, NEW, threadOf, blankThread, sessionMeta } from './state.svelte.js';
-import { restoreFromLast, loadUsage } from './catalog.svelte.js';
+import { restoreSelection, loadUsage } from './catalog.svelte.js';
 import { prewarm } from './warm.js';
+import { codexPresets } from '../promptPresets.svelte.js';
 import { attachIfLive } from './run.svelte.js';   // 互相引用：只在调用时取，加载顺序无碍
+import { catchUp, requestSync } from './sync.js';
 import { noticeSessionSeen } from '../../notices.svelte.js';
-
-const PROJ_KEY = 'bridge-codex-project';
 
 export const errText = (e, fallback) => tr(e?.body?.error || e?.body?.message || (typeof e?.body === 'string' ? e.body : '') || e?.message) || fallback || t('操作失败');
 
@@ -20,26 +20,14 @@ export async function refreshSessions() {
     codex.projects = p?.projects || [];
     codex.host = p?.host || codex.host;
     codex.listError = '';
+    catchUp();
   } catch (e) {
     codex.listError = errText(e, t('无法读取对话列表'));
   }
-  settleProject();
-}
-
-/** 新线程的项目：上次明确用过的 → 最近线程的项目 → 只有一个项目时就它。绝不默认取第一个。 */
-function settleProject() {
-  if (codex.projectId && codex.projects.some((p) => p.id === codex.projectId)) return;
-  let saved = '';
-  try { saved = localStorage.getItem(PROJ_KEY) || ''; } catch {}
-  if (saved && codex.projects.some((p) => p.id === saved)) { codex.projectId = saved; return; }
-  const recent = [...codex.sessions].sort((a, b) => (b.mtime || 0) - (a.mtime || 0)).find((s) => s.projectId && codex.projects.some((p) => p.id === s.projectId));
-  if (recent) { codex.projectId = recent.projectId; return; }
-  if (codex.projects.length === 1) codex.projectId = codex.projects[0].id;
 }
 
 export function selectProject(id) {
   codex.projectId = id || '';
-  try { localStorage.setItem(PROJ_KEY, codex.projectId); } catch {}
 }
 
 export async function createProjectAt(dir) {
@@ -56,9 +44,7 @@ function applyProjects(r) {
   if (Array.isArray(r?.projects)) codex.projects = r.projects;
   if (codex.projectId && !codex.projects.some((p) => p.id === codex.projectId)) {
     codex.projectId = '';
-    try { localStorage.removeItem(PROJ_KEY); } catch {}
   }
-  settleProject();
 }
 
 /** 改项目的显示名（只改侧栏里的名字，文件夹不动）；留空 = 恢复成文件夹名。先上屏，失败退回并抛出。 */
@@ -108,6 +94,7 @@ export async function archiveThreads(ids, isBusy = () => false) {
 /* ---------------- 打开 / 新建 ---------------- */
 
 function pushHistory(id) {
+  codex.returnView = null; codex.jump = null;
   if (codex.history[codex.histAt] === id) return;
   codex.history = [...codex.history.slice(0, codex.histAt + 1), id].slice(-50);
   codex.histAt = codex.history.length - 1;
@@ -116,6 +103,7 @@ function pushHistory(id) {
 export function goHistory(step) {
   const at = codex.histAt + step;
   if (at < 0 || at >= codex.history.length) return;
+  codex.returnView = null; codex.jump = null;
   codex.histAt = at;
   const id = codex.history[at];
   if (id) openThread(id, { fromHistory: true });
@@ -123,7 +111,8 @@ export function goHistory(step) {
 }
 
 export function newThread({ projectId, fromHistory = false } = {}) {
-  if (projectId) selectProject(projectId);
+  codexPresets.resetPresetDraft();
+  selectProject(projectId);
   const th = codex.threads[NEW];
   // 新线程那份里如果还挂着一轮没认领到 id 的在跑，别清掉它
   if (!th?.turns?.some((x) => x.live)) codex.threads[NEW] = blankThread('');
@@ -138,7 +127,7 @@ export async function openThread(id, { fromHistory = false } = {}) {
   if (!id) return newThread();
   const th = threadOf(id);
   const meta = sessionMeta(id);
-  if (meta) { th.title = meta.title || th.title; th.projectId = meta.projectId || th.projectId; th.accountId = meta.accountId || th.accountId; }
+  if (meta) { th.title = meta.title || th.title; th.projectId = meta.projectId || th.projectId; th.workspacePath = meta.workspacePath || ''; th.accountId = meta.accountId || th.accountId; }
   codex.sessionId = id;
   codex.view = 'threads';
   if (codex.unread[id]) { const u = { ...codex.unread }; delete u[id]; codex.unread = u; }
@@ -146,9 +135,9 @@ export async function openThread(id, { fromHistory = false } = {}) {
   if (!fromHistory) pushHistory(id);
   prewarm();
   // 在跑的轮已经在缓存里一路收着事件：别拿历史盖掉它；但如果这条线程之前是进页 resumeAll 接上的、还没读过历史前几轮，补读并插在当前轮前面
-  if (th.loaded) { restoreFromLast(th.last); loadUsage(); return; }
+  restoreSelection(th);
+  if (th.loaded) { loadUsage(); requestSync(0); return; }
   if (th.turns.some((x) => x.live)) {
-    restoreFromLast(th.last);
     loadUsage();
     loadHistoryBeforeLive(id);
     return;
@@ -167,28 +156,60 @@ async function loadHistoryBeforeLive(id) {
       codexApi.turns(id).catch(() => null),
     ]);
     if (th.loaded) return;
-    const liveIdx = th.turns.findIndex((x) => x.live);
-    if (liveIdx < 0) return;
-    const liveTurn = th.turns[liveIdx];
-    const raw = Array.isArray(h?.turns) ? [...h.turns].reverse() : [];
-    const merged = mergeHistory(raw, s?.messages || []);
-    const past = merged.filter((t) => t.status !== 'exec' && (!liveTurn.id || t.id !== liveTurn.id));
-    if (past.length) th.turns = [...past, ...th.turns.slice(liveIdx)];
-    th.cursor = h?.nextCursor || null;
-    th.projectId = s?.projectId || th.projectId;
-    th.accountId = s?.accountId || th.accountId;
-    th.last = s?.last || th.last;
-    th.ctx = ctxOf(s?.contextUsage) || th.ctx;
-    th.loaded = true;
-    if ((codex.sessionId || '') === id) { restoreFromLast(th.last); loadUsage(); }
+    landBeforeLive(id, th, s, h);
   } catch {} finally {
     th.loading = false;
   }
 }
 
-/** follow：读完若这条线程在跑就接上（attach 自己收尾时重读传 false，免得来回）。 */
+/** 历史放到在跑的那一轮前面。没有在跑的轮返回 false。 */
+function landBeforeLive(id, th, s, h) {
+  const liveIdx = th.turns.findIndex((x) => x.live);
+  if (liveIdx < 0) return false;
+  const liveTurn = th.turns[liveIdx];
+  const raw = Array.isArray(h?.turns) ? [...h.turns].reverse() : [];
+  th.messages = s?.messages || [];
+  const merged = keepRows(h, mergeHistory(raw, th.messages), th.turns);
+  const past = merged.filter((entry) => entry.status !== 'exec' && !replayed(liveTurn, entry));
+  if (past.length) th.turns = [...withUnsent(past, th.turns.slice(0, liveIdx)), ...th.turns.slice(liveIdx)];
+  th.cursor = h?.nextCursor || null;
+  th.projectId = s?.projectId || th.projectId;
+  th.workspacePath = s?.workspacePath || '';
+  th.accountId = s?.accountId || th.accountId;
+  // 在跑的轮已经从 session 事件拿到本轮设置，历史只记到上轮结束。
+  if (!th.last?.model) th.last = { ...s?.last, ...th.last };
+  th.ctx ||= ctxOf(s?.contextUsage);
+  th.loaded = true;
+  if (codex.sessionId === id) { restoreSelection(th); loadUsage(); }
+  return true;
+}
+
+// 没发出去的话只在这台设备上有，重读历史不能把它抹掉（输入框那时已经清空了）：按时间插回原来的位置。
+// 历史里之后又有同样一句的（重试成功了、其实发到了、侧车里记着）不留。两边时钟可能差几秒；侧车退回来的轮没有时间，同文就算
+const SKEW_MS = 10_000;
+const sameSaid = (a, b) => a.text === b.text && (!!a.text || a.attachments.length === b.attachments.length);
+function withUnsent(history, local) {
+  const out = [...history];
+  for (const x of local) {
+    if (x.id || x.live || !(x.error || x.lost) || !(x.user?.text || x.user?.attachments?.length)) continue;
+    if (history.some((y) => sameSaid(y.user, x.user) && (!y.startedAt || y.startedAt >= x.startedAt - SKEW_MS))) continue;
+    const i = out.findIndex((y) => y.startedAt > x.startedAt);
+    out.splice(i < 0 ? out.length : i, 0, x);
+  }
+  return out;
+}
+
+/** 历史接口没读到时 mergeHistory 退回侧车，只有问答：这台设备上已经有工作记录的那几轮用自己的。 */
+const keepRows = (h, turns, local) => (h ? turns : turns.map((x) => (x.id && local.find((y) => y.id === x.id && !y.lost)) || x));
+
+// 快速切回同一个线程时，旧请求即使最后返回，也不能覆盖新快照。
+const historyLoads = new WeakMap();
+
 export async function loadThread(id, { follow = true } = {}) {
   const th = threadOf(id);
+  const request = {};
+  historyLoads.set(th, request);
+  const previous = th.last;
   th.loading = true;
   th.error = '';
   try {
@@ -196,23 +217,30 @@ export async function loadThread(id, { follow = true } = {}) {
       codexApi.session(id),
       codexApi.turns(id).catch(() => null),
     ]);
-    // 等的这一会儿里这条线程自己开跑了（别的设备、续跑）：不拿历史盖
-    if (th.turns.some((x) => x.live)) return;
+    if (historyLoads.get(th) !== request) return;
+    // 等的这一会儿里这条线程自己开跑了（别的设备、续跑）：不拿历史盖，只补在它前面
+    if (landBeforeLive(id, th, s, h)) return;
     const raw = Array.isArray(h?.turns) ? [...h.turns].reverse() : [];
-    th.turns = mergeHistory(raw, s?.messages || []);
+    th.messages = s?.messages || [];
+    th.turns = withUnsent(keepRows(h, mergeHistory(raw, th.messages), th.turns), th.turns);
     th.cursor = h?.nextCursor || null;
     th.projectId = s?.projectId || th.projectId;
+    th.workspacePath = s?.workspacePath || '';
     th.accountId = s?.accountId || th.accountId;
-    th.last = s?.last || null;
+    // 读取期间可能收到更新的会话配置。
+    if (th.last === previous) th.last = s?.last || th.last;
+    else if (!th.last?.model) th.last = { ...s?.last, ...th.last };
     th.ctx = ctxOf(s?.contextUsage);
     th.loaded = true;
-    restoreFromLast(th.last);
-    loadUsage();
-    attachIfLive(id);
+    if (codex.sessionId === id) { restoreSelection(th); loadUsage(); }
+    if (follow) attachIfLive(id);
   } catch (e) {
-    th.error = errText(e, t('无法打开对话'));
+    if (historyLoads.get(th) === request) th.error = errText(e, t('无法打开对话'));
   } finally {
-    th.loading = false;
+    if (historyLoads.get(th) === request) {
+      historyLoads.delete(th);
+      th.loading = false;
+    }
   }
 }
 
@@ -223,8 +251,8 @@ export async function loadOlder(id) {
   th.loading = true;
   try {
     const h = await codexApi.turns(id, { cursor: th.cursor });
-    const older = mergeHistory([...(h?.turns || [])].reverse(), []);
-    th.turns = [...older, ...th.turns];
+    const older = mergeHistory([...(h?.turns || [])].reverse(), th.messages || []);
+    th.turns = joinTurns([...older, ...th.turns]);
     th.cursor = h?.nextCursor || null;
   } catch {} finally { th.loading = false; }
 }

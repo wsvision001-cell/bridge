@@ -6,7 +6,12 @@
   // effort 菜单：型号有速度档时（模型中心官方 OpenAI 服务上的外接型号），档位行下面隔一道线多一行只有图形的等分格：
   //   空心闪电 Standard / 闪电 Fast / 双闪电 Ultrafast（lib/speedTier.js 的 speedSvg，四页共用；Material 的 bolt 两枚叠起来像 #，不用）；
   //   当前格（生效的档）是选中底色，选完即关；档名只进 aria-label / title。样稿：bridge前端设计/未实装/speed-tier-demo（12-12 定稿）
-  import { agy, fallbackAgyCaps, changeAgyConfig, setAgyDevice, refreshAgyStatus, setAgySpeed } from '../../lib/agy/store.svelte.js';
+  // mode 菜单里还有一行「提示词预设」（只有主机账号有）：新对话里点开就地选；对话开始后系统提示词已经定下，只写明是哪一套
+  import { agy, fallbackAgyCaps, changeAgyConfig, setAgyDevice, refreshAgyStatus, setAgySpeed, noteAgyDraftInput } from '../../lib/agy/store.svelte.js';
+  import { agyHostAdmin } from '../../lib/agy/settings.svelte.js';
+  import { agyPresets } from '../../lib/agy/promptPresets.svelte.js';
+  import { presetName } from '../../lib/promptPresets/create.svelte.js';
+  import { openSettingsFromChat, canOpenSettingsFromChat } from '../../lib/settingsNav.svelte.js';
   import { devices, loadDevices, thisDeviceId } from '../../lib/devices.svelte.js';
   import { groupModels, extractThoughtOptions, extractModeOptions, modelSpeedsOf, agySpeedOf } from '../../lib/agy/logic.js';
   import { tiersOf, speedSvg, TIER_NAME } from '../../lib/speedTier.js';
@@ -68,6 +73,24 @@
     setAgyDevice(v);
     if (pop) pop.close();
     else onClose?.();
+  }
+
+  // 提示词预设：输入框那边随会话 / 项目取过一次（Composer），打开菜单再取一次（文件夹指派、别处的改动）
+  const hostAdmin = $derived(agyHostAdmin());
+  $effect(() => { if (kind === 'mode' && hostAdmin) agyPresets.loadPick(); });
+  const presetView = $derived(kind === 'mode' && hostAdmin ? agyPresets.pickView() : null);
+  const preset = $derived(presetView ? agyPresets.currentPreset() : null);
+  let presetOpen = $state(false);
+  function pickPreset(id) {
+    haptic('tick');
+    presetOpen = false;
+    if (id === preset?.id) return;
+    agyPresets.choosePreset(id);
+    noteAgyDraftInput();   // 备着的会话是按之前那套建的
+  }
+  function managePresets() {
+    if (pop) pop.close(); else onClose?.();
+    openSettingsFromChat('agents/agy/prompt');
   }
 
   const titles = $derived({ model: t('模型'), effort: t('思考深度'), mode: t('运行模式与用量'), device: t('此对话使用的电脑') });
@@ -174,6 +197,40 @@
         </div>
       {/if}
     {/if}
+    {#if preset}
+      {#if !envRow}<div class="agy-menu-sep"></div>{/if}
+      {#if presetView.fixed}
+        <div class="agy-menu-row ms-compact ms-fixed">
+          <span class="msr4 row-ico" aria-hidden="true">description</span>
+          <span class="row-main"><span class="row-name">{t('提示词预设')}</span><span class="row-desc">{t('仅可在新对话中选用')}</span></span>
+          <span class="ms-env-val">{presetName(preset)}</span>
+        </div>
+      {:else}
+        <button type="button" class="agy-menu-row ms-compact ms-env" aria-expanded={presetOpen} onclick={() => { haptic('tick'); presetOpen = !presetOpen; }}>
+          <span class="msr4 row-ico" aria-hidden="true">description</span>
+          <span class="row-main"><span class="row-name">{t('提示词预设')}</span></span>
+          <span class="ms-env-val">{presetName(preset)}</span>
+          <span class="msr ms-env-chev" class:open={presetOpen} aria-hidden="true">expand_more</span>
+        </button>
+        {#if presetOpen}
+          <div class="ms-env-list" role="group" aria-label={t('提示词预设')} transition:slide={{ duration: 200 }}>
+            {#each presetView.presets as p (p.id)}
+              <button type="button" class="agy-menu-row ms-compact" class:cur={p.id === preset.id} disabled={!p.ok && p.id !== preset.id} onclick={() => pickPreset(p.id)}>
+                <span class="row-main"><span class="row-name">{presetName(p)}</span></span>
+                {#if p.id === presetView.assigned && p.id !== 'default'}<span class="ms-tag">{t('项目默认')}</span>{/if}
+                {#if p.id === preset.id}<span class="msr4 row-chk">check</span>{/if}
+              </button>
+            {/each}
+            {#if canOpenSettingsFromChat}
+              <div class="agy-menu-sep"></div>
+              <button type="button" class="agy-menu-row ms-compact" onclick={managePresets}>
+                <span class="row-main"><span class="row-name">{t('管理预设')}</span></span>
+              </button>
+            {/if}
+          </div>
+        {/if}
+      {/if}
+    {/if}
     <AgyUsageSection />
   {/if}
 </AgyPopover>
@@ -211,12 +268,13 @@
     background: var(--ag-active);
   }
   .ms-compact {
-    min-height: 30px;
-    padding: 4px 10px;
+    min-height: 36px;
+    padding: 5px 12px;
   }
-  :global(.sheet) .ms-compact {
-    min-height: 40px;
-    padding: 7px 12px;
+  :global(.sheet) .ms-compact,
+  :global(.agy-root.ag-touch) .ms-compact {
+    min-height: 44px;
+    padding: 8px 14px;
   }
   .ms-model .row-name { font-weight: 500; }
   .mode-ico {
@@ -226,17 +284,17 @@
   }
   .ms-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--ag-on-faint); opacity: 0.5; }
   .ms-dot.on { background: var(--ag-ok); opacity: 1; }
-  .ms-tag { font-size: 11.5px; color: var(--ag-on-faint); flex: none; }
+  .ms-tag { font-size: 12px; color: var(--ag-on-faint); flex: none; }
   /* 速度：一行等分的图形格，选中格用菜单当前行的底色；Fast / Ultrafast 是实心闪电，Ultrafast 两枚错叠 */
   .ms-speed { display: flex; gap: 2px; padding: 2px 0 0; }
   .ms-sp {
     flex: 1 1 0;
-    height: 30px;
+    height: 34px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     border-radius: 8px;
-    font-size: 17px;
+    font-size: 18px;
     color: var(--ag-on-faint);
     transition: background var(--ag-dur-micro) var(--ag-ease-std), color var(--ag-dur-micro) var(--ag-ease-std);
   }
@@ -244,7 +302,8 @@
   .ms-sp.cur { background: var(--ag-active); color: var(--ag-on); }
   .ms-g { display: grid; width: 1em; height: 1em; }
   .ms-g :global(svg) { width: 100%; height: 100%; }
-  :global(.sheet) .ms-sp { height: 44px; font-size: 20px; }
+  :global(.sheet) .ms-sp,
+  :global(.agy-root.ag-touch) .ms-sp { height: 44px; font-size: 20px; }
   /* 运行环境：一行显示当前连的那台（淡字 + 在线点），点开在下面就地展开候选；候选缩进到与行名对齐 */
   .ms-env-val {
     flex: 0 1 auto;
@@ -265,6 +324,10 @@
   .ms-env-chev.open { transform: rotate(180deg); }
   .ms-env-list { padding-left: 27px; overflow: hidden; }
   .ms-env-list :global(.agy-menu-sep) { margin: 3px 4px; }
+  /* 对话开始后换不了的那一行：只陈述，不响应指针 */
+  .agy-menu-row.ms-fixed, .agy-menu-row.ms-fixed:hover { cursor: default; background: none; }
+  .ms-fixed .row-desc { white-space: normal; }
+  .ms-fixed .ms-env-val { max-width: 45%; }
   .ms-empty {
     padding: 16px 12px;
     font-size: 13px;

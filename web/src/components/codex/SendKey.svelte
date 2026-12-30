@@ -19,6 +19,7 @@
   import { haptic } from '../../lib/codex/feedback.js';
 
   let {
+    deliveryLabel = '',
     st = 'none',           // none | voice | ready | busy | steer
     touch = false,         // 触屏：不写按键提示
     rec = false,           // 正在录（此时 st 是 ready：松开 = 发出这条语音）
@@ -58,11 +59,11 @@
   const modKey = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || '') ? '⌘+⏎' : 'Ctrl+⏎';
   const busyish = $derived(st === 'busy' || st === 'steer');
   const label = $derived(
-    st === 'steer' ? t('插话') : st === 'busy' ? t('停止') : st === 'voice' ? t('语音消息') : rec ? t('发送语音') : t('发送'),
+    st === 'steer' ? deliveryLabel || t('插话') : st === 'busy' ? t('停止') : st === 'voice' ? t('语音消息') : rec ? t('发送语音') : t('发送'),
   );
   const title = $derived(
     st === 'steer'
-      ? (touch ? t('插话 · 长按稍后发送') : t('插话（Enter）：将在本轮下一步读取 · 稍后发送（{key}）', { key: modKey }))
+      ? deliveryLabel || (touch ? t('插话 · 长按稍后发送') : t('插话（Enter）：将在本轮下一步读取 · 稍后发送（{key}）', { key: modKey }))
       : st === 'busy' ? t('停止')
       : st === 'voice' ? t('按住说话')
       : rec ? t('松开发送')
@@ -93,7 +94,7 @@
   function paintKey(now = 0) {
     const g = sp.g, c = Math.max(0, sp.c), y = sp.y, yc = clamp01(y), tp = clamp01(sp.p);
     if (btn) {
-      btn.style.width = Math.max(0, 32 * y).toFixed(2) + 'px';
+      btn.style.width = `calc(var(--cx-send-size) * ${Math.max(0, y).toFixed(4)})`;
       btn.style.marginLeft = (-4 * (1 - yc)).toFixed(2) + 'px';
       btn.style.opacity = Math.min(1, yc * 1.8).toFixed(3);
       btn.style.scale = (0.5 + 0.5 * yc).toFixed(4);

@@ -12,7 +12,7 @@
 # 已有数据卷升级不改「给谁用」：卷里 config.json 生成得早（没有 defaultsVersion）的，照旧按老规矩开着多用户。
 #
 # 默认只在本机 127.0.0.1:8787 开放。要从外网访问，三选一：
-#   · 控制台「服务控制 → 公网访问」：登录后在网页里直接开（临时地址 trycloudflare 免注册，或 Cloudflare 命名隧道），
+#   · 「设置 › 服务器 › 网络 › 公网访问」：登录后在网页里直接开（临时地址 trycloudflare 免注册，或 Cloudflare 命名隧道），
 #     服务端在容器里自己托管 cloudflared（第一次要从 GitHub 下载）。用命名隧道时 Public Hostname 的服务填
 #     http://localhost:8787（cloudflared 和 bridge 在同一个容器里）
 #   · Cloudflare Tunnel 侧车容器：在 .env 里填 TUNNEL_TOKEN，然后 docker compose --profile tunnel up -d
@@ -27,12 +27,13 @@ services:
         WITH_OFFICE: ${WITH_OFFICE:-0}
         WITH_CLAUDE_CLI: ${WITH_CLAUDE_CLI:-0}
         WITH_CODEX_CLI: ${WITH_CODEX_CLI:-0}
+        WITH_FEEDBACK_RELAY: ${WITH_FEEDBACK_RELAY:-1}
     image: bridge-server:local
     restart: unless-stopped
     # 只把 bridge 用得到的变量传进容器（agent 在容器里跑命令看得见环境变量——隧道 token 之类的别给它）。
     # 值来自同目录的 .env，没填的就是空串，等于不开。
     environment:
-      # 给谁用：self = 只给我自己（默认）；shared = 也给别人用（开注册与邀请码）。只决定新数据卷的默认值，控制台里的开关为准
+      # 给谁用：self = 只给我自己（默认）；shared = 也给别人用（开注册与邀请码）。只决定新数据卷的默认值，「设置 › 服务器 › 成员」的「轻量共享」开关为准
       BRIDGE_AUDIENCE: ${BRIDGE_AUDIENCE:-}
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}

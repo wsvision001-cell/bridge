@@ -4,15 +4,15 @@
 //   claude / codex / agy.svelte.js  各分页的宿主与专属卡
 // 外壳是 components/dock/Workbench.svelte，共用面板在 components/dock/SharedPanel.svelte。
 import { hostOf } from './dock/host.svelte.js';
-import { claudeHost, claudeTools, claudeToolOk, snapMode } from './dock/claude.svelte.js';
+import { claudeHost, claudeTools, claudeToolOk } from './dock/claude.svelte.js';
 import { codexHost } from './dock/codex.svelte.js';
 import { agyHost } from './dock/agy.svelte.js';
 
 export { hostOf, registerDockHost, createDockHost } from './dock/host.svelte.js';
 export { readDockSse } from './dock/sse.js';
-export { claudeHost, claudeTools, dockContext, openTaskDetail, backToTaskList, closeTaskDetail, forgetTaskTool, useSnapDock,
+export { claudeHost, claudeTools, dockContext, openTaskDetail, backToTaskList, closeTaskDetail, forgetTaskTool,
   browserMountedNow, noteBrowserMount, refreshBrowserMount } from './dock/claude.svelte.js';
-export { codexHost, codexTools } from './dock/codex.svelte.js';
+export { codexHost, codexTools, openCodexAgents, pushCodexAgent, popCodexAgent } from './dock/codex.svelte.js';
 export { agyHost, agyTools, openAgyAgentsPanel, pushAgyAgentTranscript, popAgyAgentTranscript, clearAgyAgentStack } from './dock/agy.svelte.js';
 
 // —— Claude ——
@@ -26,7 +26,6 @@ export const ensureDockMeta = () => claudeHost.ensureMeta();
 export const openDockFiles = (target) => claudeHost.openFiles(target);
 export const noteAgentBrowser = (url) => claudeHost.noteBrowser(url);
 export const noteAgentTerm = () => claudeHost.noteTerm();
-export const dockSnapMode = snapMode;
 export const dockToolOk = claudeToolOk;
 const claudeTool = (key) => claudeTools().find((x) => x.key === key);
 export const dockToolLabel = (key) => claudeTool(key)?.label || '';
@@ -37,8 +36,9 @@ export const codexDock = codexHost.state;
 export const openCodexDock = (view) => codexHost.open(view);
 export const closeCodexDock = () => codexHost.close();
 export const setCodexDockWs = (ws) => codexHost.setWs(ws);
+export const openCodexDockFiles = (target) => codexHost.openFiles(target);
 // 浏览器按会话各开一份：会话 id = Codex 的线程 id（还没有 id 的新对话 = ''，用工作空间共用那份）
-export const setCodexDockSession = (sid) => { codexHost.state.sessionId = /^[A-Za-z0-9_-]{1,80}$/.test(sid || '') ? sid : ''; };
+export { setCodexDockSession } from './dock/codex.svelte.js';
 export const noteCodexAgentBrowser = (url) => codexHost.noteBrowser(url);
 
 // —— Antigravity ——

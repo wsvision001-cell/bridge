@@ -5,7 +5,7 @@
 
 import { randomUUID } from 'node:crypto';
 import {
-  LOCAL_ID, getAccount, listAccounts, newAccountId, upsertAccount, noteAccountInfo, removeAccount, updateAccount,
+  LOCAL_ID, PLACEHOLDER_LABEL, adminLabel, getAccount, listAccounts, newAccountId, upsertAccount, noteAccountInfo, removeAccount, updateAccount,
 } from './accounts.mjs';
 import { createHome, homeOf, stashRollouts, removeHome } from './homes.mjs';
 import { ensureHost, hostOf, dropHost, onAccountEvent, refreshAccountInfo } from './hosts.mjs';
@@ -46,7 +46,7 @@ onAccountEvent((id, method, params) => {
 async function discardNew(flow) {
   if (!flow.isNew) return;
   const home = homeOf(getAccount(flow.accountId) || flow.accountId);
-  try { await dropHost(flow.accountId, { force: true }); } catch {}
+  try { await dropHost(flow.accountId, { force: true, forGood: true }); } catch {}
   removeAccount(flow.accountId);
   try { removeHome(home); } catch {}
 }
@@ -73,7 +73,7 @@ async function finish(flow, success, error) {
     // 同一个 ChatGPT 账号已在池里：新 home 登出并丢弃（不留两份凭据）
     try { await hostOf(flow.accountId)?.request('account/logout', {}, 15_000); } catch {}
     flow.state = 'duplicate';
-    flow.error = `这个账号已在号池里（${dup.label || dup.id}）`;
+    flow.error = `这个账号已在号池里（${adminLabel(dup)}）`;
     await discardNew(flow);
     byAccount.delete(flow.accountId);
     emit(flow);
@@ -102,8 +102,8 @@ export async function startDeviceLogin({ accountId = null, label = '' } = {}) {
   } else {
     id = newAccountId();
     isNew = true;
-    const home = createHome(id);
-    upsertAccount({ id, label: String(label || '').trim().slice(0, 40) || 'ChatGPT 账号', kind: 'chatgpt', home, pending: true });
+    const home = createHome(id, { kind: 'chatgpt' });
+    upsertAccount({ id, label: String(label || '').trim().slice(0, 40) || PLACEHOLDER_LABEL, kind: 'chatgpt', home, pending: true });
   }
   if (byAccount.has(id)) throw err(409, '这个账号已有一个登录流程在进行', 'busy');
   const flow = { flowId: randomUUID(), accountId: id, kind: 'chatgpt', isNew, state: 'pending', startedAt: Date.now(), expiresAt: Date.now() + FLOW_TTL_MS };
@@ -171,7 +171,7 @@ export async function addApiKeyAccount({ apiKey, label = '' } = {}, { fetchImpl 
     noteAccountInfo(id, { lastLoginAt: Date.now(), authMode: 'apikey' });
     return getAccount(id);
   } catch (e) {
-    try { await dropHost(id, { force: true }); } catch {}
+    try { await dropHost(id, { force: true, forGood: true }); } catch {}
     removeAccount(id);
     try { removeHome(home); } catch {}
     throw err(502, '登录失败：' + String(e?.message || e).slice(0, 300));
@@ -186,12 +186,12 @@ export async function deleteAccount(id) {
   const pendingFlow = flows.get(byAccount.get(id));
   if (pendingFlow) { try { await cancelLogin(pendingFlow.flowId); } catch {} }
   const server = hostOf(id);
-  if (server && (server.turns.size || server.serverRequests.size)) throw err(409, '这个账号还有任务在跑，先停掉再删');
+  if (server && (server.turns.size || server.holds?.size || server.serverRequests.size)) throw err(409, '这个账号还有任务在跑，先停掉再删');
   // 先停用：登出那十几秒里别再有新轮选到它（删 home 时它若还在跑，会话记录写到一半就没了）
   const wasDisabled = !!a.disabled;
   updateAccount(id, { disabled: true });
   try { await (await ensureHost(id)).request('account/logout', {}, 15_000); } catch {}
-  if (!(await dropHost(id, { force: false }))) {
+  if (!(await dropHost(id, { force: false, forGood: true }))) {
     if (!wasDisabled) updateAccount(id, { disabled: false });
     throw err(409, '这个账号还有任务在跑，先停掉再删');
   }

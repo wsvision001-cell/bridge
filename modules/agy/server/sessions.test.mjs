@@ -24,7 +24,7 @@ import {
 import { buildEffectiveAgySystemPrompt } from './settings.mjs';
 import { createProject } from './projects.mjs';
 import { reconstructHistoryMessages } from './events.mjs';
-import { agyCredentialsPresent, prepareReadOnlyDaemonDir, unlockDaemonDir, defaultDaemonCwd } from './acp/binary.mjs';
+import { agyCredentialsPresent, agyOnboarded, prepareReadOnlyDaemonDir, unlockDaemonDir, defaultDaemonCwd } from './acp/binary.mjs';
 import { setAcpClientForTest } from './acp/index.mjs';
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), 'bridge-agy-sessions-'));
@@ -114,6 +114,23 @@ test('filterAgySessionList：剥离守护目录伪路径、解码混杂 cwd、�
     platform: 'win32',
   });
   assert.deepEqual(searched.sessions.map((s) => s.sessionId), ['proj-hidden']);
+});
+
+test('后台会话：默认不在列表、单独计数；归档优先，等人处理的临时回到列表', () => {
+  const raw = ['plain', 'bg', 'bg-pending', 'bg-hidden', 'bg-gone'].map((sessionId, i) => ({ sessionId, cwd: '/D:/Projects/demo', title: sessionId, updatedAt: `2026-12-07T0${9 - i}:00:00Z` }));
+  const metaMap = {
+    bg: { background: true }, 'bg-pending': { background: true }, 'bg-hidden': { background: true, hidden: true }, 'bg-gone': { background: true, deleted: true },
+    'bg-fresh': { background: true, title: '刚开的', cwd: 'D:\\Projects\\demo', updatedAt: '2026-12-07T01:00:00Z' },
+  };
+  const run = (o) => { const r = filterAgySessionList(raw, { metaMap, pendingIds: new Set(['bg-pending']), platform: 'win32', ...o }); return [r.sessions.map((s) => s.sessionId), r.backgroundCount, r.hiddenCount]; };
+  assert.deepEqual(run({}), [['plain', 'bg-pending'], 2, 1]);
+  assert.deepEqual(run({ background: 'only' }), [['bg', 'bg-fresh'], 2, 1]);
+  assert.deepEqual(run({ background: 'include' }), [['plain', 'bg', 'bg-pending', 'bg-fresh'], 2, 1]);
+  assert.deepEqual(run({ includeHidden: true }), [['plain', 'bg-pending', 'bg-hidden'], 2, 1], '归档里看得到，未归档的后台会话不混进来');
+  assert.deepEqual(run({ query: '没有这个词' }), [[], 2, 1], '计数不随搜索词变');
+  const rows = filterAgySessionList(raw, { metaMap, background: 'include', platform: 'win32' }).sessions;
+  assert.equal(rows.find((s) => s.sessionId === 'bg').background, true);
+  assert.equal('background' in rows.find((s) => s.sessionId === 'plain'), false);
 });
 
 test('前端第二批 S2：标题次序 用户改的名字 > 派活时起的标题（familyTitle）> agy 自己起的；列表行带 familyTitle；agy 之后自己起的不再覆盖', () => {
@@ -323,6 +340,11 @@ test('agyCredentialsPresent：仅有 installation_id 不算已登录，存在真
   try {
     writeFileSync(path.join(fakeAppDir, 'installation_id'), '00000000-1111-2222-3333-444444444444');
     assert.equal(agyCredentialsPresent(), false, '仅含 installation_id 时不应判为已认证');
+
+    // 走完引导的记号退出登录以后还在：它不是凭据
+    writeFileSync(path.join(fakeAppDir, 'jetski_state.pbtxt'), 'post_onboarding: {\n  completed_steps: POST_ONBOARDING_STEP_TYPE_USAGE_MODE\n}\ninstallation_uuid: "x"\n');
+    assert.equal(agyCredentialsPresent(), false, '引导完成的记号不应判为已认证');
+    assert.equal(agyOnboarded(), true);
 
     writeFileSync(path.join(fakeAppDir, 'oauth_creds.json'), '{"refresh_token":"x"}');
     assert.equal(agyCredentialsPresent(), true);

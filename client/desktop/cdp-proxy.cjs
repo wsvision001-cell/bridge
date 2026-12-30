@@ -164,7 +164,7 @@ function reject(socket, status) {
 }
 
 // ── CDP 转发 ─────────────────────────────────────────────────────────────────
-// opts: { secret, port(): number, listViews(): [{ id, title, url }], getView(id): { contents, inputScale?() } | null,
+// opts: { secret, port(): number, listViews(): [{ id, title, url }], getView(id): { contents, inputScale?(), input? } | null,
 //         versionInfo(): { Browser, 'Protocol-Version', 'User-Agent', 'V8-Version'? }, log?, onActivity?(targetId, method) }
 //
 // getView 带 inputScale 的视图 = 壳用设备指标覆盖管几何（main.cjs applyViewMetrics，2026-10-26 起）：
@@ -174,6 +174,9 @@ function reject(socket, status) {
 //    (1000,700) 落到页面 (3200,2240)），这里替客户端乘上 scale，客户端照旧给 CSS 像素；滚轮的 delta 与
 //    dispatchDragEvent 的坐标本来就是 CSS 像素，不动；
 //  - 最后一条连接断开不 detach（壳要靠这次附着维持覆盖），改为把客户端留下的页面级仿真复位。
+//
+// getView 带 input 的视图 = 同层（离屏）视图，input 是它的 createLayeredInput。离屏时页面级的指针事件到不了独立进程的帧，
+// 与画布共用同一个路由器（oopif-input.cjs）判断落点；路由器为此开的子会话是壳自己的，对客户端不可见。
 const METRICS_METHODS = new Set(['Emulation.setDeviceMetricsOverride', 'Emulation.clearDeviceMetricsOverride']);
 const RESET_ON_LAST_CLOSE = [
   ['Emulation.setTouchEmulationEnabled', { enabled: false }],
@@ -192,6 +195,23 @@ function scaleInput(method, params, scale) {
     return { ...params, touchPoints: params.touchPoints.map((p) => ({ ...p, x: Number(p.x) * scale, y: Number(p.y) * scale })) };
   }
   return params;
+}
+
+const POINTER_ROUTE = { 'Input.dispatchMouseEvent': 'mouse', 'Input.dispatchTouchEvent': 'touch' };
+const TO_FOCUS = new Set(['Input.dispatchKeyEvent', 'Input.insertText']); // 按焦点投递的输入
+const INPUT_SOURCE = 'cdp'; // 按下锁定的归属：与画布分开，用户和 agent 同时操作时互不抢走松开
+
+// 客户端的命令 → debugger。没有路由器、或客户端自己指定了会话时原样转发。
+function dispatchCommand(page, method, params, sessionId) {
+  // async：同步抛错（页面刚销毁）也要变成拒绝，按键那边才回得了客户端
+  const forward = async (p) => page.contents.debugger.sendCommand(method, page.inputScale ? scaleInput(method, p, Number(page.inputScale()) || 1) : p, sessionId);
+  const oopif = sessionId ? null : page.input?.oopif;
+  const pointer = POINTER_ROUTE[method];
+  if (oopif && pointer) return oopif[pointer](params, forward, INPUT_SOURCE);
+  if (oopif && TO_FOCUS.has(method)) {
+    return new Promise((resolve, reject) => { void oopif.key(() => forward(params).then(resolve, reject), INPUT_SOURCE); });
+  }
+  return forward(params);
 }
 
 function createCdpProxy(opts) {
@@ -271,6 +291,7 @@ function createCdpProxy(opts) {
     pages.delete(targetId);
     try { page.contents.debugger.removeListener('message', page.onMessage); } catch {}
     try { page.contents.debugger.removeListener('detach', page.onDetach); } catch {}
+    page.input?.oopif.release(INPUT_SOURCE);
     if (page.owned) {
       for (const [method, params] of RESET_ON_LAST_CLOSE) page.contents.debugger.sendCommand(method, params).catch(() => {});
     } else {
@@ -289,19 +310,23 @@ function createCdpProxy(opts) {
     // 与以前「关掉这条 DevTools 连接」同一语义）。
     if (!contents.debugger.isAttached()) contents.debugger.attach('1.3');
     const inputScale = typeof view.inputScale === 'function' ? view.inputScale : null;
-    const page = { id: targetId, contents, conns: new Set(), owned: Boolean(inputScale), inputScale };
+    const page = { id: targetId, contents, conns: new Set(), owned: Boolean(inputScale), inputScale, input: view.input || null };
     page.onMessage = (_event, method, params, sessionId) => {
+      // 客户端按「只有一个页面会话」写，不看 sessionId：子帧的导航、加载事件混进去会被当成主页面的
+      if (page.input && (sessionId || method.startsWith('Target.'))) return;
       const text = JSON.stringify(sessionId ? { method, params, sessionId } : { method, params });
       for (const c of page.conns) c.send(text);
     };
     page.onDetach = () => {
       if (pages.get(targetId) !== page) return;
       pages.delete(targetId);
+      page.input?.oopif.release(INPUT_SOURCE);
       for (const c of page.conns) c.close(1000, 'target detached');
     };
     contents.debugger.on('message', page.onMessage);
     contents.debugger.on('detach', page.onDetach);
     pages.set(targetId, page);
+    page.input?.resume(); // debugger 被摘掉过的话，子会话要重新开
     return page;
   }
 
@@ -316,9 +341,7 @@ function createCdpProxy(opts) {
     try { opts.onActivity?.(page.id, method); } catch { /* 回调不许拖垮转发 */ }
     if (page.owned && METRICS_METHODS.has(method)) return reply(conn, id, {});
     try {
-      const sendParams = page.inputScale ? scaleInput(method, params || {}, Number(page.inputScale()) || 1) : (params || {});
-      const result = await page.contents.debugger.sendCommand(method, sendParams, sessionId);
-      reply(conn, id, result);
+      reply(conn, id, await dispatchCommand(page, method, params || {}, sessionId));
     } catch (error) {
       reply(conn, id, null, (error && error.message) || String(error));
     }

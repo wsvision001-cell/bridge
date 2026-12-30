@@ -11,6 +11,7 @@
   import { agyArtifactUrl, openPreview } from '../../lib/preview.svelte.js';
   import { attDragSrc } from '../../lib/dragOut.js';
   import { attLook } from '../../lib/agy/attach-look.js';
+  import { agyPoolResetAt as poolResetAt } from '../../lib/agy/pool-logic.js';
   import { openQuoted } from '../../lib/sessionRef.svelte.js';
   import { isVoiceAtt } from '../../lib/agy/voice-peaks.js';
   import { relativeToWorkspace } from '../../lib/agy/workspace-logic.js';
@@ -311,7 +312,7 @@
 {:else if relayed}
   {#if relayCards.length}{@render relayCardList(relayCards, false)}{/if}
 {:else if msg.role === 'user'}
-  <div class="agy-msg user">
+  <div class="agy-msg user" data-agy-msg={msg.id || undefined}>
     {#if userRows[0].length + userRows[1].length > 0}
       <div class="agy-user-atts">
         {#each userRows as row, ri (ri)}
@@ -342,7 +343,7 @@
     {/if}
   </div>
 {:else}
-  <div class="agy-msg ai">
+  <div class="agy-msg ai" data-agy-msg={msg.id || undefined}>
     {#if !isLast && msg.status === 'streaming' && msg.blocks.length === 0 && !msg.permissions?.length && !msg.questions?.length}
       <div class="agy-wait-row">
         <span class="agy-pulse-dot"></span>
@@ -459,6 +460,9 @@
       <RelayCard {item} agent="agy" {sessionId} {dark} onopen={openOwnSession} />
     {/each}
 
+    <!-- 成员自己的账号用尽了、换到下一个接着做的 -->
+    {#each msg.moves || [] as m, i (i)}<div class="agy-interrupted">{t('{reason}，已切换至「{to}」继续运行', { reason: tr(m.reason), to: tr(m.to) })}</div>{/each}
+
     {#if msg.status === 'interrupted' && !isLast}
       <div class="agy-interrupted">{t('已停止')}</div>
     {/if}
@@ -466,7 +470,7 @@
     {#if msg.status === 'error'}
       <div class="agy-err-banner" class:agy-rise={isLast}>
         <span class="msr4">error</span>
-        <span class="err-txt sel-text">{tr(msg.error) || t('请求失败')}</span>
+        <span class="err-txt sel-text">{tr(msg.error) || t('请求失败')}{#if msg.limit?.until > Date.now()}<small>{poolResetAt(msg.limit.until)}</small>{/if}</span>
         {#if onRetry}
           <button type="button" class="agy-err-retry" onclick={onRetry}>
             <span>{t('重试')}</span>
@@ -497,7 +501,8 @@
 {/if}
 
 <style>
-  .agy-msg { display: flex; flex-direction: column; }
+  /* 留白给顶端的渐隐条：从活动面板跳过来时不被它盖住 */
+  .agy-msg { display: flex; flex-direction: column; scroll-margin-top: 28px; }
   .agy-msg:not(:last-child) { margin-bottom: 26px; }
 
   /* —— 用户消息：右侧浅底气泡 —— */
@@ -530,13 +535,13 @@
   .agy-md :global(.c-wait) { opacity: 0; }
   .agy-user-bubble {
     max-width: min(85%, 620px);
-    padding: 10px 16px;
+    padding: 11px 17px;
     /* 大圆角 + 右上（靠发送者一侧）一个小角：Gemini 的气泡形状 */
     border-radius: 22px 6px 22px 22px;
     background: var(--ag-bubble-bg);
     color: var(--ag-bubble-on);
-    font-size: var(--ag-msg-size, 15px);
-    line-height: 1.55;
+    font-size: var(--ag-msg-size, 16px);
+    line-height: 1.58;
     white-space: pre-wrap;
     word-break: break-word;
   }
@@ -648,6 +653,7 @@
   }
   .agy-err-banner .msr4 { font-size: 18px; margin-top: 1px; }
   .err-txt { flex: 1; min-width: 0; word-break: break-word; }
+  .err-txt small { display: block; font-size: 12px; opacity: .8; }
   .agy-err-retry {
     flex: none;
     height: 26px;
@@ -668,14 +674,16 @@
   .agy-ai-foot.arrive { animation: agy-foot-arrive 0.36s cubic-bezier(0.2, 0, 0, 1) 0.12s backwards; }
   @keyframes agy-foot-arrive { from { opacity: 0; transform: translateY(-3px); } }
   .agy-act-btn {
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     color: var(--ag-on-faint);
   }
   .agy-act-btn:hover { background: var(--ag-hover); color: var(--ag-on); }
-  .agy-act-btn .msr { font-size: 16px; }
+  .agy-act-btn .msr { font-size: 18px; }
+  :global(.agy-root.ag-touch) .agy-act-btn { width: 38px; height: 38px; }
+  :global(.agy-root.ag-touch) .agy-act-btn .msr { font-size: 20px; }
 </style>

@@ -13,6 +13,7 @@
 
 const { spawn } = require('child_process');
 const { t } = require('./i18n.cjs');
+const { loadWin32Native } = require('./win32-native.cjs');
 
 const DROPEFFECT_COPY = 1;
 const DROPEFFECT_MOVE = 2;
@@ -93,12 +94,25 @@ function runPowerShell(script, stdinText = '', timeoutMs = 15_000) {
 }
 
 // 连续按 Ctrl+C 只让最后一次落地：前一个 powershell 还在跑时后来的请求排队，队里只留最新的。
-function createFileClipboard({ run = runPowerShell, platform = process.platform } = {}) {
+// 默认优先走 win32-native.node 原生 CF_HDROP（亚毫秒、零子进程）；显式注入自定义 run（单测替身）或原生件缺席时走 PowerShell。
+function createFileClipboard(opts = {}) {
+  const customRun = typeof opts.run === 'function';
+  const run = customRun ? opts.run : runPowerShell;
+  const platform = opts.platform || process.platform;
+  const nativeAddon = opts.native !== undefined
+    ? opts.native
+    : (!customRun && platform === 'win32' ? loadWin32Native() : null);
+
   let lastWritten = null;       // { paths, cut }：本进程最后一次写进去的文件清单，粘贴时判断「是不是我们自己那份」
   let writing = null;
   let queued = null;
 
   async function doWrite(paths, cut) {
+    if (nativeAddon && typeof nativeAddon.clipboardWriteFiles === 'function') {
+      nativeAddon.clipboardWriteFiles(paths, Boolean(cut));
+      lastWritten = { paths: [...paths], cut };
+      return { ok: true, count: paths.length, cut };
+    }
     const r = await run(WRITE_SCRIPT, encodePayload({ paths, cut }));
     if (!r.ok) throw new Error(r.error || t('写入系统剪贴板失败'));
     lastWritten = { paths: [...paths], cut };
@@ -127,6 +141,12 @@ function createFileClipboard({ run = runPowerShell, platform = process.platform 
   async function read() {
     if (platform !== 'win32') return { paths: [], cut: false, ours: false };
     if (writing) await writing.catch(() => {});
+    if (nativeAddon && typeof nativeAddon.clipboardReadFiles === 'function') {
+      const res = nativeAddon.clipboardReadFiles();
+      const paths = (Array.isArray(res?.paths) ? res.paths : []).filter((p) => typeof p === 'string' && p);
+      const cut = Boolean(res?.cut);
+      return { paths, cut, ours: Boolean(lastWritten && samePathSet(lastWritten.paths, paths)) };
+    }
     const r = await run(READ_SCRIPT, '');
     if (!r.ok) throw new Error(r.error || t('读取系统剪贴板失败'));
     const { paths, cut } = decodeReadResult(r.stdout);

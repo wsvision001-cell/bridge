@@ -24,11 +24,16 @@
   //   只读地摆出 Claude 生效的那一套在 dimensio 候选上的落点（备注也是那一套的），给一个去 Claude 子页的入口；单独一套时和 Claude 一样整套可改。
   //   dimensio 没有「主对话」口径分段；档位自定义的型号写法是 <厂商>:<型号>，落点表里用小菜单选（TierTable 的 dimensio 分支）。
   //
+  // Codex 与 Antigravity（store.scope = 'codex' / 'agy'）：整套可改，没有「主对话」口径与「调用非 Claude 模型」，换成「可用模型」一行（pool，即点即存）。
+  //   「默认」是它自己的，不能改名、不能删；其余几套与 Claude Code 共用同一条记录，只有档位自定义按家分开存。
+  //
   // 名字：策略名给人看的地方（策略签、保存条、确认框、提示条、复制出来的名字）一律过 dpLabels.strategyLabel——迁移出来的那一套
   //   存的名字是「默认」，界面上跟着语言走，和外壳入口副标题一致；存盘、比较还用原名。
   // 防连点：新建 / 复制在途时再点不理（落定后的一小会儿也不理，双击的第二下常落在这儿）；连点别的策略签只问一轮「要保存吗」，
   //   落定后切到最后点的那一套。
-  import { onMount, onDestroy, untrack } from 'svelte';
+  // 新设置外壳：shell='look'，kit 是它的一套控件（开关行、分段、保存条），touch 决定尺寸与浮层按哪一种来；行的 data-row 由 rows 起头；
+  //   未保存的改动经 onguard 登记给外壳，由外壳统一问。版式不动，卡片退成一道道细线。
+  import { onMount, onDestroy, setContext, untrack } from 'svelte';
   import DSegmented from '../../../desktop/kit/DSegmented.svelte';
   import Segmented from '../../ios27/Segmented.svelte';
   import DpSwitch from './DpSwitch.svelte';
@@ -55,13 +60,23 @@
   import { clampFloor, roundFloor } from '../../../lib/dispatchChartMath.js';
 
   // store：哪一份调用策略（lib/dispatchPolicy 的 createDispatchStore；不给 = Claude 那份）。挂上就不换：外壳换作用域时整个重挂。
-  let { shell = 'desk', onModal = () => {}, store = claudeDispatch } = $props();
+  let { shell: skin = 'desk', onModal = () => {}, store = claudeDispatch, kit = null, touch = false, rows = '', onguard = null, onclaude = null } = $props();
+  untrack(() => setContext('dp-kit', kit));
+  const shell = $derived(skin === 'look' ? (touch ? 'ios' : 'desk') : skin), rowId = (k) => (rows ? `${rows}.${k}` : null);
   const S = untrack(() => store);
   const { dp, loadDispatch, setDispatch, saveStrategy, deleteStrategy, previewStrategy, setBasis } = S;
   // dimensio 那份（设置 › dimensio › 子 agent 调用策略）：总开关下面多一个「跟随 Claude 的策略 / dimensio 单独一套」；
   //   跟随时生效的那一套取 Claude 那边生效的那套（判定线、档位自定义、口述备注），这里只读地摆出它按 dimensio 能用的模型算出的落点，
   //   改要去 Claude 的子页；单独时下面是和 Claude 一样的整套编辑器。范围三项换成 dimensio 的说法，没有「主对话」口径分段。
   const dim = S.scope === 'dimensio';
+  // Codex / Antigravity 各自的说法；POOL 的第一项是缺省
+  const AGENT = {
+    codex: { name: 'Codex', sub: t('子智能体'), off: t('关闭后，子智能体的模型与推理强度由 Codex 自行决定。'),
+      pools: [{ value: 'flagship', label: t('仅旗舰模型') }, { value: 'all', label: t('全部模型') }, { value: 'hub', label: t('含模型中心') }] },
+    agy: { name: 'Antigravity', sub: t('子代理'), off: t('关闭后，子代理的模型由 Antigravity 自行决定。'),
+      pools: [{ value: 'gemini', label: t('仅 Gemini') }, { value: 'native', label: t('内置模型') }, { value: 'all', label: t('含外接模型') }] },
+  }[S.scope] || null;
+  const own = dim || !!AGENT;
   const desk = $derived(shell !== 'ios');
   const dark = $derived(ui.theme !== 'light');   // 两套外壳的明暗都跟 ui.theme
 
@@ -70,7 +85,7 @@
   const strategies = $derived(policy?.strategies || []);
   const activeId = $derived(policy?.activeId || '');
   const enabled = $derived(policy?.enabled !== false);
-  const allowTP = $derived(dim || policy?.allowThirdParty !== false);   // dimensio 恒为全部候选
+  const allowTP = $derived(own || policy?.allowThirdParty !== false);   // 只有 Claude 有这个开关
   const canEdit = $derived(!!dp.canEdit);
   // dimensio：跟随 Claude 的策略（缺省是单独一套，要显式选跟随）。跟随时下面的落点 / 图 / 备注只读
   const follow = $derived(dim && policy?.follow === true);
@@ -118,8 +133,8 @@
   const shownName = $derived(strategyLabel(rawName));      // 给人看的写法：保存条、确认框、提示条
 
   // —— 预览 ——
-  // 服务端预览跟这几样有关：哪一套、判定线、档位自定义、是否调用非 Claude、口径、图谱版本（备注与名字不影响落点）
-  const pvSig = $derived(JSON.stringify([draft.id, draft.floors, draft.overrides, allowTP, dp.basis,
+  // 服务端预览跟这几样有关：哪一套、判定线、档位自定义、能派哪些模型、口径、图谱版本（备注与名字不影响落点）
+  const pvSig = $derived(JSON.stringify([draft.id, draft.floors, draft.overrides, allowTP, dp.policy?.pool, dp.basis,
     dp.preview?.chart?.generated ?? '', dp.preview?.chart?.at ?? '', dp.preview?.chart?.source ?? '']));
   // 看的就是生效的那一套、落点相关的没改过：GET 带回来的预览就是它
   const useGlobal = $derived(follow || (!!draft.id && draft.id === activeId && !diff.floors && !diff.overrides));
@@ -131,7 +146,7 @@
     const tp = untrack(() => allowTP);
     let dead = false;
     Promise.resolve()
-      .then(() => previewStrategy(payload, dim ? {} : { allowThirdParty: tp }))
+      .then(() => previewStrategy(payload, own ? {} : { allowThirdParty: tp }))
       .then((data) => { if (!dead && data && Array.isArray(data.tiers)) pvLocal = { sig, data }; })
       .catch(() => {});
     return () => { dead = true; };
@@ -336,14 +351,14 @@
   }
 
   // —— 口径（主对话是 Claude 订阅还是自定义 API）：没有任何自定义模型时不出现；dimensio 那份没有这一说 ——
-  const hasCustom = $derived(!dim && cp.models.length > 0);
+  const hasCustom = $derived(!own && cp.models.length > 0);
   const BASIS = [{ value: 'official', label: t('Claude 订阅') }, { value: 'custom', label: t('自定义 API') }];
   async function pickBasis(v) {
     if (v === dp.basis) return;
     try { await setBasis(v); } catch (e) { showToast(failText(e, t('无法读取此口径的落点')), 'err'); }
   }
   // 自定义模型全删了而口径还停在「自定义 API」：分段不出现了，自己退回订阅口径
-  $effect(() => { if (!dim && dp.loaded && cp.modelsReady && !hasCustom && dp.basis === 'custom') setBasis('official').catch(() => {}); });
+  $effect(() => { if (!own && dp.loaded && cp.modelsReady && !hasCustom && dp.basis === 'custom') setBasis('official').catch(() => {}); });
 
   // —— dimensio：跟随 Claude 的策略 / 单独一套（即点即存） ——
   // 从「单独」切到「跟随」之前，当前这一套没保存的改动先有个说法（保存 / 放弃），不然它们在跟随的这段时间里看不见、切回来又冒出来
@@ -359,10 +374,13 @@
     } catch (e) { showToast(failText(e, t('更新失败')), 'err'); }
     finally { sourceBusy = false; }
   }
+  // 总开关下面那一行分段
+  const pick = $derived(dim ? { row: 'source', label: t('策略来源'), options: SOURCE, value: follow ? 'follow' : 'own', set: pickSource }
+    : AGENT ? { row: 'pool', label: t('可用模型'), options: AGENT.pools, value: policy?.pool || AGENT.pools[0].value, set: (v) => patch({ pool: v }) } : null);
   // Claude 那边生效的那一套叫什么（迁移出来的「默认」跟着界面语言走）
   const claudeName = $derived(claudeSide ? strategyLabel(claudeSide.name || '') : '');
   // 去 Claude 的子 agent 调用策略子页改：两套外壳都认 openSettings('dispatch')（桌面落到 Claude 分区的就地子页，手机推到 cl-dispatch）
-  const goClaude = () => openSettings('dispatch');
+  const goClaude = () => (onclaude ? onclaude() : openSettings('dispatch'));
   // 生效范围三枚片的 dimensio 说法
   const DIM_SCOPE = [
     { key: 'workflow', name: t('工作流') },
@@ -371,7 +389,8 @@
   ];
   // 落点算不出来时（harness 没起来等）四档表与图里的那句话
   // 预览在、但四档是空的（这台 dimensio 眼下没有评上分的可用型号）：另一句
-  const noPreview = $derived(!dim ? ''
+  const noPreview = $derived(!own ? ''
+    : AGENT ? (dp.preview ? '' : tr(dp.previewError || '') || t('{name} 暂时无法确定各档位的模型，请稍后重试', { name: AGENT.name }))
     : !dp.preview ? tr(dp.previewError || '') || t('dimensio 暂时无法确定各档位的模型，请稍后重试')
     : !(dp.preview.tiers || []).length ? t('dimensio 当前没有已评分的可用模型，暂时无法确定各档位的模型')
     : '');
@@ -385,10 +404,11 @@
   onMount(() => {
     // 以前进来过：手里的先用着，后台再拉一次（候选模型、号池的变化不走总线，靠这一次跟上）
     loadDispatch({ force: dp.loaded }).catch(() => {});
-    if (!dim) ensureCustomModels();
+    if (!own) ensureCustomModels();
     // 能力表（Claude 的模型清单与推理强度档位）平时由 App 启动时装好。设置页被单独挂起来的时候（桌面设置的单页验收 ?dsettings）
     // 没人装：别名认不出菜单里的模型，推理强度片退化成点不开的文字、叫法也退回通用的那套。这里补一次，装过了就不动。
     if (!caps.data) loadCaps().then((d) => { if (d && !caps.data) { caps.data = d; caps.loaded = true; } }).catch(() => {});
+    if (onguard) return onguard({ dirty: () => dirty, save, discard });
     return setDispatchLeaveGuard(settleUnsaved, () => dirty);
   });
   onDestroy(() => {
@@ -412,13 +432,18 @@
     try { await loadDispatch({ force: true }); } catch {}
     retrying = false;
   }
+  const changed = $derived([diff.name, diff.floors, diff.overrides, diff.note].filter(Boolean).length);
+  const SCOPE = AGENT ? [{ key: 'subagent', name: AGENT.sub }, { key: 'session', name: t('发起新会话') }]
+    : [{ key: 'workflow', name: t('工作流') }, { key: 'subagent', name: t('普通子 agent') }, { key: 'session', name: t('发起新会话') }];
+  // 正在看的是这一家自己的「默认」：别的几套是与 Claude 共用的
+  const fixed = $derived(!!AGENT && !!viewed && !viewed.shared);
   // 保存条第二行：改了哪几样
   const changedText = $derived([diff.name && t('名称'), diff.floors && t('判定线'), diff.overrides && t('档位自定义'), diff.note && t('备注')].filter(Boolean).join(' · '));
 </script>
 
 <svelte:window onkeydown={onKey} />
 
-<div class="dp" class:desk class:ios={!desk} class:off={dp.loaded && !enabled} class:dirty style={tierColorVars(dark)}>
+<div class="dp" class:lks={skin === 'look'} class:desk class:ios={!desk} class:off={dp.loaded && !enabled} class:dirty style={tierColorVars(dark)}>
   {#if !dp.loaded}
     {#if dp.err && !dp.loading}
       <div class="dp-card dp-msg" role="alert">
@@ -439,22 +464,26 @@
     <!-- ① 总开关 + 关着时的说明 -->
     <section class="dp-sec">
       <div class="dp-card">
-        <div class="dp-master">
+        {#if kit}<kit.ToggleRow label={t('按策略调用')} on={enabled} disabled={!canEdit} onchange={(v) => patch({ enabled: v })} />{:else}<div class="dp-master">
           <span class="dp-master-t">{t('按策略调用')}</span>
           <DpSwitch {shell} checked={enabled} disabled={!canEdit} label={t('按策略调用')} onchange={(v) => patch({ enabled: v })} />
-        </div>
-        {#if dim}
-          <!-- dimensio：生效的那一套从哪来。单独（缺省）= 下面 dimensio 自己的几套，跟随 = 取 Claude 那边生效的那套（这里只读） -->
-          <div class="dp-src">
-            <span class="dp-src-t">{t('策略来源')}</span>
+        </div>{/if}
+        {#if pick}
+          <!-- dimensio：生效的那一套从哪来（单独 = 下面它自己的几套，跟随 = 取 Claude 那边生效的那套，这里只读）；Codex / Antigravity：能派哪些模型 -->
+          <div class="dp-src" data-row={rowId(pick.row)}>
+            <span class="dp-src-t">{pick.label}</span>
             <span class="dp-src-seg">
-              {#if desk}
-                <DSegmented options={SOURCE} value={follow ? 'follow' : 'own'} disabled={!canEdit || sourceBusy} onchange={pickSource} />
+              {#if kit}
+                <kit.Seg options={pick.options} value={pick.value} disabled={!canEdit || sourceBusy} label={pick.label} onchange={pick.set} />
+              {:else if desk}
+                <DSegmented options={pick.options} value={pick.value} disabled={!canEdit || sourceBusy} onchange={pick.set} />
               {:else}
-                <Segmented options={SOURCE} value={follow ? 'follow' : 'own'} size="small" disabled={!canEdit || sourceBusy} label={t('策略来源')} onchange={pickSource} />
+                <Segmented options={pick.options} value={pick.value} size="small" disabled={!canEdit || sourceBusy} label={pick.label} onchange={pick.set} />
               {/if}
             </span>
           </div>
+        {/if}
+        {#if dim}
           {#if follow}
             <p class="dp-state dp-follow">
               <span>{claudeName ? t('正在跟随 Claude 的「{name}」：判定线、档位自定义与口述备注均沿用该策略，落点按 dimensio 当前可用的模型计算。', { name: claudeName })
@@ -464,7 +493,7 @@
           {/if}
         {/if}
         {#if !enabled}
-          <p class="dp-state">{dim ? t('关闭后，子 agent 沿用本会话的模型与思考深度。') : t('关闭后，子 agent 的模型与推理强度由 Claude Code 自行决定。')}</p>
+          <p class="dp-state">{AGENT ? AGENT.off : dim ? t('关闭后，子 agent 沿用本会话的模型与思考深度。') : t('关闭后，子 agent 的模型与推理强度由 Claude Code 自行决定。')}</p>
         {/if}
         {#if !canEdit}
           <p class="dp-state">{t('当前身份仅可查看调用策略，无法修改。')}</p>
@@ -474,16 +503,21 @@
 
     <div class="dp-dim">
       <!-- ② 生效范围 -->
-      <section class="dp-sec">
+      <section class="dp-sec" data-row={rowId('scope')}>
         <h3 class="dp-label">{t('生效范围')}</h3>
-        <ScopeCard scope={policy?.scope || {}} {enabled} disabled={!canEdit} items={dim ? DIM_SCOPE : null} onchange={(k, v) => patch({ scope: { [k]: v } })} />
+        {#if kit}
+          <div class="dp-card">{#each SCOPE as it (it.key)}<kit.ToggleRow label={it.name} on={!!policy?.scope?.[it.key]} disabled={!canEdit} onchange={(v) => patch({ scope: { [it.key]: v } })} />{/each}</div>
+          {#if enabled && !SCOPE.some((it) => policy?.scope?.[it.key])}<p class="dp-none">{t('未选择任何范围，策略已开启但不会生效。')}</p>{/if}
+        {:else}<ScopeCard scope={policy?.scope || {}} {enabled} disabled={!canEdit} items={dim ? DIM_SCOPE : AGENT ? SCOPE : null} onchange={(k, v) => patch({ scope: { [k]: v } })} />{/if}
       </section>
 
       <!-- ③ 策略栏（dimensio 跟随 Claude 的策略时没有自己的几套可选，不出） -->
       {#if !follow}
-        <section class="dp-sec dp-sec-bar">
-          <h3 class="dp-label">{t('策略')}</h3>
-          <StrategyBar {shell} {strategies} {activeId} viewId={curId} name={rawName} canEdit={canEditBody} busy={creating} {renameId} {renameTick}
+        <section class="dp-sec dp-sec-bar" data-row={rowId('strategy')}>
+          {#if AGENT}
+            <div class="dp-label dp-label-row"><h3 class="dp-label-t">{t('策略')}</h3><span class="dp-shared">{t('除「默认」外，与 Claude Code 共用')}</span></div>
+          {:else}<h3 class="dp-label">{t('策略')}</h3>{/if}
+          <StrategyBar {fixed} {shell} {strategies} {activeId} viewId={curId} name={rawName} canEdit={canEditBody} busy={creating} {renameId} {renameTick}
             onview={view} oncreate={create} onactivate={activate} onrename={rename} ondelete={remove}
             onModal={(v) => { modals.bar = v; }} />
         </section>
@@ -491,13 +525,15 @@
 
       <div class="dp-body" bind:this={bodyEl}>
         <!-- ④ 四档落点 -->
-        <section class="dp-sec">
+        <section class="dp-sec" data-row={rowId('tiers')}>
           <div class="dp-label dp-label-row">
             <h3 class="dp-label-t">{t('四档落点')}</h3>
             {#if hasCustom}
               <span class="dp-basis">
                 <span class="dp-basis-l">{t('主对话')}</span>
-                {#if desk}
+                {#if kit}
+                  <kit.Seg options={BASIS} value={dp.basis} label={t('主对话')} onchange={pickBasis} />
+                {:else if desk}
                   <span class="dp-basis-seg"><DSegmented options={BASIS} value={dp.basis} onchange={pickBasis} /></span>
                 {:else}
                   <span class="dp-basis-seg"><Segmented options={BASIS} value={dp.basis} size="small" label={t('主对话')} onchange={pickBasis} /></span>
@@ -511,9 +547,9 @@
         </section>
 
         <!-- ⑤ 性价比图 -->
-        <section class="dp-sec">
+        <section class="dp-sec" data-row={rowId('chart')}>
           <h3 class="dp-label">{t('性价比图')}</h3>
-          <ChartCard {shell} {candidates} tiers={chartTiers} canEdit={canEditBody} tpEditable={canEdit} showTP={!dim} {allowTP} chart={pvAny?.chart || dp.preview?.chart || null}
+          <ChartCard {shell} {candidates} tiers={chartTiers} canEdit={canEditBody} tpEditable={canEdit} showTP={!own} {allowTP} chart={pvAny?.chart || dp.preview?.chart || null}
             floorsEdited={!follow && hasFloorEdits(draft)} store={S} emptyHint={noPreview}
             onfloor={onFloor} onreset={onReset} onresetall={resetFloors} onassign={(key, c) => setOverride(key, { model: c.model, effort: c.effort || '' })}
             ontp={(v) => patch({ allowThirdParty: v })} onModal={(v) => { modals.chart = v; }} />
@@ -521,7 +557,7 @@
 
         <!-- ⑥ 口述备注（dimensio 跟随时是 Claude 那一套的备注，只读；服务端没给就不出） -->
         {#if !follow || typeof claudeSide?.note === 'string'}
-          <section class="dp-sec">
+          <section class="dp-sec" data-row={rowId('note')}>
             <div class="dp-label dp-label-row">
               <h3 class="dp-label-t">{t('口述备注')}</h3>
             </div>
@@ -544,6 +580,7 @@
     <!-- ⑧ 保存条：当前这一套有未保存的改动时从底部升起 -->
     <div class="dp-save-gap" aria-hidden="true"></div>
     <div class="dp-save-anchor">
+      {#if kit}<kit.SaveBar n={dirty ? changed : 0} state={saving ? 'saving' : saveErr ? 'failed' : ''} error={saveErr} onsave={save} onrevert={discard} />{:else}
       <div class="dp-save" class:up={dirty} inert={!dirty} aria-hidden={dirty ? undefined : 'true'}>
         <span class="dp-save-tx">
           {#if saveErr}
@@ -557,7 +594,7 @@
         <button type="button" class="dp-btn pri" class:busy={saving} disabled={saving} onclick={save}>
           {#if saving}<span class="dp-spin" aria-hidden="true"></span>{t('保存中…')}{:else}{t('保存')}{/if}
         </button>
-      </div>
+      </div>{/if}
     </div>
   {/if}
 </div>
@@ -603,6 +640,51 @@
     --dp-save-b: calc(var(--sab, 0px) + 12px);
   }
 
+  /* 新设置外壳：节名、行、分隔线照多孔桥，卡片退掉；子组件的尺寸仍按 desk / ios 两档 */
+  .dp.lks {
+    --dp-bg: var(--lk-sky); --dp-card: transparent; --dp-raised: var(--lk-raise); --dp-chart-bg: var(--lk-sky); --dp-edge: none; --dp-r: 0px; --dp-r-c: 10px; --dp-px: 0px;
+    --dp-ink: var(--lk-ink); --dp-ink2: var(--lk-ink2); --dp-ink3: var(--lk-ink3); --dp-sub: var(--lk-ink2); --dp-line: var(--lk-line); --dp-line2: var(--lk-line);
+    --dp-sunk: var(--lk-fill); --dp-press: var(--lk-press); --dp-accent: var(--lk-ink); --dp-on: var(--lk-on); --dp-ok: var(--lk-ok); --dp-warn: var(--lk-warn); --dp-red: var(--lk-red);
+    --dp-save-b: calc(var(--lk-bottom, 0px) + 24px);
+  }
+  .dp.lks.ios { --dp-save-b: calc(var(--lk-bottom, 0px) + 16px); }
+  .dp.lks .dp-sec, .dp.lks .dp-sec-bar { margin-bottom: 28px; }
+  .dp.lks .dp-label { margin: 0; padding: 0; min-height: 44px; display: flex; align-items: center; font: 600 17px/24px var(--lk-serif); letter-spacing: 0; color: var(--lk-ink); }
+  .dp.lks .dp-label-row { justify-content: space-between; }
+  .dp.lks .dp-basis { font: 400 13px/18px var(--lk-sans); color: var(--lk-ink2); }
+  .dp.lks :global(.dp-card) { border-top: 1px solid var(--lk-line); }
+  .dp.lks :global(.dp-card)::after { display: none; }
+  .dp.lks :global(.dp-card:has(> .lk-it)) { border-top: 0; }
+  /* 动作和别处的行内动作同一种写法：字下一道细线；点不动的没有线 */
+  .dp.lks :global(.dp-btn:not(.pri)) { position: relative; height: 24px; padding: 0; border-radius: 0; background: none; box-shadow: none; color: var(--lk-ink); font: 500 13px/24px var(--lk-sans); }
+  .dp.lks.ios :global(.dp-btn:not(.pri)) { font-size: 14px; }
+  .dp.lks :global(.dp-btn:not(.pri))::before { content: ''; position: absolute; left: 0; right: 0; bottom: 2px; height: 1px; background: currentColor; opacity: .3; }
+  .dp.lks :global(.dp-btn:not(.pri))::after { content: ''; position: absolute; inset: -10px -7px; }
+  .dp.lks :global(.dp-btn:not(.pri):hover)::before { opacity: 1; }
+  .dp.lks :global(.dp-btn:not(.pri):is(:disabled, [aria-disabled="true"]))::before { opacity: 0; }
+  .dp.lks :global(.dp-btn.danger) { color: var(--lk-red); }
+  .dp.lks :global(.dp-btn.pri) { border-radius: 999px; }
+  .dp.lks :global(:is(.sb-acts, .cc-acts)) { gap: 16px; }
+  .dp.lks :global(.sb-acts) { overflow: visible; }
+  .dp.lks :global(.dp-follow-go) { margin-right: 0; }
+  /* 模型与强度是行里的下拉：没有框，值后面一个箭头；「生效中」是一段小字 */
+  .dp.lks :global(.tt-chip:not([aria-expanded="true"])) { box-shadow: none; }
+  .dp.lks :global(.tt-chip) { border-radius: 10px; }
+  @container dp (max-width: 759px) { .dp.lks :global(.tt-chips) { margin-left: -10px; } .dp.lks :global(.tt-chip.ro) { padding-left: 10px; } }
+  .dp.lks :global(.tt-src) { justify-content: flex-end; }
+  .dp.lks :global(.sb-live) { padding: 0; background: none; color: var(--lk-ink2); font-weight: 400; }
+  .dp.lks :global(.sb-add) { background: var(--lk-fill); box-shadow: none; }
+  .dp.lks .dp-state { padding: 0 0 12px; }
+  .dp.lks .dp-state::before { display: none; }
+  .dp.lks .dp-none { margin: 0; padding: 8px 0 0; font-size: 13px; line-height: 19px; color: var(--lk-warn); }
+  .dp.lks .dp-prio { padding: 0; }
+  .dp.lks .dp-sk { background: var(--lk-fill); border-radius: 10px; }
+  .dp.lks .dp-src-seg { min-width: 0; justify-content: flex-end; }
+  @container dp (max-width: 479px) { .dp.lks .dp-src-seg { justify-content: flex-start; } }
+  .dp.lks :global(.cc-tools), .dp.lks :global(.cc-foot) { padding-right: 0; }
+  .dp.lks.ios :global(.cc-reset) { padding-right: 0; }
+  .dp.lks .dp-save-anchor > :global(*) { pointer-events: auto; }
+
   /* —— 分区 —— */
   .dp-sec { margin-bottom: 26px; }
   .dp-sec-bar { margin-bottom: 16px; }
@@ -640,6 +722,7 @@
   .desk .dp-src { min-height: 46px; }
   .ios .dp-src { min-height: 54px; }
   .dp-src::before { content: ''; position: absolute; left: var(--dp-px); right: var(--dp-px); top: 0; height: 1px; background: var(--dp-line); }
+  .dp-shared { font-size: var(--dp-fs-s); font-weight: 400; color: var(--dp-ink3); }
   .dp-src-t { flex: 1; min-width: 0; font-size: var(--dp-fs); }
   .dp-src-seg { flex: none; display: inline-flex; }
   .desk .dp-src-seg { min-width: 268px; }

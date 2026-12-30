@@ -27,7 +27,8 @@ function freshRegistry(t) {
   return dir;
 }
 
-// 号池里的号要「登录完成」才可选：home 里放一个 auth.json（内容不读）
+// 号池里的号要「登录完成」才可选：home 里放一个 auth.json（内容不读）。给成员借的用 API Key 的号：ChatGPT 登录的另有一个总开关，
+// 默认关（lend.mjs，用例在 ../member/member.test.mjs）
 function addLoggedIn(id, extra = {}) {
   const home = createHome(id);
   writeFileSync(path.join(home, 'auth.json'), '{}');
@@ -62,7 +63,8 @@ test('设置：数值夹到范围、未知键丢掉', (t) => {
 
 test('home：基线配置；号池目录以外的不删', (t) => {
   freshRegistry(t);
-  const toml = baselineConfig({ features: { default_mode_request_user_input: true, 'bad key': true } });
+  const toml = baselineConfig({ kind: 'chatgpt', features: { default_mode_request_user_input: true, 'bad key': true } });
+  assert.match(toml.split('[')[0], /^model_context_window = 872000$/m);
   assert.match(toml, /cli_auth_credentials_store = "file"/);
   assert.match(toml, /model_provider = "openai"/);
   assert.match(toml, /\[features\]\ndefault_mode_request_user_input = true/);
@@ -84,7 +86,7 @@ test('选号关：管理员用当前号；成员只能用共享号，没有就�
   freshRegistry(t);
   assert.deepEqual(pickAccount(ADMIN), { accountId: 'local', reason: 'active' });
   assert.equal(pickAccount(MEMBER).reason, 'none-shared');
-  addLoggedIn('cx-a', { shared: true });
+  addLoggedIn('cx-a', { shared: true, kind: 'apikey' });
   assert.equal(pickAccount(MEMBER).accountId, 'cx-a');
   accounts.updateAccount('local', { disabled: true });
   assert.equal(pickAccount(ADMIN).accountId, 'cx-a', '当前号停用了就顺延');
@@ -234,6 +236,7 @@ test('设备码登录：成功登记并补全信息；失败 / 取消丢掉新 h
   assert.equal(a.pending, false);
   assert.equal(a.email, 'a@b.c');
   assert.equal(a.plan, 'plus');
+  assert.match(readFileSync(path.join(a.home, 'config.toml'), 'utf8'), /^model_context_window = 872000$/m);
   assert.equal(a.chatgptAccountId, 'acct-1');
 
   // 同一个 ChatGPT 账号再加一次：新 home 登出并丢弃
@@ -284,6 +287,7 @@ test('API key 号：先校验再登录；校验失败不留东西；启动时清
   assert.equal(accounts.listAccounts().length, 1);
   const a = await addApiKeyAccount({ apiKey: 'sk-test-0123456789', label: 'key' }, { fetchImpl: async () => ({ status: 200, ok: true }) });
   assert.equal(a.kind, 'apikey');
+  assert.doesNotMatch(readFileSync(path.join(a.home, 'config.toml'), 'utf8'), /model_context_window/);
   assert.equal(a.pending, false);
   const login = fake.servers.get(a.id).calls.find((c) => c.method === 'account/login/start');
   assert.deepEqual(login.params, { type: 'apiKey', apiKey: 'sk-test-0123456789' });
@@ -292,4 +296,19 @@ test('API key 号：先校验再登录；校验失败不留东西；启动时清
   accounts.upsertAccount({ id: 'cx-half', kind: 'chatgpt', home: createHome('cx-half'), pending: true });
   await cleanupPending();
   assert.equal(accounts.getAccount('cx-half'), null);
+});
+
+test('号池快照只向管理员标记与本机相同的工作区，不暴露工作区 ID', async (t) => {
+  freshRegistry(t);
+  const { poolSnapshot } = await import('./index.mjs');
+  accounts.noteAccountInfo('local', { chatgptAccountId: 'ws1' });
+  addLoggedIn('cx-a', { shared: true, chatgptAccountId: 'ws1' });
+  addLoggedIn('cx-b', { shared: true, chatgptAccountId: 'ws2' });
+  const admin = await poolSnapshot(ADMIN);
+  assert.deepEqual(admin.accounts.map((a) => a.sameAsLocal), [undefined, true, false]);
+  addLoggedIn('cx-c', { shared: true, kind: 'apikey' });
+  const member = await poolSnapshot(MEMBER);
+  assert.deepEqual(member.accounts.map((a) => a.id), ['cx-c']);
+  assert.ok(member.accounts.every((a) => !('sameAsLocal' in a)));
+  assert.ok(admin.accounts.every((a) => !('chatgptAccountId' in a)));
 });

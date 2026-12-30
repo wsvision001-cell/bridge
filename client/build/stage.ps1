@@ -198,6 +198,22 @@ if (-not $SkipNpm) {
   # sharp 的 wasm 兜底版：win32-x64 上有原生版就永远走不到它。
   $wasm = Join-Path $App 'node_modules\@img\sharp-wasm32'
   if (Test-Path $wasm) { Remove-Item -Recurse -Force $wasm -EA SilentlyContinue }
+  # TypeScript 类型声明与包内变更文档（保留全部 LICENSE / NOTICE 合规文件）：运行时永不读取，砍掉数千个拖慢安装解压的碎片文件
+  $nmRoot = Join-Path $App 'node_modules'
+  if (Test-Path -LiteralPath $nmRoot) {
+    Get-ChildItem -LiteralPath $nmRoot -Recurse -File -EA SilentlyContinue |
+      Where-Object {
+        $_.Name -like '*.d.ts' -or $_.Name -like '*.d.mts' -or $_.Name -like '*.d.cts' -or
+        $_.Name -like 'CHANGELOG*' -or $_.Name -like 'HISTORY*' -or $_.Name -ieq 'README.md' -or $_.Name -like '*.markdown'
+      } |
+      Remove-Item -Force -EA SilentlyContinue
+    # 剔除 prebuilds 中非 win32-x64 的异构平台预编译目录（安装包固定面向 win32-x64）
+    Get-ChildItem -LiteralPath $nmRoot -Recurse -Directory -Filter 'prebuilds' -EA SilentlyContinue | ForEach-Object {
+      Get-ChildItem -LiteralPath $_.FullName -Directory -EA SilentlyContinue |
+        Where-Object { $_.Name -ne 'win32-x64' } |
+        Remove-Item -Recurse -Force -EA SilentlyContinue
+    }
+  }
 
   $after = (Get-ChildItem $App -Recurse -File | Measure-Object Length -Sum).Sum
   Write-Host ("  省下 {0} MB" -f [math]::Round(($before - $after) / 1MB, 1))
@@ -237,14 +253,29 @@ Step '取便携 Node 运行时'
 & (Join-Path $PSScriptRoot 'fetch-node.ps1') -Out (Join-Path $Out 'runtime')
 
 # ── 8. 原生桌面壳 ──────────────────────────────────────────────────────────
-Step '组装原生桌面壳（Electron WebContentsView）'
+Step '组装原生桌面壳（Electron + Win32 原生加速 + app.asar）'
+$NativeAddon = Join-Path $ClientRoot 'desktop\win32-native.node'
+$NativeSrc = Join-Path $ClientRoot 'desktop\native\win32_native.c'
+if ((Test-Path -LiteralPath $NativeSrc) -and ((-not (Test-Path -LiteralPath $NativeAddon)) -or ((Get-Item -LiteralPath $NativeSrc).LastWriteTimeUtc -gt (Get-Item -LiteralPath $NativeAddon).LastWriteTimeUtc))) {
+  try {
+    & (Join-Path $PSScriptRoot 'build-native.ps1') -OutFile $NativeAddon
+  } catch {
+    if (Test-Path -LiteralPath $NativeAddon) {
+      Write-Warning "重编 win32-native.node 跳过（沿用已有二进制）：$($_.Exception.Message)"
+    } else {
+      Write-Warning "未编译 win32-native.node（客户端将自动回落纯脚本路径）：$($_.Exception.Message)"
+    }
+  }
+}
 $DesktopOut = Join-Path $Out 'desktop'
 & (Join-Path $PSScriptRoot 'fetch-electron.ps1') -Out $DesktopOut -BridgeRepo $BridgeRepo -ProductName $ProductName
 # Electron 版本以分发目录里的 version 文件为准（fetch-electron.ps1 的 -Version 是唯一来源，别在这里再写死一份）
 $electronVersion = (Get-Content -LiteralPath (Join-Path $DesktopOut 'version') -Raw).Trim().TrimStart('v')
-$DesktopApp = Join-Path $DesktopOut 'resources\app'
-New-Item -ItemType Directory -Force -Path $DesktopApp | Out-Null
-Copy-Tree (Join-Path $ClientRoot 'desktop') $DesktopApp -xf @('*.test.cjs')
+$DesktopAsar = Join-Path $DesktopOut 'resources\app.asar'
+& node (Join-Path $PSScriptRoot 'pack-asar.mjs') --src (Join-Path $ClientRoot 'desktop') --out $DesktopAsar
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $DesktopAsar)) {
+  throw '打包 desktop\resources\app.asar 失败'
+}
 
 # ── 8b. 素材闸门（公开版出包：BRIDGE_EDITION=public）────────────────────────
 # 安装包里不能有第三方受版权素材：字体按 name 表、已知第三方文件按内容哈希（bridge 仓库 scripts\public\asset-gate.mjs）。

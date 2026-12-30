@@ -22,7 +22,7 @@
   const open = $derived(cxPop.id === 'picker');
   const groups = $derived(modelGroups());
   const searchable = $derived(needSearch(groups));
-  const poolAccounts = $derived(visibleCodexAccounts(codex.pool?.accounts));
+  const poolAccounts = $derived(visibleCodexAccounts(codex.pool?.accounts, codex.pool?.activeId));
 
   let q = $state('');
   let expanded = $state([]);
@@ -67,9 +67,9 @@
   }
 
   function pick(m) {
-    if (m.id === codex.model) return;
-    selectModel({ model: m.id });
-    haptic('tick');
+    const same = m.id === codex.model;
+    selectModel({ model: m.id });   // 已经显示着的也记下：它可能只是原型号不在目录里时的兜底，点了才算亲手选的
+    if (!same) haptic('tick');
   }
 
   function expand(key) {

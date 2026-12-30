@@ -81,11 +81,12 @@ function resolve({ clientHome, installRoot, env = process.env, platform = proces
   };
 }
 
-/** 本安装包带没带服务端组件（安装时勾了「同时在本机装服务端」）。 */
+/** 本安装包带没带服务端组件（安装时勾了「同时在本机装服务端」：带便携 runtime\node.exe 或服务端完整包清单）。 */
 function hasServerComponent(installRoot, platform = process.platform) {
   if (thinClientOnly(platform)) return false;
   return fs.existsSync(path.join(installRoot, 'app', 'src', 'server.mjs'))
-    && fs.existsSync(path.join(installRoot, 'runtime', 'node.exe'));
+    && (fs.existsSync(path.join(installRoot, 'runtime', 'node.exe'))
+      || fs.existsSync(path.join(installRoot, 'app', 'package.json')));
 }
 
 // ── 设备令牌：按服务器 origin 各存一份，加密由调用方注入（Electron 的 safeStorage）────────────

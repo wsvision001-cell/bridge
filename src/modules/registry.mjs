@@ -22,11 +22,15 @@
 //   chat: { <聊天 agent 字段>: (req, res, { parsed, message, sessionId, ctx, attachments }) }
 //         POST /api/chat 的分支；attachments(额外根目录[]) 返回过了守卫的附件路径。准入（ctx.allow*）核心已判。
 //   claude: { hostNudge(ctx), nudge(ctx), mcp(ctx, { getGen }) }   给 Claude 主聊天 / 定时任务的提示段与工具
+//   pluginTurn: { <agent>: { refusal(ctx), run(ctx, opts), opened(ctx, sessionId, plugin), archive(ctx, sessionId, on) } }   插件代跑一轮（src/plugins/chat-engine.mjs）：
+//             refusal → { title, message } | null 这个身份用不用得了；run 的参数与返回同 runtime/headless-turn.mjs；archive → 是否归档 / 恢复成了
 //   routines: { <routine.agent>: async (ctx, r) => ({ sessionId, text, isError }) }   定时任务的引擎
 //   live(ctx) => { agent, label, runs: [{ sessionId, userText, startedAt }], asks: [{ sessionId, id, kind, header, question }] }
 //         这个身份眼下在跑的轮与在等人的卡（GET /api/active 的 ext：手机后台服务、桌面壳据此知道「还有别的分页在干活」）
 //   busyRuns() => number | Promise<number>   全服在跑、但【不在核心 gen 表里】的轮数（dimensio 的轮跑在 harness 子进程里）：
 //         「空闲时重启」/ 装更新据此等它们跑完（runtime/service-control.mjs）。登记了 gen 的（Codex、agy）别再报，免得重数。
+//   pendingWork() => { busy, planned } | null   轮说完之后还挂着的东西：busy = 后台真在干活、planned = 约了稍后自己继续；
+//         null = 说不清。只给托管实例判断能不能休眠（routes/fleet/activity.mjs），空闲重启不看它。
 //   collab: { <agent id>: { agent, label, live(ctx), projects(ctx), sessionCwd?(ctx, sid), ops?, …写侧 } }
 //         跨 agent 协作的驱动（字段见 src/collab/drivers.mjs 文件头）：在跑表与工作空间表据此把四家并成一张。
 //         ops = { list, search, read, send, wait, answer, pending, overview }：bridge 的 agent 操作（src/agent-api/ops/chat.mjs 的
@@ -48,6 +52,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { PROGRAM_ROOT, DATA_ROOT } from '../runtime/paths.mjs';
 import { installCoreResolver } from './core-resolve.mjs';
+import { fleetAllows } from '../config/fleet.mjs';
 
 // 目录固定三项：id 即目录名；agents 是它撑起的 agent（config/agents.mjs 的统一 id）。
 // 不在目录里的（含数据目录里残留的旧扩展）一律不发现、不加载：扩展中心不列、离线包不认。
@@ -127,6 +132,7 @@ export function buildEdition() {
 // 发行版另有取舍时由部署声明：BRIDGE_MODULES_HIDE=studio,codex（Muse Bridge 不带媒体 / Codex；老写法 vertex 等于 studio）——没装的就不列。
 const HIDE = new Set(idList(process.env.BRIDGE_MODULES_HIDE));
 export function moduleOffered(id) {
+  if (CATALOG_BY_ID[id]?.agents && !CATALOG_BY_ID[id].agents.some(fleetAllows)) return false;
   if (HIDE.has(id) && !found[id]) return false;
   if (id !== 'codex' && id !== 'agy') return true;
   if (found[id] || existsSync(path.join(PENDING_DIR, id, MANIFEST_NAME))) return true;
@@ -248,7 +254,7 @@ function discover() {
   const out = {};
   const roots = [...(USE_BUILTIN ? [[BUILTIN_MODULES_DIR, 'builtin']] : []), [INSTALLED_MODULES_DIR, 'installed']];
   for (const cat of MODULE_CATALOG) {
-    if (skipped(cat.id)) continue;
+    if (skipped(cat.id) || !cat.agents.some(fleetAllows)) continue;
     for (const [root, source] of roots) {
       const dir = path.join(root, cat.id);
       const r = readManifest(dir, cat.id);
@@ -399,17 +405,36 @@ export function moduleLive(ctx) {
 
 // 全服在跑、核心 gen 表看不到的轮数之和（见顶部 busyRuns）。单个扩展问不到或超时按 1 轮算：宁可多等也别打断。
 export async function moduleBusyRuns() {
+  return (await moduleRunActivity()).count;
+}
+
+// 休眠决策还需要区分探针失联和已经确认的在跑轮，原有的空闲重启仍按保守计数等待。
+export async function moduleRunActivity() {
   const hooks = loadedList().filter((r) => typeof r.exports.busyRuns === 'function');
+  let unknown = false;
   const counts = await Promise.all(hooks.map(async (r) => {
     try {
       const v = await Promise.race([r.exports.busyRuns(), new Promise((res) => setTimeout(() => res(null), 5000).unref?.())]);
+      if (v == null || !Number.isFinite(Number(v)) || Number(v) < 0) unknown = true;
       return v == null ? 1 : Math.max(0, Number(v) || 0);
     } catch (e) {
+      unknown = true;
       console.warn(`[modules] ${r.id}.busyRuns 出错：`, e?.message || e);
       return 1;
     }
   }));
-  return counts.reduce((a, b) => a + b, 0);
+  return { count: counts.reduce((a, b) => a + b, 0), unknown };
+}
+
+// 各扩展挂着的东西合起来（见顶部 pendingWork）。任何一家问不到就整体算说不清。
+export async function modulePendingWork() {
+  const hooks = loadedList().filter((r) => typeof r.exports.pendingWork === 'function');
+  const got = await Promise.all(hooks.map(async (r) => {
+    try { return await Promise.race([r.exports.pendingWork(), new Promise((res) => setTimeout(() => res(null), 5000).unref?.())]); }
+    catch { return null; }
+  }));
+  if (got.some((v) => !v)) return null;
+  return { busy: got.some((v) => v.busy), planned: got.some((v) => v.planned) };
 }
 
 // 哪些扩展自己会发会话消息通知（notices.mjs 的 postNotice 带 agent）：hello 里告诉前端，前端据此不再替它们凑本机通知。
@@ -496,6 +521,15 @@ export function moduleHarness(agent) {
   for (const r of loadedList()) {
     const h = r.exports.harness && Object.hasOwn(r.exports.harness, agent) ? r.exports.harness[agent] : null;
     if (h && typeof h.status === 'function') return h;
+  }
+  return null;
+}
+
+// 插件代跑一轮的执行器（ctx.chat.run({ agent }) → { refusal, run, archive }）；扩展没装就是 null。
+export function modulePluginTurn(agent) {
+  for (const r of loadedList()) {
+    const h = r.exports.pluginTurn && Object.hasOwn(r.exports.pluginTurn, agent) ? r.exports.pluginTurn[agent] : null;
+    if (h && typeof h.run === 'function') return h;
   }
   return null;
 }

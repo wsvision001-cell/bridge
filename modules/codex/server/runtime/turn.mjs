@@ -1,3 +1,5 @@
+import { onStep } from '../threads/queue-delivery.mjs';
+import { imageAttachments } from '../agents/codex/followup.mjs';
 // 一轮对话：thread/start|resume -> turn/start -> item/* 通知映射成 bridge 回调 -> turn/completed。
 // 进程与 JSON-RPC 在 client.mjs；线程参数（工具、指令、MCP）由调用方备好传进来，这里只管起线程、跑一轮和事件映射。
 
@@ -6,7 +8,9 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { normalizeContextUsage } from '../codex-usage.mjs';
-import { AppServerClient, messageOf } from './client.mjs';
+import { AppServerClient, isMethodNotFound, messageOf } from './client.mjs';
+import { bodyKey } from '../prompt/body-key.mjs';
+import { AgentLive } from '../subagents/live.mjs';
 import { isBridgeNamespace, bridgeToolEvent } from './bridge-tool-event.mjs';
 import { RELAY_NOTE } from '../tools/relay-text.mjs';
 
@@ -171,6 +175,7 @@ function createTurn(server, { threadId, signal, onText, onCommentary, onMidMessa
     sawFirstUser: false,
     firstUserItemId: null,
     emittedSteerIds: new Set(),
+    pendingSteers: new Map(),   // clientId -> onLost：Codex 收下了、还没真正进这一轮的插话
     usage: null,
     errorMsg: '',
     done: false,
@@ -303,10 +308,11 @@ function createTurn(server, { threadId, signal, onText, onCommentary, onMidMessa
       if (cid) turn.emittedSteerIds.add(cid);
       if (iid) turn.emittedSteerIds.add(iid);
       const text = userMessageText(item.content);
-      if (!text || text.startsWith(RELAY_NOTE)) return;
+      const attachments = imageAttachments(item.content);
+      if ((!text && !attachments.length) || text.startsWith(RELAY_NOTE)) return;
       turn.noteActivity();
       if (turn.onSteer) {
-        try { turn.onSteer({ id: cid || iid || ('steer:' + Date.now()), itemId: iid, text }); } catch {}
+        try { turn.onSteer({ id: cid || iid || ('steer:' + Date.now()), itemId: iid, text, attachments }); } catch {}
       }
     },
     emitReasoning: (itemId, summaryIndex, delta) => {
@@ -329,10 +335,14 @@ function createTurn(server, { threadId, signal, onText, onCommentary, onMidMessa
     finish: (status = 'completed', extraError = '') => {
       if (turn.done) return;
       turn.done = true;
+      turn.over.abort();
       clearTimeout(turn.killTimer);
       clearTimeout(turn.interruptTimer);
       if (signal) signal.removeEventListener?.('abort', turn.abort);
       if (server.turns.get(threadId) === turn) server.turns.delete(threadId);
+      const lost = [...turn.pendingSteers.values()];
+      turn.pendingSteers.clear();
+      for (const onLost of lost) { try { onLost(status); } catch {} }
       turn.releaseRequestHandler?.();
       const error = extraError || turn.errorMsg;
       const textOut = turn.finalText.trim() ? turn.finalText : (turn.fallbackText || '');
@@ -357,15 +367,19 @@ function createTurn(server, { threadId, signal, onText, onCommentary, onMidMessa
       // App Server owns the authoritative terminal status. Wait for its
       // turn/completed(interrupted) notification; only use this grace timer if
       // a broken transport never delivers that notification.
-      turn.interruptTimer = setTimeout(() => turn.finish('interrupted', ''), 15_000);
+      turn.interruptTimer = setTimeout(() => { server.runningThreads.delete(threadId); turn.finish('interrupted', ''); }, 15_000);
       turn.interruptTimer.unref?.();
     },
     killTimer: null,
     interruptTimer: null,
     releaseRequestHandler: null,
+    over: new AbortController(),   // 这一轮怎么结束的都算（做完、停止、进程没了）：只为它跑的活据此收工
   };
   return { turn, result };
 }
+
+// 成员沙箱里的进程：边界是外面那层沙箱，Codex 自己的命令沙箱在里面建不起来，一律按完全访问跑；「询问」「自动」靠审批策略落实
+const modeIn = (server, sandbox) => (server.seat ? 'danger-full-access' : sandbox);
 
 export class CodexAppServer extends AppServerClient {
   constructor(options) {
@@ -384,6 +398,11 @@ export class CodexAppServer extends AppServerClient {
     // 同一个进程里线程被重新载入、Codex 又把我们每轮覆盖的 sandboxPolicy 算进了线程原来的策略时，原始策略里也不会混进我们加的目录
     this.threadAddedRoots = new Map();
     this.loadingThreads = new Map();
+    // threadId -> 载入时带的正文指纹、自动压缩线（没带是 null），见 unloadIfStale；随进程走
+    this.threadBody = new Map();
+    this.threadCompact = new Map();
+    // 子智能体这类没有 bridge 轮在接的线程此刻在做什么
+    this.agentLive = new AgentLive();
   }
 
   addThreadCleanup(threadId, fn) {
@@ -405,6 +424,9 @@ export class CodexAppServer extends AppServerClient {
     for (const id of [...this.threadCleanups.keys()]) this._runThreadCleanups(id);
     this.threadSandbox.clear();
     this.effectiveSandbox.clear();
+    this.threadBody.clear();
+    this.threadCompact.clear();
+    this.agentLive.reset();
     super._handleExit(proc, reason);
   }
 
@@ -414,11 +436,15 @@ export class CodexAppServer extends AppServerClient {
       try { this.onUnsolicitedTurn(params.threadId, params.turn || {}); } catch {}
     }
     const turn = params.threadId ? this.turns.get(params.threadId) : null;
-    if (!turn) return;
+    if (!turn) { this.agentLive?.note(method, params); return; }
     if (turn.turnId && params.turnId && turn.turnId !== params.turnId) return;
     if (turn.onNotification) { try { turn.onNotification(method, params); } catch {} }
 
     switch (method) {
+      case 'turn/started':
+        // 停得太早：打断赶在 Codex 真正开轮之前到，会被它空收。这时补一次
+        if (turn.aborted) this._requestRaw('turn/interrupt', { threadId: params.threadId, turnId: params.turn?.id || turn.turnId }, 10_000).catch(() => {});
+        break;
       case 'item/agentMessage/delta':
         turn.emitMessage(params.itemId, params.delta || '');
         break;
@@ -428,7 +454,9 @@ export class CodexAppServer extends AppServerClient {
       case 'item/started':
       case 'item/completed': {
         const item = params.item || {};
+        onStep(turn, method, item);
         if (item.type === 'userMessage') {
+          if (item.clientId) turn.pendingSteers.delete(String(item.clientId));
           turn.emitUserMessage?.(item);
         } else if (item.type === 'agentMessage') {
           const meta = messageMetaOf(item);
@@ -443,6 +471,8 @@ export class CodexAppServer extends AppServerClient {
           parts.forEach((part, index) => turn.emitCompletedReasoning(item.id, index, part || ''));
         }
         const event = toolEvent(item);
+        // 压缩条目自己不带状态，开始和完成长得一样：不标出来，刚开始压就会被当成压完了
+        if (event?.kind === 'compaction') event.status = method === 'item/started' ? 'inProgress' : 'completed';
         if (event && turn.onTool) {
           turn.noteActivity?.();
           try { turn.onTool(event); } catch {}
@@ -489,7 +519,7 @@ export class CodexAppServer extends AppServerClient {
    * onNotification(method, params)：这一轮的原始通知，在映射之前先给调用方（新事件类型由调用方自己映射）。
    */
   async runTurn({
-    message, threadId, model, effort, serviceTier = null, images, audios, cwd, sandbox = 'workspace-write',
+    message, threadId, model, effort, serviceTier = null, images, audios, cwd, sandbox: wantSandbox = 'workspace-write',
     approvalPolicy = 'never', ephemeral = false, thread = null, turn: turnExtra = null, writableRoots = null,
     onText, onCommentary, onMidMessage, onThinking, onTool, onSteer, onSession, onUsage, onTurnStarted, onNotification, onServerRequest,
     signal, timeoutMs = 0,
@@ -500,14 +530,16 @@ export class CodexAppServer extends AppServerClient {
     }
 
     await this.ensureStarted();
-    const workDir = workDirOf(cwd);
+    const workDir = workDirOf(cwd), sandbox = modeIn(this, wantSandbox);
 
     let foundId = threadId || null;
+    if (foundId) await this.unloadIfStale(foundId, thread);
     if (!foundId || !this.loadedThreads.has(foundId)) {
       foundId = await this.loadThread(foundId, { cwd: workDir, sandbox, approvalPolicy, model, thread, ephemeral });
     } else {
       thread?.onFailed?.();
     }
+    if (thread?.beforeTurn) await thread.beforeTurn();
     if (this.turns.has(foundId)) throw new Error('该 Codex 会话已有任务正在执行');
     if (onSession) {
       try { onSession(foundId); } catch {}
@@ -612,8 +644,9 @@ export class CodexAppServer extends AppServerClient {
     try { return await job; } finally { if (threadId && this.loadingThreads.get(threadId) === job) this.loadingThreads.delete(threadId); }
   }
 
-  async _loadThread(threadId, { cwd, sandbox = 'workspace-write', approvalPolicy = 'never', model = null, thread = null, ephemeral = false } = {}) {
+  async _loadThread(threadId, { cwd, sandbox: wantSandbox = 'workspace-write', approvalPolicy = 'never', model = null, thread = null, ephemeral = false } = {}) {
     await this.ensureStarted();
+    const sandbox = modeIn(this, wantSandbox);
     if (threadId && this.loadedThreads.has(threadId)) { thread?.onFailed?.(); return threadId; }
     const extra = { ...(thread?.params || {}) };
     if (threadId) delete extra.dynamicTools;
@@ -629,10 +662,44 @@ export class CodexAppServer extends AppServerClient {
     }
     const id = response?.thread?.id || threadId;
     if (!id) { thread?.onFailed?.(); throw new Error('Codex App Server 未返回 thread id'); }
+    // 成员沙箱里的进程：续的得是要的那一条，新建的得真是新的（member/seats.mjs brandNew）
+    if (this.vouch && (threadId ? id !== threadId : !await this.vouch(id))) { thread?.onFailed?.(); throw new Error('Codex 返回的会话编号无效'); }
     try { thread?.onBound?.(id, response?.thread || null); } catch {}
     this.loadedThreads.add(id);
+    this.threadBody.set(id, bodyKey(extra.baseInstructions));
+    this.threadCompact.set(id, extra.config?.model_auto_compact_token_limit ?? null);
     this.noteThreadSandbox(id, sandbox, response?.sandbox);
     return id;
+  }
+
+  /**
+   * 系统提示词的正文、自动压缩线只在载线程时收：这一轮要的和载着的不一样，就先卸下，接着照常带新的载回来（约几十毫秒）。
+   * 卸下会连带停掉它开着的后台命令、和派出去的子智能体断开，有这些在跑就这一轮照旧，下一轮再换。
+   */
+  async unloadIfStale(threadId, thread) {
+    if (!this.loadedThreads.has(threadId) || this.turns.has(threadId)) return;
+    const body = thread?.params?.baseInstructions, limit = thread?.compactLimit;
+    const same = (typeof body !== 'string' || this.threadBody.get(threadId) === bodyKey(body))
+      && (limit === undefined || (this.threadCompact.get(threadId) ?? null) === limit);
+    if (same) return;
+    if (await this._threadBusy(threadId) || this.turns.has(threadId)) return;
+    try { await this.request('thread/unsubscribe', { threadId }, 10_000); } catch { return; }
+    this.loadedThreads.delete(threadId);
+    this.threadBody.delete(threadId);
+    this.threadCompact.delete(threadId);
+    this._runThreadCleanups(threadId);
+  }
+
+  async _threadBusy(threadId) {
+    try {
+      const r = await this.request('thread/backgroundTerminals/list', { threadId }, 10_000);
+      if (r?.data?.length) return true;
+    } catch (e) { if (!isMethodNotFound(e)) return true; }   // 问不出来当有；旧版没有这个接口，当没有
+    if (![...this.runningThreads].some((id) => id !== threadId && !this.turns.has(id))) return false;
+    try {
+      const r = await this.request('thread/list', { ancestorThreadId: threadId, limit: 100 }, 10_000);
+      return (r?.data || []).some((t) => this.runningThreads.has(t?.id));
+    } catch { return true; }
   }
 
   /**
@@ -712,10 +779,27 @@ export class CodexAppServer extends AppServerClient {
     };
   }
 
+  /** 分叉也要按这个进程实际用的档给（threads/ops.mjs）。 */
+  sandboxFor(mode) { return modeIn(this, mode); }
+
   /** 在跑的那一轮的 id（steer / interrupt 用）；没有在跑返回 null。 */
   activeTurnId(threadId) {
     const turn = this.turns.get(threadId);
     return turn && !turn.done ? turn.turnId : null;
+  }
+
+  /**
+   * 停下在跑的那一轮，但不算用户叫停（等用户答提问用）。收尾以 Codex 的 turn/completed 为准，
+   * 打断已收下、终态却一直不来时才由定时器兜底。
+   */
+  pauseTurn(threadId) {
+    const turn = this.turns.get(threadId);
+    if (!turn || turn.done || turn.aborted || !turn.turnId) return;
+    this._requestRaw('turn/interrupt', { threadId, turnId: turn.turnId }, 10_000).then(() => {
+      if (turn.done || turn.interruptTimer) return;
+      turn.interruptTimer = setTimeout(() => { this.runningThreads.delete(threadId); turn.finish('interrupted', ''); }, 15_000);
+      turn.interruptTimer.unref?.();
+    }, () => {});   // 打断没成（那一轮恰好自己收了）：等它的终态就行
   }
 
   /** 记下已经经由 bridge steer 广播过的插话 id，避免随后 App Server 推 userMessage 通知时重复发一遍。 */
@@ -724,12 +808,26 @@ export class CodexAppServer extends AppServerClient {
     if (turn && !turn.done) turn.noteSteer?.(clientId);
   }
 
+  /**
+   * 盯住一条已经交给 turn/steer 的插话。Codex 收下只是放进这一轮的待办，等模型下一次采样才真正写进对话；
+   * 在那之前这一轮被打断，它就被悄悄丢掉，历史里也没有。发请求之前调；这一轮收尾时还没见到它就调 onLost(status)。
+   * @returns {() => void} 请求被拒时撤掉
+   */
+  trackSteer(threadId, clientId, onLost) {
+    const turn = this.turns.get(threadId);
+    if (!turn || turn.done) return () => {};
+    turn.pendingSteers.set(clientId, onLost);
+    return () => turn.pendingSteers.delete(clientId);
+  }
+
   async deleteThread(threadId) {
     const id = String(threadId || '');
     if (!id) return false;
     if (this.turns.has(id)) throw new Error('该 Codex 会话仍在执行');
     await this.request('thread/delete', { threadId: id });
     this.loadedThreads.delete(id);
+    this.threadBody.delete(id);
+    this.threadCompact.delete(id);
     this._runThreadCleanups(id);
     return true;
   }

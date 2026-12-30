@@ -23,7 +23,8 @@
 //   optionLabels  enum 各值的中文显示名（与 options 同序）；optionDescs 选择页里每项的一行说明
 export const CLAUDE_SETTING_GROUPS = Object.freeze([
   { id: 'limits', label: '达到用量上限时' },
-  { id: 'restart', label: '服务意外重启时' },
+  { id: 'restart', label: '服务器意外重启时' },
+  { id: 'network', label: '网络中断时' },
   { id: 'defaults', label: '新会话默认' },
   { id: 'chat', label: '对话' },
   { id: 'collab', label: '会话协作' },
@@ -39,7 +40,7 @@ export const CLAUDE_SETTING_GROUPS = Object.freeze([
 export const PERMISSION_MODES = Object.freeze(['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions']);
 // 非管理员（注册用户、沙箱身份）能选的权限模式：绕过只给主机管理员；自动要主机开「允许注册用户使用自动模式」。
 export const PERMISSION_MODES_SANDBOX = Object.freeze(['default', 'acceptEdits', 'plan']);
-// 开了「允许注册用户使用自动模式」时注册用户的上限（与 PERMISSION_MODES 同序）。快照访客不在此列。
+// 开了「允许注册用户使用自动模式」时注册用户的上限（与 PERMISSION_MODES 同序）。插件沙箱不在此列。
 export const PERMISSION_MODES_MEMBER_AUTO = Object.freeze(['default', 'acceptEdits', 'plan', 'auto']);
 export const BUILTIN_OUTPUT_STYLES = Object.freeze(['default', 'Proactive', 'Concise', 'Explanatory', 'Learning']);
 // 分支前缀不许用的受保护名（官方 ccd_settings 的校验口径）。
@@ -51,9 +52,13 @@ export const CLAUDE_SETTINGS = Object.freeze([
   { key: 'autoContinueOnLimit', group: 'limits', scope: 'user', type: 'bool', default: true,
     label: '限额重置后自动继续', desc: '达到 5 小时用量上限后，在额度恢复时自动继续本轮。' },
 
-  // —— 服务意外重启时（runtime/restart-resume.mjs：启动时按 inflight 台账认出上一条命没跑完的轮，替用户发一句「继续」）——
+  // —— 服务器意外重启时（runtime/restart-resume.mjs：启动时按 inflight 台账认出上一条命没跑完的轮，替用户发一句「继续」）——
   { key: 'autoResumeOnRestart', group: 'restart', scope: 'user', type: 'bool', default: true,
-    label: '自动恢复中断的对话', desc: 'Bridge 服务崩溃、被终止或电脑重启导致对话中断时，在服务恢复后自动从中断处继续。' },
+    label: '自动恢复中断的对话', desc: 'Bridge 服务器崩溃、被终止或电脑重启导致对话中断时，在服务器恢复后自动从中断处继续。' },
+
+  // —— 网络中断时（runtime/net-resume.mjs：一轮断在网络上就等着，探到恢复后替用户发一句「继续」）——
+  { key: 'autoResumeOnNetwork', group: 'network', scope: 'user', type: 'bool', default: true,
+    label: '网络恢复后自动继续', desc: '网络中断导致对话停止时，在网络恢复后自动从中断处继续。' },
 
   // —— 新会话默认（会话里可以单独改，改的只是那个会话）——
   { key: 'permissionMode', group: 'defaults', scope: 'user', type: 'enum', options: PERMISSION_MODES, default: 'auto',
@@ -77,6 +82,9 @@ export const CLAUDE_SETTINGS = Object.freeze([
     label: '对话内交互图表' },
   { key: 'enableWorkflows', group: 'chat', scope: 'user', type: 'bool', default: true, shell: true,
     label: '动态工作流', desc: '处理复杂任务时，Claude 可并行调度多个 agent。工作流将快速消耗额度。' },
+  // 手机操作员（phone-operator 子 agent）一次委派最多走几步；0 = 不限
+  { key: 'phoneOperatorMaxTurns', group: 'chat', scope: 'user', type: 'int', options: [40, 80, 150, 300, 0], default: 80, plugin: 'phone-control',
+    label: '手机操作员步数上限', optionLabels: ['40 步', '80 步', '150 步', '300 步', '不限'] },
   // 原「子 agent 调度偏好」（subagentDispatch）已并入「子 agent 调用策略」（runtime/dispatch-policy.mjs，旧值迁成默认那套的口述备注），
   // 不再是设置项；老客户端写这个键按未知键处理
   { key: 'switchModelsOnFlag', group: 'chat', scope: 'user', type: 'bool', default: false,
@@ -106,6 +114,13 @@ export const CLAUDE_SETTINGS = Object.freeze([
     label: '其他会话发来的消息', desc: '来自同一电脑上其他 Claude 会话的消息，包括 Claude Desktop、终端与 Bridge 中的其他会话。',
     optionLabels: ['跟随 Claude 默认', '立即接收', '暂存待确认', '拒收'],
     optionDescs: ['在需要确认的权限模式下立即接收；处于绕过权限模式或对方权限模式与当前不一致时，暂存待确认。', '一律立即接收，对方消息将随即开始新一轮。', '', ''] },
+
+  // 四家 agent 共用，新版设置页放在「协作」里。关着 = 不区分，这类卡按普通审批卡处理（runtime/user-only.mjs userOnlyOn）
+  { key: 'userOnlyCards', group: 'collab', scope: 'user', type: 'bool', default: true, confirm: 'off',
+    label: '敏感操作须本人批准', desc: '包括插件标明须由本人批准的操作，以及删除会话、放宽权限。关闭后，助手可以代为批准。' },
+  // Claude 与 Antigravity 共用，同样放在「协作」里（runtime/background-session.mjs backgroundOn）
+  { key: 'backgroundSessions', group: 'collab', scope: 'user', type: 'bool', default: true,
+    label: '允许后台会话', desc: '助手与插件可以开启后台会话：不进入最近列表，完成后不发送通知，在侧栏「后台」分组中查看。关闭后，后台会话按普通会话处理。' },
 
   // —— 项目对话（运行档位 › 项目：协调者只派活，讨论串去做，runtime/project-mode.mjs）——
   { key: 'projectAskFirst', group: 'project', scope: 'user', type: 'bool', default: false, shell: true,
@@ -167,7 +182,7 @@ export const CLAUDE_SETTINGS = Object.freeze([
     label: '允许注册用户使用自动模式', desc: '开启后，每一步操作由官方安全检查审核，注册用户的操作范围仍限于各自的文件夹。绕过权限仍仅限管理员使用。' },
   // —— 调试（改进 harness 用）：开着时系统提示要求 Claude 批判性使用工具，把 harness 的毛病记进服务端根目录 harness-feedback/（agent-api/ops/feedback.mjs feedback.harness）——
   { key: 'debugMode', group: 'debug', scope: 'user', type: 'bool', default: false, admin: true,
-    label: '调试模式', desc: '开启后，Claude 将批判性地使用 harness，把工具缺陷、冗余设计与缺失功能记录为反馈，保存到服务端根目录的 harness-feedback 文件夹。开启期间，任务本身的优先级降低。' },
+    label: '调试模式', desc: '开启后，Claude 将批判性地使用 harness，把工具缺陷、冗余设计与缺失功能记录为反馈，保存到 Bridge 服务器目录下的 harness-feedback 文件夹。开启期间，任务本身的优先级降低。' },
 ]);
 
 export const CLAUDE_SETTING_BY_KEY = Object.freeze(Object.fromEntries(CLAUDE_SETTINGS.map((s) => [s.key, s])));
@@ -202,6 +217,7 @@ export function claudeSettingVisible(key, view = {}) {
   if (!s) return false;
   if ((s.admin || s.scope === 'host') && !view.admin) return false;
   if (s.shell && !view.shell) return false;
+  if (s.plugin && typeof view.pluginOn === 'function' && !view.pluginOn(s.plugin)) return false;
   if (Array.isArray(view.unsupported) && view.unsupported.includes(key)) return false;
   if (s.dependsOn && !(typeof view.val === 'function' && view.val(s.dependsOn))) return false;
   return true;

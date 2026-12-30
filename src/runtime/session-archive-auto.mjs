@@ -29,6 +29,7 @@ import { sessionQuestions } from './questions.mjs';
 import { peerHoldSessions } from './session-peers.mjs';
 import { listQueue } from './claude-queue.mjs';
 import { getLimitResume } from './limit-resume.mjs';
+import { netWaiting } from './net-resume.mjs';
 import { getLibrary } from './session-library.mjs';
 import { busPublish } from './bus.mjs';
 import { listSessionFiles, listSessionFilesAsync } from './session-list.mjs';
@@ -58,7 +59,7 @@ function staleInactive(a, mtime, size, base) {
 }
 
 /**
- * id（, mtime, size）→ null（未归档）| { reason:'manual'|'inactive'|'pr_closed'|'desktop', at }。一次请求内复用。
+ * id（, mtime, size）→ null（未归档）| { reason:'manual'|'plugin'|'inactive'|'pr_closed'|'desktop', at }。一次请求内复用。
  * mtime / size = transcript 的修改时间与大小（知道就传：自动归档之后又有活动的视为未归档）。
  */
 export function archiveView(ctx) {
@@ -80,7 +81,7 @@ export function archiveView(ctx) {
   };
 }
 
-/** 单条会话的归档态（GET /api/session 用，与列表同一口径：在跑 / 在问的一律算活跃）。快照访客不给字段。 */
+/** 单条会话的归档态（GET /api/session 用，与列表同一口径：在跑 / 在问的一律算活跃）。插件沙箱不给字段。 */
 export function sessionArchiveFlag(ctx, id, mtime, size) {
   if (!ctx || ctx.snap || !ctx.dataDir || !id) return {};
   if (getLiveGens(ctx.key).some((g) => g.sessionId === id) || sessionQuestions.hasFor(id, ctx.key)) return { archived: false };
@@ -190,7 +191,7 @@ export function autoArchiveCandidates(ctx, { now = Date.now(), files } = {}) {
     if (busy.has(f.id) || heldUp.has(f.id) || stars.has(f.id) || onScreen.has(f.id)) continue;
     if (listQueue(ctx.key, f.id).length) continue;
     const lr = getLimitResume(ctx.key, f.id);
-    if (lr && lr.armed) continue;
+    if ((lr && lr.armed) || netWaiting(ctx.key, f.id)) continue;
     out.push(f.id);
   }
   return out;

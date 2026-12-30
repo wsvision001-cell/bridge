@@ -31,7 +31,7 @@
 //      字幕（subtitle_enable：结果是另一个文件）；负面提示词与续改线程（这几个接口没有对应字段，req.negative / req.thread 忽略）。
 // 界面对数字总会发一个值：新加的数字参数默认值都是文档默认，等于默认时不发（声音效果三项全 0 且没选音效时 voice_modify 整组不发）。
 
-import { http, authHeaders, joinUrl, download, poll, dataUrl, AdapterError } from './http.mjs';
+import { http, authHeaders, joinUrl, download, poll, dataUrl, AdapterError, isTransient } from './http.mjs';
 import { P, opts, applySpecs } from '../cards/spec.mjs';
 import { registerDialectCards } from '../cards/dialects.mjs';
 
@@ -109,6 +109,12 @@ function clientOf(provider, key, ctx) {
   return c;
 }
 
+function openClient(provider, ctx) {
+  const key = ctx.secret?.key;
+  if (!key) throw new AdapterError('此服务尚未配置 API Key', { code: 'no_key' });
+  return clientOf(provider, key, ctx);
+}
+
 /** 合并请求体：后面的层覆盖前面的；两边都是对象的键（voice_setting / audio_setting 这类）逐层合并，免得额外参数把 voice_id 冲掉。 */
 function mergeBody(...layers) {
   const out = {};
@@ -180,8 +186,15 @@ async function runVideo(req, provider, ctx, c) {
   const taskId = created?.task_id;
   if (!taskId) throw new AdapterError(`${label}没返回任务号（task_id）`);
   ctx.submitted?.();   // 提交即收不回：文档没有取消接口
+  const state = { via: 'minimax', id: String(taskId), ...(typeof body.duration === 'number' ? { duration: body.duration } : {}) };
+  ctx.checkpoint?.({ upstreamId: state.id, state });
+  return finishVideo(state, ctx, c);
+}
 
-  const q = `query/video_generation?task_id=${encodeURIComponent(taskId)}`;
+// 有了任务号之后的部分：查到终态、下载。刚提交的和重启后继续查询的走同一段
+async function finishVideo({ id, duration }, ctx, c) {
+  const label = 'MiniMax 视频';
+  const q = `query/video_generation?task_id=${encodeURIComponent(id)}`;
   let note = '排队中';
   const fin = await poll(async () => {
     let r;
@@ -189,26 +202,30 @@ async function runVideo(req, provider, ctx, c) {
       r = checkBase(await c.call(q, { label: `${label}查询` }), label);
     } catch (e) {
       // 查询瞬时失败（限流 / 超时 / 网络 / 服务端）不让长任务整个判死，下一轮再查
-      if (e.status === 429 || e.status >= 500 || e.code === 'network' || e.code === 'timeout') { note = '查询暂时失败，重试中'; return {}; }
+      if (isTransient(e)) { note = '查询暂时失败，重试中'; return {}; }
+      // 失败的任务有时直接用业务码答复，不给 status：内容被判敏感是明说失败，参数无效是查无此任务
+      if (e.code === '1026' || e.code === '1027') e.code = 'upstream_failed';
+      else if (e.code === '2013') e.code = 'upstream_missing';
       throw e;
     }
     if (!isObj(r)) throw new AdapterError(`${label}查询：返回的不是 JSON`);
-    if (r.status === 'Success') return r.file_id ? { done: true, value: r } : { failed: true, error: '任务成功了，却没给文件号' };
+    if (r.status === 'Success') return { done: true, value: r };
     if (r.status === 'Fail') return { failed: true, error: failText(r) };
     note = STATUS_NOTE[r.status] || '生成中';
     return {};
-  }, { intervalMs: ctx.pollMs || POLL_MS, timeoutMs: VIDEO_TIMEOUT_MS, signal: c.signal, label: 'MiniMax 视频生成', onTick: () => ctx.progress?.({ note }) });
+  }, { intervalMs: ctx.pollMs || POLL_MS, timeoutMs: ctx.pollTimeoutMs ?? VIDEO_TIMEOUT_MS, signal: c.signal, label: 'MiniMax 视频生成', onTick: () => ctx.progress?.({ note }) });
 
+  if (!fin.file_id) throw new AdapterError('MiniMax 视频生成成功了，却没给文件号');
   const f = await videoFile(c, String(fin.file_id), `${label}下载`);
   const meta = {
     ...(fin.video_width ? { width: fin.video_width } : {}),
     ...(fin.video_height ? { height: fin.video_height } : {}),
-    ...(typeof body.duration === 'number' ? { duration: body.duration } : {}),
+    ...(duration ? { duration } : {}),
   };
   return { assets: [{ bytes: f.bytes, mime: /^video\//.test(f.mime) ? f.mime : 'video/mp4', meta }] };
 }
 
-async function runSpeech(req, provider, c) {
+async function runSpeech(req, provider, c, ctx) {
   const p = req.params || {};
   const text = String(req.prompt || '');
   if (!text.trim()) throw new AdapterError('朗读文本为空', { status: 400 });
@@ -251,6 +268,7 @@ async function runSpeech(req, provider, c) {
   }, provider.params, p.extra);
   const label = 'MiniMax 配音';
   const j = checkBase(await c.call('t2a_v2', { method: 'POST', body, label }), label);
+  if (isHttp(j?.data?.audio)) ctx.submitted?.();
   const bytes = await audioBytes(j?.data?.audio, c, label);
   const ex = j?.extra_info || {};
   const meta = {
@@ -347,14 +365,15 @@ export const minimaxAdapter = {
   },
 
   async run(req, provider, ctx) {
-    const key = ctx.secret?.key;
-    if (!key) throw new AdapterError('此服务尚未配置 API Key');
-    const c = clientOf(provider, key, ctx);
+    const c = openClient(provider, ctx);
     if (req.kind === 'video') return runVideo(req, provider, ctx, c);
-    if (req.kind === 'speech') return runSpeech(req, provider, c);
+    if (req.kind === 'speech') return runSpeech(req, provider, c, ctx);
     if (req.kind === 'music') return runMusic(req, provider, c, ctx);
     throw new AdapterError('MiniMax 没有这种媒体：' + req.kind, { status: 400 });
   },
+
+  // 语音、音乐是同步接口，没有任务号，只有视频能继续查询
+  resume: (state, provider, ctx) => finishVideo(state, ctx, openClient(provider, ctx)),
 };
 
 // —— 模型卡（参数的组与默认值按文档；enum 的值是官方接受的值）——

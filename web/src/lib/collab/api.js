@@ -48,15 +48,23 @@ export const setGlobalLimits = (limits) => api.post('/api/collab/limits', { limi
 export const createGroup = (body) => api.post('/api/collab/group', body);
 /** 改组：{ group, goal?, strict?, archived? } → { ok, group }。规划者不是 Claude 时开严格回 409。 */
 export const setGroup = (body) => api.post('/api/collab/group/set', body);
+/** 全组暂停：立即停下组里在跑的会话 → { ok, group, already?, members: [{ ref, name, title, was, stopped, reason? }] }。最长约 6 秒。 */
+export const pauseGroup = (group) => api.post('/api/collab/group/pause', { group });
+/** 全组继续 → { ok, group, members: [{ ref, name, ok, reason? }], idle: [没叫起来的名字] }。没有暂停着回 409。 */
+export const resumeGroup = (group) => api.post('/api/collab/group/resume', { group });
+/** 已有会话入组 / 退组：session = '<agent>:<会话 id>' → { ok, group }。 */
+export const setGroupMember = (group, session, on) => api.post('/api/collab/group/member', { group, session, on: !!on });
 /** 接任：{ group, to: '<agent>:<sid>' } → { ok, group, moved, notified }。 */
 export const handoverGroup = (body) => api.post('/api/collab/group/handover', body);
+/** 把一个会话移出会话树：id = 子会话 id（不用带是哪一家）→ { ok }。只摘掉它挂在谁下面，会话本身与它名下的不动；不在树里回 404。 */
+export const removeFromTree = (id) => api.post('/api/collab/family/remove', { id });
 /** 写看板：{ group, goal?, plan?, decide?, suggest?, resolveSuggestion?, ifRev? }。 */
 export const setBoard = (body) => api.post('/api/collab/board', body);
 /** 改擅长表：hints = { <agent>: string | null }（≤120 字，null 回默认）→ { ok, changed, agents }。 */
 export const setAgentHints = (hints) => api.post('/api/collab/agents', { hints });
 
 // —— 出错怎么读 ——
-/** 这套接口对这个身份不存在（老服务端 404、没登录 401、快照访客 403）：当作没有这个功能。 */
+/** 这套接口对这个身份不存在（老服务端 404、没登录 401、403）：当作没有这个功能。 */
 export const isGone = (e) => !!e && (e.status === 401 || e.status === 403 || e.status === 404);
 /** 服务端给的那句说明（接口出错回 { error }）；没有就回 ''，调用方自己给一句兜底。显示前过 tr()。 */
 export function errorText(e) {

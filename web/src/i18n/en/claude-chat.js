@@ -1,4 +1,4 @@
-// 英文界面文案 · claude-chat（Claude 分页：侧栏 / 对话流 / 输入栏 / 分屏 / 独立窗口 / 聊天快照页 / chat 内核）（键 = 中文原文，见 lib/i18n.js）
+// 英文界面文案 · claude-chat（Claude 分页：侧栏 / 对话流 / 输入栏 / 分屏 / 独立窗口 / chat 内核）（键 = 中文原文，见 lib/i18n.js）
 export default {
   // —— 侧栏（ClaudePage）——
   'claude::添加到此对话': 'Attach to this session',
@@ -63,7 +63,7 @@ export default {
   '继续保留': 'Keep',
   '恢复': 'Restore',
   '恢复失败，请重试': 'Couldn’t restore. Try again.',
-  '临时对话回收站': 'Temporary chat recycle bin',
+  '临时对话回收站': 'Temporary chat recycle bin',
   '{when}移入': 'Moved here {when}',
   '{n} 天后永久删除': { one: 'Permanently deleted in {n} day', other: 'Permanently deleted in {n} days' },
   '{n} 个文件': { one: '{n} file', other: '{n} files' },
@@ -157,7 +157,7 @@ export default {
   '触发限流': 'Rate limited',
   '服务过载': 'Overloaded',
   '服务端出错': 'Server error',
-  '服务端异常': 'Server error',
+  '服务器异常': 'Server error',
   '接口异常': 'API error',
   '正在重试（{a}/{m}）': 'Retrying ({a}/{m})',
 
@@ -217,6 +217,8 @@ export default {
   '用量': 'Usage',
   '查看用量': 'View usage',
   '发送消息后显示上下文用量': 'Send a message to see context usage',
+  '预计 {v}': 'Est. {v}',
+  '发送消息后显示占用明细': 'Send a message to see the breakdown',
   '更新于 {time} · 发送消息后刷新': 'Updated {time} · Refreshes when you send a message',
   '提示缓存可能已过期': 'Prompt cache may have expired',
   '已空闲 {min} 分钟，提示缓存可能已过期。下一条消息将按全价重新读取整段对话。': 'Idle for {min} min. The prompt cache may have expired, so the next message will reprocess the whole conversation at full price.',
@@ -240,25 +242,24 @@ export default {
   // —— 任务行（TaskRow）——
   '停止：{title}': 'Stop: {title}',
   '停止此任务': 'Stop this task',
+  '上次运行遗留': 'Left over from last run',
+  '恢复会话时，上次运行未完成的任务已结束': 'Unfinished in the previous run; ended when the session resumed',
+  '输出': 'Output',
+  '末尾 8 KB · 共 {n} KB': 'Last 8 KB of {n} KB',
+  '暂无输出': 'No output yet',
+
+  // —— 任务面板：工作流续跑与单停 agent（TasksPanel / WorkflowDetail）——
+  '从断点继续': 'Resume',
+  '已请求继续': 'Resume requested',
+  '停止此 agent': 'Stop this agent',
+  '当前版本的 Claude Code 不支持单独停止 agent': 'This version of Claude Code can’t stop a single agent',
+  '请从断点继续工作流「{name}」：调用 Workflow 工具，scriptPath 设为 {path}，resumeFromRunId 设为 {runId}。': 'Please resume the workflow “{name}” from where it stopped: call the Workflow tool with scriptPath set to {path} and resumeFromRunId set to {runId}.',
+  '请从断点继续工作流「{name}」：调用 Workflow 工具，沿用上次的脚本，resumeFromRunId 设为 {runId}。': 'Please resume the workflow “{name}” from where it stopped: call the Workflow tool with the same script as last time and resumeFromRunId set to {runId}.',
 
   // —— 独立窗口 / 分屏格（SoloPage）——
   'claude::对话': 'Session',
   'claude::新对话': 'New session',
   'claude::请先在主窗口登录 Bridge，再拖出对话。': 'Sign in to The Bridge in the main window, then drag the session out again.',
-
-  // —— 聊天快照页（SnapPage，/c/<token>）——
-  '快照已被关停': 'Snapshot shut down',
-  'Claude 判定该快照被恶意使用，已将其关停。': 'Claude found this snapshot was being misused and shut it down.',
-  '快照已过期': 'Snapshot expired',
-  '此对话快照超过 1 小时无新消息，已自动销毁。': 'This chat snapshot was deleted automatically after an hour with no new messages.',
-  '快照不存在': 'Snapshot not found',
-  'claude::输入消息…': 'How can I help you today?',
-  '临时对话 · 超过 1 小时无新消息将自动销毁 · 链接对群成员公开，请勿发送隐私信息': 'Temporary chat · Deleted automatically after 1 hour with no new messages · Visible to everyone in the group. Don’t share private information.',
-  '⛔ 此快照已被 Claude 关停：{reason}': '⛔ Claude shut down this snapshot: {reason}',
-  '⛔ 此快照已被 Claude 关停': '⛔ Claude shut down this snapshot',
-  '⏳ 快照已过期：超过 1 小时无新消息': '⏳ Snapshot expired: no new messages for over an hour',
-  '原因：{reason}': 'Reason: {reason}',
-  '在群聊中 @机器人 并发送 /chat 可新建对话。': 'To start a new chat, @mention the bot in the group and send /chat.',
 
   // —— chat 内核 / SSE / 回退重试（chat.svelte.js / sse.js / refusalRetry.js）——
   '文件': 'File',
@@ -272,6 +273,7 @@ export default {
   '发送失败，请重试': 'Couldn’t send. Try again.',
   '需要登录': 'Sign-in required',
   '此会话已在其他位置打开，请先关闭后再继续对话': 'This session is open somewhere else. Close it there to continue here.',
+  '结束空闲进程并继续': 'End idle process and continue',
   '连接中断，请重试': 'Connection lost. Try again.',
   '连接中断': 'Connection lost',
   '连接超时。任务可能仍在后台运行，网络恢复后将自动加载剩余内容。': 'Connection timed out. The task may still be running in the background. The remaining output loads automatically when you’re back online.',
@@ -417,10 +419,13 @@ export default {
   '将于 {when} 自动继续': 'Auto-resuming {when}',
   '限额已重置，正在继续会话…': 'Limits reset. Resuming session…',
   '限额已重置，正在继续会话': 'Your limit has reset. Resuming session.',
-  '服务意外重启，正在继续会话': 'The service restarted unexpectedly. Resuming session.',
+  '服务器意外重启，正在继续会话': 'The server restarted unexpectedly. Resuming session.',
   '限额重置后自动继续': 'Auto-continue when limits reset',
   '查看详情': 'View details',
   '请从中断的地方继续。': 'Please continue from where you left off.',
+
+  // —— 会话记录过大的横条 ——
+  '此会话记录已达 {size}，加载与继续对话可能变慢，建议新建会话。': 'This session has grown to {size}. Loading and continuing it may be slow. Consider starting a new session.',
 
   // —— 侧栏归档 / 已归档视图 / 搜索会话（2026-10-20，对齐官方 Claude Desktop 的 Archive 与 Search）——
   '归档': 'Archive',

@@ -63,10 +63,11 @@ const UPDATE_EN = {
   '本机服务端已经回来了，手机和网页会自己重连。': 'The local server is back. Phones and browsers reconnect automatically.',
   '{name} 已更新到新版本。': '{name} is up to date.',
   '安装程序退出码 {code}：{why}': 'Installer exit code {code}: {why}',
-  '安装程序没能启动': 'the installer couldn’t start',
+  '安装程序没能启动，或另一个安装程序正在运行': 'the installer couldn’t start, or another installer is already running',
   '安装被取消': 'the installation was canceled',
-  '安装前的准备失败（多半是有程序占着安装目录）': 'preparing to install failed (most likely something is holding files in the install folder)',
+  '安装前的准备失败（多半是有程序占着安装目录，或磁盘空间不足）': 'preparing to install failed (most likely something is holding files in the install folder, or the disk is low on space)',
   '安装中途出错': 'the installation failed partway',
+  '安装中途被取消，或有文件被其他程序占用': 'the installation was canceled partway, or a file was in use by another program',
   '安装程序被结束了': 'the installer was terminated',
   '壳没能按时退出，没有装': 'the app didn’t exit in time, so nothing was installed',
 };
@@ -173,12 +174,15 @@ function remoteDecision({ hosting = false, temporary = false } = {}) {
 function installerExitText(code) {
   const c = Number(code);
   const why = {
-    1: ut('安装程序没能启动'),
+    1: ut('安装程序没能启动，或另一个安装程序正在运行'),
     2: ut('安装被取消'),
-    3: ut('安装前的准备失败（多半是有程序占着安装目录）'),
+    3: ut('安装前的准备失败（多半是有程序占着安装目录，或磁盘空间不足）'),
     4: ut('安装中途出错'),
+    // 静默安装撞上被占用的文件时，「中止 / 重试 / 忽略」自动选中止，也是 5
+    5: ut('安装中途被取消，或有文件被其他程序占用'),
     6: ut('安装程序被结束了'),
-    7: ut('安装前的准备失败（多半是有程序占着安装目录）'),
+    7: ut('安装前的准备失败（多半是有程序占着安装目录，或磁盘空间不足）'),
+    8: ut('安装前的准备失败（多半是有程序占着安装目录，或磁盘空间不足）'),
     [-2]: ut('壳没能按时退出，没有装'),
   }[c];
   return why ? ut('安装程序退出码 {code}：{why}', { code: c, why }) : '';
@@ -314,6 +318,59 @@ function handoffPhase(svc, { misses = 0, requestedAt = 0, now = Date.now() } = {
   return 'dropped';
 }
 
+// 装更新期间壳又被打开、回执还没写出来时，最多等多久再判「没装成」：小助手自己会写回执（连等不到壳退出也写），
+// 这只是它也没了（断电、被结束）时的兜底
+const RECEIPT_WAIT_MAX_MS = 10 * 60_000;
+
+/**
+ * 启动对账：上个进程留在 state.json 里的状态 → 这次开局怎么办。上个进程没了，它写的任何「进行中」都不再成立，不处理就会一直显示下去。
+ *   fileExists(file)；current：装着的版本；compare(a, b)；receipt：读出来的回执（没有 / 读不出 = null）。
+ * 返回 null = 照留（静止状态）；否则
+ *   { action:'reset', state:'none'|'ready' }  回到这个静止状态（下到一半的 .partial 与计划文件不动，再点就从断点续）
+ *   { action:'installed' } | { action:'failed' }  上次安装的结果
+ *   { action:'wait' }  安装器可能还在跑，过一会儿再对一次
+ */
+function leftoverState(state, { fileExists = () => false, current = '', compare, receipt = null, now = Date.now() } = {}) {
+  const st = state && typeof state === 'object' ? state : {};
+  const has = () => Boolean(st.file) && fileExists(st.file);
+  // 上次没装成、之后用户自己下安装包装上了：别还挂着「安装已中止」
+  if (st.state === 'failed' && st.attempted && compare(current, st.attempted) >= 0) return { action: 'reset', state: 'none' };
+  if (['none', 'error', 'failed'].includes(st.state)) return null;
+  if (st.state === 'ready') return has() ? null : { action: 'reset', state: 'none' };
+  if (st.state === 'waiting-idle' || st.state === 'handing-off') return { action: 'reset', state: has() ? 'ready' : 'none' };
+  if (st.state === 'installing' && st.attempted) {
+    if (compare(current, st.attempted) >= 0) return { action: 'installed' };
+    const age = now - Number(st.launchedAt);
+    if (st.receipt && !receipt && age >= 0 && age < RECEIPT_WAIT_MAX_MS) return { action: 'wait' };
+    return { action: 'failed' };
+  }
+  return { action: 'reset', state: 'none' };
+}
+
+/**
+ * 更新是不是正忙着（不能再起一次下载 / 安装，查更新也别把状态冲成 none）：'' | 'waiting'（等对话跑完）| 'working'。
+ * 只认进程内的标记；state 是落盘的展示状态，仅用来区分说法——拿它当锁，进程中途退出后锁就永远没人放。
+ */
+function updateBusy({ downloading = false, remoteBusy = false, pendingInstall = null, installLaunching = false, settling = false, state = '' } = {}) {
+  if (!(downloading || remoteBusy || pendingInstall || installLaunching || settling)) return '';
+  return pendingInstall && state === 'waiting-idle' ? 'waiting' : 'working';
+}
+
+/** 同一时间只跑一个 run：在跑时再 start 拿到同一个 Promise。抛错先交 onError 收尾，再放锁、原样抛给调用方。 */
+function singleFlight(run, onError = () => {}) {
+  let running = null;
+  return {
+    get active() { return Boolean(running); },
+    start() {
+      if (running) return running;
+      running = (async () => run())()
+        .catch((error) => { onError(error); throw error; })
+        .finally(() => { running = null; });
+      return running;
+    },
+  };
+}
+
 module.exports = {
   INSTALL_CHOICE,
   IDLE_WAIT_MAX_MS,
@@ -328,5 +385,8 @@ module.exports = {
   readReceipt,
   afterUpdateNotice,
   handoffPhase,
+  leftoverState,
+  updateBusy,
+  singleFlight,
   temporaryNote,
 };

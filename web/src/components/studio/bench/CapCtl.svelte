@@ -6,6 +6,7 @@
   import { getContext } from 'svelte';
   import { t, tc } from '../../../lib/i18n.js';
   import { uiConfirm } from '../../../lib/dialogs.js';
+  import { saveInPage } from '../../../lib/save.js';
   import { showToast } from '../../../lib/toast.svelte.js';
   import { layout } from '../../../lib/layout.svelte.js';
   import { openPreview, vertexAssetItem as vxItem } from '../../../lib/preview.svelte.js';
@@ -15,6 +16,7 @@
   import { isSvg } from '../../../modules/studio/bench/versions.js';
   import { icon, ROLE_ICON } from '../../../modules/studio/icons.js';
   import Layer from '../ui/Layer.svelte';
+  import CopyImageItem from '../CopyImageItem.svelte';
 
   let { ver = null, vers = [], closing = false } = $props();
 
@@ -32,8 +34,16 @@
   const base = $derived(String(asset?.prompt || 'studio').replace(/[\\/:*?"<>|\r\n]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) || 'studio');
   let exp = $state(null), more = $state(null);
 
+  export function context(e) {
+    if (!asset || closing) return;
+    e.preventDefault();
+    exp = null;
+    const { clientX: x, clientY: y } = e;
+    more = { getBoundingClientRect: () => ({ left: x, right: x, top: y, bottom: y, width: 0, height: 0 }) };
+  }
+
   function save(a, name) {
-    if (!a) return;
+    if (!a || saveInPage({ url: mediaSrc(a), name })) return;
     const x = document.createElement('a');
     x.href = mediaSrc(a); x.download = name;
     document.body.appendChild(x); x.click(); x.remove();
@@ -102,6 +112,7 @@
 {/if}
 {#if more && asset}
   <Layer title={String(asset.prompt || t('（无提示词）')).replace(/\s+/g, ' ')} anchor={more} trigger={more} width={256} align="end" role="menu" onclose={() => (more = null)}>
+    <CopyImageItem {asset} onclose={() => (more = null)} />
     <button class="wm-i" role="menuitem" onclick={doRerun}>{@html icon('reuse')}{t('重新生成')}</button>
     {#if conts.length}
       <div class="wm-sec">{t('继续')}</div>

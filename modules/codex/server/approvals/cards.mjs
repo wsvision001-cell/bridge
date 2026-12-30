@@ -34,6 +34,11 @@ export function closeByCodex(threadId, requestId) {
   settleIfSame(qid, pendingQuestions.get(qid), settledBy('codex'));
 }
 
+/** 这张卡不用再等了（这条线程上开了别的轮）：按「这一轮已收尾」收掉。 */
+export function closeCard(qid) {
+  settleIfSame(qid, pendingQuestions.get(qid), settledBy('closed'));
+}
+
 /**
  * 这一轮的无人值守判断：调用方给的优先（布尔或函数），否则看 gen 上有没有标。
  * @returns {() => boolean}
@@ -69,7 +74,7 @@ export async function presentCard(ctx, o, { qid, sessionId, ev, kind, questions,
   announce();
 
   const unattended = unattendedOf(o)();
-  const waiting = waitForAnswer(qid, o.signal, unattended ? UNATTENDED_WAIT_MS : 0, key);
+  const waiting = waitForAnswer(qid, o.signal, unattended ? UNATTENDED_WAIT_MS : 0, key, { userOnly });
   // waitForAnswer 在 Promise 执行器里同步登记，这里拿到的就是这张卡自己的条目；进程重启后请求 id 会从 0 重数，
   // 只认这一份，免得旧轮收尾时把新轮同 qid 的卡也收掉
   const entry = pendingQuestions.get(qid);

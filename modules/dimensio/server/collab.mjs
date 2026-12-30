@@ -23,6 +23,7 @@ import { spawnTargets, labelOf } from '@bridge/core/collab/drivers.mjs';
 import { hintOf } from '@bridge/core/collab/strengths.mjs';
 import { memoryForSync, memoryRules, ensureMemoryDir } from '@bridge/core/collab/memory/index.mjs';
 import { busTap } from '@bridge/core/runtime/bus.mjs';
+import { userOnlyOn } from '@bridge/core/runtime/user-only.mjs';
 import { policyFor } from '@bridge/core/runtime/dispatch-policy.mjs';
 
 const lastProjects = new Map();   // ctx.key → [{ id, name, path, temp? }]
@@ -133,7 +134,7 @@ export function dimensioCollabConfig(ctx) {
   } catch {}
   let limits = null;
   try { limits = globalLimits(ctx); } catch { limits = null; }
-  return { v: 2, settle: true, ...(limits ? { limits } : {}), agents, spaces };
+  return { v: 2, settle: true, ...(limits ? { limits } : {}), agents, spaces, userOnlyCards: userOnlyOn(ctx) };
 }
 
 // 推过去的配置里有哪几个记忆目录（按账号）：dimensio 的会话开工时发现它的空间已经钉住了一个这里没有的目录，就再推一次
@@ -167,7 +168,16 @@ export function schedulePush(key) {
     pushTimers.set(key, t);
   } catch {}
 }
-busTap((key, obj) => { if (obj && obj.type === 'collab.space') schedulePush(key); });
+const ownCards = new Map();   // ctx.key → 上次见到的「敏感操作须本人批准」
+/** 这个总线事件之后要不要重推配置：协作空间变了，或「敏感操作须本人批准」改了（Claude 的设置改哪一项都发同一个事件，只认这一项）。 */
+export function configTouched(key, obj) {
+  if (obj?.type === 'collab.space') return true;
+  const on = obj?.type === 'claude.settings' ? obj.settings?.values?.userOnlyCards : undefined;
+  if (typeof on !== 'boolean' || ownCards.get(key) === on) return false;
+  ownCards.set(key, on);
+  return true;
+}
+busTap((key, obj) => { if (configTouched(key, obj)) schedulePush(key); });
 // 实例（重新）起来：先忘掉这个身份的版本结论（harness 可能刚被回滚成老版本、或从老版本升上来），再推一次配置重新探
 export function onDimensioInstanceUp(key) { try { harnessV.delete(key); } catch {} schedulePush(key); }
 setInstanceUpHook(onDimensioInstanceUp);
@@ -227,10 +237,11 @@ export function dimensioCollabRun(rec) {
     cwd: rec.cwd || '',
     startedAt: rec.startedAt || 0,
     state: 'running',
-    // obj / tool：新 harness 报的要批的命令或路径原文、工具名（S3），老 harness 不带
+    // obj / tool：新 harness 报的要批的命令或路径原文、工具名（S3），老 harness 不带；id：卡片编号
     need: rec.waiting ? {
       kind: rec.waiting.kind === 'ask' ? 'question' : rec.waiting.kind, text: rec.waiting.text || '',
       ...(rec.waiting.obj ? { obj: rec.waiting.obj } : {}), ...(rec.waiting.tool ? { tool: rec.waiting.tool } : {}),
+      ...(rec.waiting.id ? { id: rec.waiting.id } : {}), ...(rec.waiting.userOnly ? { userOnly: true } : {}),
     } : null,
     step: rec.step || null,
     bg: 0,
@@ -401,17 +412,18 @@ export const dimensioCollabDriver = {
     // 回执与「用户自己在子会话里聊」的安静通报（notice）是第 3 期的新条目：只送给认得它们的 harness（S5c 起的版本；老版本会把它们
     // 当普通汇报、唤醒父会话），老版本照旧不送。父会话派的那轮被用户插过话（driver=user，但不是 notice）照常送
     // 这次探不成（网络错、超时、实例没起来）：不丢，交回内核按退避重试（noteToOwn 认 retry）
-    if (item.receipt || item.notice) {
+    if (item.receipt || item.notice || item.waitId) {
       if (!HARNESS_COLLAB_V2) return { ok: true, skipped: true };
       const k = await harnessKnowsV2(ctx);
       if (k.v2 === null) return { ok: false, retry: true, reason: k.reason };
-      if (!k.v2) return { ok: true, skipped: true };
+      if (!k.v2 || (item.waitId && !(harnessV.get(ctx.key)?.v >= 3))) return { ok: true, skipped: true };
     }
     const r = await call(ctx, 'deliver', {
       from: item.from, fromName: item.name || '', fromTitle: item.title || '', to: sid, kind: 'note', status: item.status || 'done', text: String(item.text || ''),
       ...(item.fromAgent && item.fromAgent !== 'claude' ? { fromAgent: item.fromAgent } : {}),
       ...(item.call ? { call: item.call } : {}), ...(item.receipt ? { receipt: true } : {}), ...(item.driver === 'user' ? { driver: 'user' } : {}),
       ...(item.notice ? { notice: true } : {}),
+      ...(item.waitId ? { waitId: item.waitId, group: item.group } : {}),
       // 第 4 期：收信的是工作组的规划者时，内核把看板摘要块放在 item.board（withBoard）；harness 接在它唤醒整包的末尾。
       // 不升协议版本：老 harness 忽略不认识的字段（没有摘要而已）
       ...(typeof item.board === 'string' && item.board ? { board: item.board.slice(0, BOARD_MAX) } : {}),
@@ -423,6 +435,12 @@ export const dimensioCollabDriver = {
   async childState(ctx, parentSid, childSid, isWorking) {
     if (!available(ctx)) return;
     await call(ctx, 'state', { sid: childSid, working: !!isWorking }, 8000);
+  },
+  // 别家的一个会话删了：它那边的父子表里可能挂着这个会话，让它跟着清。实例没在跑就不送——不值得为清一条链接拉起一个进程；
+  // 老 harness 没有这个接口、连不上，都当没说
+  async peerGone(ctx, sid, agent) {
+    if (!available(ctx) || !instanceOf(ctx)) return;
+    try { await call(ctx, 'gone', { id: sid, agent }, 8000); } catch {}
   },
   // dimensio 经 /agent/family/state、汇报告诉这边：它的某个会话开工 / 收工了
   noteState(ctx, sid, isWorking) {

@@ -355,6 +355,10 @@ test('照搬标记（代码语境的原文照搬、逐行 / 原样移植、逆�
     'web/src/d.js': `// 2026-07 ${k('逆向官方 ', 'bundle')} 所得\n`,
     'src/prompt.mjs': `const p = '正文交给 save_file（${k('原文', '照搬')} or 只留正文）';\n`,
     'src/probe.mjs': `const system = 'You are Claude Code, Anthropic\'s ${k('official CLI ', 'for Claude')}.';\n`,
+    'src/runtime/claude-prompt/preview.mjs': `const shown = '${k('official CLI ', 'for Claude')}';\nconst h = '${k('oauth-2025', '-04-20')}';\n`,
+    // 出安装包时服务端整个在 app-core/ 下
+    'app-core/src/runtime/claude-prompt/preview.mjs': `const shown = '${k('official CLI ', 'for Claude')}';\n`,
+    'app-core/src/probe.mjs': `const system = '${k('official CLI ', 'for Claude')}';\n`,
     'src/beta.mjs': `const h = { 'anthropic-beta': '${k('oauth-2025', '-04-20')}' };\n`,
     'node_modules/sdk/cli.js': `const s = '${k('official CLI ', 'for Claude')}';\n`,
   });
@@ -362,6 +366,8 @@ test('照搬标记（代码语境的原文照搬、逐行 / 原样移植、逆�
     const r = scanTree(root, { blocklist: new Map() });
     const by = (rule) => r.errors.filter((e) => e.rule === rule).map((e) => e.rel).sort();
     assert.deepEqual(by('marker'), ['web/src/a.js', 'web/src/b.js', 'web/src/c.js', 'web/src/d.js'], '提示词里的「原文照搬」不算');
-    assert.deepEqual(by('leak'), ['src/beta.mjs', 'src/probe.mjs'], '依赖目录不扫');
+    assert.deepEqual(by('leak'), ['app-core/src/probe.mjs', 'src/beta.mjs', 'src/probe.mjs', 'src/runtime/claude-prompt/preview.mjs'], '依赖目录不扫');
+    // 设置页的预览只把那句话显示出来：身份句放行，直连头照样拦
+    assert.deepEqual(r.errors.filter((e) => e.rel.endsWith('preview.mjs')).map((e) => e.line), [2]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

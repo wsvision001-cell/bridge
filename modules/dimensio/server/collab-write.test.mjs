@@ -31,6 +31,19 @@ const ctx = { key: 'admin', kind: 'admin', allowDimensio: true };
 let calls;
 function stub(fn) { calls = []; _setFamilyCall(async (c, op, body, timeoutMs) => { calls.push({ op, body, timeoutMs }); return fn ? fn(op, body) : { ok: true }; }); }
 
+test('阶段通知只送给能识别等待号的收件箱，旧版只收到最终回报', async () => {
+  const item = { from: A, status: 'stalled', waitId: A, group: 'grp_1a2b3c4d', text: '阶段结果' };
+  for (const v of [2, 3]) {
+    _resetDimensioFamily();
+    stub(() => ({ ok: true, collabV: v }));
+    await d.note(ctx, D, item);
+    assert.equal(calls.filter(x => x.op === 'deliver').length, v === 3 ? 1 : 0);
+    if (v === 3) assert.equal(calls.at(-1).body.waitId, A);
+    await d.note(ctx, D, { from: A, status: 'done', text: '最终' });
+    assert.equal(calls.at(-1).body.status, 'done');
+  }
+});
+
 test('能力：收件箱在自己那边（ownInbox）、能当派活目标；只给有 dimensio 的身份', () => {
   assert.equal(writable(d), true);
   assert.equal(d.caps.ownInbox, true);
@@ -247,6 +260,17 @@ test('configure 碰上老 harness（没有 /api/family/manage）：只改 model 
   // 抛出带 status 404 的错（更老的、回非 JSON 404 的）：同样退回；老接口也没有就照实说
   _setFamilyCall(async () => { throw Object.assign(new Error('dimensio 没答（HTTP 404）'), { status: 404 }); });
   assert.match((await d.configure(ctx, D, { effort: 'high' })).reason, /还没有改会话设置的接口/);
+});
+
+test('管会话钩子：harness 说有只能用户本人答的卡就带出来；老实例没有这个字段、没问成都当没有', async () => {
+  _resetDimensioFamily();
+  let reply = { ok: true, pending: [], userOnlyPending: true, collabV: 2 };
+  stub(() => reply);
+  assert.equal(await d.userOnlyPending(ctx, D), true);
+  reply = { ok: true, pending: [], collabV: 2 };
+  assert.equal(await d.userOnlyPending(ctx, D), false);
+  reply = { ok: false, code: 'not_found', collabV: 2 };
+  assert.equal(await d.userOnlyPending(ctx, D), false);
 });
 
 test('管会话钩子：settings / actions（rename / archive / unarchive / delete 撤不回 / compact 与 rewind 只在空闲时 / answer）/ pending / read 都经 /api/family/manage；老 harness 设置只报两项', async () => {
@@ -485,4 +509,35 @@ test('第 5 期 M5：空间钉住了共用记忆目录 → 配置带 memory { di
     _resetCollabDrivers();
     _clearSpacesCache();
   }
+});
+
+test('设置「敏感操作须本人批准」随协作配置下发；改了这一项才重推，改别的不推', async () => {
+  const { setClaudeSettings } = await import('@bridge/core/runtime/claude-settings.mjs');
+  const { dimensioCollabConfig, configTouched } = await import('./collab.mjs');
+  const c4 = { ...ctx, key: 'admin-own', dataDir: mkdtempSync(path.join(tmp, 'own-')) };
+  const change = (patch) => configTouched(c4.key, { type: 'claude.settings', settings: setClaudeSettings(c4, patch).settings });
+  assert.equal(dimensioCollabConfig(c4).userOnlyCards, true);
+  assert.equal(change({ userOnlyCards: false }), true);
+  assert.equal(dimensioCollabConfig(c4).userOnlyCards, false);
+  assert.equal(change({ autoArchiveDays: 7 }), false);
+  assert.equal(change({ userOnlyCards: true }), true);
+  assert.equal(configTouched(c4.key, { type: 'collab.space' }), true);
+  assert.equal(configTouched(c4.key, { type: 'run.end' }), false);
+});
+
+test('peerGone：别家的会话删了告诉在跑的实例；实例没起、身份没有 dimensio 时不发（不为此拉起）；老版本回 404 或连不上不抛', async () => {
+  _resetDimensioFamily();
+  try {
+    stub();
+    _setInstanceOf(() => null);
+    await d.peerGone(ctx, A, 'claude');
+    assert.equal(calls.length, 0, '实例没起');
+    _setInstanceOf(() => ({}));
+    await d.peerGone({ ...ctx, allowDimensio: false }, A, 'claude');
+    assert.equal(calls.length, 0, '没有 dimensio');
+    await d.peerGone(ctx, A, 'claude');
+    assert.deepEqual(calls.map(({ op, body }) => ({ op, body })), [{ op: 'gone', body: { id: A, agent: 'claude' } }]);
+    _setFamilyCall(async () => { throw Object.assign(new Error('HTTP 404'), { status: 404 }); });
+    await d.peerGone(ctx, A, 'claude');
+  } finally { _setInstanceOf(null); }
 });

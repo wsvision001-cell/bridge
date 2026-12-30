@@ -16,6 +16,7 @@ import { handoffToClaude, gotoScreen } from '../claudeHandoff.js';
 import { openExternalUrl } from '../pluginUi.svelte.js';
 import { writeText } from '../selection/actions.js';
 import { runOp } from './api.js';
+import { canApprove, pickApproval, answerId } from './approve.js';
 import { gotoSetting } from './settings.js';
 import { openPageItem, canWindow, windowPageItem } from './pages.js';
 import { noteFile, manualChapter } from './extras.svelte.js';
@@ -59,17 +60,17 @@ async function rename(s, title) {
   if (s.agent === 'codex') return api.post('/api/codex/thread/rename', { session: s.id, name: title });
   return api.post('/api/harness/api/sessions/' + encodeURIComponent(s.id) + '/rename', { title });
 }
-/** 这条会话此刻在等的那一项审批（操作 chat.pending）；没有回 null。 */
+/** 行上那一项审批此刻的卡（操作 chat.pending）；没有回 null。 */
 async function pendingApproval(s) {
   const d = await runOp('chat.pending', { ...ag(s), sessionId: s.id });
-  return (d?.pending || []).find((p) => p && (p.kind === 'approval' || p.type === 'approval')) || null;
+  return pickApproval(d?.pending, s.need);
 }
 
 function sessionActions(m, s) {
   const out = [A('open', t('打开'), 'open', { keys: '↵' })];
-  if (s.st === 'need' && s.need?.kind === 'approve') out.push(A('approve', t('批准'), 'check', { keys: 'Ctrl ↵' }), A('reject', t('拒绝'), 'x'));
+  if (canApprove(s)) out.push(A('approve', t('批准'), 'check', { keys: 'Ctrl ↵' }), A('reject', t('拒绝'), 'x'));
   else if (canSplit(s)) out.push(A('split', t('分屏打开'), 'split', { keys: 'Ctrl ↵' }));
-  if (s.st === 'need' && s.need?.kind === 'approve' && canSplit(s)) out.push(A('split', t('分屏打开'), 'split'));
+  if (canApprove(s) && canSplit(s)) out.push(A('split', t('分屏打开'), 'split'));
   if (canWindowSession(s)) out.push(A('window', t('在新窗口打开'), 'window'));
   if (s.st !== 'need') out.push(A('say', t('发送消息…'), 'bubble'));
   if (s.st === 'run') out.push(A('stop', t('停止'), 'stop'));
@@ -78,11 +79,11 @@ function sessionActions(m, s) {
   return out;
 }
 
-/** 对一条会话做一件事（面板、一句话解析出来的计划都走这里）。 */
-export async function sessionAct(m, s, act) {
+/** 对一条会话做一件事（面板、一句话解析出来的计划都走这里）。sig：面板中途收起就中止，之后不再把人带走。 */
+export async function sessionAct(m, s, act, sig = null) {
   if (m.sys && (act === 'open' || act === 'split' || act === 'window')) return away(m, { kind: 'session', act, ref: { agent: s.agent, id: s.id, title: s.title || '', projectId: s.projectId || null } });
   switch (act) {
-    case 'open': m.close(); await openAgentSession({ agent: s.agent, sessionId: s.id }); return { leave: true };
+    case 'open': m.leave(); await openAgentSession({ agent: s.agent, sessionId: s.id, signal: sig, ...m.whence() }); return { leave: true };
     case 'split': {
       m.close();
       // Claude 页接住了（放得下两格）就开在另一格；没接住就照常打开
@@ -93,8 +94,8 @@ export async function sessionAct(m, s, act) {
     case 'window': { m.close(); const ok = await openChatWindow(s); return ok ? { leave: true } : { receipt: { text: t('无法打开新窗口'), err: true } }; }
     case 'approve': case 'reject': {
       const p = await pendingApproval(s);
-      if (!p) return sessionAct(m, s, 'open');   // 这一项不是面板里批得了的（计划、提问）：进会话处理
-      await runOp('chat.answer', { ...ag(s), id: p.id, decision: act === 'approve' ? 'once' : 'deny' });
+      if (!p) return sig?.aborted ? null : sessionAct(m, s, 'open', sig);   // 这一项不是面板里批得了的（计划、提问、只能本人答的），或已经不在：进会话处理
+      await runOp('chat.answer', { ...ag(s), id: answerId(s, p), decision: act === 'approve' ? 'once' : 'deny' });
       m.reloadSoon();
       return { receipt: { text: act === 'approve' ? t('已批准 · {what}', { what: s.need?.what || s.title }) : t('已拒绝 · {what}', { what: s.need?.what || s.title }) } };
     }
@@ -128,7 +129,7 @@ async function fileAct(m, f, act) {
   if (m.sys && act !== 'copy') return away(m, { kind: 'file', act, rel });
   switch (act) {
     case 'preview': m.close(); await handleWsx({ op: 'preview', id, at: Date.now(), rel, ws: '' }); return { leave: true };
-    case 'reveal': m.close(); if (ui.screen !== 'files') { await gotoScreen('files'); await new Promise((r) => setTimeout(r, 120)); } await handleWsx({ op: 'goto', id, at: Date.now(), rel: dir, ws: '' }); return { leave: true };
+    case 'reveal': m.leave(); if (ui.screen !== 'files') { await gotoScreen('files'); await new Promise((r) => setTimeout(r, 120)); } await handleWsx({ op: 'goto', id, at: Date.now(), rel: dir, ws: '' }); return { leave: true };
     case 'attach': { const to = attachTarget(); const ok = await attachDescriptorToAgent({ rels: [rel] }, to); return { receipt: ok ? { text: t('已添加到 {agent} 输入框 · {name}', { agent: agentName(to), name: rel.split('/').pop() }) } : { text: t('添加文件失败'), err: true } }; }
     case 'copy': await writeText(rel); return { receipt: { text: t('已复制路径') } };
   }
@@ -169,9 +170,9 @@ export function actionsOf(m, it) {
   return [];
 }
 
-export async function perform(m, it, id) {
+export async function perform(m, it, id, sig = null) {
   switch (it.kind) {
-    case 'session': return sessionAct(m, it.ref, id);
+    case 'session': return sessionAct(m, it.ref, id, sig);
     case 'file': return fileAct(m, it.ref, id);
     case 'setting': {
       const d = it.ref;
@@ -184,10 +185,10 @@ export async function perform(m, it, id) {
       return null;
     }
     case 'cmd': return m.sys && it.ref.leaves ? away(m, { kind: 'cmd', id: it.ref.id }) : { flow: it.ref };
-    case 'page': if (m.sys) return away(m, { kind: 'page', act: id, id: it.ref.id }); m.close(); if (id === 'window') await windowPageItem(it.ref); else await openPageItem(it.ref); return { leave: true };
+    case 'page': if (m.sys) return away(m, { kind: 'page', act: id, id: it.ref.id }); m.leave(); if (id === 'window') await windowPageItem(it.ref); else await openPageItem(it.ref, { ...m.whence(), signal: sig }); return { leave: true };
     case 'routine': {
       const r = it.ref;
-      if (id === 'manage') { if (m.sys) return away(m, { kind: 'routine' }); m.close(); if (screenOn('claude')) await gotoScreen('claude'); ui.routinesOpen = true; return { leave: true }; }
+      if (id === 'manage') { if (m.sys) return away(m, { kind: 'routine' }); m.leave(); if (screenOn('claude')) await gotoScreen('claude'); ui.routinesOpen = true; return { leave: true }; }
       if (id === 'fire') { await api.runRoutine(r.id); m.reloadSoon(); return { receipt: { text: t('已运行 · {name}', { name: r.name || '' }) } }; }
       if (id === 'pause') { const prev = !!r.enabled; await api.updateRoutine({ id: r.id, enabled: !prev }); m.reloadRoutines(); return { receipt: { text: prev ? t('已暂停 · {name}', { name: r.name || '' }) : t('已恢复 · {name}', { name: r.name || '' }), undo: async () => { await api.updateRoutine({ id: r.id, enabled: prev }); m.reloadRoutines(); } } }; }
       return null;
@@ -196,14 +197,15 @@ export async function perform(m, it, id) {
       const x = it.ref;
       const md = x.markdown || await manualChapter(x.id);
       if (id === 'copy') { await writeText(md); return { receipt: { text: t('已复制') } }; }
+      if (sig?.aborted) return null;
       const ask = t('解释一下 bridge 手册里的这一节：{title}', { title: x.title }) + '\n\n' + md.slice(0, 6000);
       if (m.sys) return away(m, { kind: 'handoff', text: ask });
       m.close(); handoffToClaude(ask); return { leave: true };
     }
-    case 'ask': return m.ask(it.title, id.startsWith('send:') ? id.slice(5) : m.askAgent);
+    case 'ask': return m.ask(it.title, id.startsWith('send:') ? id.slice(5) : m.askAgent, sig);
     case 'nl': {
-      if (id === 'exec') { const plan = m.nl.plan; m.clearInput(); return plan.run(); }
-      return m.ask(it.title, m.askAgent);
+      if (id === 'exec') { const plan = m.nl.plan; m.clearInput(); return plan.run(sig); }
+      return m.ask(it.title, m.askAgent, sig);
     }
     case 'ctx': return m.ctxAct(it.act);
     case 'opt': return m.pickOption(it.ref);

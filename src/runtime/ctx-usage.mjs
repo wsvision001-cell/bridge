@@ -19,7 +19,11 @@ const usages = new Map();    // key|sid -> usage（归一后）
 const efforts = new Map();   // key|sid -> { level, at }
 const commands = new Map();  // key -> { commands:[{name,description,argumentHint}], terminal:[], at }
 const nativeMax = new Map(); // model -> 模型原生窗口（只从没设 autoCompactWindow 的轮记）
-const MAX_USAGES = 60;
+// 留 500 个会话的分类占比；逐项清单（每个 MCP 工具、技能、记忆文件，一份十几 KB）只留最近 60 个的。
+// 以前一共只留 60 个会话：翻开早一点的对话，用量弹层里既没有明细也没有压缩点滑块。
+const MAX_USAGES = 500;
+const KEEP_FULL = 60;
+const MAX_EFFORTS = 120;
 let saveTimer = null;
 
 export function initCtxUsage(root) {
@@ -69,52 +73,73 @@ const str = (v, n = 200) => String(v == null ? '' : v).slice(0, n);
 
 // 自动压缩点（用量弹层滑块，2026-10-10）：走官方设置项 autoCompactWindow（= /autocompact 命令那个，
 // 合法 100k–1M）。CLI 实测：窗口 W → 阈值 W − 33k、getContextUsage 的 maxTokens/rawMaxTokens 都变成 W、
-// autocompactSource='settings'。所以 ① 想在 P 处压缩就传 W = P + 33k；② 归一时把上限换回模型原生窗口，
+// autocompactSource='settings'；进程活着时当场换走同义的环境变量（agents/claude/retune.mjs retuneCompact），来源变成 'env'，
+// 两种都是 bridge 注的（ours）。所以 ① 想在 P 处压缩就传 W = P + 33k；② 归一时把上限换回模型原生窗口，
 // 计量条照旧按整窗画、滑块位置才对得上。CLAUDE_AUTOCOMPACT_PCT_OVERRIDE 不进 getContextUsage 的
 // autoCompactThreshold（实测仍报默认值），面板会说谎，不用它。
 export const COMPACT_GAP = 33_000;
 const COMPACT_WIN_MIN = 100_000, COMPACT_WIN_MAX = 1_000_000;
+const ours = (source) => source === 'settings' || source === 'env';
 function noteNative(v) {
-  if (v && v.model && v.max > 0 && v.autocompact?.source !== 'settings' && !v.autocompact?.window) nativeMax.set(v.model, v.max);
+  if (v && v.model && v.max > 0 && !ours(v.autocompact?.source) && !v.autocompact?.window) nativeMax.set(v.model, v.max);
 }
 // 模型原生窗口：先查记过的，没记过按 id 猜（bridge 的 Claude 默认都跑 1M 档；猜大了 CLI 会把窗口夹回模型上限）。
 export function nativeWindow(model) {
   const m = String(model || '');
   return nativeMax.get(m) || (/haiku-4/.test(m) ? 200_000 : 1_000_000);
 }
-// 滑块位置（占原生窗口的比例）→ autoCompactWindow；到默认点及以上 = 不覆盖（auto）。
-export function compactWindowFor(frac, model) {
-  if (!(typeof frac === 'number' && frac > 0 && frac < 1)) return undefined;
+/** 窗口大小是不是有把握：记过的，或者官方型号（第三方型号没记过就只是猜） */
+export const windowKnown = (model) => nativeMax.has(String(model || '')) || /^claude-/.test(String(model || ''));
+/**
+ * 压缩点最低能到哪：10 万，小窗口型号取窗口的六成。滑块存的是比例、全局一个值，在大窗口型号上拖到底再换小窗口型号，
+ * 照比例算会低过系统提示词加工具清单，每条消息都先压缩一次。前端的滑块按同一个公式夹（web/src/lib/compactPoint.js lowestAt）。
+ */
+export const lowestCompactAt = (max) => Math.min(100_000, Math.round(max * 0.6));
+const clampWin = (w) => Math.max(COMPACT_WIN_MIN, Math.min(COMPACT_WIN_MAX, w));
+// 滑块位置（占原生窗口的比例）→ autoCompactWindow。没拖过 / 拖到默认点及以上 = 照样注【整窗】，不再交给 CLI 的「自动」：
+// CLI 2.1.334 起 1M 模型的自动压缩点放量改成约 400K（12-15 实测：关遥测的进程 rawMaxTokens=400000、
+// autocompactSource='experiment'，自定义 API 会话关了非必要流量所以已经中招），顶层 autoCompactWindow 照样压得过它。
+// 维护者 12-15：1M 不许砍到 400K，压缩点全听滑块的。auto=true 表示这是「没拖过」注的整窗（归一时不当覆盖值，见 normalizeContextUsage）。
+export function compactPlan(frac, model) {
   const native = nativeWindow(model);
+  const full = { window: clampWin(native), auto: true };
+  if (!(typeof frac === 'number' && frac > 0 && frac < 1)) return full;
   const w = Math.round(frac * native) + COMPACT_GAP;
-  if (w >= native) return undefined;
-  return Math.max(COMPACT_WIN_MIN, Math.min(COMPACT_WIN_MAX, w));
+  if (w >= native) return full;
+  return { window: clampWin(w), auto: false };
 }
+export function compactWindowFor(frac, model) { return compactPlan(frac, model).window; }
 
 // 自定义 API 的模型（runtime/claude-providers.mjs）：真实窗口经 CLAUDE_CODE_MAX_CONTEXT_TOKENS 告诉 CLI
 //（providerEngineEnv；CLI 不认识第三方型号，只认这个变量，autoCompactWindow 会被它夹回 200K）。
 // 没设压缩点 → 不覆盖（CLI 按真实窗口自己定阈值，小窗口模型也能在溢出前压缩）；设了 → 按比例，同官方模型夹进
 // autoCompactWindow 合法区间（100k–1M）：200K 窗口设得低时夹到 100K（约 67K 压缩，比不覆盖的约 167K 更接近用户要的）；
 // 原生窗口不到 100K 的，CLI 按 min(真实窗口, 设置窗口) 自己夹回去，等于不覆盖。
-export function customCompactWindow(frac, contextWindow) {
-  if (!(typeof frac === 'number' && frac > 0 && frac < 1)) return undefined;
+// 没设压缩点同样注整窗（第三方模型上 CLI 的 400K 自动压缩点已经生效，见 compactPlan）。
+export function customCompactPlan(frac, contextWindow) {
   const native = Number(contextWindow) > 0 ? Number(contextWindow) : 200_000;
+  const full = { window: clampWin(native), auto: true };
+  if (!(typeof frac === 'number' && frac > 0 && frac < 1)) return full;
   const w = Math.round(frac * native) + COMPACT_GAP;
-  if (w >= native) return undefined;
-  return Math.max(COMPACT_WIN_MIN, Math.min(COMPACT_WIN_MAX, w));
+  if (w >= native) return full;
+  return { window: clampWin(w), auto: false };
 }
+export function customCompactWindow(frac, contextWindow) { return customCompactPlan(frac, contextWindow).window; }
 // 自定义模型的原生窗口由配置给出（CLI 报的 model 是裸型号，按 id 猜会猜成 1M）：开跑时记一笔，用量面板据此画整窗。
 export function noteNativeWindow(model, max) {
   if (model && Number(max) > 0) nativeMax.set(String(model), Number(max));
 }
 
 // SDK 的 SDKControlGetContextUsageResponse → 前端面板用的紧凑结构（几 KB，可持久化）。
-export function normalizeContextUsage(u, model = '') {
+// autoWindow：这一轮注的是「没拖过滑块」的整窗（compactPlan auto）——CLI 报 source='settings' / 'env'，但它就是默认点：
+// 不当覆盖值（上限照 CLI 报的、原生窗口照记、前端照旧按阈值推默认点），只把来源改写成 'default'。
+export function normalizeContextUsage(u, model = '', { autoWindow = false } = {}) {
   if (!u || typeof u !== 'object') return null;
   const reported = num(u.rawMaxTokens) || num(u.maxTokens);
   if (!reported) return null;
   const mdl = str(u.model || model, 60);
-  const overridden = u.autocompactSource === 'settings';
+  const autoSet = autoWindow && ours(u.autocompactSource);
+  const overridden = ours(u.autocompactSource) && !autoSet;
   const max = overridden ? Math.max(reported, nativeWindow(mdl)) : reported;
   const categories = (Array.isArray(u.categories) ? u.categories : []).map((c) => ({
     name: str(c.name, 60), tokens: num(c.tokens), kind: categoryKind(c), color: str(c.color, 40),
@@ -141,7 +166,7 @@ export function normalizeContextUsage(u, model = '') {
       ? u.skills.skillFrontmatter.map((s) => ({ name: str(s.name, 80), source: str(s.source, 40), plugin: str(s.pluginName, 60), tokens: num(s.tokens) }))
       : [],
     autocompact: {
-      enabled: !!u.isAutoCompactEnabled, threshold: num(u.autoCompactThreshold), source: str(u.autocompactSource, 30),
+      enabled: !!u.isAutoCompactEnabled, threshold: num(u.autoCompactThreshold), source: autoSet ? 'default' : str(u.autocompactSource, 30),
       ...(overridden ? { window: reported } : {}),   // 本轮生效的 autoCompactWindow（前端据此反推默认压缩点）
     },
     at: Date.now(),
@@ -150,11 +175,27 @@ export function normalizeContextUsage(u, model = '') {
   return out;
 }
 
+const LISTS = ['mcpTools', 'memoryFiles', 'agents', 'skills'];
+function slimOld() {
+  let n = usages.size - KEEP_FULL;
+  for (const [k, u] of usages) {
+    if (n-- <= 0) break;
+    if (LISTS.some((f) => u[f]?.length)) usages.set(k, { ...u, mcpTools: [], memoryFiles: [], agents: [], skills: [] });   // 已有的键原位改值，不动先后
+  }
+}
+
 export function applyContextUsage(key, sessionId, usage) {
   if (!sessionId || !usage) return null;
   bump(usages, key + '|' + sessionId, usage, MAX_USAGES);
+  slimOld();
   persist();
   return usage;
+}
+/** 这个身份最近记下的一份（估新对话占用时借它的工具、技能那几项） */
+export function latestContextUsage(key) {
+  let hit = null;
+  for (const [k, u] of usages) if (k.startsWith(key + '|')) hit = u;
+  return hit;
 }
 export function getContextUsage(key, sessionId) {
   return sessionId ? (usages.get(key + '|' + sessionId) || null) : null;
@@ -169,7 +210,7 @@ export function normalizeEffortLevel(e) {
 // 普通轮 false；取不到 = undefined，不落这个键）。与档位独立（10-30）。
 export function applyEffort(key, sessionId, level, ultracode) {
   if (!sessionId) return;
-  bump(efforts, key + '|' + sessionId, { level: level || null, ...(typeof ultracode === 'boolean' ? { ultracode } : {}), at: Date.now() }, MAX_USAGES * 2);
+  bump(efforts, key + '|' + sessionId, { level: level || null, ...(typeof ultracode === 'boolean' ? { ultracode } : {}), at: Date.now() }, MAX_EFFORTS);
   persist();
 }
 export function getEffort(key, sessionId) {

@@ -6,7 +6,7 @@
   //   回报  派出去的会话交回的结果（回执也是它）：卡头是谁、这一轮的结局，正文是结果的开头。
   //   已回报  成员这一侧，一轮回答之后的一行：这一轮的结果交给了谁（不是卡，只有一行）。
   // 卡的底、描边、圆角取所在分页自己的令牌；方向用小图形区分，不用彩色边条。往来卡只认信封，协作空间内外是同一套。
-  // 正文只在真的被截断时才给「展开」（量出来的，不按字数猜）。聊天快照的访客、点不开的来源不出「打开 / 打开来源」。
+  // 正文只在真的被截断时才给「展开」（量出来的，不按字数猜）。点不开的来源不出「打开 / 打开来源」。
   import { onMount } from 'svelte';
   import { slide } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
@@ -20,6 +20,7 @@
   import { calm } from '../calm.js';
   import { t } from '../../../lib/i18n.js';
   import { canOpenTarget, openTarget, isOpening } from './route.js';
+  import { clamped } from './clamped.js';
   import { pageSource } from './wiring.js';
   import './pageTokens.css';
 
@@ -71,20 +72,16 @@
   let showDetail = $state(false);
 
   // —— 回报 ——
-  const STATUS = { done: t('已完成'), failed: t('失败'), stopped: t('已停止') };
+  const STATUS = {
+    done: t('已完成'), failed: t('失败'), stopped: t('已停止'),
+    background: t('已回答，后台运行中'), stalled: t('后台长时间无进展'),
+    waiting: t('待处理'),
+  };
 
   // —— 正文的「展开」：收起状态下量出真的被截断了才给；内容或宽度变了再量 ——
   let more = $state({});     // 哪几段点开了（转来卡是 'in'，回报卡按第几条）
   let over = $state({});     // 哪几段量出来是被截断的
-  function fits(node, id) {
-    const check = () => { if (node.classList.contains('clamp')) { const v = node.scrollHeight > node.clientHeight + 1; if (over[id] !== v) over[id] = v; } };
-    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(check) : null;
-    const mo = typeof MutationObserver === 'function' ? new MutationObserver(check) : null;
-    ro?.observe(node);
-    mo?.observe(node, { childList: true, characterData: true, subtree: true });
-    check();
-    return { destroy() { ro?.disconnect(); mo?.disconnect(); } };
-  }
+  const fits = (id) => (v) => { if (over[id] !== v) over[id] = v; };
   // 纯文本的正文收起着时不留空行：任务说明常是「小标题、空一行、正文」，两行的预览里空行占掉一行就只剩一个标题了。展开后是原文
   const tight = (text) => String(text).replace(/[ \t]*\n(?:[ \t]*\n)+/g, '\n');
 </script>
@@ -127,7 +124,7 @@
       </div>
       <div class="bd">
         {#if info.title}<p class="h">{info.title}</p>{/if}
-        {#if item.text}<div class="tx" class:md={!!md} class:clamp={!more.in} use:fits={'in'}>{@render body(item.text, !more.in)}</div>{/if}
+        {#if item.text}<div class="tx" class:md={!!md} class:clamp={!more.in} use:clamped={fits('in')}>{@render body(item.text, !more.in)}</div>{/if}
         {#if over.in || more.in || info.detail}
           <div class="ft">
             {#if over.in || more.in}<button type="button" class="tgl" aria-expanded={!!more.in} onclick={() => (more.in = !more.in)}>{more.in ? t('收起') : t('展开')}</button>{/if}
@@ -149,16 +146,17 @@
       </div>
     {:else}
       {#each item.notes as n, i (i)}
-        <div class="hd">
-          <span class="kd"><Glyph k="back" /><b>{t('回报')}</b></span>
+        {@const phase = n.status === 'background' || n.status === 'stalled' || n.status === 'waiting'}
+        <div class="hd" class:phase>
+          <span class="kd"><Glyph k="back" /><b>{phase ? t('进展') : t('回报')}</b></span>
           {@render who(n, '')}
-          {#if n.status !== ''}<span class="st" data-st={n.status}>{STATUS[n.status] || STATUS.done}</span>{/if}
+          {#if Object.hasOwn(STATUS, n.status)}<span class="st" data-st={n.status}>{STATUS[n.status]}</span>{/if}
           {#if n.user}<span class="st">{t('用户发起')}</span>{/if}
           {#if n.open && canOpen(n)}<button type="button" class="lk" onclick={(e) => open(n, e.currentTarget)}>{t('打开')}</button>{/if}
         </div>
         {#if n.text}
           <div class="bd">
-            <div class="tx" class:md={!!md} class:clamp={!more[i]} use:fits={i}>{@render body(n.text, !more[i])}</div>
+            <div class="tx" class:md={!!md} class:clamp={!more[i]} use:clamped={fits(i)}>{@render body(n.text, !more[i])}</div>
             {#if over[i] || more[i]}
               <div class="ft"><button type="button" class="tgl" aria-expanded={!!more[i]} onclick={() => (more[i] = !more[i])}>{more[i] ? t('收起') : t('展开')}</button></div>
             {/if}
@@ -189,6 +187,11 @@
   .ti { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .st { flex: none; white-space: nowrap; }
   .st[data-st='failed'] { color: var(--c-err-ink); }
+  .st[data-st='stalled'], .st[data-st='waiting'] { color: var(--c-need-ink); }
+  /* 阶段状态比结局长，窄卡优先保留来源，状态与打开按钮可以换行。 */
+  .hd.phase { flex-wrap: wrap; row-gap: 2px; }
+  .phase .who { min-width: 80px; }
+  .phase .lk { margin-left: auto; }
   .lk, .tgl { flex: none; border: 0; padding: 3px 6px; margin: -3px -4px -3px 0; border-radius: 7px; background: none; color: var(--co-fg2, inherit); font: inherit; font-size: 12.5px;
               line-height: 18px; cursor: pointer; white-space: nowrap; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
   .tgl { display: inline-flex; align-items: center; gap: 2px; margin: 0 6px 0 -6px; color: var(--co-fg3, inherit); }

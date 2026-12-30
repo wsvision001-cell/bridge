@@ -1,6 +1,7 @@
 // 设置 › Codex 的纯文案与格式化（无 DOM / Svelte 依赖，桌面 / 手机设置与单测共用）。
 // 选项名照 Codex 官方桌面版「设置 › 配置」的中文说法（批准策略 / 沙盒设置 / 网页搜索 / 输出详细程度 / 推理摘要）。
 
+import { accountKey, collapseLocalLogin } from '../accountDisplay.js';
 import { t } from '../i18n.js';
 
 // —— 新对话的批准策略与沙盒（按身份：管理员三档全有；成员只有「按请求 / 不受信任」与「只读 / 工作空间写入」）——
@@ -76,8 +77,10 @@ export function accLabel(acc) {
   const label = String(acc?.label || acc?.id || '');
   return label === LOCAL_LABEL ? t('本机账号') : label;
 }
+/** 进沙箱的成员：名单里有服务器的账号也有他自己的，写明是谁的。别的身份不写 */
+export const whoseLabel = (pool, acc) => (!pool?.boxed || !acc ? '' : acc.own ? t('自己的账号') : t('服务器账号'));
 export function kindLabel(kind) {
-  return ({ local: t('本机'), chatgpt: 'ChatGPT', apikey: t('API 密钥') })[kind] || '';
+  return ({ local: t('本机'), chatgpt: 'ChatGPT', apikey: t('API Key') })[kind] || '';
 }
 // 套餐名照 ChatGPT 官方叫法；Team 已改名 Business
 export function planLabel(plan) {
@@ -101,8 +104,19 @@ export function flowStateText(state) {
 }
 
 /** 过滤掉未登录的本机账号空壳；手动添加的号未登录仍保留，方便重新登录或删除。 */
-export function visibleCodexAccounts(accounts) {
-  return (Array.isArray(accounts) ? accounts : []).filter((a) => !(a?.kind === 'local' && a.loggedIn === false && !a.pending));
+export function visibleCodexAccounts(accounts, activeId) {
+  const list = (Array.isArray(accounts) ? accounts : []).filter((a) => !(a?.kind === 'local' && a.loggedIn === false && !a.pending));
+  const local = list.find((a) => a?.kind === 'local' && !a.pending);
+  return collapseLocalLogin(list, local, (a) => {
+    if (a.kind !== 'chatgpt' || a.pending || a.loggedIn === false) return false;
+    // 同一邮箱可加入不同工作区。服务端能核对工作区 ID 时以核对结果为准。
+    const email = accountKey(local.email);
+    if (email && a.email && accountKey(a.email) !== email) return false;
+    if (typeof a.sameAsLocal === 'boolean') return a.sameAsLocal;
+    return !!email && accountKey(a.email) === email &&
+      accountKey(a.workspaceName) === accountKey(local.workspaceName) &&
+      (!local.plan || !a.plan || accountKey(local.plan) === accountKey(a.plan));
+  }, activeId);
 }
 
 /** 额度窗口的名字（windowDurationMins）：5 小时、每周、30 天…… */
@@ -133,10 +147,14 @@ export function resetText(seconds, now = Date.now()) {
   const d = new Date(ms);
   return t('{m} 月 {d} 日重置', { m: d.getMonth() + 1, d: d.getDate() });
 }
+/** 这个号的登录失效了（跑一轮时被拒过）：和额度用尽一样先让选号绕开一会儿，但等不来恢复，要重新登录。 */
+export const loginLost = (cooling, now = Date.now()) => cooling?.reason === 'auth' && Number(cooling.until) > now;
+
 /** 冷却中（撞线后等窗口重置）：until 是毫秒。 */
 export function coolingText(cooling, now = Date.now()) {
   const until = Number(cooling?.until) || 0;
   if (until <= now) return '';
+  if (loginLost(cooling, now)) return t('登录已失效');
   return until - now < 24 * 3600_000 ? t('已达用量上限，将于 {time} 恢复', { time: hhmm(until) }) : t('已达用量上限');
 }
 

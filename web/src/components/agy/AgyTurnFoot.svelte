@@ -184,9 +184,9 @@
   .agy-turn-foot {
     display: flex;
     align-items: center;
-    gap: 9px;
-    min-height: 26px;
-    margin-top: 12px;
+    gap: 10px;
+    min-height: 28px;
+    margin-top: 14px;
   }
   /* 一行到底：前两段数字不缩，第三段占剩下的宽度，放不下时尾部省略（手机上不折行） */
   .meta {
@@ -196,8 +196,8 @@
     gap: 0 6px;
     min-width: 0;
     color: var(--ag-on-dim);
-    font-size: 13px;
-    line-height: 1.4;
+    font-size: 13.5px;
+    line-height: 1.42;
   }
   .nums { flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .dot { flex: none; opacity: 0.7; }
@@ -261,7 +261,7 @@
     animation: agy-foot-sweep 2.2s linear infinite;
   }
   /* 同 Claude 的 .cl-shine：触屏上单独成层，流光每帧只重画这一行字，不拖整条对话的滚动层（.hint 是 flex 项，已块级化） */
-  @media (pointer: coarse) { .hint.shimmer { will-change: transform; } }
+  @media (pointer: coarse) { .hint.shimmer { will-change: transform; animation-timing-function: steps(66); } }
   @keyframes agy-foot-sweep {
     from { background-position: 100% 0; }
     to { background-position: -150% 0; }
@@ -269,4 +269,5 @@
   @media (prefers-reduced-motion: reduce) {
     .hint.shimmer { animation: none; color: var(--ag-on-dim); background: none; }
   }
+  :global(.agy-root.ag-touch) .meta { font-size: 14.5px; }
 </style>

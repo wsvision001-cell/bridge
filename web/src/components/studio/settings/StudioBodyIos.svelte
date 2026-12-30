@@ -1,16 +1,18 @@
 <script>
   // 设置 › Media Studio 的手机 / 网页正文（iOS 27 设置 App 那套，墨与象牙；StudioSettings 按 shell='ios' 挂）。
   // 外壳的分组卡 / 行样式是 Settings.svelte 的 scoped 样式够不着，这里照它的尺寸另写一份（.ig / .r / .ghead / .gfoot），
-  // 颜色读 StudioSettings 根上统一好的 --c-*。行下面不写解释小字、组后不写脚注，只留状态值（已关闭 / 缺 Key / 模型名 / 路径；2026-11-06 维护者：小字太多、像 AI 生成）。四种页：
+  // 颜色读 StudioSettings 根上统一好的 --c-*。行下面不写解释小字、组后不写脚注，只留状态值（已关闭 / 缺 Key / 模型名 / 路径；2026-11-06 维护者：小字太多、像 AI 生成）；
+  // 数字上限那一组例外：0 是什么意思、几个上限之间怎么算，从标签看不出来。四种页：
   //   'studio'          一键导入 Vertex（管理员）→ 媒体服务 → 默认模型 → 存储 →（管理员）「高级」
-  //   'st:adv'          （管理员）别的 agent 能不能生成 / agent 能生成什么 / 内容安全过滤
+  //   'st:adv'          （管理员）别的 agent 能不能生成 / agent 能生成什么 / 并发与排队 / 内容安全过滤
   //   'st:def:<种类>'    这个种类的默认模型：按服务分组列出目录里的模型，选中打勾；成员多一行「跟随管理员」
   //   'st:ch:<键>'       枚举项单选（视频最高分辨率、安全阈值）：选中打勾，改过才出「恢复默认」
   import Toggle from '../../ios27/Toggle.svelte';
   import ImportVertexCard from './ImportVertexCard.svelte';
+  import IntField from './IntField.svelte';
   import {
     sp, ss, KINDS, kindName, kindSvg, lacksCredential, hasNewModels, syncFailed, STUDIO_SETTING_GROUPS, STUDIO_SETTING_BY_KEY,
-    groupKeys, groupLabel, settingLabel, settingOptions, settingValueLabel, valueOf, changedOf, setSetting,
+    groupKeys, groupLabel, groupFoot, settingLabel, settingOptions, settingValueLabel, valueOf, changedOf, setSetting,
     defaultOf, defaultMine, setDefault, catalogGroups, resolvePick, logoFor, cat, safetyApplies, providerSummary,
   } from '../../../modules/studio/settings.svelte.js';
   import { t, tc, tr } from '../../../lib/i18n.js';
@@ -20,6 +22,7 @@
   // Studio 列表读失败时，照旧在这里管自己的媒体服务。引的是核心 lib，不违反「核心不静态引扩展」。
   import { hub, loadHub, openHubSheet } from '../../../lib/modelHub.svelte.js';
   import { openSettings } from '../../../lib/settingsNav.svelte.js';
+  import { closedNote } from '../../../lib/ownKeys.js';
   import { me } from '../../../lib/state.svelte.js';
   import { grow, swap } from '../../../lib/arrive.js';
 
@@ -28,7 +31,8 @@
   // 设置外壳打开时已经拉过；这一页单独挂起来也补一次，同一时刻只发一个请求
   if (!hub.ok) loadHub();
   // 管理员第一次打开、总览还在路上时先按「经模型中心」排（v2 服务端都是这样），别先画一整组「添加服务…」再整块换掉
-  const viaHub = $derived(hub.ok ? !!hub.v2 && !hub.studioErr : me.kind === 'admin' && !!hub.loading);
+  // 成员的照旧在这里管：他那一份只管交过去的几个，点开时各自去模型中心
+  const viaHub = $derived(hub.ok ? !hub.member && !!hub.v2 && !hub.studioErr : me.kind === 'admin' && !!hub.loading);
   // 行尾状态：只数 Studio 自己的服务与启用的模型（同服务管理器顶上那句），没有服务就不写
   const svcSum = $derived.by(() => {
     if (!sp.providers.length) return '';
@@ -115,12 +119,14 @@
           <span class="r-main"><span class="r-tx">{t('全部 {n} 个服务', { n: sp.providers.length })}</span>{@render chev()}</span>
         </button>
       {/if}
-      <button class="r" type="button" onclick={() => openMgr({ view: 'presets' })}>
-        <span class="r-main"><span class="r-tx accent">{t('添加服务…')}</span></span>
-      </button>
+      {#if sp.own?.ok !== false}
+        <button class="r" type="button" onclick={() => openMgr({ view: 'presets' })}>
+          <span class="r-main"><span class="r-tx accent">{t('添加服务…')}</span></span>
+        </button>
+      {/if}
     </div>
   {/if}
-  {#if sp.err}<p class="gfoot err">{sp.err}</p>{/if}
+  {#if sp.err}<p class="gfoot err">{sp.err}</p>{:else if sp.own?.ok === false}<p class="gfoot">{closedNote(sp.own)}</p>{/if}
 
   {#if sp.shared.length}
     <h4 class="ghead">{t('管理员共享的服务')}</h4>
@@ -195,9 +201,15 @@
               <span class="r-main"><span class="r-tx"><span class="r-lbl">{settingLabel(key)}{@render chgDot(key)}</span></span>
                 <span class="r-d">{settingValueLabel(key)}</span>{@render chev()}</span>
             </button>
+          {:else if STUDIO_SETTING_BY_KEY[key].type === 'int'}
+            <div class="r">
+              <span class="r-main"><span class="r-tx"><span class="r-lbl">{settingLabel(key)}{@render chgDot(key)}</span></span>
+                <IntField ios {key} /></span>
+            </div>
           {/if}
         {/each}
       </div>
+      {#if groupFoot(g) && keys.some((k) => STUDIO_SETTING_BY_KEY[k].type === 'int')}<p class="gfoot">{groupFoot(g)}</p>{/if}
     {/if}
   {/each}
   {#if ss.err}<p class="gfoot err">{ss.err}</p>{/if}

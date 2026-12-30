@@ -4,10 +4,11 @@
 //     serverRequest/resolved 据此收卡。
 //   askToolCard：工具中枢的工具（不经 Codex 审批）由 bridge 自己问，「始终允许」按会话记住 namespace + tool。
 
-import { closeByCodex, decisionOf, localQid, presentCard, qidOf } from './cards.mjs';
+import { closeByCodex, closeCard, decisionOf, localQid, presentCard, qidOf } from './cards.mjs';
 import * as E from './events.mjs';
 import * as R from './replies.mjs';
 import { outsideRoots, permissionPaths } from './fence.mjs';
+import { userOnlyOn } from '@bridge/core/runtime/user-only.mjs';
 
 const MAX_CACHED_ITEMS = 200;
 
@@ -29,6 +30,29 @@ function sessionOf(threadId, o) {
 
 function warn(o, message) {
   try { o.send({ type: 'warning', message }); } catch {}
+}
+
+async function presentQuestion(ctx, o, ev) {
+  const out = await presentCard(ctx, o, {
+    qid: ev.qid, sessionId: ev.sessionId, ev, kind: 'question',
+    questions: ev.questions.map((q) => ({ header: q.header, question: q.question })),
+  });
+  const answered = out.ans && !out.ans.cancelled ? out.ans : null;
+  try { o.send(E.questionAnswer(ev.qid, answered && Array.isArray(answered.answers) ? answered.answers : (answered ? [] : null), byOf(out, answered ? 'answered' : 'cancelled'))); } catch {}
+  return out;
+}
+
+/**
+ * 异步提问的卡（agents/codex/ask-wait.mjs）。背后没有挂着的服务端请求，答复由调用方另送。
+ * 没人作答到点了不停这一轮：提问本来就允许模型自己拿主意。
+ * @param {{ threadId:string, turnId:string, itemId:string, questions:object[] }} q
+ * @returns {{ questions:object[], done:Promise<{ ans:any, why:string }>, close:()=>void }}
+ */
+export function askQuestionCard(ctx, o, { threadId, turnId, itemId, questions }) {
+  const qid = localQid(threadId);
+  const ev = E.asyncInputEvent({ qid, sessionId: sessionOf(threadId, o), threadId, turnId, itemId, questions });
+  const done = presentQuestion(ctx, { ...o, interrupt: () => {} }, ev);
+  return { questions: ev.questions, done, close: () => closeCard(qid) };
 }
 
 /**
@@ -110,15 +134,7 @@ export function approvalBridge(ctx, o) {
     return R.mcpToolReply(await approvalCard(ev));
   }
 
-  async function questionCard(ev) {
-    const out = await presentCard(ctx, o, {
-      qid: ev.qid, sessionId: ev.sessionId, ev, kind: 'question',
-      questions: ev.questions.map((q) => ({ header: q.header, question: q.question })),
-    });
-    const answered = out.ans && !out.ans.cancelled ? out.ans : null;
-    try { o.send(E.questionAnswer(ev.qid, answered && Array.isArray(answered.answers) ? answered.answers : (answered ? [] : null), byOf(out, answered ? 'answered' : 'cancelled'))); } catch {}
-    return out;
-  }
+  const questionCard = (ev) => presentQuestion(ctx, o, ev);
 
   async function onUserInput(req) {
     const p = req.params || {};
@@ -234,7 +250,7 @@ function grantTool(namespace, tool, args) {
 }
 
 // req.strict：协作空间的「先问我」——不认以前的「始终允许」、卡上不给「始终允许」（点了也只算这一次）
-// req.userOnly：要用户本人同意的调用——卡与待回答条目都标上，agent 列不出也答不了（pending-cards.mjs）；req.fields：卡面字段行（不给按 args 排）
+// req.userOnly：要用户本人同意的调用——卡与待回答条目都标上，agent 列不出也答不了（pending-cards.mjs）；设置里关着「敏感操作须本人批准」时不标；req.fields：卡面字段行（不给按 args 排）
 export async function askToolCard(ctx, o, req) {
   const namespace = String(req?.namespace || '');
   const tool = String(req?.tool || '');
@@ -243,7 +259,7 @@ export async function askToolCard(ctx, o, req) {
   const threadId = String(o?.getGen?.()?.sessionId || '');
   if (!strict && granted(ctx, threadId, namespace, grantKey)) return 'always';
   const qid = threadId && req?.requestId != null ? qidOf(threadId, req.requestId) : localQid(threadId || 'new');
-  const userOnly = req?.userOnly === true;
+  const userOnly = req?.userOnly === true && userOnlyOn(ctx);
   const ev = E.hubToolEvent({ qid, sessionId: threadId || null, namespace, tool, args: req?.args, title: req?.title, detail: req?.detail, callId: req?.callId, canAlways: !strict && !userOnly, userOnly, fields: req?.fields });
   const out = await presentCard(ctx, o, {
     qid, sessionId: threadId || null, ev, kind: 'permission', userOnly,

@@ -106,3 +106,12 @@ test('hasServerComponent：瘦客户端平台恒为 false，哪怕文件都在',
   assert.equal(link.hasServerComponent(root, 'win32'), true);
   assert.equal(link.hasServerComponent(root, 'darwin'), false);
 });
+
+test('hasServerComponent 同时识别独立便携 runtime/node.exe 与共享运行时 app/package.json', () => {
+  const dir = tmpHome();
+  assert.equal(link.hasServerComponent(dir, 'win32'), false);
+  writeJson(path.join(dir, 'app', 'src', 'server.mjs'), {});
+  assert.equal(link.hasServerComponent(dir, 'win32'), false);
+  writeJson(path.join(dir, 'app', 'package.json'), { name: 'claude-bridge' });
+  assert.equal(link.hasServerComponent(dir, 'win32'), true);
+});

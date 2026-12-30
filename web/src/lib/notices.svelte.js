@@ -22,6 +22,8 @@ import { t, tr } from './i18n.js';
 import { isNativeDesktop } from './nativeDesktop.js';
 import { WINDOW_PAGE, isPageWindow, hasDesktopPageWindows, routeToPageWindow } from './windowPage.svelte.js';
 import { screenOf } from './collab/agents.js';
+import { stackNotice } from './noticeStack.js';
+import { wantsWatch } from './noticeWatch.js';
 
 const LS = 'bridge-msg-notify';
 const DEF = { preview: true, sound: true, tone: 'system', toneUri: '', toneName: '', vibrate: true, vibe: 'double', inApp: true, keepAlive: false };
@@ -223,9 +225,8 @@ function onNotice(n) {
 let bannerSeq = 0;
 function pushBanner(n) {
   const v = noticeView(n);
-  // 同一会话的旧横幅让位给新的（像微信：同一个人连发只留最新一条）
-  const rest = banners.list.filter((b) => !n.sessionId || b.sessionId !== n.sessionId);
-  banners.list = [{ key: ++bannerSeq, id: n.id, sessionId: n.sessionId || null, agent: n.agent || '', kind: n.kind, sub: n.sub || '', ...v }, ...rest].slice(0, 3);
+  // 同一会话只留最新一条（像微信：同一个人连发），横幅那边原地换字
+  banners.list = stackNotice(banners.list, { id: n.id, sessionId: n.sessionId || null, agent: n.agent || '', kind: n.kind, sub: n.sub || '', ...v }, ++bannerSeq);
 }
 export function dismissBanner(key) { banners.list = banners.list.filter((b) => b.key !== key); }
 export async function openBanner(b) {
@@ -369,13 +370,8 @@ export function initNotices() {
     if (ev.type === 'hello') {
       if (ev.noticesV) live = true;
       liveAgents = new Set(Array.isArray(ev.noticeAgents) && ev.noticeAgents.length ? ev.noticeAgents : ['claude']);
-      // 别的分页有轮在跑：手机在前台时同样把原生跟踪拉起来
-      if (live && Array.isArray(ev.ext) && ev.ext.some((e) => e && Array.isArray(e.runs) && e.runs.length)) watchKick();
-      if (live && Array.isArray(ev.runs) && ev.runs.length) watchKick();
-      return;
     }
-    if (ev.type === 'run.start') { if (live) watchKick(); return; }
-    if (ev.type === 'agy.run') { if (ev.live && noticesLiveFor('agy')) watchKick(); return; }
+    if (wantsWatch(ev, { live, agyLive: noticesLiveFor('agy') })) watchKick();
     if (ev.type === 'notice') { live = true; onNotice(ev); }
   });
   // 原生通知点进来：打开那个会话（冷启动时先存着，页面起来后来取）

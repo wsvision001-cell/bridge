@@ -31,9 +31,12 @@ const SHELL_MAX_OUT = 200 * 1024;
 // Windows PowerShell 5.1 按 [Console]::OutputEncoding 写输出——中文系统默认是 OEM 码页 936（GBK），这边按 UTF-8 解就全成乱码。
 // 命令前单独一行把两个编码都切成 UTF-8：[Console]::OutputEncoding 管 PS 自己的输出和它读原生程序（cmd /c、git…）的输出，
 // $OutputEncoding 管 PS 往原生程序的管道里写。不用 -EncodedCommand：那样 stderr 会变成 CLIXML。
-// using / param 必须是脚本第一句，这种命令不加前缀（照旧是默认编码）
 const PS_UTF8 = '[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$OutputEncoding=[Text.UTF8Encoding]::new($false)\n';
-const psCommand = (command) => (/^\s*(using\s|param\s*\()/i.test(command) ? command : PS_UTF8 + command);
+// 长注册表路径在窄控制台会把 Format-List 的值挤成每行一个字。无控制台时允许调整失败。
+const PS_WIDTH = '& { try { $b = $Host.UI.RawUI.BufferSize; if ($b.Width -lt 512) { $b.Width = 512; $Host.UI.RawUI.BufferSize = $b } } catch {} }\n';
+// using / param 必须位于脚本开头，给这种命令单独的解析边界。
+const psCommand = (command) => PS_UTF8 + PS_WIDTH +
+  (/^\s*(using\s|param\s*\()/i.test(command) ? "& ([scriptblock]::Create('" + command.replaceAll("'", "''") + "'))" : command);
 const FS_MAX_BYTES = 10 * 1024 * 1024;       // 不分块时一次读写的上限
 const FS_CHUNK_MAX = 8 * 1024 * 1024;        // 分块读的单块上限
 const STALL_MS = 45_000;                      // 服务端每 15s 发心跳；这么久没动静就当断了重连

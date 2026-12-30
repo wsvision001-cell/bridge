@@ -69,8 +69,19 @@ function toNativeTemplate(model, run) {
   return out;
 }
 
+const DEFAULT_TRAY_IDLE_DESTROY_MS = 60_000;
+
 // onWindow：面板窗口建好、还没开始加载时调一次（macOS 的加载看门狗在这里接上，见 platform/mac-load-watchdog.cjs）
-function createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel, onAction, onWindow = () => {}, log = () => {} }) {
+function createTrayMenu({
+  BrowserWindow,
+  screen,
+  ipcMain,
+  buildModel,
+  onAction,
+  onWindow = () => {},
+  log = () => {},
+  idleDestroyMs = DEFAULT_TRAY_IDLE_DESTROY_MS,
+}) {
   let win = null;
   let ready = false;
   let wanted = false;          // 正在打开 / 已打开
@@ -80,11 +91,35 @@ function createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel, onAction, 
   let seq = 0;
   let hiddenAt = 0;
   let showTimer = null;
+  let idleTimer = null;
 
-  const alive = () => win && !win.isDestroyed();
+  const alive = () => Boolean(win && !win.isDestroyed());
+  const setThrottled = (throttled) => {
+    try { if (alive()) win.webContents?.setBackgroundThrottling?.(Boolean(throttled)); } catch {}
+  };
+  function cancelIdleDestroy() {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+  }
+  function scheduleIdleDestroy() {
+    cancelIdleDestroy();
+    if (!(idleDestroyMs > 0) || !alive()) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (!wanted && alive() && !win.isVisible()) {
+        try { win.destroy(); } catch {}
+        win = null;
+        ready = false;
+      }
+    }, idleDestroyMs);
+    idleTimer.unref?.();
+  }
 
   function ensure() {
-    if (alive()) return win;
+    cancelIdleDestroy();
+    if (alive()) {
+      setThrottled(false);
+      return win;
+    }
     ready = false;
     win = new BrowserWindow({
       width: CARD_W + PAD * 2, height, useContentSize: true,
@@ -166,7 +201,11 @@ function createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel, onAction, 
     if (!wanted && !(alive() && win.isVisible())) return;
     wanted = false;
     hiddenAt = Date.now();
-    if (alive()) { try { win.hide(); } catch {} }
+    if (alive()) {
+      try { win.hide(); } catch {}
+      setThrottled(true);
+      scheduleIdleDestroy();
+    }
   }
 
   /** 状态变了（main 的 refreshTray）：开着就换内容，关着什么都不做——下次打开现拼。 */
@@ -197,6 +236,7 @@ function createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel, onAction, 
 
   function dispose() {
     clearTimeout(showTimer);
+    cancelIdleDestroy();
     ipcMain.removeAllListeners('tray-menu:size');
     ipcMain.removeAllListeners('tray-menu:act');
     ipcMain.removeAllListeners('tray-menu:close');
@@ -204,7 +244,7 @@ function createTrayMenu({ BrowserWindow, screen, ipcMain, buildModel, onAction, 
     win = null;
   }
 
-  return { open, hide, refresh, prewarm: ensure, dispose, isOpen: () => wanted };
+  return { open, hide, refresh, prewarm: ensure, dispose, isOpen: () => wanted, isAlive: alive };
 }
 
 module.exports = { createTrayMenu, placeMenu, toNativeTemplate, CARD_W, PAD };

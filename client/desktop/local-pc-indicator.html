@@ -137,8 +137,9 @@
     } else if (ev.type === 'reset') {
       stopped = false;
       $('stop').disabled = false;
+      document.body.classList.remove('live');
     } else if (ev.type === 'hide') {
-      document.body.classList.remove('on');
+      document.body.classList.remove('on', 'live');
     }
   }
   if (api.onIndicator) api.onIndicator(apply);

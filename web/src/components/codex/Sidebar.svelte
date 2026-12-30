@@ -1,7 +1,8 @@
 <script>
   // 侧栏：只放线程（杂项在窄栏）。头部是 Codex 字样、搜索（放大镜原地展开成搜索框，Esc 收起；Ctrl+K 归全站的命令面板）、收起侧栏；
   // 下面一行「新线程」；再往下按项目分组：项目行写名字和当前分支，悬停（触屏上常显）露出「在这个项目里开新线程」，
-  // 点这一行本身是展开 / 收起（记在本机）。选中的线程只换一块底色，换线程时这块底色滑过去。
+  // 点这一行本身是展开 / 收起（记在本机）。不属于任何项目的线程单列「对话」一组，排在项目上面（同 Claude 侧栏的临时对话区）：
+  // 点组名折叠，折着时在跑、待处理、未查看和当前打开的照样列着。选中的线程只换一块底色，换线程时这块底色滑过去。
   // 线程的项目认不出来（被删了、别的号建的）就按它自带的项目名归一组。手机上整块在抽屉里，打开线程时抽屉收起。
   // 项目行的操作（同 Claude / Antigravity 侧栏的项目行）：
   //   · 菜单（ProjectRowMenu：新线程、重命名、复制路径、设为协作空间、归档全部线程、移除项目）——鼠标右键、键盘菜单键、手指长按原地松手；
@@ -15,10 +16,10 @@
   import { t } from '../../lib/i18n.js';
   import { ui } from '../../lib/state.svelte.js';
   import { layout } from '../../lib/layout.svelte.js';
-  import { codex, newThread, openThread, refreshSessions, renameProject, reorderProjects, errText } from '../../lib/codex/store.svelte.js';
+  import { codex, leadOf, newThread, openThread, refreshSessions, renameProject, reorderProjects, errText } from '../../lib/codex/store.svelte.js';
   import { cxPop, closePop, openPop } from '../../lib/codex/ui.svelte.js';
-  import { groupSessions, sideFolders, arrangeSide, matches, parseFolded, toggleFolded } from '../../lib/codex/chrome/logic.js';
-  import { usePages, planPage, arrangeRows, seedSource } from '../../lib/collab/pages.svelte.js';
+  import { groupSessions, sideFolders, arrangeSide, sidePage, nextSideLimit, chatsPage, nextChatsLimit, matches, parseFolded, toggleFolded } from '../../lib/codex/chrome/logic.js';
+  import { usePages, planPage, arrangeRows, seedSource, groupOf } from '../../lib/collab/pages.svelte.js';
   import SideGroups from '../collab/inpage/SideGroups.svelte';
   import SpaceBadge from '../collab/inpage/SpaceBadge.svelte';
   import { fadeOverflow } from '../../lib/fadeOverflow.js';   // 项目名 + 分支放不下：右缘渐隐，不出省略号
@@ -61,13 +62,27 @@
   const offSeed = seedSource('codex', () => codex.sessions);
   onDestroy(offSeed);
   const plans = $derived(planPage('codex', sideFolders(base), { current: codex.view === 'threads' ? codex.sessionId : '' }));
-  const groups = $derived(arrangeSide(base, plans, arrangeRows, { searching: !!q }).map((g) => {
-    const hits = new Set(g.sessions.filter((s) => matches(s, g.name, q)).map((s) => s.id));
-    return { ...g, hits };
+  const selected = $derived(codex.view === 'threads' ? codex.sessionId : '');
+  const selectedGroup = $derived(selected ? groupOf('codex', selected)?.id : '');
+  // 展开量只在本页保留，按项目键记，切线程、搜索和拖动排序都不改变它。
+  let shown = $state({});
+  const arranged = $derived(arrangeSide(base, plans, arrangeRows, { searching: !!q }));
+  const groups = $derived(arranged.map((g) => {
+    if (q) {
+      const items = g.items.filter((it) => matches(it.row, g.projectless ? t('无项目') : g.name, q));
+      return { ...g, items, count: items.length, rest: 0 };
+    }
+    if (g.projectless) {
+      const keep = (it) => (it.kind === 'group' && (!it.row || it.gid === selectedGroup)) || (!!it.row && (it.row.id === selected || !!leadOf(it.row.id)));
+      return { ...g, count: g.sessions.length, ...chatsPage(g.items, { open: !folded.includes(g.key), shown: shown[g.key], keep }) };
+    }
+    return { ...g, count: g.sessions.length, ...sidePage(g.items, shown[g.key], selected, selectedGroup) };
   }));
   const dark = $derived(ui.theme !== 'light');
-  const selected = $derived(codex.view === 'threads' ? codex.sessionId : '');
-  const anyHit = $derived(!q || groups.some((g) => g.hits.size > 0));
+  const anyHit = $derived(!q || groups.some((g) => g.count > 0));
+  const chats = $derived(groups.find((g) => g.projectless) || null);
+  const projs = $derived(groups.filter((g) => !g.projectless));
+  const historyStart = $derived(projs.findIndex((g) => !g.known && (!q || g.count)));
 
   function saveFolded() {
     try { localStorage.setItem(FOLD_KEY, JSON.stringify(folded)); } catch {}
@@ -76,6 +91,11 @@
     folded = toggleFolded(folded, key);
     saveFolded();
     setTimeout(() => moveSel(false), 330);
+  }
+  // 折叠时翻页量一并复位：再展开从首屏那几条开始，不会一下把项目挤下去
+  function toggleChats() {
+    delete shown.chats;
+    toggle('chats');
   }
   function rowKey(e, key) {
     if (e.target !== e.currentTarget) return;
@@ -301,8 +321,8 @@
   function onQKey(e) {
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSearch(); return; }
     if (e.key === 'Enter' && !e.isComposing) {
-      const g = groups.find((x) => x.hits.size);
-      const s = g?.sessions.find((x) => g.hits.has(x.id));
+      const g = groups.find((x) => x.count);
+      const s = q ? g?.items[0]?.row : g?.sessions[0];
       if (s) { e.preventDefault(); codex.drawer = false; openThread(s.id); closeSearch(); }
     }
   }
@@ -427,7 +447,7 @@
     if (!bg || !sc) return;
     const id = codex.view === 'threads' ? codex.sessionId : '';
     const row = id ? [...sc.querySelectorAll('.th-row')].find((r) => r.dataset.thread === id) : null;
-    if (!row || row.classList.contains('miss') || row.closest('.proj.miss') || row.closest('.proj[data-open="false"]')) {
+    if (!row || row.closest('.proj.miss') || row.closest('.proj[data-open="false"]')) {
       bg.style.opacity = '0';
       selShown = false;
       return;
@@ -466,6 +486,28 @@
 </script>
 
 
+<!-- 一组里的线程与分页键：「对话」和各项目共用 -->
+{#snippet threadList(g, pager, next)}
+  {#each g.items as it (it.key)}
+    {#if it.kind === 'group'}
+      <div class="th-blk"><SideGroups agent="codex" gids={[it.gid]} {selected} {dark} onopen={openOwn} onmenu={menuOwn} dnd={dndOwn} /></div>
+    {:else}
+      {@const s = it.row}
+      <ThreadRow session={s} {q} active={selected === s.id} grow={grown && !q} />
+    {/if}
+  {/each}
+  {#if pager && (g.rest || g.canCollapse)}
+    <button class="th-pager" class:less={!g.rest} onclick={() => {
+      if (g.rest) shown[g.key] = next(shown[g.key]);
+      else delete shown[g.key];
+    }}>
+      <Icon name="chev" size={16} />
+      {g.rest ? t('显示更多') : t('收起')}
+      {#if g.rest}<span>{g.rest}</span>{/if}
+    </button>
+  {/if}
+{/snippet}
+
 <!-- 整个侧栏是项目排序的落点：鼠标走 HTML5 dragover / drop，手指走长按拎起（use:dropZone）；线程的拖拽这几个处理函数都不接 -->
 <aside class="cx-side" aria-label={t('线程')} use:dropZone={projListZone} ondragover={onListDragOver} ondragleave={onListDragLeave} ondrop={onListDrop}>
   <div class="sd-head" class:searching={codex.searching}>
@@ -489,10 +531,6 @@
   <div class="side-scroll" bind:this={scrollEl}>
     <div class="sel-bg" bind:this={selEl}></div>
     <div class="proj-list" bind:this={listEl}>
-      <div class="sec-head">
-        <span class="lbl">{t('项目')}</span>
-        <button class="ibtn sm" title={t('添加项目')} aria-label={t('添加项目')} onclick={() => { closePop(); onAddProject?.(); }}><Icon name="plus" /></button>
-      </div>
       {#if codex.listError}
         <div class="sd-err" role="alert">
           <Icon name="warn" />
@@ -500,22 +538,47 @@
           <button class="tbtn" disabled={retrying} onclick={retry}>{t('重试')}</button>
         </div>
       {/if}
-      {#each groups as g, gi (g.key)}
+      {#if chats}
+        {@const open = !!q || !folded.includes(chats.key)}
+        <!-- 折叠只减少列出的行，整组不收（留着的行还要看得见）；拖动项目时也不收，免得下面的项目跟着上移、落点跑掉 -->
+        <div class="proj chats" class:miss={!!q && !chats.count}>
+          <button class="sec-head chat-heading" aria-expanded={open} onclick={toggleChats}>
+            <span class="lbl">{t('对话')}</span>
+            {#if !open && chats.rest}<span class="chat-rest" aria-label={t('{n} 条线程', { n: chats.rest })}>{chats.rest}</span>{/if}
+            <Icon name="chev" size={14} />
+          </button>
+          <div class="threads"><div>{@render threadList(chats, open, nextChatsLimit)}</div></div>
+        </div>
+      {/if}
+      <div class="sec-head">
+        <span class="lbl">{t('项目')}</span>
+        <button class="ibtn sm" title={t('添加项目')} aria-label={t('添加项目')} onclick={() => { closePop(); onAddProject?.(); }}><Icon name="plus" /></button>
+      </div>
+      {#each projs as g, gi (g.key)}
         {@const open = q ? true : !projDragging && !folded.includes(g.key)}
         {@const name = g.name || t('其他')}
         {@const editing = renaming === g.key}
         {@const drags = canDragProj(g)}
+        {#if gi === historyStart}
+          <div class="sec-head past-title"><span class="lbl">{t('历史线程')}</span></div>
+        {/if}
         <!-- gi 是它在认得出来的项目里的序号（认得出来的都排在前面，见 groupSessions）：插入线画在这一块的上沿；放到最后 = 最后一块的下沿 -->
-        <div class="proj" class:miss={!!q && g.hits.size === 0} class:lifted={drags && liftedProj === g.id}
+        <div class="proj" class:miss={!!q && g.count === 0} class:lifted={drags && liftedProj === g.id}
           class:ins={drags && insShown === gi} class:ins-end={drags && gi === knownCount - 1 && insShown === knownCount}
           data-open={open ? 'true' : 'false'} data-proj={g.known && g.id ? g.id : undefined}>
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div class="proj-row" class:space={!!g.space} class:menu-open={menuKey === g.key} class:editing role="button" tabindex="0" aria-expanded={open} aria-haspopup="menu"
-            title={g.path || undefined}
+            title={g.known ? g.path || undefined : t('历史线程') + ' · ' + name}
             onclick={() => rowClick(g)} onkeydown={(e) => rowKey(e, g.key)} oncontextmenu={(e) => projCtx(e, g)}
             draggable={mouseDnd && drags} ondragstart={(e) => onProjDragStart(e, g)} ondragend={onProjDragEnd}
             onpointerdown={(e) => onProjPointerDown(e, g)} onpointermove={onProjPointerMove} onpointerup={onProjPointerUp} onpointercancel={onProjPointerUp}>
-            <LottieIcon name="sidebar-projects" icon="folder" trigger=".proj-row" />
+            {#if g.known}
+              <LottieIcon name="sidebar-projects" icon="folder" trigger=".proj-row" />
+            {:else}
+              <svg class="past-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.55 3.8v4h4M2.8 7.4a7.3 7.3 0 1 1 .45 6M10 6v4l2.7 1.65"/>
+              </svg>
+            {/if}
             {#if editing}
               <!-- 就地改名：回车 / 失焦保存，Esc 放弃；留空 = 恢复成文件夹名 -->
               <input class="proj-edit" bind:this={renameEl} bind:value={renameText} maxlength="80" spellcheck="false" autocomplete="off"
@@ -531,30 +594,28 @@
               <span class="proj-acts">
                 <button class="ibtn sm" title={t('在 {name} 中新建线程', { name })} aria-label={t('在 {name} 中新建线程', { name })} onclick={(e) => newIn(e, g.id)}><Icon name="compose" /></button>
               </span>
+            {:else if !g.known}
+              <span class="past-count" aria-label={t('{n} 条线程', { n: g.count })}>{g.count}</span>
             {/if}
           </div>
-          <div class="threads"><div>
-            {#each g.items as it (it.key)}
-              {#if it.kind === 'group'}
-                <div class="th-blk"><SideGroups agent="codex" gids={[it.gid]} {selected} {dark} onopen={openOwn} onmenu={menuOwn} dnd={dndOwn} /></div>
-              {:else}
-                {@const s = it.row}
-                <ThreadRow session={s} {q} miss={!!q && !g.hits.has(s.id)} active={codex.view === 'threads' && codex.sessionId === s.id} grow={grown} />
-              {/if}
-            {/each}
-          </div></div>
+          <div class="threads" inert={!open}><div>{@render threadList(g, true, nextSideLimit)}</div></div>
         </div>
       {/each}
       {#if q && !anyHit}
         <div class="sd-empty">{t('未找到相关线程')}</div>
       {:else if codex.booted && !codex.listError && !groups.length}
-        <div class="sd-empty">{t('暂无项目。添加项目后即可开始使用 Codex。')}</div>
+        <div class="sd-empty">{t('暂无对话')}</div>
       {/if}
     </div>
   </div>
 </aside>
 
 <style>
+  .chat-heading { width: 100%; gap: 6px; text-align: left; cursor: pointer; padding-right: 9px; }
+  .chat-rest { font-weight: 400; font-variant-numeric: tabular-nums; }
+  .chat-heading:hover { color: var(--fg); }
+  .chat-heading :global(svg) { transition: transform var(--d-2); }
+  .chat-heading[aria-expanded="false"] :global(svg) { transform: rotate(-90deg); }
   .sd-err { display: flex; align-items: center; gap: 8px; margin: 6px 2px 4px; padding: 8px 6px 8px 10px; border-radius: 10px; background: var(--fill2); color: var(--fg2); font-size: 12.5px; line-height: 1.4; }
   .sd-err :global(svg) { width: 15px; height: 15px; color: var(--warn); flex: none; }
   .sd-err span { flex: 1; min-width: 0; }
@@ -562,6 +623,9 @@
   /* 项目行的菜单开着 / 正在改名：行保持悬停时的底色 */
   .proj-row.menu-open, .proj-row.editing { background: var(--fill2); color: var(--fg); }
   .proj-row { -webkit-touch-callout: none; }
+  .sec-head.past-title { margin-top: 14px; height: 34px; border-top: 1px solid var(--line2); }
+  .past-icon { width: 18px; height: 18px; flex: none; color: var(--fg3); }
+  .past-count { margin-right: 7px; font-size: 12px; color: var(--fg3); font-variant-numeric: tabular-nums; }
   .proj-edit {
     flex: 1; min-width: 0; height: 26px; margin: 0 4px 0 -6px; padding: 0 6px; border-radius: 7px;
     border: 0; outline: none; background: var(--fill2); box-shadow: inset 0 0 0 1px var(--line2);
@@ -576,6 +640,14 @@
   .proj.ins-end::after { bottom: -1px; }
   /* 工作组块：头行的标志对着项目图标那一列（块不另缩进） */
   .th-blk { min-width: 0; }
+  .th-pager {
+    display: flex; align-items: center; gap: 8px; flex: none; height: 32px; padding: 0 10px;
+    border-radius: 10px; color: var(--fg3); font-size: 12px; transition: background var(--d-2), color var(--d-2);
+  }
+  .th-pager:hover, .th-pager:focus-visible { color: var(--fg); background: var(--fill2); }
+  .th-pager.less :global(svg) { transform: rotate(180deg); }
+  .th-pager span { background: var(--fill2); padding: 1px 5px; border-radius: 5px; font-variant-numeric: tabular-nums; }
+  @media (pointer: coarse), (max-width: 640px) { .th-pager { height: 44px; font-size: 14px; } }
   /* 宽屏的触屏设备（平板）没有悬停：「在这个项目里开新线程」一直露着 */
   @media (hover: none) { :global(.cx) .proj-acts { opacity: 1; transform: none; } }
   /* 项目行的右侧（维护者 12-10 / 12-11）：名字 + 分支放不下时右缘渐隐，框缘停在挡住它的那枚图形的笔画前 4px；行尾图标对齐线程行「⋯」那一列（中心离行尾 16）。

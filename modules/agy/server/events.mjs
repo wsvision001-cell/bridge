@@ -3,6 +3,7 @@
 import { normalizeAgyPath, cleanTitlePaths } from './paths.mjs';
 import { isWakePrompt } from './wake-prompt.mjs';
 import { bridgeCallView } from './mcp/call-mcp-tool.mjs';
+import { stripNoteFromTitle } from './plugin-note.mjs';
 
 const VALID_KINDS = new Set([
   'read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'browser', 'other',
@@ -265,10 +266,10 @@ export function convertSessionUpdate(sessionId, update = {}, platform = process.
         used: Math.max(0, Number(update.used) || 0),
         size: Math.max(0, Number(update.size) || 0),
       }];
-    case 'session_info_update':
-      return typeof update.title === 'string' && update.title.trim()
-        ? [{ type: 'title', sessionId, title: update.title.trim() }]
-        : [];
+    case 'session_info_update': {
+      const title = stripNoteFromTitle(typeof update.title === 'string' ? update.title : '').trim();
+      return title ? [{ type: 'title', sessionId, title }] : [];
+    }
     case 'available_commands_update':
       return [{
         type: 'commands',
@@ -300,14 +301,18 @@ export function convertSessionUpdate(sessionId, update = {}, platform = process.
 }
 
 // 把 session/load 回放的更新序列还原成前端可直接渲染的轮次消息数组
-export function reconstructHistoryMessages(notifications = [], platform = process.platform) {
+/** split：上一句没有回答的，这一句另起一条（update.turn 不同 = 不是同一次发的）；缺省照旧并成一条。 */
+export function reconstructHistoryMessages(notifications = [], platform = process.platform, { split = false } = {}) {
   const messages = [];
   let currentRole = null;
   let currentMsg = null;
+  // 当前这条回答里 toolCallId → 它在 tools / blocks 里的位置：一轮几千次工具调用时，每来一条都从头找一遍是平方级的
+  const toolAt = new Map();
   let usage = null;
   let title = '';
   let commands = [];
   const sawPendingIds = new Set();
+  let turn;
 
   const ensureMessage = (role) => {
     if (currentMsg && currentRole === role) return currentMsg;
@@ -316,6 +321,7 @@ export function reconstructHistoryMessages(notifications = [], platform = proces
       ? { role: 'user', text: '', images: [], blocks: [] }
       : { role: 'assistant', text: '', thinking: '', tools: [], blocks: [] };
     messages.push(currentMsg);
+    toolAt.clear();
     return currentMsg;
   };
 
@@ -338,6 +344,8 @@ export function reconstructHistoryMessages(notifications = [], platform = proces
           break;
         }
         // 新的一条用户文本分片若前面已经是 assistant，则自然开启新一轮 user 消息
+        if (split && update.turn !== undefined && currentRole === 'user' && turn !== update.turn) currentMsg = null;
+        if (update.turn !== undefined) turn = update.turn;
         const m = ensureMessage('user');
         if (c.type === 'text' && typeof c.text === 'string') {
           if (m.text) m.text += '\n' + c.text;
@@ -385,9 +393,9 @@ export function reconstructHistoryMessages(notifications = [], platform = proces
         if (tool.toolCallId && update.status === 'pending') {
           sawPendingIds.add(tool.toolCallId);
         }
-        const idx = m.tools.findIndex((x) => x.toolCallId && x.toolCallId === tool.toolCallId);
-        if (idx >= 0) {
-          const prev = m.tools[idx];
+        const at = tool.toolCallId ? toolAt.get(tool.toolCallId) : undefined;
+        if (at) {
+          const prev = m.tools[at.tool];
           const merged = {
             ...prev,
             status: tool.status || prev.status,
@@ -402,10 +410,10 @@ export function reconstructHistoryMessages(notifications = [], platform = proces
             ...(tool.diffs?.length ? { diffs: tool.diffs } : {}),
             ...(tool.content?.length ? { content: tool.content } : {}),
           };
-          m.tools[idx] = merged;
-          const bIdx = m.blocks.findIndex((b) => b.type === 'tool' && b.tool?.toolCallId === tool.toolCallId);
-          if (bIdx >= 0) m.blocks[bIdx] = { type: 'tool', tool: merged };
+          m.tools[at.tool] = merged;
+          m.blocks[at.block] = { type: 'tool', tool: merged };
         } else {
+          if (tool.toolCallId) toolAt.set(tool.toolCallId, { tool: m.tools.length, block: m.blocks.length });
           m.tools.push(tool);
           m.blocks.push({ type: 'tool', tool });
         }
@@ -418,9 +426,7 @@ export function reconstructHistoryMessages(notifications = [], platform = proces
         };
         break;
       case 'session_info_update':
-        if (typeof update.title === 'string' && update.title.trim()) {
-          title = update.title.trim();
-        }
+        if (typeof update.title === 'string') title = stripNoteFromTitle(update.title).trim() || title;
         break;
       case 'available_commands_update':
         if (Array.isArray(update.availableCommands)) {

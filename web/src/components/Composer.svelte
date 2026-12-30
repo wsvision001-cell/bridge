@@ -13,15 +13,15 @@
   import AddMenu from './AddMenu.svelte';
   import SendKey from './claude/SendKey.svelte';
   import { menuIcon } from '../lib/menuIcons.svelte.js';
-  import { IS_CSNAP } from '../lib/csnap.js';
   import { claudeDefaultModel, claudeEffortFallback } from '../lib/caps.js';
-  import { cp, customModelInfo, isCustomModel, ensureCustomModels, effortsFor, effortChoices, defaultEffortFor, effectiveEffort, modelSpeeds } from '../lib/claudeProviders.svelte.js';   // 自定义 API 的模型（设置 › Claude › 模型服务）
+  import { cp, customModelInfo, isCustomModel, ensureCustomModels, effortsFor, effortChoices, defaultEffortFor, effectiveEffort, modelSpeeds } from '../lib/claudeProviders.svelte.js';   // 自定义 API 的模型（设置 › 模型中心）
   import { dropHasDirs, entriesFromDrop, walkEntries, itemsFromDirInput, groupByRoot, skipNote, pool } from '../lib/dirDrop.js';
   import { nativePathForFile } from '../lib/nativeDesktop.js';
   import { canRefDeviceFolder, localPathOf, deviceFolderAttachment, thisDeviceName } from '../lib/deviceRefs.js';
   import { filesFromInput, removeAttachment, uploadAttachment } from '../lib/attachments.js';
   import { untrack } from 'svelte';
-  import { effectiveTier, speedSvg, TIER_NAME } from '../lib/speedTier.js';   // 速度档（12-12）：芯片后面画生效档的图形
+  import { effectiveTier, TIER_NAME } from '../lib/speedTier.js';
+  import { claudeSpeedMark } from '../lib/claudeSpeedMark.js';   // 速度档：芯片后面画生效档的记号
   import { reduced } from '../lib/motion.js';
   import { draft, registerComposerReader } from '../lib/composerBridge.svelte.js';
   import { draftText, noteComposerText, startComposerDrafts, uploadThumbUrl } from '../lib/composerDrafts.svelte.js';
@@ -29,7 +29,7 @@
   import { openPreview } from '../lib/preview.svelte.js';
   import { rectOf, openChatItem } from '../lib/chatGallery.js';
   import { currentOutputStyle, outputStyleLabel } from '../lib/outputStyle.svelte.js';   // 输出风格芯片（占原「回复语气」芯片的位置）
-  import { cs as claudeCs } from '../lib/claudeSettings.svelte.js';   // 设置 › Claude › 对话 › 输入建议（服务端为准）
+  import { cs as claudeCs } from '../lib/claudeSettings.svelte.js';   // 设置 › Claude Code › 对话 › 输入建议（服务端为准）
   import { chipMarquee } from '../lib/chipMarquee.js';   // 模型名挤不下时：右缘渐隐 + 循环滚动播放
   import { pushBackLayer } from '../lib/nav.js';
 
@@ -87,7 +87,7 @@
   }
   // 这个会话实际生效的输出风格（会话覆盖 → 设置里的默认）；不是「默认」就在工具条亮羽毛芯片
   const effOStyle = $derived(currentOutputStyle() || claudeCs.values.outputStyle || 'default');
-  const oStyleOn = $derived(!IS_CSNAP && String(effOStyle).toLowerCase() !== 'default');
+  const oStyleOn = $derived(String(effOStyle).toLowerCase() !== 'default');
   function toggleMenu(start = 'main') {
     menuStart = typeof start === 'string' ? start : 'main';
     if (!menuOpen && plusBtn) { const r = plusBtn.getBoundingClientRect(); menuDir = (window.innerHeight - r.bottom) >= r.top ? 'down' : 'up'; }
@@ -135,7 +135,7 @@
   const effortName = $derived(nameOf(effortList, effortApplied || effortChosen));
   // Ultracode（与档位独立的勾选）：芯片不另写「Ultracode」，档名变紫就是开着。实况同 effort：上一轮 getSettings
   // 回报的 applied.ultracode（自定义模型也有），用户刚改过就先按所选；勾着却没真开（工作流被关 / 模型不支持）→ 褪回灰 + 点线
-  const ultraChosen = $derived(!!settings.ultracode && !IS_CSNAP);
+  const ultraChosen = $derived(!!settings.ultracode);
   const ultraApplied = $derived(effortLive && typeof effortLive.ultracode === 'boolean' ? effortLive.ultracode : null);
   const ultraOn = $derived(ultraApplied ?? ultraChosen);
   const levelMismatch = $derived(!!effortApplied && effortApplied !== effortChosen);
@@ -144,7 +144,7 @@
   const effortTitle = $derived(levelMismatch ? t('已选 {selected}，本会话实际生效 {active}', { selected: nameOf(effortList, effortChosen), active: effortName })
     : ultraMismatch ? (ultraChosen ? t('已选择 Ultracode，但上一轮未生效：动态工作流未开启，或模型不支持') : t('上一轮已开启 Ultracode，取消选择将于下一轮生效'))
     : ultraOn ? effortName + ' · Ultracode' : '');
-  // 速度档（12-12，样稿 speed-tier-demo 的 ClaudeStage）：芯片后面画当前模型上实际生效的档（闪电 / 双闪电；Standard 不画）。
+  // 速度档：芯片后面画当前模型上实际生效的档（闪电 / 两枚叠放的闪电；Standard 不画），和模型菜单里拨档上的是同一枚。
   // 想要的档在 settings.speed，型号没有这一档就往下就近，没有速度档就不画（服务端按同一判定发）
   const speedOn = $derived(effectiveTier(settings.speed, modelSpeeds(curModel, caps.data)));
   // 换档：新的一份从下面升上来、旧的往上退，只动 transform / opacity
@@ -167,7 +167,7 @@
   let slashQ = $state(null);      // null = 关；'' 或查询串 = 开
   let slashIdx = $state(0);
   // 插件命令（ctx.ui.command）排前、按插件分组；内置命令跟后（SlashMenu 画组头）
-  const slashItems = $derived(slashQ == null ? [] : [...(IS_CSNAP ? [] : filterPluginCommands(slashQ)), ...filterCommands(status.commands, slashQ)]);
+  const slashItems = $derived(slashQ == null ? [] : [...filterPluginCommands(slashQ), ...filterCommands(status.commands, slashQ)]);
   const slashOn = $derived(slashQ != null && slashItems.length > 0);
   $effect(() => { if (slashOn) return pushBackLayer(() => { slashQ = null; }, { name: 'slash-menu' }); });   // 系统返回先收命令菜单
 
@@ -176,7 +176,7 @@
   // Esc 收起这一条。在跑 / 快照 / 设置里关了都不显示。
   let empty = $state(true);
   const suggestion = $derived.by(() => {
-    if (claudeCs.values.promptSuggestions === false || IS_CSNAP || session.busy || !session.id) return '';
+    if (claudeCs.values.promptSuggestions === false || session.busy || !session.id) return '';
     const s = status.suggestions[session.id];
     return s && !s.dismissed ? s.text : '';
   });
@@ -458,7 +458,7 @@
   // 这个会话在不在跑还没经服务端确认（切会话 / 回前台后的头几百毫秒；网络慢时更久）：
   // 发送键换成缓冲圈、暂不放行——它要是其实在跑，这时发出去会被当成新一轮、把在跑的那轮顶掉。
   // 离线不算（离线发送有自己的明确报错）。确认一到（在跑 → 停止键；没跑 → 发送键）立刻换回。
-  const verifying = $derived(chat.unverified && !!session.id && !session.busy && !ui.offline && !IS_CSNAP);
+  const verifying = $derived(chat.unverified && !!session.id && !session.busy && !ui.offline);
 
   // innerText（非 textContent）：保留 contenteditable 里 <br>/<div> 代表的换行，
   // 多行 prompt / 粘贴的代码不再被压成一行。\u00a0 是 contenteditable 的填充空格。
@@ -468,14 +468,13 @@
 
   // 官方 Code 页：Claude 工作中 回车 = 插话（priority next，做完手头这一步就读，不打断），
   // Ctrl/Cmd+Enter = 稍后发送（排进队列，这一轮结束后合并发出）；空闲时两者都是普通发送。
-  // 快照访客没有插话/排队（服务端也不给）：运行中照旧只有停止键。
-  const canSteer = $derived(!IS_CSNAP && !!session.id);
+  const canSteer = $derived(!!session.id);
   function submit(mode = 'send', viaKey = false) {
     if (uploading) return;   // 附件还在上传——发送按钮已是禁用态，等传完再发
     const txt = fieldText();
     if (!txt && !compose.attachments.length) return;
     // 插件的动作命令（/名字 后面的文字）：不发给 Claude，交给插件的 handler；回的 insert / send / toast 由 lib/pluginUi 落地
-    const pa = IS_CSNAP ? null : matchPluginAction(txt);
+    const pa = matchPluginAction(txt);
     if (pa) {
       clearField();
       runPluginUi(pa.cmd, 'command', { args: pa.args, sessionId: session.id || null }).then((r) => { if (!r) refill(txt); });
@@ -637,7 +636,7 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
         </button>
         {#if menuOpen}<AddMenu dir={menuDir} onClose={() => (menuOpen = false)} onPickFiles={pickFiles} onPickPhotos={pickPhotos} onPickFolder={pickFolder} startView={menuStart}
-          pluginActions={IS_CSNAP ? [] : pluginUi.composerActions} onPluginAction={runComposerAction} />{/if}
+          pluginActions={pluginUi.composerActions} onPluginAction={runComposerAction} />{/if}
       </div>
       {#if settings.research}
         <button class="chip" aria-label={t('Research 已开启')} onclick={toggleMenu}>
@@ -650,13 +649,13 @@
         </button>
       {/if}
       <!-- 一颗环 = 权限模式 + 用量：环色是当前档位（手动灰 / 接受编辑紫 / 计划青 / 自动橙 / 绕过权限红），填充是上下文占比，
-           点开上半选模式、下半看用量（Ctrl+Shift+M）。快照访客固定手动，不给。放左侧空位：右侧只留「模型 / Effort / 发送」，
+           点开上半选模式、下半看用量（Ctrl+Shift+M）。放左侧空位：右侧只留「模型 / Effort / 发送」，
            窄屏（折叠屏分屏、小窗）不会被挤到把发送键顶出卡片 -->
-      {#if !IS_CSNAP}<QuotaRing model={curModel} custom={curCustom} />{/if}
+      <QuotaRing model={curModel} custom={curCustom} />
     </div>
     <div class="right">
       <div class="model-wrap">
-        <button class="model" class:mismatch={modelMismatch} class:pending={customPending} title={modelTitle || (curCustom && customModelInfo(curModel)?.hidden ? t('此服务已在模型菜单中隐藏') : '')} bind:this={modelBtn} data-stage="composer.model" onclick={togglePicker}><span class="mtxt" use:chipMarquee><span>{modelName}</span></span>{#key speedOn}{#if speedOn !== 'standard'}<span class="model-suf" role="img" aria-label={TIER_NAME[speedOn]} title={TIER_NAME[speedOn]} in:sufIn out:sufOut>{@html speedSvg(speedOn)}</span>{/if}{/key}</button>
+        <button class="model" class:mismatch={modelMismatch} class:pending={customPending} title={modelTitle || (curCustom && customModelInfo(curModel)?.hidden ? t('此服务已在模型菜单中隐藏') : '')} bind:this={modelBtn} data-stage="composer.model" onclick={togglePicker}><span class="mtxt" use:chipMarquee><span>{modelName}</span></span>{#key speedOn}{#if speedOn !== 'standard'}<span class="model-suf" role="img" aria-label={TIER_NAME[speedOn]} title={TIER_NAME[speedOn]} in:sufIn out:sufOut>{@html claudeSpeedMark(speedOn)}</span>{/if}{/key}</button>
         {#if pickerOpen}<ModelPicker onClose={() => (pickerOpen = false)} dir={pickerDir} />{/if}
       </div>
       {#if !effortHidden}

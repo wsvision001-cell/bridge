@@ -16,8 +16,18 @@ function absolutizeCss(css, baseDir) {
   });
 }
 
-// visualsDir：资源目录（默认 <pageDir>/visuals），样式表在它下面的 client/overlay.css
-function createVisualsCss({ pageDir, visualsDir = path.join(pageDir, 'visuals') }) {
+// visualsDir：资源目录（默认 <pageDir>/visuals；归档模式下优先取 app.asar.unpacked/visuals 真实磁盘目录），样式表在它下面的 client/overlay.css
+function resolveDefaultVisualsDir(pageDir) {
+  const absPage = path.resolve(pageDir);
+  const unpackedPage = absPage.replace(/([\\/])app\.asar(?=[\\/]|$)/i, '$1app.asar.unpacked');
+  if (unpackedPage !== absPage) {
+    const cand = path.join(unpackedPage, 'visuals');
+    try { if (fs.existsSync(cand)) return cand; } catch {}
+  }
+  return path.join(absPage, 'visuals');
+}
+
+function createVisualsCss({ pageDir, visualsDir = resolveDefaultVisualsDir(pageDir) }) {
   let cache = { file: '', mtime: 0, css: '' };
   const pagePrefix = pathToFileURL(path.resolve(pageDir)).href.replace(/\/?$/, '/');
   const file = path.join(path.resolve(visualsDir), 'client', 'overlay.css');

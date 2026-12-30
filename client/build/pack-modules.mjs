@@ -13,7 +13,7 @@
 // 每个包 = bridge-module.json（写入 version + buildId）+ server\（仓库 modules\<id>\server）+ web\（干净前端构建里
 // 归它的 chunk，见 web/scripts/module-chunks.mjs 的 bridge-modules.json）+ 各自的载荷：
 //   studio    node_modules\（@google/genai、google-auth-library——基础版已卸掉）+ local-image\ 脚本
-//   codex     bin\（本机 Codex 桌面版最新一份 codex.exe 及辅助程序、rg.exe）
+//   codex     bin\（codex.exe 与辅助程序、rg.exe）、codex-path\、codex-resources\：OpenAI 官方发布的那一份，见 codex-package.mjs
 //   agy       没有额外载荷（2026-11-18 经 ACP 重做的分页）：只有服务端与前端，不带 agy.exe——Antigravity CLI 是 Google 的专有程序，
 //             和不内嵌 claude.exe 同理；用户在自己电脑上装好并登录 agy，扩展按 %LOCALAPPDATA%\agy\bin\agy.exe / PATH 找它
 //             （modules/agy/server/acp/binary.mjs）。第三方依赖（zod、MCP SDK）都在主包，经 core-resolve 回落取用。
@@ -27,6 +27,7 @@ import { cpSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileS
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { codexPackage } from './codex-package.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLIENT_ROOT = path.resolve(HERE, '..');
@@ -89,19 +90,6 @@ function copyWeb(id, dest) {
   return m.files.length;
 }
 
-// 本机 Codex 桌面版：bin\<hash>\ 里挑最新一份带 codex.exe 的，连同辅助程序；rg.exe 在另一个 hash 目录。
-function codexBinaries() {
-  const root = path.join(LOCALAPPDATA, 'OpenAI', 'Codex', 'bin');
-  const dirs = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(root, e.name));
-  const withCodex = dirs.filter((d) => existsSync(path.join(d, 'codex.exe')))
-    .sort((a, b) => statSync(path.join(b, 'codex.exe')).mtimeMs - statSync(path.join(a, 'codex.exe')).mtimeMs);
-  // 优先带辅助程序（command-runner / sandbox-setup）的那份——只有 codex.exe 的是老版残留
-  const full = withCodex.find((d) => readdirSync(d).length > 1) || withCodex[0];
-  if (!full) throw new Error('本机没找到 Codex（' + root + '）');
-  const rg = dirs.map((d) => path.join(d, 'rg.exe')).find((f) => existsSync(f));
-  return { dir: full, rg };
-}
-
 const PACKERS = {
   // Media Studio（2026-11-04 接替 vertex 扩展，服务端 registry 的 RETIRED_MODULES 把旧 id 指过来）
   studio(pkg) {
@@ -115,11 +103,15 @@ const PACKERS = {
     stripDebug(path.join(pkg, 'node_modules'));
   },
   agy() {},
-  codex(pkg) {
-    const { dir, rg } = codexBinaries();
-    log('  Codex 取自 ' + dir);
-    cpSync(dir, path.join(pkg, 'bin'), { recursive: true });
-    if (rg) cpSync(rg, path.join(pkg, 'bin', 'rg.exe'));
+  async codex(pkg) {
+    const { dir, version } = await codexPackage({ cacheDir: path.join(HERE, '.cache'), tar: TAR, log });
+    log('  Codex ' + version);
+    // 语音运行库 app-server 用不上，不带
+    const voice = path.join(dir, 'codex-resources', 'voice');
+    cpSync(dir, pkg, { recursive: true, filter: (s) => s !== voice });
+    // 服务端把 bin\ 放进 PATH 最前，agent 的命令从那里找 rg.exe
+    cpSync(path.join(dir, 'codex-path', 'rg.exe'), path.join(pkg, 'bin', 'rg.exe'));
+    for (const f of ['codex-LICENSE.txt', 'codex-NOTICE.txt']) cpSync(path.join(HERE, 'licenses', f), path.join(pkg, f));
   },
   dimensio(pkg) {
     const src = path.join(REPO, 'harness'), dst = path.join(pkg, 'harness');
@@ -174,7 +166,7 @@ for (const id of ['studio', 'codex', 'agy', 'dimensio']) {
   copyTree(path.join(repoMod, 'server'), path.join(pkg, 'server'));
   writeFileSync(path.join(pkg, 'bridge-module.json'), JSON.stringify({ ...manifest, version: meta.version, buildId: meta.buildId }, null, 2));
   log(`  前端 ${copyWeb(id, path.join(pkg, 'web'))} 个文件`);
-  PACKERS[id](pkg);
+  await PACKERS[id](pkg);
   if (PUBLIC) await assetGate(pkg, id);
 
   const file = `bridge-module-${id}-${meta.version}.zip`;

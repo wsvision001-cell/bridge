@@ -1,18 +1,59 @@
-# Bridge
+<p align="center">
+  <a href="https://agentsdimension.ai/zh/"><img src="docs/images/banner-zh.webp" alt="Bridge：自托管的 AI agent 工作台。官网 agentsdimension.ai" width="100%"></a>
+</p>
 
-[English](README.md) · **简体中文**
+<p align="center">
+  <a href="https://agentsdimension.ai/zh/"><b>官网</b></a> &nbsp;·&nbsp;
+  <a href="https://agentsdimension.ai/zh/download.html"><b>下载</b></a> &nbsp;·&nbsp;
+  <a href="https://agentsdimension.ai/zh/try.html"><b>在线体验</b></a> &nbsp;·&nbsp;
+  <a href="https://agentsdimension.ai/zh/deploy.html"><b>部署</b></a> &nbsp;·&nbsp;
+  <a href="https://agentsdimension.ai/zh/changelog.html"><b>更新日志</b></a> &nbsp;·&nbsp;
+  <a href="README.md"><b>English</b></a>
+  <br><sub>Windows · Linux · Docker · Android · 任意浏览器 &nbsp;|&nbsp; Apache-2.0</sub>
+</p>
 
-自托管的 AI agent 工作台：把 Claude Code（以及 dimensio 等 agent）跑在你自己的机器上，从手机 App、电脑客户端或浏览器远程使用。对话、文件、预览、分享都在你的服务器上，可以邀请朋友注册，各用各的空间。
+Bridge 让 **Claude Code、Codex、Antigravity 与 dimensio** 在你自己的电脑或服务器上运行，手机、桌面客户端和任何浏览器都能随时接着用。agent、文件、会话与凭据都留在运行 Bridge 的那台机器上，中间不经过我们的服务器，也没有遥测。
 
-- **Claude**：官方 Claude Agent SDK 驱动，支持工具调用、子 agent、上下文压缩、会话续接
-- **dimensio**：多厂商（Anthropic / OpenAI 兼容 / Gemini / Kimi / 智谱 / 通义 / MiMo）的编码 agent，带工作区、审阅、终端、浏览器
-- **工作空间**：文件浏览、预览（图片 / 视频 / PDF / Markdown / Office）、上传、分享链接
-- **多用户**：邀请码注册，每个账号独立目录
+<p align="center">
+  <a href="https://agentsdimension.ai/zh/apps.html"><img src="docs/images/devices-zh.webp" alt="Bridge 在笔记本和手机上" width="100%"></a>
+</p>
 
-> 非官方项目，与 Anthropic、OpenAI、Google 无隶属或背书关系；Claude、Claude Code 是 Anthropic 的商标。使用者需自行遵守所用服务的条款。
-> 代码以 Apache-2.0 授权（[LICENSE](LICENSE)），随附的第三方字体与图标见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)；数据去向、反馈与外联见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
+## 能做什么
 
----
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/chat-zh-dark.webp"><img src="docs/images/chat-zh-light.webp" alt="Claude Code 对话，右侧停靠着终端"></picture>
+      <p><b>四家 agent，一处使用。</b>Claude Code 走官方 Agent SDK，Codex 用你的 ChatGPT 账号，Antigravity 用你的 Google 账号，dimensio 可接多家模型服务。侧边停靠文件、终端、浏览器与改动审阅。</p>
+    </td>
+    <td width="50%" valign="top">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/agents-zh-dark.webp"><img src="docs/images/agents-zh-light.webp" alt="正在运行的工作流与它的子 agent"></picture>
+      <p><b>agent 之间可以协作。</b>一件事分给几个 agent，汇报回到同一个对话。每个子 agent 在做什么都能点开看，审批在手机上就能处理，额度恢复或断线重连后接着做。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/files-zh-dark.webp"><img src="docs/images/files-zh-light.webp" alt="工作空间里的一个照片文件夹"></picture>
+      <p><b>完整的工作空间。</b>浏览、编辑与预览文件：图片、视频、PDF、Office、Markdown、EPUB 与代码。文件和网页可用链接分享，支持密码与有效期。</p>
+    </td>
+    <td width="50%" valign="top">
+      <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/studio-zh-dark.webp"><img src="docs/images/studio-zh-light.webp" alt="Media Studio 的图片作品"></picture>
+      <p><b>Media Studio。</b>用你接入的服务生成图片、视频、语音与音乐，你和 agent 都能用。</p>
+    </td>
+  </tr>
+</table>
+
+## 安装
+
+| | |
+|---|---|
+| **Windows** 10 / 11 | [下载安装包](https://github.com/Wode44398/bridge/releases/latest)，服务端与桌面客户端合在一起，不需要管理员权限 |
+| **Linux** | 一条命令装成系统服务，适用于 Debian 12、Ubuntu 22.04 及以上：[生成安装命令](https://agentsdimension.ai/zh/deploy.html) |
+| **Docker** | 一份 Compose 文件，数据都在一个卷里，见下文 |
+| **Android** 7.0+ | 手机浏览器打开 `<服务器地址>/download/android`，安装后扫服务器屏幕上的配对码 |
+| **iPhone、iPad、Mac** | 用浏览器打开服务器地址 |
+
+> 非官方项目，与 Anthropic、OpenAI、Google 无隶属或背书关系；Claude、Claude Code 是 Anthropic 的商标。使用者需自行遵守所用服务的条款。代码以 [Apache-2.0](LICENSE) 授权，随附的第三方素材见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，数据去向与外联见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
 
 ## 用 Docker 部署（推荐）
 
@@ -52,11 +93,11 @@ docker compose exec bridge node src/cli.mjs pair --wait   # 终端里出配对�
 
 服务默认只在服务器本机 `127.0.0.1:8787` 开放。要让手机和朋友从外网访问，最省事的是在产品里开：
 
-**控制台「服务控制 → 公网访问」（推荐，Docker / Linux / Windows 都一样）**：用访问令牌登录后打开设置 → 服务端设置 → 服务控制，四选一——
+**「设置 › 服务器 › 网络 › 公网访问」（推荐，Docker / Linux / Windows 都一样）**：用访问令牌登录后打开，四选一——
 
-- **临时地址**：一键拿到 `https://….trycloudflare.com`，不用注册、不用域名；服务端或隧道每次重启都会换地址，适合先试用。正经临时地址远程连着时，控制台不让你重启 / 更新服务端（地址一换就连不回来了），要在服务器本机操作，或先换成 Cloudflare 隧道。
+- **临时地址**：一键拿到 `https://….trycloudflare.com`，不用注册、不用域名；服务器或隧道每次重启都会换地址，适合先试用。正经临时地址远程连着时，「设置 › 服务器」不让你重启 / 更新服务器（地址一换就连不回来了），要在服务器本机操作，或先换成 Cloudflare 隧道。
 - **Cloudflare 隧道**：域名托管在 Cloudflare 时用，地址固定。在 Cloudflare 控制台 Zero Trust → Networks → Tunnels 新建隧道，把令牌（整条安装命令也行）粘进来；再给隧道加一个 Public Hostname，Service 填 `http://localhost:8787`（cloudflared 就跑在服务端旁边）。
-- **自己的域名**：已经有反向代理（见下面 B）时，只填对外地址，用于分享链接、扫码登录，并定时检查能不能打开。
+- **自己的域名**：已经有反向代理（见下面 B）时，只填公网地址，用于分享链接、扫码登录，并定时检查能不能打开。
 - **关闭**。
 
 服务端自己托管 cloudflared：PATH 里有就用，没有就从官方 GitHub Release 下载固定版本到数据目录（校验 SHA-256）；随服务端起停、崩了自动重拉，每 45 秒探一次隧道与公网地址；隧道本身连不上 Cloudflare 才自动重启（本机经公网探自己不通只在界面提示，代理软件的 fake-ip / TUN 常让本机探不通而外面好好的）。状态、当前地址、最近日志都在那一页。令牌只存在数据目录的 `public-access.json`（权限 0600），界面和接口都不回显。
@@ -77,16 +118,50 @@ docker compose --profile tunnel up -d
 
 ```
 bridge.example.com {
-    reverse_proxy 127.0.0.1:8787
+    reverse_proxy 127.0.0.1:8787 {
+        header_up -CF-Connecting-IP
+    }
+}
+```
+
+Nginx（证书另行配置）：
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    server_name bridge.example.com;
+    # ssl_certificate …; ssl_certificate_key …;
+
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+        client_max_body_size 0;
+    }
 }
 ```
 
 反向代理要求：
 
-- **保留原始 `Host` 头**。Caddy 的 `reverse_proxy` 默认保留；Nginx 默认不保留，要加 `proxy_set_header Host $host;`；cloudflared 默认保留，别配 `httpHostHeader`。不保留的话，手机 App 换候选地址时验不过服务器身份（hello 协议签名里带着主机名），只能停在原地址、不会自动跟过去。
+- **写上访客的来源头**（`X-Forwarded-For`、`X-Forwarded-Proto`）。服务器靠它区分「本机直连」和「经反向代理进来的外部访问」，漏写的话，外网的人会被当成坐在服务器前，登录限频也会把所有人算成同一个来源。Caddy 的 `reverse_proxy` 默认会写；Nginx 默认不写，照上面加。用 `$remote_addr` 覆盖，别用会保留访客自填内容的 `$proxy_add_x_forwarded_for`；`CF-Connecting-IP` 服务器会优先采用，前面没有 Cloudflare 时要清掉，免得访客自己填一个（前面确有 Cloudflare 时保留它，并只放行 Cloudflare 的来源地址）。
+- **保留原始 `Host` 头**。Caddy 的 `reverse_proxy` 默认保留；Nginx 默认不保留，要加 `proxy_set_header Host $http_host;`（`$host` 会丢掉端口号，只在用 443 端口时等价）；cloudflared 默认保留，别配 `httpHostHeader`。不保留的话，手机 App 换候选地址时验不过服务器身份（hello 协议签名里带着主机名），只能停在原地址、不会自动跟过去。
 - **支持长连接**（对话是 SSE 流）：Nginx 记得 `proxy_buffering off;`，超时调到几分钟以上。
 
 hello 防的是「连错服务器」和「经隧道转发的冒充」，不防能直连服务器的转发者，也不防明文窃听——公网上请一律用 https。
+
+**备用线路**：同一台服务器可以有几个公网地址（例如主地址走 Cloudflare 隧道，另有一条经自己的 VPS 反向代理进来），App 与桌面客户端会自动选快的、断了换另一条。地址已经能通之后，在「设置 › 服务器 › 网络」里登记，最多 4 条，即时生效；登记时服务器会从该地址回访自己，检查来源头、`Host` 与证书：漏写来源头或改了 `Host` 的不启用，访客能自己填来源头的给出提醒，都附改法（服务器自己够不着该地址、改由你当前的设备代查时，查不出访客自填这一项）。在界面上停用或删除线路只是不再让设备使用它，入口仍然开着，要自己关掉反向代理。也可以在 `config.json` 写 `"publicAltOrigins": ["https://line2.example.com"]`、用 `"shareOrigin"` 指定分享链接用哪个地址（重启生效，不经检查），或用环境变量 `BRIDGE_PUBLIC_ALT_ORIGINS`（逗号分隔）、`BRIDGE_SHARE_ORIGIN` 指定——设了环境变量，界面上就只读。
 
 ### 手机 App 与临时地址
 
@@ -108,12 +183,12 @@ docker compose exec bridge node src/cli.mjs invite full --ack   # 完全信任�
 docker compose exec bridge node src/cli.mjs users               # 查看已有账号与未用的邀请码
 ```
 
-要先打开「也给别人用」（控制台「用户」页，或安装时选）。邀请与账号管理只能在服务器本机执行，外网请求一律拒绝。
+要先打开「轻量共享」（「设置 › 服务器 › 成员」，或安装时选「也给别人用」）。邀请与账号管理只能在服务器本机执行，外网请求一律拒绝。
 
 - **普通账号**：没有命令行，只能在自己的目录里读写，各自的文件互相看不到；服主默认只看得到他们的会话标题、时间和用量，看内容要对方在设置里允许。这是防误操作的逻辑隔离，不是面向恶意用户的沙箱——只邀请你信任的人。
 - **完全信任账号**（旧称 Pro）：有命令行、终端和浏览器，**等同管理员**——能读到服务器上所有人的对话、文件和全部凭据，所以要加 `--ack` 表示知道这一点。
 
-所有人共用你填的 Claude 认证与额度；控制台「额度与注册」可以给成员设默认额度。
+你填的是 Anthropic API Key 时，成员直接共用；填的是 Claude 订阅时，默认不给成员用（Anthropic 的条款规定个人订阅只限本人使用），要给的话在「设置 › 服务器 › 成员 › 注册与默认额度」打开。Linux 服务器上打开「成员沙箱」以后，成员可以登录自己的账号、填自己的 API Key，互相看不到（[部署文档第 5、12 节](docs/deploy-linux.md)）。同一页可以给成员设默认额度。
 
 ---
 
@@ -124,7 +199,7 @@ docker compose exec bridge node src/cli.mjs users               # 查看已有�
 | 功能 | 需要 |
 |---|---|
 | dimensio 分页 | 任一厂商的 key：`ANTHROPIC_API_KEY` / `OPENAI_API_KEY`(+`OPENAI_BASE_URL`) / `GEMINI_API_KEY` / `KIMI_API_KEY` / `ZHIPU_API_KEY` / `QWEN_API_KEY` / `MIMO_API_KEY`；也可以进 dimensio 的设置里填 |
-| Gemini 分页、图像 / 视频 / 语音 / 音乐生成 | 开了 Vertex AI 的 GCP 项目和一份凭据：登录后在「设置 › Agent › Vertex」里上传服务账号 JSON（或自己电脑上 gcloud 生成的 application_default_credentials.json）、填项目 ID 即可，即时生效。也可以照旧用环境变量：`VERTEX_PROJECT`，服务账号 JSON 放进数据卷（如 `docker compose cp key.json bridge:/data/gcp-key.json`）并设 `GOOGLE_APPLICATION_CREDENTIALS=/data/gcp-key.json` |
+| Media Studio 的图像 / 视频 / 语音 / 音乐生成（Google Vertex AI） | 开了 Vertex AI 的 GCP 项目和一份凭据：登录后在「设置 › 模型中心 › Vertex AI」里上传服务账号 JSON（或自己电脑上 gcloud 生成的 application_default_credentials.json）、填项目 ID 即可，即时生效。也可以照旧用环境变量：`VERTEX_PROJECT`，服务账号 JSON 放进数据卷（如 `docker compose cp key.json bridge:/data/gcp-key.json`）并设 `GOOGLE_APPLICATION_CREDENTIALS=/data/gcp-key.json` |
 | Office 文档预览 | `WITH_OFFICE=1`，然后 `docker compose up -d --build` |
 | ChatGPT · Codex 分页 | 不用装 Codex：VPS 上会自动下载运行组件（第一次用到时从官方源下到数据卷 `/data/.bin/codex`，约 150MB，按固定的 sha256 校验，只下一次；离线部署把官方压缩包 `codex-app-server-package-<目标>.tar.gz` 放进 `/data/.bin/codex/`，或构建时 `WITH_CODEX_CLI=1` 直接装进镜像）。加 ChatGPT 账号走设备码登录：先在 ChatGPT 网页「设置 › 安全」里打开设备码登录 |
 
@@ -164,16 +239,18 @@ Releases 里有 Windows 安装包 `bridge-client-setup-<版本>.exe`（装在当
 - **成为服务端**：这台电脑就是主机，完整的 bridge 跑在本机，手机和别的电脑连它。
 - **成为客户端**：连到已有的主机（在主机托盘点「客户端接入」拿配对码），agent 真跑在这台电脑上，AI 请求经主机中转。
 
-安装包是**基础版**：只有 Claude 分页和底座（浏览器、工作空间、终端、扩展中心）。其余分页是**功能扩展**，从同一个 Release 下载对应的离线包，在「设置 → 扩展 → 功能扩展」点「安装离线包」，重启后出现对应分页：
+安装包是**基础版**：只有 Claude 分页和底座（浏览器、工作空间、终端、扩展中心）。其余分页是**功能扩展**，从同一个 Release 下载对应的离线包，在「设置 › 管理插件」点「上传离线包」，重启后出现对应分页：
 
 | 离线包 | 内容 |
 |---|---|
-| `bridge-module-vertex-<版本>.zip` | Gemini 分页与图像 / 视频 / 语音 / 音乐生成，以及 Claude 的媒体工具 |
+| `bridge-module-codex-<版本>.zip` | Codex 分页（自带 Codex 程序） |
+| `bridge-module-agy-<版本>.zip` | Antigravity 分页（需要本机装好并登录 Google 的 `agy` CLI） |
 | `bridge-module-dimensio-<版本>.zip` | dimensio 分页（多厂商 agent 工作台） |
+| `bridge-module-studio-<版本>.zip` | Media Studio：图像 / 视频 / 语音 / 音乐生成，以及各分页助手的媒体工具 |
 
 离线包必须和安装包是同一版本（版本号相同），不同版本的会被拒装。可以随时卸载、撤销；开关就是这个功能的总开关。客户端自动更新时，已装的扩展会一起换成新版。
 
-**首次启动要联网下载 Claude Code 运行组件**：安装包不内嵌 Claude Code。本机装了同版本的 Claude Code 就直接用；没有的话，本机服务端第一次启动时从官方 npm 源下载（约 116 MB，解开约 257 MB，只需一次；官方源慢时自动换到 npmmirror），进度在「设置 › Claude」里看。离线部署：在 `config.json` 写 `claudeCliPath`（或环境变量 `BRIDGE_CLAUDE_CLI`）指向已有的 Claude Code；`BRIDGE_CLAUDE_CLI_DOWNLOAD=0` 或 `"claudeCliDownload": false` 关掉自动下载；`claudeCliRegistry` / `BRIDGE_CLAUDE_CLI_REGISTRY` 加自己的 npm 源（排在最前）。
+**首次启动要联网下载 Claude Code 运行组件**：安装包不内嵌 Claude Code。本机装了同版本的 Claude Code 就直接用；没有的话，本机服务端第一次启动时从官方 npm 源下载（约 116 MB，解开约 257 MB，只需一次；官方源慢时自动换到 npmmirror），进度在「设置 › Claude Code」里看。离线部署：在 `config.json` 写 `claudeCliPath`（或环境变量 `BRIDGE_CLAUDE_CLI`）指向已有的 Claude Code；`BRIDGE_CLAUDE_CLI_DOWNLOAD=0` 或 `"claudeCliDownload": false` 关掉自动下载；`claudeCliRegistry` / `BRIDGE_CLAUDE_CLI_REGISTRY` 加自己的 npm 源（排在最前）。
 
 **本机服务端常驻**：首次设置后默认开机自启（登录 Windows 后在托盘里启动，**电脑没登录时服务不运行**）；插着电时不会闲置睡眠（用电池时照常睡眠，可在设置里关）；托盘「退出」默认只是隐藏到托盘，服务端照常在线，要停服务端得明着点「退出并停止服务端」。详见 [client/docs/server-guide.md](client/docs/server-guide.md)。
 
@@ -189,19 +266,19 @@ sudo bash scripts/server/install.sh                     # 可选 --claude-token 
 
 脚本会装好依赖与 Node 24，建系统用户 `bridge`，数据放在 `/var/lib/bridge`，写 `bridge.service`（systemd 托管、崩了自动拉起），第一次安装时**打印一次访问令牌**——`config.json` 里只存它的哈希，请当场存好。可以重复执行：已有的数据、令牌、账号不动。默认只监听 `127.0.0.1:8787`，对外走隧道或反代（见上面「从外网访问」）；`--public` 改成监听所有网卡，`--help` 看全部选项。出站只能走代理的机器，先 `export HTTPS_PROXY=http://代理:端口` 再跑。
 
-`--quick-tunnel` / `--tunnel-token` 就是替你在控制台「公网访问」里选好临时地址 / Cloudflare 隧道（顺带装 cloudflared），隧道由服务端自己托管；以前的版本另起过 `bridge-tunnel.service` 的，带上这两个选项之一重跑会把它换成服务端托管。临时地址装完会打出来，之后每次重启会变，以控制台里显示的为准。
+`--quick-tunnel` / `--tunnel-token` 就是替你在「设置 › 服务器 › 网络 › 公网访问」里选好临时地址 / Cloudflare 隧道（顺带装 cloudflared），隧道由服务端自己托管；以前的版本另起过 `bridge-tunnel.service` 的，带上这两个选项之一重跑会把它换成服务端托管。临时地址装完会打出来，之后每次重启会变，以那里显示的为准。
 
 ```bash
 sudo bridgectl access                  # 部署形态、地址、令牌与配对的取法
 sudo bridgectl pair                    # 终端里出配对二维码，手机 App 扫码连上
 sudo bridgectl update                  # 更新：以服务用户拉代码、装依赖、重建前端；有新代码再重启
-sudo bridgectl update --no-restart     # 只更新；再到控制台「服务控制」点「空闲时重启」，不打断正在跑的对话
-sudo bridgectl logs                    # 日志（控制台「服务控制 → 最近日志」也能看最近几百行）
+sudo bridgectl update --no-restart     # 只更新；再到「设置 › 服务器 › 运行状况」点「重新启动」，选「对话结束后」，不打断正在跑的对话
+sudo bridgectl logs                    # 日志（「设置 › 服务器 › 运行状况 › 最近日志」也能看最近几百行）
 ```
 
 装成用户服务（不带 sudo 装的）时，上面的命令都去掉 `sudo`。系统服务**别**直接 `sudo bash scripts/server/update.sh`：那是让 root 执行一份服务用户（也就是 agent 的身份）改得动的脚本，原因见 [docs/deploy-linux.md](docs/deploy-linux.md) 第 4 节「权限边界」。完整的 Linux 部署说明（两种装法、给谁用、部署形态、bridgectl 全部命令、卸载）也在那里。
 
-装好后用访问令牌登录，给朋友开账号、定额度都在网页 / 手机的控制台里（设置 → 服务端设置）：「用户」页发邀请码或直接建号、按人勾选能用的 agent 和额度，「额度与注册」页定默认额度与注册开关。
+装好后用访问令牌登录，给朋友开账号、定额度都在「设置 › 服务器 › 成员」里：发邀请码或直接建号、按人勾选能用的 agent 和额度；默认额度与注册开关在它下面的「注册与默认额度」。
 
 手机 App 的安装包不在服务器上构建：默认从公开发布清单取这台服务器对应版本的包（见上面「手机 App 与临时地址」）；也可以把包传到自己的对象存储，在 `config.json` 里写 `"apkMirror": "<清单地址>"`。
 
@@ -213,11 +290,11 @@ sudo bridgectl logs                    # 日志（控制台「服务控制 → �
 powershell -ExecutionPolicy Bypass -File scripts\server\install-windows.ps1 -DataRoot D:\bridge-data
 ```
 
-装成计划任务：开机就跑、不用登录、崩了自动拉起，控制台「服务控制」能重启、能一键更新（`scripts\server\update.ps1`）。完整步骤（装 Node / Git、首次生成令牌、隧道、防火墙、更新、卸载、为什么要输一次密码）见 [docs/deploy-windows.md](docs/deploy-windows.md)。
+装成计划任务：开机就跑、不用登录、崩了自动拉起，「设置 › 服务器」里能重启、能一键更新（`scripts\server\update.ps1`）。完整步骤（装 Node / Git、首次生成令牌、隧道、防火墙、更新、卸载、为什么要输一次密码）见 [docs/deploy-windows.md](docs/deploy-windows.md)。
 
 ## 反馈与隐私
 
-数据都在你的服务器上，项目没有遥测，也没有外发的错误自动上报。设置里的「反馈」默认只存在本机（数据根 `feedback/reports`，可用 `feedbackDir` 改位置）；要同时发给开发者，必须三道门同时打开：这台服务器配了中继地址（`feedbackRelay`、环境变量 `BRIDGE_FEEDBACK_RELAY`，或官方安装包打包时 `stage.ps1 -FeedbackRelay` 写入）、管理员打开 `feedbackUpstream`、提交人勾选。汇总端另要 `feedbackInbox.token`。服务端主动联网的场合与开关见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
+数据都在你的服务器上，项目没有遥测，也没有外发的错误自动上报。设置里的「反馈」默认只存在本机（数据根 `feedback/reports`，可用 `feedbackDir` 改位置）；要同时发给开发者，必须三道门同时打开：这台服务器配了中继地址（`feedbackRelay`、环境变量 `BRIDGE_FEEDBACK_RELAY`，或安装时写入的官方地址：Windows 安装包、Linux 安装脚本、Docker 镜像默认都带）、管理员打开 `feedbackUpstream`（默认关）、提交人勾选。汇总端另要 `feedbackInbox.token`。服务端主动联网的场合与开关见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
 
 ## 不用 Docker 直接装
 

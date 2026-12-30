@@ -91,6 +91,23 @@ test('开着：看配置（没配方时带示例）→ 预演 → 写覆盖与�
   });
 });
 
+test('满载时试跑：报 busy 并带重试秒数，与 studio.generate 一样；不报成次数用完', async () => {
+  const { setStudioHostSettings } = await import('../runtime/studio-settings.mjs');
+  const jobs = await import('../../modules/studio/server/jobs.mjs');
+  const model = `${prov.id}/gpt-image-2`;
+  setStudioHostSettings({ maxActive: 1 });
+  try {
+    await withFetch(() => new Promise(() => {}), async () => {
+      const { job } = jobs.startJob(admin, { kind: 'image', key: model, prompt: '占位' });
+      const e = await run('studio_config.trial', { model, prompt: '试跑' }).catch((x) => x);
+      assert.deepEqual([e.code, e.data?.accepted], ['busy', false]);
+      assert.ok(e.data.retryAfter > 0);
+      assert.match(e.hint, /未受理.*秒后可重试/);
+      jobs.cancelJob('admin', job.id);
+    });
+  } finally { setStudioHostSettings({ maxActive: null }); }
+});
+
 test('托管服务还没有这个模型：set 走模型中心去加，不绕过它直接往 Studio 里加', async () => {
   H.setHubPrefs({ agentMediaConfig: true });
   // 直接在 Studio 注册表里打托管标（真的托管要整套模型中心同步）
@@ -129,4 +146,19 @@ test('自定义媒体网关的音乐模型（#8）：模型中心视图能加音
   const a = H.assignHubModels(service.id, [{ id: 'lyria-3-pro', agents: ['studio'] }]);
   assert.deepEqual(a.warnings, []);
   assert.ok(P.getProvider(sp.id, 'admin').models.some((m) => m.id === 'lyria-3-pro'));
+});
+
+test('成员：托管服务在他自己那份模型中心里，set 加的模型也进他那一份，主机的不动', async () => {
+  const users = await import('../users.mjs'), { userIdentity } = await import('../runtime/identity.mjs'), { memberHub } = await import('../runtime/model-hub/members.mjs');
+  const { _forceBoxForTest } = await import('../runtime/member-box.mjs');
+  await users.createUser('alice', 'pw-alice-123', 'user'); users.setAgents('alice', ['claude', 'studio']);
+  const id = userIdentity('alice'), ctx = contextFor(id), hub = memberHub(ctx.key), host = H.listHubServices().map((s) => s.models.length);
+  _forceBoxForTest(true);
+  try {
+    const { service } = hub.createHubFromDetect({ kind: 'openai', baseUrl: 'http://8.8.8.8/v1', key: 'k-alice-0001', catalog: [{ id: 'img-a', kind: 'image' }], assign: [{ id: 'img-a', agents: ['studio'] }] });
+    const r = await callOp(ctx, 'studio_config.set', { model: `${service.media.providerId}/img-b`, kind: 'image', over: { extra: { watermark: false } } }, { ...env, identity: id });
+    assert.equal(r.added, true);
+    assert.deepEqual(hub.getHubService(service.id).models.map((m) => m.id).sort(), ['img-a', 'img-b']);
+    assert.deepEqual(H.listHubServices().map((s) => s.models.length), host);
+  } finally { _forceBoxForTest(false); }
 });

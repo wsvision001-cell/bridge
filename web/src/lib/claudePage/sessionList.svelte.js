@@ -6,11 +6,10 @@ import { untrack } from 'svelte';
 import { chat, requestSync, prefetchSessions, onBusEvent, pendingNew, dropPendingNew } from '../chat.svelte.js';
 import { setSessionSource } from '../sessionFamily.svelte.js';
 import { busStart, busStop, busOn, busConnected } from '../bus.js';
-import { placeTouched, insertByMtime, provisionalTitle } from '../sessionsOrder.js';
+import { placeTouched, insertByMtime, provisionalTitle, flagLog } from '../sessionsOrder.js';
 import { applyServerLibrary } from '../library.svelte.js';
 import { cacheSessions, getCachedSessions } from '../cache.js';
 import { absorbLastPrefs } from '../chatPrefs.js';
-import { IS_CSNAP } from '../csnap.js';
 import { archClock, noteSessionList, noteArchiveRev, stickyArchived, dropArchivedRow, isArchivedId } from '../sessionArchive.svelte.js';
 import { appTagKey } from './sessionAppTag.js';
 
@@ -87,6 +86,30 @@ export function createSessionList(pc) {
     sessions[i] = { ...sessions[i], ...patch };
     return true;
   }
+  // 总线说的状态：除了改这一行，还记一笔，免得在路上的整表响应把它盖回去（lib/sessionsOrder.js 的 flagLog）
+  const flags = flagLog();
+  function patchFlags(id, patch) { flags.note(id, patch); pc.background.patch(id, patch); return patchSession(id, patch); }
+  // 后台会话转为普通会话（用户在里面发了话，或点了「取消后台」）：从「后台」分组挪回列表
+  function leaveBackground(id) {
+    const row = pc.background.take(id);
+    if (!patchSession(id, { background: false })) {
+      if (!row) pc.restartPaging();   // 「后台」分组没展开过（别的设备上取消的）：手里没有这一行，得能翻出来
+      else if (!isArchivedId(id)) {
+        const back = { ...row, background: false };
+        sessions = insertByMtime(sessions, back);
+        // 比首页那一段老的，整表刷新不会带它：记进翻页拿回来的那份，刷新时一起要，免得刚回来又被冲掉
+        pc.older = [back, ...pc.older.filter((s) => s.id !== id)];
+      }
+    }
+    refreshSoon();
+  }
+  // 主列表里服务端没收录的临时行，有的其实是后台会话（打开着一条在跑的后台会话时会插上）：认出来就撤下
+  function dropBackgroundProv() {
+    const stray = [...provRows.keys()].filter((id) => pc.background.has(id));
+    if (!stray.length) return;
+    for (const id of stray) provRows.delete(id);
+    sessions = sessions.filter((s) => !stray.includes(s.id));
+  }
   function bumpToTop(id, mtime) {
     // 列表恒按 mtime 倒序（服务端同序）：touch 只把那一行【按 mtime 插回该在的位置】，
     // 不再一到就顶到最前——乱序/重复/迟到的总线事件（目录事件≠内容变化、断线补播）曾把
@@ -95,6 +118,23 @@ export function createSessionList(pc) {
     if (next === null) return false;
     if (next !== sessions) sessions = next;
     return true;
+  }
+  // 临时对话看过了（unread 只有临时对话的行才带，服务端 claude-quick-unread.mjs）：本端先熄、再告诉服务端；
+  // 别的设备看过的经总线 quick.read 到这里，只熄不报。
+  function dropUnread(ids) {
+    const set = new Set(ids);
+    for (const id of set) flags.note(id, { unread: 0 });
+    const clear = (s) => (s.unread && set.has(s.id) ? { ...s, unread: 0 } : s);
+    // 比首页那一段更老、只因为未读才带回来的行：看过之后首页不再带它，记进 older，正开着的那条不会从侧栏消失
+    const known = new Set(pc.older.map((s) => s.id));
+    const keep = pc.quickCut ? sessions.filter((s) => s.unread && set.has(s.id) && s.mtime < pc.quickCut && !known.has(s.id)).map((s) => ({ ...s, thinking: false, pending: false })) : [];
+    pc.older = [...pc.older, ...keep].map(clear);
+    sessions = sessions.map(clear);
+  }
+  function markRead(rows) {
+    const items = rows.map((s) => ({ id: s.id, at: s.unread }));
+    dropUnread(items.map((x) => x.id));
+    api.readQuickChats(items).catch(() => {});   // 没送到：下次刷新它仍是未读，再打开会重报
   }
   // 列表里没有的 id = 别处刚新建的会话：只有这时才值得付一次全量扫盘。合并 800ms 内的
   // 多次触发，免得一轮开跑时 run.start + 连串 session.touch 各刷一遍。
@@ -111,7 +151,7 @@ export function createSessionList(pc) {
   const PROV_TTL = 90_000;
   let _provTimer = null;
   function addProv(row) {
-    if (!row || !row.id || sessions.some((s) => s.id === row.id) || isArchivedId(row.id)) return false;
+    if (!row || !row.id || sessions.some((s) => s.id === row.id) || isArchivedId(row.id) || pc.background.has(row.id)) return false;
     provRows.set(row.id, Date.now());
     sessions = insertByMtime(sessions, { thinking: true, ...row, mtime: row.mtime || Date.now() });
     // 真标题 / 形态 / worktree 这些只有整表里有：稍后补拉一次（那时 transcript 多半已落盘）
@@ -133,7 +173,7 @@ export function createSessionList(pc) {
   // 本端刚发出第一条的新会话：session 帧一到（session.id 落定）就上榜，不依赖总线那一帧
   $effect.pre(() => {   // pre：和摘占位行同一帧落地，不闪
     const id = session.id;
-    if (!id || !session.busy || IS_CSNAP) return;
+    if (!id || !session.busy) return;
     untrack(() => {
       if (sessions.some((s) => s.id === id)) return;
       const mine = chat.messages.filter((m) => m.role === 'user');
@@ -157,13 +197,22 @@ export function createSessionList(pc) {
       if (noteArchiveRev(ev.archiveRev)) refreshSoon();   // 断线期间别处归档 / 取消归档过：整表重拉
       const live = new Set((ev.runs || []).map((r) => r.sessionId).filter(Boolean));
       const pend = new Set(ev.pending || []);
-      for (const s of sessions) {
+      // 断线期间的「跑完未读」「在别处看过」都错过了，hello 里也没有：整表重拉。刚拉过的（进页时 hello 紧跟着到）不用再来一次
+      if (sessionsAt && Date.now() - sessionsAt > 3000) refreshSoon();
+      // 断线期间跑完的临时对话：只熄「在跑」它就从侧栏收走了，等重拉带回「未读」再一起换
+      const ended = (s) => s.thinking && !live.has(s.id) && pc.quickIds.has(s.projectId);
+      if (sessions.some(ended)) refreshSoon();
+      for (const s of [...sessions, ...pc.background.rows]) {
+        if (ended(s) && !s.background) continue;
         if (!!s.thinking !== live.has(s.id) || !!s.pending !== pend.has(s.id)) {
-          patchSession(s.id, { thinking: live.has(s.id), pending: pend.has(s.id) });
+          patchFlags(s.id, { thinking: live.has(s.id), pending: pend.has(s.id) });
         }
       }
     } else if (ev.type === 'run.start') {
-      if (!patchSession(ev.sessionId, { thinking: true })) {
+      const listed = patchFlags(ev.sessionId, { thinking: true });
+      if (ev.background) {
+        if (pc.background.note(ev.sessionId) || ev.fresh) refreshSoon();   // 只为更新「后台」的数量
+      } else if (!listed) {
         // 新会话（服务端标 fresh）：当场插一行；子会话直接挂到父会话那一家下面、跟父会话同一个项目
         if (ev.fresh && ev.sessionId) {
           const parent = ev.parentId ? sessions.find((s) => s.id === ev.parentId) : null;
@@ -187,9 +236,24 @@ export function createSessionList(pc) {
         refreshSoon();
       }
     } else if (ev.type === 'run.end') {
-      patchSession(ev.sessionId, { thinking: false, pending: !!ev.pending });   // pending：同会话还扣着跨会话消息等你确认（服务端 pendingFor）
+      patchFlags(ev.sessionId, { thinking: false, pending: !!ev.pending, ...(ev.unread === undefined ? {} : { unread: ev.unread }) });   // pending：同会话还扣着跨会话消息等你确认（服务端 pendingFor）
+    } else if (ev.type === 'quick.unread') {
+      patchFlags(ev.id, { unread: ev.at });
+    } else if (ev.type === 'quick.read') {
+      dropUnread(Array.isArray(ev.ids) ? ev.ids : []);
     } else if (ev.type === 'question') {
-      patchSession(ev.sessionId, { pending: !!ev.pending });
+      patchFlags(ev.sessionId, { pending: !!ev.pending });
+      // 后台会话等人处理时临时回到主列表，处理完再收走
+      if (pc.background.has(ev.sessionId)) refreshSoon();
+    } else if (ev.type === 'session.background') {
+      // all：设置「允许后台会话」拨动了，两份列表都要重拉
+      if (ev.all) refreshSoon();
+      else if (!ev.background) leaveBackground(ev.sessionId);
+      else { pc.background.note(ev.sessionId); pc.dropRows((s) => s.id === ev.sessionId); refreshSoon(); }
+    } else if (ev.type === 'session.touch' && ev.background) {
+      bumpToTop(ev.sessionId, ev.mtime);
+      pc.background.touch(ev.sessionId, ev.mtime);
+      if (pc.background.note(ev.sessionId)) refreshSoon();
     } else if (ev.type === 'session.touch') {
       // 手动归档的会话在 Desktop / CLI 里接着聊：它不会回到列表，不为它每轮整表重拉
       if (!bumpToTop(ev.sessionId, ev.mtime) && !stickyArchived(ev.sessionId)) refreshSoon();
@@ -203,6 +267,7 @@ export function createSessionList(pc) {
     } else if (ev.type === 'session.gone' && ev.sessionId) {
       // 别处删了一条会话：整表刷新只管最新 60 条，翻页拿回来的老行、已归档列表里的这一行得就地摘掉
       pc.dropRows((s) => s.id === ev.sessionId); dropArchivedRow(ev.sessionId);
+      if (pc.background.has(ev.sessionId)) { pc.background.take(ev.sessionId); refreshSoon(); }
     }
     onBusEvent(ev);   // 正文侧：挂直播 / 静态跟随
   }
@@ -216,9 +281,10 @@ export function createSessionList(pc) {
     const g = c.group;
     return `${c.gid}|${c.role || ''}|${c.shelved ? 1 : 0}|${g ? `${g.lastAt || 0}:${(g.members || []).length}:${g.goal || ''}:${g.archived || ''}` : ''}`;
   };
+  const presetKey = (x) => (x.promptPreset ? `${x.promptPreset.id}|${x.promptPreset.narrow ? 1 : 0}` : '');
   const sameSessions = (a, b) => a.length === b.length && a.every((x, i) => {
     const y = b[i];
-    return x.id === y.id && x.title === y.title && !!x.thinking === !!y.thinking && !!x.pending === !!y.pending && (x.projectId || null) === (y.projectId || null) && (x.parentId || null) === (y.parentId || null) && (x.shape || null) === (y.shape || null) && appTagKey(x) === appTagKey(y) && collabKey(x) === collabKey(y);
+    return x.id === y.id && x.title === y.title && !!x.thinking === !!y.thinking && !!x.pending === !!y.pending && !!x.background === !!y.background && (x.unread || 0) === (y.unread || 0) && (x.projectId || null) === (y.projectId || null) && (x.parentId || null) === (y.parentId || null) && (x.shape || null) === (y.shape || null) && presetKey(x) === presetKey(y) && appTagKey(x) === appTagKey(y) && collabKey(x) === collabKey(y);
   });
   function applySessions(list) { if (!sameSessions(sessions, list)) sessions = list; }
   // path 也要比：存好的临时对话工作空间会被服务端挪到固定位置（id、名字不变，只换 path），工作台得跟过去。
@@ -232,14 +298,16 @@ export function createSessionList(pc) {
     // 缓存/预取都吃网络原样列表而非 sessions：等值跳过时 sessions 保留旧 mtime，
     // 预取器会看不见「桌面端刚聊过的会话」（id/title 没变、只有 mtime 变）。
     try {
+      const from = Date.now();
       const since = archClock();   // 请求在路上时归档态有没有再变（lib/sessionArchive.svelte.js 的乐观隐藏收尾）
-      const d = await api.sessions(pc.older.slice(0, 150).map((s) => s.id)); const list = d.sessions || [];   // keep 走 URL：控制在 ~6KB
+      const d = await api.sessions(pc.older.slice(0, 150).map((s) => s.id)); const list = flags.apply(d.sessions || [], from);   // keep 走 URL：控制在 ~6KB
       // 翻页拿回来的老行对账：别处删了 / 归档了（含跟随 Desktop）的服务端回在 gone 里，摘掉，不留幽灵行
       if (Array.isArray(d.gone) && d.gone.length) { const g = new Set(d.gone); pc.older = pc.older.filter((s) => !g.has(s.id)); }
       noteSessionList(d, since); if (d.projectCounts) pc.projCounts = d.projectCounts;   // 已归档总数 / 各项目活跃会话总数（组内翻页用）
       pc.noteQuick(d);   // 临时对话的到期时刻 / 回收策略 / 回收站计数
       pc.cutoff = Number(d.cutoff) || 0;
       applySessions(withProv(pc.withOlder(list))); cacheSessions(list); prefetchSessions(list); if (d.prefsLast) absorbLastPrefs(d.prefsLast); if (d.library) applyServerLibrary(d.library);   // 跨设备：别的设备最近的选择也能当本机新对话默认
+      pc.background.align(d, provRows.size > 0).then(dropBackgroundProv);
       sessionsAt = Date.now();
     }
     catch { if (!sessions.length) sessions = (await getCachedSessions()) || []; }   // 离线 → 读本地缓存的会话列表
@@ -258,6 +326,11 @@ export function createSessionList(pc) {
     get cacheOrder() { return cacheOrder; },
     get orderPending() { return orderPending; }, set orderPending(v) { orderPending = v; },
     refreshSoon,
+    leaveBackground,
+    applyFlags: flags.apply,
+    // 主列表和「后台」分组里都找
+    findSession: (id) => sessions.find((s) => s.id === id) || pc.background.rows.find((s) => s.id === id) || null,
+    markRead,
     get provRows() { return provRows; },
     get pendQuick() { return pendQuick; },
     get pendIn() { return pendIn; },

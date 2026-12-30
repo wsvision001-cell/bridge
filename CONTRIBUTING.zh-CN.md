@@ -15,12 +15,12 @@
 | `src/` | 服务端（Node.js ≥ 22.6，ESM，无构建步骤）。`agents/` 各 agent 的驱动，`routes/` HTTP 接口，`runtime/` 运行时子系统，`config/` 配置与版本号，`modules/` 功能扩展的发现与加载，`mcp/` 给 agent 的工具 |
 | `web/` | 前端（Svelte 5 + Vite）。手机 App、浏览器、桌面客户端加载的都是它 |
 | `harness/` | dimensio：多模型 agent 工作台（TypeScript，由 Node 直接运行），自带 `web/` |
-| `modules/` | 可选的功能扩展，每个带 `bridge-module.json` 清单：`vertex`（Gemini 与图像 / 视频 / 语音 / 音乐生成）、`dimensio`（把 harness 接进服务端） |
+| `modules/` | 可选的功能扩展，每个带 `bridge-module.json` 清单：`codex`、`agy`（Antigravity）、`dimensio`（把 harness 接进服务端）、`studio`（Media Studio：图像 / 视频 / 语音 / 音乐生成） |
 | `android/` | 安卓 App（WebView 外壳 + 原生部分，Gradle） |
 | `client/` | Windows 桌面客户端：`desktop/`（Electron 外壳）、`agent/`（本机服务端的配置与启动）、`installer/`（Inno Setup）、`build/`（出包脚本） |
 | `scripts/server/` | Linux / Windows 的安装、更新、搬家脚本 |
 | `scripts/public/` | 素材闸门与泄漏扫描（CI 与 pre-commit 用） |
-| `scripts/git-hooks/` | git 钩子（`commit-msg` 扫提交说明） |
+| `scripts/git-hooks/` | git 钩子（`commit-msg` 扫提交说明；`pre-commit` 查旧设置页的改动有没有同步到新设置页） |
 | `docker/`、`Dockerfile`、`docker-compose.yml` | 容器部署 |
 | `docs/` | 公开文档：各平台部署、把服务端搬到新机器、架构与多用户约束、合规与外联说明。内部的设计草稿与交接文档不放这里 |
 
@@ -38,7 +38,7 @@ PORT=8788 BRIDGE_NO_AUTH=1 BRIDGE_DATA_ROOT=/tmp/bridge-dev VAULT_PATH=/tmp/brid
 ```
 
 - `BRIDGE_NO_AUTH=1` 会关掉访问令牌。这样的实例永远只监听 127.0.0.1，并且必须用 `PORT` 显式指定端口、不能是 8787（正式服的默认端口），否则拒绝启动。别给它接隧道。
-- `BRIDGE_MODULES_SKIP=all`（或 `vertex,dimensio`）在满配仓库里模拟只装了基础版。
+- `BRIDGE_MODULES_SKIP=all`（或只列几个，如 `codex,studio`）在满配仓库里模拟只装了基础版。
 - 前端开发：`npm --prefix web run dev`（Vite 在 5173 端口）。它的开发代理把 `/api` 等请求转到 `http://127.0.0.1:8788`，也就是上面那个实例；后端换了端口的，启动 Vite 时设 `BRIDGE_API=http://127.0.0.1:<端口>`。被代理的后端应当是 `BRIDGE_NO_AUTH=1` 的回环实例，不然每个请求都要带令牌。
 - 验证构建时把产物写到别处（`npx vite build --outDir <临时目录>`，在 `web/` 下执行），别覆盖正在服务的 `public/app/`。
 

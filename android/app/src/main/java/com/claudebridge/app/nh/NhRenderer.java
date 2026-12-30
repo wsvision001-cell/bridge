@@ -10,6 +10,7 @@ import android.opengl.EGLSurface;
 import android.opengl.GLES30;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.PowerManager;
 import android.util.Log;
 import android.view.Choreographer;
 import android.view.Surface;
@@ -19,13 +20,11 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * 原生壁纸的渲染线程（垫在 WebView 底下，见 NativeWall）。一个 EGL 上下文里：
- *   月尘（MoonDust，离屏）→ 壁纸 + 主页暗角进 bg → 上屏：bg、Dock 玻璃（GlassGL 直接采 bg）、账户胶囊玻璃。
- * 胶囊玻璃先按它的布局矩形画进一张图层，上屏时按网页给的此刻矩形与透明度贴（等于网页里 CSS 变换缩放那块画布：液态按压、液滴菜单淡出）。
+ *   月尘（MoonDust，离屏）→ 壁纸 + 主页暗角进 bg → 上屏：bg、主页的玻璃（JellyGL：Dock、账户胶囊、协作通览与整屏虚化，直接采 bg）。
  * 网页分页转场（打开：主页以入口为原点推近 1.08、压暗到 .4；收回反过来）时，网页那边快照里已经没有壁纸，
  * 壁纸这半由这里用同一条弹簧曲线同步做：整张主页先进 home 离屏图再放大压暗上屏。
- * 帧节拍：Choreographer（本线程）；壁纸要不要下一帧听 MoonDust.frame()；转场 / 胶囊在动时逐 vsync 画。
- * 协作通览的玻璃（CollabGL）：一叠展开时的薄材质垫在 Dock 底下，块、详情卡与它背后的虚化画在 Dock 上面；
- * 详情卡开稳后那层不透明的虚化盖满整屏，底下的壁纸、Dock、别的块这一帧都不画。
+ * 帧节拍：Choreographer（本线程）；壁纸要不要下一帧听 MoonDust.frame()；转场、玻璃在动时逐 vsync 画。
+ * 详情卡开稳后那层不透明的虚化盖满整屏，底下的壁纸、别的块这一帧都不画。
  */
 final class NhRenderer implements Choreographer.FrameCallback {
     interface Listener {
@@ -33,13 +32,13 @@ final class NhRenderer implements Choreographer.FrameCallback {
         void onShown();
         /** 天色过半（明暗通用壁纸演黄昏 / 黎明到一半）：网页在这一刻换图标明暗（渲染线程） */
         void onThemeCross(boolean dark);
+        /** 玻璃的着色器在这台机器上编不过 / 画的时候抛错：请网页把壁纸和玻璃都接回去自己画（渲染线程） */
+        void onGlassFailed();
     }
 
     static final class Scene {
         float dpr = 3; boolean dark = true, themeAnimate = true;
         boolean clock, skyUp = true; float sky = -1;
-        float dockX, dockY, dockW, dockH, dockR, dockStrength = 1; boolean dock;
-        float pillX, pillY, pillW, pillH, pillR; boolean pill;
     }
 
     private final Context ctx;
@@ -56,32 +55,22 @@ final class NhRenderer implements Choreographer.FrameCallback {
 
     private final NhGL gl = new NhGL();
     private int pSprite, pWall, pCompose;
-    private final NhGL.Fbo bg = new NhGL.Fbo(), home = new NhGL.Fbo(), glassLayer = new NhGL.Fbo();
+    private final NhGL.Fbo bg = new NhGL.Fbo(), home = new NhGL.Fbo();
     private volatile MoonDust md;
-    private GlassGL glass;
-
     private Scene scene;
     private boolean themeSet, curDark; private float lastSky = -2;
 
-    // 协作通览的玻璃：有块要画时才建（第一次要编十几个着色器）；块都没了 15 秒后放掉
-    private CollabGL collab;
-    private CollabGL.Scene cScene;
-    private long wallGen, collabDue;
-    private final Runnable collabIdle = () -> {
-        if (collab != null && (cScene == null || cScene.ops.length == 0)) { collab.release(); collab = null; if (DBG) Log.i(NhGL.TAG, "collab released"); }
-    };
+    private JellyGL jelly;
+    private long wallGen, glassDue;
 
     private boolean running, scheduled;
     static boolean DBG;
     private long lastT, mdDue;
-    private boolean dirty = true, bgValid, glassValid, announceShown;
+    private boolean dirty = true, bgValid, announceShown;
+    private boolean homeValid;
+    private long nextThermalRead;
+    private int thermal;
     private long fadeStart; private float fade;
-
-    // Dock 与胶囊两块玻璃：按布局矩形画进 glassLayer（同一张图层、互不重叠，壁纸或布局变了才重画），
-    // 上屏时按网页报来的「此刻」矩形与不透明度贴——开机落位、转场、液态按压、液滴菜单淡出时网页那块元素带着 CSS 变换与透明度，
-    // 原生只贴图层就跟上了，不用每帧按新尺寸重建玻璃缓存。网页没报过之前不画（开机门洞阶段网页的 Dock 是藏着的）
-    private static final class Slab { float x, y, w, h, a; boolean set; }
-    private final Slab dockNow = new Slab(), pillNow = new Slab();
 
     // 转场：推近倍率与压暗量（1 = 原样）。from → to 按弹簧曲线走
     private float pushS = 1, pushD = 1, fromS = 1, fromD = 1, toS = 1, toD = 1, ox, oy;
@@ -127,11 +116,16 @@ final class NhRenderer implements Choreographer.FrameCallback {
             m.setThemeCrossListener(dark -> listener.onThemeCross(dark));
             md = m;
         } catch (Throwable e) { Log.e(NhGL.TAG, "MoonDust init", e); md = null; }
-        try {
-            glass = new GlassGL();
-            glass.init();
-            glass.setPreserveState(false);
-        } catch (Throwable e) { Log.e(NhGL.TAG, "GlassGL init", e); glass = null; }
+        // 调试开关（adb shell settings put global nh_noglass 1）：假装玻璃画不了，看网页有没有把壁纸和玻璃接回去
+        boolean noGlass = "1".equals(android.provider.Settings.Global.getString(ctx.getContentResolver(), "nh_noglass"));
+        try { if (noGlass) throw new IllegalStateException("nh_noglass"); jelly = new JellyGL(gl); }
+        catch (Throwable e) { glassFailed("init", e); }
+    }
+
+    private void glassFailed(String at, Throwable e) {
+        Log.e(NhGL.TAG, "JellyGL " + at, e);
+        jelly = null;
+        listener.onGlassFailed();
     }
 
     void surface(Surface s, int w, int hgt) {
@@ -139,12 +133,32 @@ final class NhRenderer implements Choreographer.FrameCallback {
             if (win != EGL14.EGL_NO_SURFACE) { EGL14.eglMakeCurrent(dpy, pbuf, pbuf, ectx); EGL14.eglDestroySurface(dpy, win); }
             win = EGL14.eglCreateWindowSurface(dpy, cfg, s, new int[]{ EGL14.EGL_NONE }, 0);
             EGL14.eglMakeCurrent(dpy, win, win, ectx);
-            if (w != W || hgt != H) { W = w; H = hgt; bgValid = false; glassValid = false; if (md != null && scene != null) md.resize(W, H, scene.dpr); }
+            if (w != W || hgt != H) { W = w; H = hgt; bgValid = false; if (md != null && scene != null) md.resize(W, H, scene.dpr); }
             dirty = true; announceShown = true;
             // 窗口刚建好：哪怕暂停着也补画一帧（底下垫着的是上一次停下的那一帧，不留黑）
             if (!running) h.post(() -> { if (scene != null && win != EGL14.EGL_NO_SURFACE) { render(!bgValid); EGL14.eglSwapBuffers(dpy, win); announce(); } });
             kick();
         });
+    }
+
+    /**
+     * 重新接管：再报一次「已上屏」。父容器 GONE 时 SurfaceView 的 Surface 不会销毁，关掉再打开等不到 surfaceChanged，
+     * 不在这里补报的话 WebView 一直停在不透明的底色，把壁纸和玻璃都盖住
+     */
+    void reannounce() {
+        h.post(() -> {
+            announceShown = true; dirty = true;
+            if (!running && scene != null && win != EGL14.EGL_NO_SURFACE) { render(!bgValid); EGL14.eglSwapBuffers(dpy, win); announce(); }
+            kick();
+        });
+    }
+
+    /**
+     * 交还给网页：场景作废。留着的话，重新接管时会先拿离开前的明暗画一帧就报「已上屏」，露出一下旧壁纸；
+     * 作废后要等网页报来新场景才画、才报，头一份场景也直接落位，不演黄昏
+     */
+    void forget() {
+        h.post(() -> { scene = null; themeSet = false; lastSky = -2; bgValid = false; announceShown = false; });
     }
 
     void surfaceGone() {
@@ -168,10 +182,7 @@ final class NhRenderer implements Choreographer.FrameCallback {
     void setScene(Scene s) {
         h.post(() -> {
             boolean dprChanged = scene == null || scene.dpr != s.dpr;
-            boolean moved = scene == null || scene.pillX != s.pillX || scene.pillY != s.pillY || scene.pillW != s.pillW || scene.pillH != s.pillH
-                    || scene.dockX != s.dockX || scene.dockY != s.dockY || scene.dockW != s.dockW || scene.dockH != s.dockH || scene.dockStrength != s.dockStrength;
             scene = s;
-            if (moved) glassValid = false;
             if (md != null) {
                 if (dprChanged && W > 0) md.resize(W, H, s.dpr);
                 boolean fresh = !themeSet, flip = fresh || curDark != s.dark;
@@ -193,15 +204,6 @@ final class NhRenderer implements Choreographer.FrameCallback {
         });
     }
 
-    /** 玻璃此刻的样子（which = dock / pill；网页在动画期间逐帧来）：变换后的矩形与不透明度，物理像素 */
-    void slabNow(String which, float x, float y, float w, float hh, float a) {
-        h.post(() -> {
-            Slab o = "dock".equals(which) ? dockNow : pillNow;
-            o.x = x; o.y = y; o.w = w; o.h = hh; o.a = a; o.set = true;
-            dirty = true; kick();
-        });
-    }
-
     /** 转场：kind = open（推近压暗）/ close（从推近退回原样）/ reset（直接原样，手势返回时主页原样露在身后） */
     void morph(String kind, float ox, float oy, double k, double c) {
         h.post(() -> {
@@ -216,18 +218,10 @@ final class NhRenderer implements Choreographer.FrameCallback {
         });
     }
 
-    /** 协作通览此刻的样子（网页每帧有变化才来；null / 空 = 不画） */
-    void setCollab(CollabGL.Scene s) {
+    /** 主页的玻璃此刻的样子（网页每帧有变化才来；null / 空 = 不画） */
+    void setGlass(JellyGL.Scene s) {
         h.post(() -> {
-            cScene = s;
-            boolean any = s != null && s.ops.length > 0;
-            h.removeCallbacks(collabIdle);
-            if (any && collab == null && ectx != EGL14.EGL_NO_CONTEXT) {
-                try { CollabGL c = new CollabGL(); c.init(); collab = c; }
-                catch (Throwable e) { Log.e(NhGL.TAG, "CollabGL init", e); collab = null; }
-            }
-            if (collab != null) collab.setScene(s);
-            if (!any && collab != null) h.postDelayed(collabIdle, 15000);
+            if (jelly != null) jelly.setScene(s);
             dirty = true;
             kick();
         });
@@ -239,7 +233,7 @@ final class NhRenderer implements Choreographer.FrameCallback {
 
     // ———————————————————————————— 帧循环 ————————————————————————————
     private void kick() {
-        if (!running || scheduled || choreo == null) return;
+        if (!running || scheduled || choreo == null || win == EGL14.EGL_NO_SURFACE) return;
         scheduled = true;
         h.removeCallbacks(wake);
         choreo.postFrameCallback(this);
@@ -248,10 +242,17 @@ final class NhRenderer implements Choreographer.FrameCallback {
 
     @Override public void doFrame(long t) {
         scheduled = false;
-        if (!running || scene == null) return;
+        if (!running || scene == null || win == EGL14.EGL_NO_SURFACE || W <= 0 || H <= 0) return;
         lastT = t;
         boolean anim = false, wall = false;
         if (md != null && t >= mdDue) {
+            // 只在壁纸可见时低频取系统热状态，不让温控查询挤进 UI 线程或在后台定时唤醒。
+            if (t >= nextThermalRead) {
+                nextThermalRead = t + 2_000_000_000L;
+                try { thermal = ctx.getSystemService(PowerManager.class).getCurrentThermalStatus(); }
+                catch (RuntimeException ignored) { thermal = PowerManager.THERMAL_STATUS_NONE; }
+            }
+            md.setBudget(thermal, curve != null);
             long d = md.frame(t);
             wall = md.rendered();
             mdDue = d < 0 ? Long.MAX_VALUE : t + Math.max(0, d) * 1_000_000L - 4_000_000L;
@@ -268,16 +269,19 @@ final class NhRenderer implements Choreographer.FrameCallback {
             if ((t - morphT0) / 1e9 >= curve.duration) { pushS = toS; pushD = toD; curve = null; }
             anim = true;
         }
-        boolean cdue = collabDue != 0 && t >= collabDue;
+        boolean cdue = glassDue != 0 && t >= glassDue;
         if ((wall || anim || dirty || cdue || !bgValid) && win != EGL14.EGL_NO_SURFACE && W > 0) {
-            render(wall || !bgValid);
+            // 只有镜头在动时直接推近上一张合成图。玻璃要补画、玻璃移动、换壁纸都必须重合成。
+            if (homeValid && !wall && !dirty && !cdue && bgValid) compose();
+            else render(wall || !bgValid);
             EGL14.eglSwapBuffers(dpy, win);
+            NativeWall.frames++;
             dirty = false;
             announce();
         }
-        // 下一帧：壁纸要画的时刻、协作玻璃要补画的时刻，取早的那个
+        // 下一帧：壁纸要画的时刻、玻璃要补画的时刻，取早的那个
         long next = mdDue;
-        if (collabDue != 0) next = Math.min(next, collabDue);
+        if (glassDue != 0) next = Math.min(next, glassDue);
         if (anim || next <= t + 8_000_000L) kick();
         else if (next != Long.MAX_VALUE) { h.removeCallbacks(wake); h.postDelayed(wake, Math.max(1, (next - System.nanoTime()) / 1_000_000L)); }
     }
@@ -301,82 +305,30 @@ final class NhRenderer implements Choreographer.FrameCallback {
             GLES30.glViewport(0, 0, W, H);
             drawWall();
             bgValid = true;
-            glassValid = false;
             wallGen++;
         }
-        // 两块玻璃按布局矩形画进图层（壁纸变了、布局变了才重画）
-        if (glass != null && !glassValid && (s.dock || s.pill)) {
-            glassLayer.ensure(W, H);
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, glassLayer.fb);
-            GLES30.glViewport(0, 0, W, H);
-            if (s.dock) { clearRect(s.dockX, s.dockY, s.dockW, s.dockH); drawGlass(s.dockX, s.dockY, s.dockW, s.dockH, s.dockR, s.dockStrength, 1, glassLayer.fb); }
-            if (s.pill) { clearRect(s.pillX, s.pillY, s.pillW, s.pillH); drawGlass(s.pillX, s.pillY, s.pillW, s.pillH, s.pillR, 1, 1, glassLayer.fb); }
-            glassValid = true;
-            if (DBG) Log.i(NhGL.TAG, "glass layer built dock=" + s.dock + " " + s.dockW + "x" + s.dockH + " pill=" + s.pill + " now dock a=" + dockNow.a + " pill a=" + pillNow.a);
-        }
-        // 协作玻璃：该重画的先画进各自的图（整屏虚化按需重做）
-        boolean cOn = collab != null && collab.hasOps();
-        collabDue = 0;
-        if (cOn) {
-            try { collabDue = collab.prepare(bg.tex, W, H, s.dpr, wallGen, System.nanoTime()); }
-            catch (Throwable e) {
-                // 画到一半抛出来：剪裁、混合、采样器、帧缓冲都停在半路，不摆回来的话接下来的壁纸和 Dock 玻璃会跟着画坏
-                Log.e(NhGL.TAG, "collab", e); collab = null; cOn = false; restore(0);
-            }
-            // 协作卡在动的那一段每帧要重画好几块玻璃，这一段的帧慢不算壁纸的账：月尘的「跟不上就降一档分辨率」只降不升，
+        // 玻璃：该重画的先画进它自己的图层
+        boolean gOn = jelly != null && jelly.hasOps();
+        glassDue = 0;
+        if (gOn) {
+            try { glassDue = jelly.prepare(bg.tex, W, H, s.dpr, wallGen, System.nanoTime()); }
+            catch (Throwable e) { gOn = false; restore(0); glassFailed("prepare", e); }
+            // 玻璃在动的那一段每帧要重做模糊、重画图层，这一段的帧慢不算壁纸的账：月尘的「跟不上就降一档分辨率」只降不升，
             // 不拦着的话展开收起几次壁纸就一直糊下去
             MoonDust m = md;
-            if (cOn && m != null && collab.live()) m.perfHold();
+            if (gOn && m != null && jelly.live()) m.perfHold();
         }
-        boolean occluded = cOn && collab.occludesAll();
+        boolean occluded = gOn && jelly.occludesAll();
         boolean pushed = pushS != 1 || pushD != 1;
+        homeValid = pushed;
         int target = 0;
         if (pushed) { home.ensure(W, H); target = home.fb; }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target);
         GLES30.glViewport(0, 0, W, H);
         GLES30.glDisable(GLES30.GL_BLEND);
-        if (!occluded) {
-            sprite(bg.tex, 0, 0, W, H, 0, 1, 1, 0, 1);
-            if (cOn) collab.drawUnder(W, H, s.dpr);
-            if (glass != null && glassValid) {
-                GLES30.glEnable(GLES30.GL_BLEND);
-                GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA);
-                if (s.dock) blitSlab(dockNow, s.dockX, s.dockY, s.dockW, s.dockH);
-                if (s.pill) blitSlab(pillNow, s.pillX, s.pillY, s.pillW, s.pillH);
-                GLES30.glDisable(GLES30.GL_BLEND);
-            }
-        }
-        if (cOn) collab.drawOver(W, H, s.dpr);
+        if (!occluded) sprite(bg.tex, 0, 0, W, H, 0, 1, 1, 0, 1);
+        if (gOn) jelly.draw(W, H);
         if (pushed) compose();
-    }
-
-    /** 图层里布局矩形那一块（GL 纹理原点左下）贴到此刻矩形；圆角边那一像素的抗锯齿外扩按同样比例带上 */
-    private void blitSlab(Slab now, float lx, float ly, float lw, float lh) {
-        if (!now.set || now.a <= 0.001f || now.w <= 0 || now.h <= 0 || lw <= 0 || lh <= 0) return;
-        float px = 1, sx = now.w / lw, sy = now.h / lh;
-        float u0 = (lx - px) / W, u1 = (lx + lw + px) / W;
-        float vTop = 1 - (ly - px) / H, vBot = 1 - (ly + lh + px) / H;
-        sprite(glassLayer.tex, now.x - px * sx, now.y - px * sy, now.w + 2 * px * sx, now.h + 2 * px * sy, u0, vTop, u1, vBot, now.a);
-    }
-
-    private void clearRect(float x, float y, float w, float hh) {
-        int x0 = Math.max(0, (int) Math.floor(x) - 2), y0 = Math.max(0, (int) Math.floor(y) - 2);
-        int x1 = Math.min(W, (int) Math.ceil(x + w) + 2), y1 = Math.min(H, (int) Math.ceil(y + hh) + 2);
-        if (x1 <= x0 || y1 <= y0) return;
-        GLES30.glEnable(GLES30.GL_SCISSOR_TEST);
-        GLES30.glScissor(x0, H - y1, x1 - x0, y1 - y0);
-        GLES30.glClearColor(0, 0, 0, 0);
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT);
-        GLES30.glDisable(GLES30.GL_SCISSOR_TEST);
-    }
-
-    private void drawGlass(float x, float y, float w, float hh, float r, float strength, float alpha, int target) {
-        if (glass == null) return;
-        try {
-            glass.setAlpha(alpha);
-            glass.draw(bg.tex, W, H, x, y, w, hh, r, strength, scene.dpr);
-        } catch (Throwable e) { Log.e(NhGL.TAG, "glass", e); glass = null; }
-        restore(target);
     }
 
     private void compose() {
@@ -392,9 +344,6 @@ final class NhRenderer implements Choreographer.FrameCallback {
         GLES30.glUniform2f(GLES30.glGetUniformLocation(pCompose, "u_origin"), ox, oy);
         GLES30.glUniform1f(GLES30.glGetUniformLocation(pCompose, "u_scale"), pushS);
         GLES30.glUniform1f(GLES30.glGetUniformLocation(pCompose, "u_dim"), pushD);
-        GLES30.glUniform4f(GLES30.glGetUniformLocation(pCompose, "u_hole"), 0, 0, 0, 0);
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(pCompose, "u_radius"), 0);
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(pCompose, "u_cover"), 0);
         gl.drawQuad();
     }
 
@@ -437,7 +386,7 @@ final class NhRenderer implements Choreographer.FrameCallback {
         gl.drawQuad();
     }
 
-    /** 玻璃画完后把我们要的状态摆回来（它会改程序、混合、视口、绑定、采样器） */
+    /** 玻璃画到一半抛出来：剪裁、混合、帧缓冲都停在半路，摆回来，不然接下来的壁纸会跟着画坏 */
     private void restore(int target) {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target);
         GLES30.glViewport(0, 0, W, H);
@@ -456,10 +405,9 @@ final class NhRenderer implements Choreographer.FrameCallback {
         h.post(() -> {
             running = false;
             try { if (md != null) md.release(); } catch (Throwable ignored) {}
-            try { if (glass != null) glass.release(); } catch (Throwable ignored) {}
-            try { if (collab != null) collab.release(); } catch (Throwable ignored) {}
-            collab = null;
-            bg.release(); home.release(); glassLayer.release();
+            try { if (jelly != null) jelly.release(); } catch (Throwable ignored) {}
+            jelly = null;
+            bg.release(); home.release();
             gl.releaseQuad();
             EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
             if (win != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(dpy, win);

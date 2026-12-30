@@ -224,6 +224,8 @@ function devicePageAuth(opts) {
 // 前端只需给面板元素打上 data-bridge-browser="<targetId>" 再调 browser.attach；这里自己找元素、
 // 插画布、判可见性（看不见就退订帧）、把画布上的鼠标 / 滚轮 / 键盘 / 输入法换算成页面坐标送回去。
 const LAYERED = (() => {
+  // Quick Ask 浮窗与服务控制台绝不承载内置浏览器面板，直接短路少一次同步 IPC 与共享纹理接收器注册
+  if (IS_QUICK || IS_CONSOLE) return false;
   try { return Boolean(ipcRenderer.sendSync('browser:layered')?.on); } catch { return false; }
 })();
 
@@ -235,10 +237,69 @@ const layered = (() => {
 
   const surfaces = new Map();      // host 元素 → surface
   const wantVp = new Map();        // targetId → 面板要的逻辑视口（attach 带来）
-  const sinkState = new Map();     // targetId → 已报给主进程的 { on, vpKey }
+  const sinkState = new Map();     // targetId → 已报给主进程的 { on, vpKey, failedAt? }
   const fallbackHosts = new Map(); // targetId → 老前端（只会 mount(bounds)）用的定位层
-  let timer = 0;
+  let retryTimer = 0;
+  let rafPending = 0;
+  let observing = false;
   let diagSent = false;
+
+  const scheduleReconcile = () => {
+    if (rafPending) return;
+    if (document.visibilityState === 'visible' && typeof requestAnimationFrame === 'function') {
+      rafPending = requestAnimationFrame(() => { rafPending = 0; reconcile(); });
+    } else {
+      rafPending = setTimeout(() => { rafPending = 0; reconcile(); }, 16);
+    }
+  };
+
+  const resizeObs = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(() => scheduleReconcile())
+    : null;
+  const intersectObs = typeof IntersectionObserver === 'function'
+    ? new IntersectionObserver(() => scheduleReconcile(), { threshold: [0, 0.01] })
+    : null;
+  const hasBrowserEl = (node) => node && node.nodeType === 1
+    && ((node.hasAttribute && node.hasAttribute('data-bridge-browser'))
+      || (node.querySelector && Boolean(node.querySelector('[data-bridge-browser]'))));
+  const domObs = typeof MutationObserver === 'function'
+    ? new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === 'attributes') {
+          if (m.attributeName === 'data-bridge-browser') { scheduleReconcile(); return; }
+          // 只有某个已挂载画布的祖先改了 class / style / hidden（例如分页 .keep.dormant 休眠切换）才需要对账可见性
+          if (surfaces.size && m.target && m.target.contains) {
+            for (const host of surfaces.keys()) {
+              if (!host.isConnected || m.target.contains(host)) { scheduleReconcile(); return; }
+            }
+          }
+        } else if (m.type === 'childList') {
+          for (const n of m.addedNodes) if (hasBrowserEl(n)) { scheduleReconcile(); return; }
+          if (surfaces.size) {
+            for (const host of surfaces.keys()) if (!host.isConnected) { scheduleReconcile(); return; }
+          } else {
+            for (const n of m.removedNodes) if (hasBrowserEl(n)) { scheduleReconcile(); return; }
+          }
+        }
+      }
+    })
+    : null;
+
+  function syncObservers(active) {
+    if (!domObs) return;
+    if (active && !observing && document.documentElement) {
+      domObs.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-bridge-browser', 'class', 'style', 'hidden'],
+      });
+      observing = true;
+    } else if (!active && observing) {
+      domObs.disconnect();
+      observing = false;
+    }
+  }
 
   const CURSORS = { hand: 'pointer', ibeam: 'text', nodrop: 'no-drop', 'vertical-text': 'vertical-text', custom: 'default' };
   const cssCursor = (t) => CURSORS[t] || (/^[a-z-]+$/.test(t) && !t.startsWith('m-') ? t : 'default');
@@ -261,12 +322,16 @@ const layered = (() => {
     const restorePos = getComputedStyle(host).position === 'static' ? (host.style.position = 'relative', true) : false;
     host.append(canvas, sink);
     const s = { targetId, host, canvas, sink, ctx: canvas.getContext('2d'), vw: 0, vh: 0, visible: false, restorePos, off: [] };
+    try { resizeObs?.observe(host); } catch {}
+    try { intersectObs?.observe(canvas); } catch {}
     wireInput(s);
     return s;
   }
 
   function dropSurface(s) {
     for (const off of s.off) off();
+    try { resizeObs?.unobserve(s.host); } catch {}
+    try { intersectObs?.unobserve(s.canvas); } catch {}
     s.canvas.remove();
     s.sink.remove();
     if (s.restorePos) s.host.style.position = '';
@@ -284,6 +349,9 @@ const layered = (() => {
     return { x, y, inside: x >= 0 && y >= 0 && x < vw && y < vh };
   }
   const BTN = ['left', 'middle', 'right'];
+  // 焦点在独立进程的帧里时按键改走 CDP，那边不认 keyCode 的写法，要这三样
+  const keyIdentity = (e) => ({ key: e.key, code: e.code, vk: e.keyCode });
+
   function mods(e, withButtons) {
     const m = [];
     if (e.shiftKey) m.push('shift');
@@ -367,10 +435,11 @@ const layered = (() => {
       if (!keyCode) return;
       e.preventDefault();
       const m = mods(e, false);
-      send(s, { type: 'keyDown', keyCode, modifiers: m });
+      const id = keyIdentity(e);
+      send(s, { type: 'keyDown', keyCode, modifiers: m, ...id });
       const printable = [...(e.key || '')].length === 1 && !e.ctrlKey && !e.metaKey && !(e.altKey && !e.getModifierState?.('AltGraph'));
-      if (printable) send(s, { type: 'char', keyCode: e.key, modifiers: m });
-      else if (e.key === 'Enter') send(s, { type: 'char', keyCode: '\r', modifiers: m });
+      if (printable) send(s, { type: 'char', keyCode: e.key, modifiers: m, ...id });
+      else if (e.key === 'Enter') send(s, { type: 'char', keyCode: '\r', modifiers: m, ...id });
     });
     on(sink, 'keyup', (e) => {
       e.stopPropagation();
@@ -378,7 +447,7 @@ const layered = (() => {
       const keyCode = keyCodeOf(e);
       if (!keyCode) return;
       e.preventDefault();
-      send(s, { type: 'keyUp', keyCode, modifiers: mods(e, false) });
+      send(s, { type: 'keyUp', keyCode, modifiers: mods(e, false), ...keyIdentity(e) });
     });
     on(sink, 'keypress', (e) => e.stopPropagation());
     on(sink, 'compositionupdate', (e) => send(s, { type: 'ime', text: e.data || '' }));
@@ -434,14 +503,40 @@ const layered = (() => {
       if (!on && !surfaces.size && !prev?.on) { sinkState.delete(id); continue; }
       sinkState.set(id, { on, vpKey });
       ipcRenderer.invoke('browser:sink', { targetId: id, on, viewport: vp || null })
-        .then((r) => { if (r && !r.ok) sinkState.set(id, { on: !on, vpKey: '', failedAt: Date.now() }); })
-        .catch(() => sinkState.set(id, { on: !on, vpKey: '', failedAt: Date.now() }));
+        .then((r) => {
+          if (r && !r.ok) {
+            sinkState.set(id, { on: !on, vpKey: '', failedAt: Date.now() });
+            armFailedRetry();
+          }
+        })
+        .catch(() => {
+          sinkState.set(id, { on: !on, vpKey: '', failedAt: Date.now() });
+          armFailedRetry();
+        });
     }
     for (const [id, st] of sinkState) if (!st.on && ![...surfaces.values()].some((s) => s.targetId === id)) sinkState.delete(id);
-    if (surfaces.size && !timer) timer = setInterval(reconcile, 300);
-    if (!surfaces.size && timer) { clearInterval(timer); timer = 0; }
+    syncObservers(surfaces.size > 0 || wantVp.size > 0 || fallbackHosts.size > 0);
+    armFailedRetry();
   }
-  document.addEventListener('visibilitychange', () => { if (surfaces.size) reconcile(); });
+
+  function armFailedRetry() {
+    let hasFailed = false;
+    for (const st of sinkState.values()) if (st?.failedAt) { hasFailed = true; break; }
+    if (hasFailed && surfaces.size && document.visibilityState === 'visible') {
+      if (!retryTimer) {
+        retryTimer = setTimeout(() => { retryTimer = 0; scheduleReconcile(); }, 3050);
+      }
+    } else if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = 0;
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (surfaces.size || sinkState.size) reconcile();
+    else armFailedRetry();
+  });
+  window.addEventListener('resize', () => { if (surfaces.size) scheduleReconcile(); }, { passive: true });
 
   sharedTexture.setSharedTextureReceiver(async ({ importedSharedTexture }, meta) => {
     let frame = null;
@@ -484,7 +579,13 @@ const layered = (() => {
       reconcile();
       return Promise.resolve({ ok: true });
     },
-    detach() { reconcile(); return Promise.resolve({ ok: true }); },
+    detach(targetId = '') {
+      const id = String(targetId || '');
+      if (id) wantVp.delete(id);
+      else if (!document.querySelector('[data-bridge-browser]')) wantVp.clear();
+      reconcile();
+      return Promise.resolve({ ok: true });
+    },
     // 老前端只会 mount(targetId, bounds) / unmount：给它一块按矩形定位的层，画布照样在 DOM 里
     mount(targetId, bounds, viewport) {
       const id = String(targetId || '');
@@ -566,6 +667,8 @@ contextBridge.exposeInMainWorld('BridgeDesktop', Object.freeze({
     // 原生「另存为」：{ url, name, path }。path=产物本机绝对路径（能直拷不绕 HTTP），
     // url=下载链接兜底（主进程 downloadURL + will-download 弹系统保存对话框）。
     saveAs: (payload) => ipcRenderer.invoke('app:save-as', payload),
+    // 下载由壳核对、续传并清理残件（downloads.cjs）。网页据此把下载整个交给系统，不再自己在页面里收取核对。
+    verifiedDownloads: true,
     // 原生右键菜单：renderer 收集 { editable, selection, link, image, x, y } 后调用。
     contextMenu: (info) => ipcRenderer.invoke('app:context-menu', info),
     // 原生消息框：替代 window.alert/confirm（{ type, message, detail, buttons, defaultId, cancelId }）。
@@ -775,4 +878,6 @@ contextBridge.exposeInMainWorld('BridgeDesktop', Object.freeze({
   }),
 }));
 
-ipcRenderer.invoke('update:state').then((state) => { updateSnapshot = state || { state: 'none' }; }).catch(() => {});
+if (!IS_ATTACH && !IS_QUICK && !IS_CONSOLE && /^https?:$/i.test(location.protocol)) {
+  ipcRenderer.invoke('update:state').then((state) => { updateSnapshot = state || { state: 'none' }; }).catch(() => {});
+}

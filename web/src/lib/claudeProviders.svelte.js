@@ -11,15 +11,19 @@
 import { api } from './api.js';
 import { busOn } from './bus.js';
 import { me } from './state.svelte.js';
-import { t } from './i18n.js';
+import { t, tr } from './i18n.js';
+import { latestRead } from './latestRead.js';
+import { onWhoChange } from './whoChange.svelte.js';
 import { modelLabel } from './toolVerbs.js';
+import { agentModelMismatch, isClaudeName } from './agentModel.js';
 
-export const cp = $state({
+const blank = () => ({
   ok: false,          // 拿到过完整配置（= 当前身份能用自定义 API）：设置入口显不显示看它
   member: false,      // 成员自己的那份（只许公网地址、有个数上限）
   maxProviders: 0,
   canShare: false,    // 多用户服务器上的管理员：编辑器里出「共享给成员」开关
   shared: [],         // 成员：管理员共享给他的服务（只有名字、预设、协议、模型名；只能用，不能改）
+  own: null,          // 成员：自己的 Key 现在给不给用 { ok, why, text }；不给用时只能看和删。管理员、老服务端 null
   proxyForced: false, // 部署方强制走出站代理：编辑器不摆「走出站代理」开关（服务端保存时也强制，见 runtime/claude-providers.mjs）
   modelsReady: false, // 模型清单到过（hello / 总线 / 拉取任一）：芯片据此区分「还没到」与「已停用」
   providers: [],
@@ -27,7 +31,9 @@ export const cp = $state({
   presets: [],
   err: '',
 });
-let loading = null;
+export const cp = $state(blank());
+let loading = null, turn = 0;   // turn：换过几次登录的人，上一个人的请求晚到了不拿来画
+onWhoChange(() => cp.ok || !!loading, () => { turn++; loading = null; Object.assign(cp, blank()); }, () => loadProviders());
 
 function adopt(r) {
   if (Array.isArray(r?.providers)) cp.providers = r.providers;
@@ -36,6 +42,7 @@ function adopt(r) {
   if (typeof r?.member === 'boolean') { cp.member = r.member; cp.maxProviders = r.maxProviders || 0; }
   if (typeof r?.canShare === 'boolean') cp.canShare = r.canShare;   // 只在 GET 里有
   if (Array.isArray(r?.shared)) cp.shared = r.shared;
+  if (r?.own && typeof r.own === 'object') cp.own = r.own; else if (typeof r?.member === 'boolean') cp.own = null;
   if (typeof r?.proxyForced === 'boolean') cp.proxyForced = r.proxyForced;   // 只在 GET 里有；总线推送不带，不动
   cp.ok = true;
 }
@@ -46,17 +53,18 @@ busOn((ev) => {
   else if (ev.type === 'hello' && Array.isArray(ev.claudeModels)) { cp.models = ev.claudeModels; cp.modelsReady = true; }
 });
 
-const msg = (e) => (e && e.body && (e.body.error || (typeof e.body === 'string' ? e.body : ''))) || (e && e.message) || String(e);
+const msg = (e) => tr((e && e.body && (e.body.error || (typeof e.body === 'string' ? e.body : ''))) || (e && e.message) || String(e));
 
 /** 拉一次（不能用的身份 403 → 静默，cp.ok 保持 false，界面不出入口）。 */
 export const canUseCustomApi = () => me.kind === 'admin' || me.kind === 'user';
+const read = latestRead();
 export function loadProviders(force = false) {
   if (loading && !force) return loading;
-  loading = api.get('/api/claude/providers')
-    .then((r) => { adopt(r); cp.err = ''; })
-    .catch((e) => { if (e && (e.status === 403 || e.status === 401)) cp.ok = false; else cp.err = msg(e); })
-    .finally(() => { loading = null; });
-  return loading;
+  const mine = turn;
+  const p = read(() => api.get('/api/claude/providers'), (r) => { if (mine !== turn) return; adopt(r); cp.err = ''; },
+    (e) => { if (mine !== turn) return; if (e && (e.status === 403 || e.status === 401)) cp.ok = false; else cp.err = msg(e); }, () => !cp.ok)
+    .finally(() => { if (loading === p) loading = null; });
+  return (loading = p);
 }
 /** 这个模型够不着自动模式（自定义服务不是官方接口：安全检查只在官方接口上跑，服务端 runtime/auto-mode-reach.mjs）。 */
 export function autoModeBlocked(modelId) {
@@ -129,7 +137,9 @@ export const claudeModelChoices = (capsData) => [...(capsData?.claude?.models ||
 // 只留型号段；Claude 的走 modelLabel（claude-sonnet-5-5 → Sonnet 5.5）。不要把 custom:p-xxxx: 露给用户。
 // auto:<档>（按性价比阶梯由 bridge 在请求时换型号，见服务端 model-ratings.mjs）：served = 实际落到的模型
 //（服务端按改写记录 / 子 agent 转录补），有就只显示真实模型（档位另由 effort 显示），拿不到才显示档名；档名见 agentAutoTier。
-const CLAUDE_ALIAS = /^(claude-|opus|sonnet|haiku|fable)/i;
+// 短别名（opus）同理：它在自定义服务会话里落到哪个型号由服务的对应表定。
+// 点名了具体型号、答话的却是另一个：两个都要写出来，见 agentModelParts（画法在 components/claude/ModelName.svelte）。
+const SHORT_ALIAS = /^(?:opus|sonnet|haiku|fable)(?:\[[^\]]+\])?$/i;
 const AUTO_TIER = { top: () => t('自动·最难'), hard: () => t('自动·难'), normal: () => t('自动·常规'), light: () => t('自动·机械') };
 /** auto:<档> → 「自动·难」；不是 auto 名回 ''。 */
 export function agentAutoTier(id) {
@@ -143,25 +153,50 @@ export function agentModelName(id, served) {
   if (!s) return '';
   const tier = agentAutoTier(s);
   if (tier) return (served && agentModelName(served)) || tier;
+  if (served && SHORT_ALIAS.test(s) && !SHORT_ALIAS.test(served)) return agentModelName(served);
   if (isCustomModel(s)) {
     const hit = customModelInfo(s);
     return (hit && hit.name) || s.split(':').slice(2).join(':') || s;
   }
-  if (CLAUDE_ALIAS.test(s)) return modelLabel(s) || s;
+  if (isClaudeName(s)) return modelLabel(s) || s;
   const low = s.replace(/\[1m\]$/i, '').toLowerCase();
   const hits = cp.models.filter((m) => m.id.split(':').slice(2).join(':').toLowerCase() === low);
   return hits.length === 1 && hits[0].name ? hits[0].name : s;
 }
+// 实际答话的型号常是裸名：先在点名的那个服务里找，几个服务都有同名型号时才不会认错
+function servedModelName(served, requested) {
+  const pid = isCustomModel(requested) && !isCustomModel(served) ? requested.split(':')[1] : '';
+  const hit = pid ? customModelInfo(`custom:${pid}:${served}`) : null;
+  return (hit && hit.name) || agentModelName(served);
+}
+/** 任务卡上的型号：{ name, actual }。actual 只在点名的与实际答话的不是同一个型号时有（两边重名就写原始型号，否则看不出不同）。 */
+export function agentModelParts(id, served) {
+  const name = agentModelName(id, served);
+  const diff = agentModelMismatch(id, served);
+  if (!diff) return { name, actual: '' };
+  const actual = servedModelName(diff.served, diff.requested);
+  return { name, actual: actual === name ? diff.served.replace(/^custom:[^:]*:/, '') : actual };
+}
+/** 型号的悬停说明：对得上就是名字本身；对不上、没有实际记录时说清哪个是请求的、哪个是实际的。 */
+export function agentModelTip(id, served, { failed = false } = {}) {
+  const { name, actual } = agentModelParts(id, served);
+  if (!name) return '';
+  if (actual) return t('请求的模型：{a}；实际使用的模型：{b}', { a: name, b: actual });
+  if (served || isClaudeName(id)) return name;   // 官方会话里点 Claude 名字的不带实际型号：没有记录不等于没完成
+  return failed ? t('请求的模型：{a}；请求未完成', { a: name }) : t('请求的模型：{a}', { a: name });
+}
 const EFFORT_NAME = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
 export const agentEffortName = (e) => (typeof e === 'string' && e ? EFFORT_NAME[e] || e : '');
-/** 一组 agent 的模型构成（按首次出现排序）：[{ name, count }]——紧凑卡那一行「DeepSeek-V4-Pro ×2 · Sonnet 5.5 ×2」。 */
+/** 一组 agent 的模型构成（按首次出现排序；点名的与实际的不一致的单独成组、排在最前，免得被行尾截掉）：[{ name, actual, count }]——紧凑卡那一行「DeepSeek-V4-Pro ×2 · Sonnet 5.5 ×2」。 */
 export function agentModelMix(agents) {
   const out = new Map();
   for (const a of agents || []) {
-    const n = agentModelName(a && a.model, a && a.servedModel);
-    if (n) out.set(n, (out.get(n) || 0) + 1);
+    const p = agentModelParts(a && a.model, a && a.servedModel);
+    if (!p.name) continue;
+    const key = p.name + '\n' + p.actual, hit = out.get(key);
+    if (hit) hit.count += 1; else out.set(key, { ...p, count: 1 });
   }
-  return [...out].map(([name, count]) => ({ name, count }));
+  return [...out.values()].sort((a, b) => !!b.actual - !!a.actual);
 }
 /** 能不能开 fast mode：官方模型看 caps 支持表；自定义模型看服务端给的 fast（官方 api.anthropic.com + 支持的 Opus 才有）。 */
 export const modelSupportsFast = (id, capsData) => (isCustomModel(id) ? !!customModelInfo(id)?.fast : (capsData?.claude?.fast || []).includes(id));

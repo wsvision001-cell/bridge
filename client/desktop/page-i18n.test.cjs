@@ -151,7 +151,7 @@ test('中文逐字不变；英文取词、占位、单复数', () => {
   assert.equal(en.T('{n} 天', { n: 1 }), '1 day');
   assert.equal(en.T('{n} 天 {h} 小时', { n: 3, h: 2 }), '3 days 2 hr');
   assert.equal(en.T('同一网络中的手机可访问 {url}（{nic}）', { url: 'http://192.168.1.5:8787/', nic: 'WLAN' }), 'Phones on the same network can open http://192.168.1.5:8787/ (WLAN)');
-  assert.equal(en.T('订阅账号池中已有 {n} 个令牌，当前使用「{label}」。留空则保持不变。', { n: 2, label: 'A' }), 'The subscription account pool has 2 tokens, and “A” is in use. Leave this blank to keep it.');
+  assert.equal(en.T('已添加 {n} 个订阅账号令牌，当前使用「{label}」。留空则保持不变。', { n: 2, label: 'A' }), '2 subscription tokens have been added, and “A” is in use. Leave this blank to keep it.');
   assert.equal(en.T('没收录的一句'), '没收录的一句');
   assert.equal(en.tc('admin', '安装自启'), 'Install');
   assert.equal(en.tc('admin', '启动'), 'Start');   // 没有语境条目就回落普通键

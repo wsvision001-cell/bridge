@@ -74,6 +74,7 @@ public class AgentService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        PerfWatch.ensure(this);
         ensureChannels(this);
     }
 

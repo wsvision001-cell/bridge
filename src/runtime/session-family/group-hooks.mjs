@@ -3,6 +3,7 @@
 // 内核在几处现成的地方经这里的小函数调它。没登记、钩子返回空、钩子抛错，一律按「没有钩子」处理——现有行为逐字不变。
 // 钩子都是同步的，这里不 await；调用前后不多读盘（没登记时连 agentOf / childrenOf 都不算）。
 //   gone(ctx, sid, agent, children)      会话被删、改写链接之前（forgetSession 开头）；children = childrenOf 的结果（钩子里可以先改挂）
+//   leaving(ctx, agent, sid) → fn | null  用户把会话移出会话树、摘链接之前；是组员就回一个函数，链接摘掉之后调（记历史、放行暂停时扣着的消息）
 //   addenda(ctx, agent, sid, { reporting }) → string   这个会话被唤醒 / 在跑插入时，接在整包末尾的看板摘要块；ownInbox 那家放进 note 的 board；
 //                                        reporting = 这一包里正在汇报的会话（reportingOf），摘要里把它们写成已回报
 //   target(ctx, grpId) → '<agent>:<sid>' | { ref } | { vacant: true } | { reason } | 空
@@ -27,6 +28,22 @@ export function setGroupHooks(h) {
   return () => { if (groupHooks === next) groupHooks = NONE; };
 }
 
+/** 这个会话所在的工作组暂停着吗：'member' = 什么都先扣着；'planner' = 只扣组员交来的汇报；'' = 照常。 */
+export function groupPaused(ctx, agent, sid) {
+  if (typeof groupHooks.paused !== 'function') return '';
+  try { return groupHooks.paused(ctx, agent || 'claude', sid) || ''; } catch (e) { hookFailed('paused', e); return ''; }
+}
+
+/** 工作组暂停着，这一轮又不是用户本人发起的：不许开（agents/claude 占位前问；唤醒、自动继续都可能在暂停落下之前就上了路）。 */
+export function pausedTurn(ctx, sid, { family, auto }) {
+  const kind = family?.origin?.kind;
+  return !!sid && (auto || (kind && kind !== 'idle-compact')) && groupPaused(ctx, 'claude', sid) === 'member';
+}
+
+export function memberGroup(ctx, agent, sid) {
+  return groupHooks.memberGroup?.(ctx, agent, sid) || null;
+}
+
 function hookFailed(name, e) {
   console.log(`[family] 工作组钩子 ${name} 出错（按没有钩子处理）：`, (e && e.message) || e);
 }
@@ -36,6 +53,13 @@ export function groupGone(ctx, sid) {
   const h = groupHooks.gone;
   if (typeof h !== 'function' || !enabled(ctx) || !sid) return;
   try { h(ctx, sid, agentOf(ctx, sid), childrenOf(ctx, sid)); } catch (e) { hookFailed('gone', e); }
+}
+
+/** 把会话移出会话树、摘链接之前问：返回摘掉之后要做的收尾（不在组里 = 空操作）。 */
+export function groupLeaving(ctx, agent, sid) {
+  let done = null;
+  try { done = groupHooks.leaving?.(ctx, agent, sid); } catch (e) { hookFailed('leaving', e); }
+  return () => { try { done?.(); } catch (e) { hookFailed('leaving', e); } };
 }
 
 function addendaOf(ctx, agent, sid, opts) {
@@ -54,7 +78,7 @@ function addendaOf(ctx, agent, sid, opts) {
 export function reportingOf(items) {
   const out = [];
   for (const it of Array.isArray(items) ? items : []) {
-    if (!it || it.kind !== 'note' || it.quiet || it.notice || !it.from) continue;
+    if (!it || it.kind !== 'note' || it.quiet || it.notice || it.waitId || !it.from) continue;
     out.push({ agent: it.fromAgent || 'claude', sid: String(it.from), status: it.status || 'done' });
   }
   return out;

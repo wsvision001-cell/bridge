@@ -43,7 +43,7 @@
 //   · 没有负面提示词字段，req.negative 不用。
 //   · 界面对数字 / 开关总会发一个值：「模型定时长」「按帧数」是单独的开关（开着时不发时长 / 帧数）；其余新参数只在不等于文档默认时才进请求体。
 
-import { http, authHeaders, joinUrl, download, poll, dataUrl, guessMime, AdapterError } from './http.mjs';
+import { http, authHeaders, joinUrl, download, poll, dataUrl, guessMime, AdapterError, isTransient } from './http.mjs';
 import { P, opts, applySpecs } from '../cards/spec.mjs';
 import { originalSize, parseSize } from '../cards/size.mjs';
 import { registerDialectCards } from '../cards/dialects.mjs';
@@ -194,7 +194,7 @@ registerDialectCards('ark', CARDS);
 
 const keyOf = (ctx) => {
   const key = ctx?.secret?.key;
-  if (!key) throw new AdapterError('此服务尚未配置 API Key');
+  if (!key) throw new AdapterError('此服务尚未配置 API Key', { code: 'no_key' });
   return key;
 };
 const base = (provider) => provider.baseUrl || BASE;
@@ -202,7 +202,6 @@ const timeoutOf = (provider) => (provider.timeoutSec || 600) * 1000;
 const mimeOf = (x) => x.mime || guessMime(x.name);
 const toDataUri = (x) => dataUrl(x.data, mimeOf(x));
 // 传输层的瞬时错（网络抖动、超时、限流、5xx）：轮询时不算失败，下一轮再查
-const isTransient = (e) => e instanceof AdapterError && (e.code === 'network' || e.code === 'timeout' || e.status === 429 || e.status >= 500);
 
 // —— 图像（同步）——
 async function runImage(req, provider, ctx) {
@@ -236,6 +235,8 @@ async function runImage(req, provider, ctx) {
     method: 'POST', headers: authHeaders(provider, key), body, timeoutMs: timeoutOf(provider), signal: ctx.signal, dispatcher: ctx.dispatcher, label: LABEL,
   });
   const fmt = body.output_format || 'jpeg';
+  // 已出图。下载地址限流或无法连接时不能重提生成。
+  if (Array.isArray(j?.data) && j.data.some((d) => d?.url && !d.error && !d.b64_json)) ctx.submitted?.();
   const assets = [];
   let why = j?.error?.message || '';
   for (const d of Array.isArray(j?.data) ? j.data : []) {
@@ -249,7 +250,7 @@ async function runImage(req, provider, ctx) {
       bytes = dl.bytes;
       if (dl.mime?.startsWith('image/')) mime = dl.mime;
     } else continue;
-    assets.push({ bytes, mime, meta: { model: j.model, size: d.size } });
+    assets.push({ bytes, mime, meta: { upstreamModel: j.model, size: d.size } });
   }
   if (!assets.length) throw new AdapterError(`${LABEL}未返回图片${why ? '：' + why : ''}`, { detail: why });
   return { assets };
@@ -325,7 +326,16 @@ async function runVideo(req, provider, ctx) {
   const id = created?.id;
   if (!id) throw new AdapterError(`${LABEL}没有返回任务 id`, { detail: JSON.stringify(created ?? null).slice(0, 200) });
   ctx.submitted?.();   // 任务已在服务方排上：之后只能尽力取消（排队中才行）
+  const state = { via: 'ark', id, ...(body.output_format === 'mov' ? { mov: true } : {}), ...(body.return_last_frame ? { lastFrame: true } : {}) };
+  ctx.checkpoint?.({ upstreamId: id, state });
+  return finishVideo(state, provider, ctx);
+}
 
+// 有了任务 id 之后的部分：查到终态、下载。刚提交的和重启后继续查询的走同一段
+async function finishVideo({ id, mov, lastFrame }, provider, ctx) {
+  const key = keyOf(ctx);
+  const headers = authHeaders(provider, key);
+  const timeoutMs = timeoutOf(provider);
   const taskUrl = joinUrl(base(provider), `contents/generations/tasks/${encodeURIComponent(id)}`);
   let note = '排队中';
   let finished = false;   // 服务方给了终态（成功 / 失败 / 过期 / 取消）：之后不用再取消
@@ -341,7 +351,7 @@ async function runVideo(req, provider, ctx) {
       }
       if (t?.status === 'succeeded') {
         finished = true;
-        return t.content?.video_url ? { done: true, value: t } : { failed: true, error: '任务成功了，但没有给视频地址' };
+        return { done: true, value: t };
       }
       if (t?.status === 'failed' || t?.status === 'expired' || t?.status === 'cancelled') {
         finished = true;
@@ -353,29 +363,30 @@ async function runVideo(req, provider, ctx) {
       return {};
     }, {
       intervalMs: ctx.pollMs || 5000,   // 文档未写明推荐的轮询间隔，按 5 秒（测试里用 ctx.pollMs 调小）
-      timeoutMs: Math.max(900_000, timeoutMs),
+      timeoutMs: ctx.pollTimeoutMs ?? Math.max(900_000, timeoutMs),
       signal: ctx.signal, label: '视频生成',
       onTick: ({ elapsed }) => ctx.progress?.({ elapsed, note }),
     });
   } catch (e) {
-    if (!finished) await cancelTask(provider, key, id, ctx.dispatcher);   // 中途取消 / 超时：排队中的任务取消掉，别白烧
+    // 用户取消时把排队中的任务取消掉，别白烧。记过现场的超时、查询出错不取消：之后还能继续查询，取消就拿不回结果了
+    if (!finished && (ctx.signal?.aborted || !ctx.checkpoint)) await cancelTask(provider, key, id, ctx.dispatcher);
     throw e;
   }
+  if (!task.content?.video_url) throw new AdapterError('任务成功了，但没有给视频地址');
   // 视频地址 24 小时失效，拿到就下
   const dl = await download(task.content.video_url, { signal: ctx.signal, dispatcher: ctx.dispatcher, timeoutMs, label: '下载视频' });
-  const mov = body.output_format === 'mov';
   const assets = [{
     bytes: dl.bytes, mime: dl.mime?.startsWith('video/') ? dl.mime : (mov ? 'video/quicktime' : 'video/mp4'),
-    meta: { model: task.model, duration: task.duration, resolution: task.resolution, ratio: task.ratio, seed: task.seed, generateAudio: task.generate_audio },
+    meta: { upstreamModel: task.model, duration: task.duration, resolution: task.resolution, ratio: task.ratio, seed: task.seed, generateAudio: task.generate_audio },
   }];
   // 尾帧（return_last_frame）：第二个产出，一张 jpeg。查询结果里的字段名文档没写清（未证实），按 content.last_frame_url 取、兼容两种别处写法。
   // 视频已经出来了（钱已花）：尾帧没给或下载失败不让整个任务失败，只是少这一张
-  if (body.return_last_frame) {
+  if (lastFrame) {
     const u = task.content?.last_frame_url || task.content?.last_frame?.url || task.last_frame_url;
     if (typeof u === 'string' && /^https?:\/\//i.test(u)) {
       try {
         const img = await download(u, { signal: ctx.signal, dispatcher: ctx.dispatcher, timeoutMs, label: '下载尾帧' });
-        assets.push({ bytes: img.bytes, mime: img.mime?.startsWith('image/') ? img.mime : 'image/jpeg', meta: { kind: 'image', role: 'lastFrame', model: task.model } });
+        assets.push({ bytes: img.bytes, mime: img.mime?.startsWith('image/') ? img.mime : 'image/jpeg', meta: { kind: 'image', role: 'lastFrame', upstreamModel: task.model } });
       } catch (e) { if (ctx.signal?.aborted) throw e; }
     }
   }
@@ -422,4 +433,6 @@ export const arkAdapter = {
   async run(req, provider, ctx) {
     return req.kind === 'video' ? runVideo(req, provider, ctx) : runImage(req, provider, ctx);
   },
+
+  resume: finishVideo,
 };

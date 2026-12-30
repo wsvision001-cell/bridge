@@ -19,6 +19,8 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(HERE, '..', '..');
 export const MANIFEST_PATH = path.join(HERE, 'mac-device-runtime.txt');
+export const STUB_ROOT = path.join(HERE, 'mac-stubs');
+export const STUBS = ['runtime/member-box.mjs'];
 
 // 桌面壳（client/desktop/main.cjs 的 importDeviceRuntime / deviceRuntimeProbe）在 macOS 上会动态 import 的入口，相对 src/。
 // 加了新的 importDeviceRuntime('…') 调用点，要同步加到这里。
@@ -110,7 +112,15 @@ export function forbiddenReason(rel) {
  * 从入口求闭包。返回 { files: [相对 src/ 的路径，排序], dynamic: [{ file, code }] }；
  * 第三方包 / 禁入文件 / 找不到的文件 / 出了 src/ 的相对路径都会抛错，信息里带 import 链。
  */
-export function computeClosure({ srcRoot = path.join(REPO_ROOT, 'src'), entries = ENTRIES, forbidden = true, readFile = (f) => fs.readFileSync(f, 'utf8') } = {}) {
+export function computeClosure({
+  srcRoot = path.join(REPO_ROOT, 'src'),
+  entries = ENTRIES,
+  forbidden = true,
+  readFile = (f) => fs.readFileSync(f, 'utf8'),
+  stubs,
+  stubRoot = STUB_ROOT,
+} = {}) {
+  const effectiveStubs = new Set(stubs !== undefined ? stubs : (srcRoot === path.join(REPO_ROOT, 'src') ? STUBS : []));
   const parent = new Map();      // 相对路径 -> 是谁 import 进来的（入口为 null）
   const dynamic = [];
   const queue = [];
@@ -126,10 +136,11 @@ export function computeClosure({ srcRoot = path.join(REPO_ROOT, 'src'), entries 
       const hit = forbiddenReason(rel);
       if (hit) throw new Error(`设备运行时闭包里出现了不该进包的文件 src/${rel}（命中禁入规则 ${hit}）\n  import 链：${chain(rel)}`);
     }
-    const abs = path.join(srcRoot, ...rel.split('/'));
+    const isStub = effectiveStubs.has(rel);
+    const abs = isStub ? path.join(stubRoot, ...rel.split('/')) : path.join(srcRoot, ...rel.split('/'));
     let source;
     try { source = readFile(abs); } catch {
-      throw new Error(`找不到 src/${rel}\n  import 链：${chain(rel)}`);
+      throw new Error(`找不到 ${isStub ? `mac-stubs/${rel}` : `src/${rel}`}\n  import 链：${chain(rel)}`);
     }
     const { specs, dynamic: dyn } = scanImports(source);
     for (const code of dyn) dynamic.push({ file: rel, code });

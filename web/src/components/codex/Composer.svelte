@@ -30,26 +30,30 @@
   import AskPanel from './AskPanel.svelte';
   import QueueStack from './QueueStack.svelte';
   import ComposerAtts from './ComposerAtts.svelte';
+  import MemoryMenu from './MemoryMenu.svelte';
   import SlashMenu from './SlashMenu.svelte';
   import PlusMenu from './PlusMenu.svelte';
   import Pet from './Pet.svelte';
   import CollabPop from '../collab/inpage/CollabPop.svelte';
   import { spaceOf } from '../../lib/collab/pages.svelte.js';
   import { ui } from '../../lib/state.svelte.js';
+  import { noAccountView } from '../../lib/noAccount.js';
+  import { canOpenSettingsFromChat, openSettingsFromChat } from '../../lib/settingsNav.svelte.js';
   import {
-    codex, current, send, sendVoice, stop, steer, enqueue, answerAsk, findModel, effortLabel, speedOf, projectOf,
+    codex, current, send, sendVoice, stop, steer, enqueue, answerAsk, findModel, effortLabel, speedOf, powerOf, projectOf,
     newThread, forkThread, compactThread, errText, isAdmin, prewarm, openThread, refreshSessions,
   } from '../../lib/codex/store.svelte.js';
   import { codexApi } from '../../lib/codex/api.js';
+  import { codexPrefs } from '../../lib/codex/prefs.svelte.js';
+  import { createPrediction } from '../../lib/codex/composer/prediction.svelte.js';
   import { cxPop, togglePop, openPop, closePop } from '../../lib/codex/ui.svelte.js';
   import { anim, EASE, reduced, roll } from '../../lib/codex/motion.js';
   import { chipMarquee } from '../../lib/chipMarquee.js';
   import { speedSvg } from '../../lib/speedTier.js';
-  import { draft, addFiles, readyAtts, uploading, whenUploaded, clearAtts, sendShape, registerComposer } from '../../lib/codex/composer/atts.svelte.js';
+  import { draft, addFiles, readyAtts, uploading, whenUploaded, clearAtts, removeAtt, addAttachments, sendShape, registerComposer } from '../../lib/codex/composer/atts.svelte.js';
   import { sendState, keyAction, placeholderKind, slashMatches, bangCommand } from '../../lib/codex/composer/logic.js';
   import { riseIn, lineOut } from '../../lib/codex/composer/fx.js';
 
-  let { onAddProject = null } = $props();
 
   /* ---------------- 环境 ---------------- */
   // 主指针是不是手指（软键盘上回车是换行、发送靠键）。跟着媒体查询走：平板接上 / 拔掉键盘鼠标时会变
@@ -77,7 +81,6 @@
   let planEl = $state(null);
   let aboveEl = $state(null);
   let ring = $state(null);
-  let projChip = $state(null);
   let sendKey = $state(null);
   let askPanel = $state(null);
   let collabChip = $state(null);
@@ -86,6 +89,9 @@
   let text = $state('');
   let opLine = $state('');          // 斜杠命令 / !命令 正在做什么（锚在输入栏上沿，不弹通知）
   let localErr = $state('');
+  let delivery = $state('step');
+  let queueStack = $state(null);
+  const deliveryLabel = $derived(delivery === 'interrupt' ? t('立即中断并发送') : delivery === 'queue' ? t('完成后发送') : t('择机插入'));
   let pendingSend = $state(false);  // 附件还在传：等传完自己发
   let dropHot = $state(false);
   let mode = $state('input');        // input | ask（.comp 当前显示哪一面）
@@ -96,9 +102,8 @@
   const busy = $derived(!!thread.running);
   const inThread = $derived(!!codex.sessionId);
   const proj = $derived(projectOf(inThread ? thread.projectId : codex.projectId));
-  const hasText = $derived(text.trim().length > 0);
-  // 跑着时插话 / 稍后发送只带字；附件留着等下一句
-  const baseSt = $derived(sendState({ draft: busy ? hasText : hasText || draft.atts.length > 0, busy }));
+  const hasDraft = $derived(!!text.trim() || draft.atts.length > 0);
+  const baseSt = $derived(sendState({ draft: hasDraft, busy }));
 
   /* ---------------- 语音 ---------------- */
   const micOk = $derived(!!findModel(codex.model)?.audio);
@@ -114,6 +119,8 @@
   // 发送键：录着时是「发送」（松开就发）；空着、没在跑、型号收音频时是语音键
   const st = $derived(recOn ? 'ready' : baseSt === 'none' && micOk && mode === 'input' ? 'voice' : baseSt);
   const errLine = $derived(localErr || thread.error || '');
+  // 没有能用的账号（成员自己没登录、服主也没提供）：引导去登录。选中的是模型中心的模型时用不着账号，不出
+  const noAcct = $derived(codex.pool?.blocked && !findModel(codex.model)?.hub ? noAccountView('codex', codex.pool.blocked, canOpenSettingsFromChat ? openSettingsFromChat : null) : null);
   // 这条线程（首页上是选中的项目）所在的协作空间：不是协作空间、没开协作为 null——托盘上没有芯片，这里也不挂卡
   const collabSpace = $derived(proj ? spaceOf('codex', { id: proj.id, path: proj.path }) : null);
   const collabOpen = $derived(cxPop.id === 'collab');
@@ -125,6 +132,25 @@
     codex.drawer = false;
     openThread(id);
     if (!codex.sessions.some((s) => s.id === id)) refreshSessions();
+  }
+
+  const latest = $derived(thread.turns.at(-1));
+  let composing = $state(false);
+  const prediction = createPrediction(() => {
+    if (!codexPrefs.promptSuggestions || !inThread || busy || !latest?.predictable || latest.status !== 'done' ||
+        thread.id !== codex.sessionId || thread.queue?.length || thread.ask || thread.error ||
+        codex.view !== 'threads' || ui.screen !== 'chatgpt' || ui.settingsOpen || codex.plan ||
+        text || composing || draft.atts.length || mode !== 'input' || stripOn || recOn || pendingSend || opLine) return null;
+    return { sessionId: thread.id, turnId: latest.id };
+  });
+  const suggestion = $derived(cxPop.id ? '' : prediction.text);
+  function dismissSuggestion() {
+    if (latest) latest.predictable = false;
+  }
+  function acceptSuggestion() {
+    if (!suggestion || input?.value || composing) return;
+    insertText(suggestion);
+    dismissSuggestion();
   }
 
   const placeholder = $derived.by(() => {
@@ -139,7 +165,8 @@
   /* ---------------- 模型按钮：字一个个滚，宽度弹过去 ---------------- */
   const model = $derived(findModel(codex.model));
   const modelName = $derived(model?.name || codex.model || t('模型'));
-  const effortName = $derived(codex.effort ? effortLabel(codex.effort) : '');
+  const power = $derived(powerOf(model));
+  const effortName = $derived(effortLabel(power.effort));
   // 生效的速度档：Standard 不画；Fast 一枚闪电，Ultrafast 两枚错开叠在一起（lib/speedTier.js 的 speedSvg）
   const speedTier = $derived(speedOf(model));
   let lastW = 0;
@@ -224,21 +251,22 @@
     '/compact': [t('压缩上下文'), t('将此前的对话汇总为摘要，释放上下文空间')],
     '/plan': [t('计划模式'), touch ? t('制定计划后再执行更改') : t('制定计划后再执行更改（Shift+Tab）')],
     '/model': [t('切换模型'), t('选择模型与推理强度')],
+    '/memories': [t('此对话的记忆'), t('控制当前对话是否使用或生成记忆')],
     '/status': [t('上下文与额度'), t('上下文用量、5 小时与每周额度、当前账号')],
     '/fork': [t('从此处分叉'), t('复制此线程，并在新线程中继续')],
-    '/new': [t('新线程'), t('在当前项目中新建线程')],
+    '/new': [t('新线程'), t('不在项目中工作')],
   });
   const bang = $derived(isAdmin() && /^!/.test(text) ? bangCommand(text) ?? '' : null);
   const slashItems = $derived.by(() => {
     if (bang !== null) {
       return [{
         cmd: '!', bang: true, disabled: !inThread || !bang,
-        name: t('在项目中运行命令'),
+        name: t('在当前目录中运行命令'),
         desc: !inThread ? t('发送消息创建线程后，才可在其环境中运行命令') : bang || '',
       }];
     }
     const names = Object.fromEntries(Object.entries(SLASH_TEXT).map(([k, v]) => [k, v[0]]));
-    return (slashMatches(text, { inThread, names }) || []).map((s) => ({ cmd: s.cmd, name: SLASH_TEXT[s.cmd][0], desc: SLASH_TEXT[s.cmd][1] }));
+    return (slashMatches(text, { inThread, names }) || []).filter(s => !s.admin || isAdmin()).map((s) => ({ cmd: s.cmd, name: SLASH_TEXT[s.cmd][0], desc: SLASH_TEXT[s.cmd][1] }));
   });
   let slashIdx = $state(0);
   let slashSig = '';
@@ -271,6 +299,7 @@
     switch (it.cmd) {
       case '/plan': togglePlan(); break;
       case '/model': if (mbtn) openPop('picker', mbtn); break;
+      case '/memories': if (comp) openPop('memories', comp); break;
       case '/status': if (ring) openPop('usage', ring); break;
       case '/new': newThread(); break;
       case '/compact': runOp(t('正在压缩上下文'), () => compactThread(id)); break;
@@ -343,12 +372,6 @@
       return;
     }
     const isNew = !codex.sessionId;
-    if (isNew && !codex.projectId) {
-      voiceCancel();
-      localErr = t('请先选择项目');
-      if (projChip) { if (codex.projects.length) openPop('proj', projChip); else onAddProject?.(); }
-      return;
-    }
     const clip = recorder.finish();
     recorder = null;
     if (isNew) dispatch('cx-launch', { from: sendKey?.rect?.() || null });
@@ -395,36 +418,41 @@
 
   async function submit(kind) {
     if (cxPop.id === 'slash') closePop('slash');
-    const msg = text.trim();
+    if (pendingSend) return;
     localErr = '';
-    if (busy) {
-      if (!msg) return;
-      if (kind === 'queue') {
-        if (await enqueue(msg)) clearText();
-        return;
-      }
-      sendKey?.steerFly();
-      clearText();
-      await steer(msg);
-      return;
-    }
-    if (bang !== null) { runShell(bang); return; }
+    if (!busy && bang !== null) { runShell(bang); return; }
+    const owner = thread;
+    const run = busy ? thread.turns.at(-1) : null;
     if (uploading()) {
-      if (pendingSend) return;
       pendingSend = true;
-      await whenUploaded();
-      pendingSend = false;
-      if (busy) return;
+      try { await whenUploaded(); } finally { pendingSend = false; }
+      // 上传期间可能切换了会话或已开始另一轮，不能把附件送到新目标。
+      if (owner !== thread || (busy && thread.turns.at(-1) !== run)) return;
     }
     const body = text.trim();
     const atts = readyAtts();
+    if (atts.length !== draft.atts.length) { localErr = t('上传失败'); return; }
     if (!body && !atts.length) return;
-    const isNew = !codex.sessionId;
-    if (isNew && !codex.projectId) {
-      localErr = t('请先选择项目');
-      if (projChip) { if (codex.projects.length) openPop('proj', projChip); else onAddProject?.(); }
+    if (busy) {
+      const choice = kind === 'queue' ? 'queue' : delivery;
+      if (choice !== 'queue') sendKey?.steerFly();
+      pendingSend = true;
+      try {
+        const ok = await enqueue(body, { attachments: sendShape(atts), delivery: choice });
+        if (!ok) {
+          if (owner === thread && !thread.error) localErr = t('排队失败');
+          return;
+        }
+        // 回执到达时，用户可能已经开始写下一条。
+        if (owner === thread) {
+          if (text.trim() === body) clearText();
+          delivery = 'step';
+        }
+        for (const a of atts) removeAtt(a.id);
+      } finally { pendingSend = false; }
       return;
     }
+    const isNew = !codex.sessionId;
     if (isNew) dispatch('cx-launch', { from: sendKey?.rect?.() || null });
     sendKey?.launch();
     const ok = send(body, { attachments: sendShape(atts) });
@@ -433,7 +461,26 @@
     clearAtts();
   }
 
+  function restoreQueued(q) {
+    text = [text, q.text].filter(Boolean).join('\n');
+    addAttachments(q.attachments);
+    delivery = q.delivery === 'step' ? 'step' : 'queue';
+    tick().then(() => { autosize(); focusInput(); });
+  }
+
   function onKey(e) {
+    if (!cxPop.id && !e.isComposing && !e.altKey && !e.ctrlKey && !e.metaKey && thread.queue?.length) {
+      if (busy && e.shiftKey && e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation();
+        queueStack?.forceLast();
+        return;
+      }
+      if (!hasDraft && !e.shiftKey && (e.key === 'ArrowUp' || e.key === 'Escape')) {
+        e.preventDefault(); e.stopPropagation();
+        queueStack?.recallLast();
+        return;
+      }
+    }
     if (cxPop.id === 'slash' && slashItems.length && !e.isComposing) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -443,10 +490,12 @@
       }
       if ((e.key === 'Enter' && !e.shiftKey) || (e.key === 'Tab' && !e.shiftKey)) { e.preventDefault(); runSlash(slashIdx); return; }
     }
-    const a = keyAction(e, { busy, draft: busy ? hasText : hasText || draft.atts.length > 0, touch });
+    const a = keyAction(e, { busy, draft: hasDraft, touch, suggestion });
     if (!a) return;
     e.preventDefault();
     if (a === 'noop') return;
+    if (a === 'accept') { e.stopPropagation(); acceptSuggestion(); return; }
+    if (a === 'dismiss') { e.stopPropagation(); dismissSuggestion(); return; }
     if (a === 'plan') { togglePlan(); return; }
     // 键盘发的也按一下键：先收，再推出去
     sendKey ? sendKey.press(() => submit(a)) : submit(a);
@@ -614,9 +663,14 @@
     untrack(() => {
       localErr = '';
       opLine = '';
+      delivery = 'step';
       if (recOn) voiceCancel();
       if (!touch) tick().then(focusInput);
     });
+  });
+
+  $effect(() => {
+    if (!busy || !hasDraft) delivery = 'step';
   });
 
   function dismissErr() {
@@ -653,10 +707,16 @@
           <button type="button" class="ibtn sm" title={t('知道了')} aria-label={t('知道了')} onclick={dismissErr}><Icon name="x" /></button>
         </div>
       {/if}
-      <QueueStack {busy} onerror={(m) => { localErr = m; }} />
+      {#if noAcct}
+        <div class="st-line guide" role="status" in:riseIn={{ dy: 8 }} out:lineOut>
+          <span class="tx">{noAcct.title}{#if noAcct.message}<span class="sub">{noAcct.message}</span>{/if}</span>
+          {#each noAcct.acts as a (a.label)}<button type="button" class="tbtn" onclick={a.run}>{a.label}</button>{/each}
+        </div>
+      {/if}
+      <QueueStack bind:this={queueStack} {busy} onrecall={restoreQueued} onerror={(m) => { localErr = m; }} />
     </div>
 
-    <Tray {onAddProject} bind:ring bind:projChip space={collabSpace} bind:collabChip />
+    <Tray bind:ring space={collabSpace} bind:collabChip />
 
     <div
       class="comp sq"
@@ -672,15 +732,25 @@
       aria-label={t('输入栏')}
     >
       <div class="comp-face" bind:this={face} inert={mode === 'ask'}>
+        {#if st === 'steer'}
+          <div class="delivery" role="group" aria-label={t('发送时机')} in:riseIn={{ dy: 3 }}>
+            <button type="button" disabled={pendingSend} aria-pressed={delivery === 'queue'} onclick={() => delivery = 'queue'}>{t('完成后发送')}</button>
+            <button type="button" disabled={pendingSend} aria-pressed={delivery === 'step'} onclick={() => delivery = 'step'}>{t('择机插入')}</button>
+            <button type="button" disabled={pendingSend} aria-pressed={delivery === 'interrupt'} onclick={() => delivery = 'interrupt'}>{t('立即中断')}</button>
+          </div>
+        {/if}
         <ComposerAtts onremove={focusInput} />
-        <div class="comp-field" class:vx={stripOn}>
+        <div class="comp-field" class:vx={stripOn} class:predicting={!!suggestion}>
           <textarea
             bind:this={input}
             bind:value={text}
             class="comp-input"
             data-sel-composer
             rows="1"
-            {placeholder}
+            placeholder={suggestion ? '' : placeholder}
+            oncompositionstart={() => { composing = true; }}
+            oncompositionend={() => { composing = false; }}
+            oninput={() => { if (latest?.predictable) dismissSuggestion(); }}
             aria-label={t('发送给 Codex 的消息')}
             enterkeyhint={touch ? 'enter' : 'send'}
             onkeydown={onKey}
@@ -688,6 +758,14 @@
             onfocus={prewarm}
             readonly={recOn}
           ></textarea>
+          {#if suggestion}
+            <span class="comp-input hint-copy" aria-hidden="true">{suggestion}</span>
+            <button class="hint-accept" type="button" tabindex="-1" title={t('填入建议（Tab）· 收起（Esc）')}
+              aria-label={t('填入建议：{text}', { text: suggestion })}
+              onmousedown={(e) => e.preventDefault()} onclick={acceptSuggestion}>
+              <span>{touch ? t('填入') : 'Tab'}</span>
+            </button>
+          {/if}
           {#if stripOn}
             <VoiceStrip bind:this={strip} {recorder} hint={recVia === 'touch' ? t('左滑取消') : recVia === 'key' ? t('Esc 取消') : t('左移取消')} armed={recArmed} pull={recPull} onlevel={(v) => sendKey?.level(v)} />
           {/if}
@@ -710,7 +788,7 @@
             title={touch ? t('关闭计划模式') : t('关闭计划模式（Shift+Tab）')}
             onclick={() => { codex.plan = false; }}
           ><Icon name="plan" /><span>{t('计划')}</span><Icon name="x" class="x" /></button>
-          <div class="hint" class:on={st === 'steer'} aria-hidden="true"><kbd>⏎</kbd> {t('插话')}<span class="sep">·</span><kbd>{modKey}</kbd> {t('稍后发送')}</div>
+          <div class="hint" class:on={st === 'steer'} aria-hidden="true"><kbd>⏎</kbd> {deliveryLabel}<span class="sep">·</span><kbd>{modKey}</kbd> {t('稍后发送')}</div>
           <button
             bind:this={mbtn}
             type="button"
@@ -718,17 +796,18 @@
             class:vx-dim={recOn}
             inert={recOn}
             class:fast={speedTier !== 'standard'}
-            title={t('模型与强度')}
+            title={power.checked ? `${t('模型与强度')} · ${effortName} + Ultra` : t('模型与强度')}
+            aria-label={power.checked ? `${modelName} · ${effortName} + Ultra` : undefined}
             aria-expanded={cxPop.id === 'picker' ? 'true' : 'false'}
             onclick={onModel}
-          ><span class="fast" aria-hidden="true">{#if speedTier !== 'standard'}{@html speedSvg(speedTier)}{/if}</span><span class="nm-mq" use:chipMarquee><span class="roll" bind:this={nameEl}></span></span><span class="eff roll" data-effort={codex.effort || undefined} bind:this={effEl}></span><Icon name="chev" class="cv" /></button>
-          <SendKey bind:this={sendKey} {st} touch={touch || narrow} rec={recOn} armed={recArmed} onpress={onSendKey} onqueue={() => submit('queue')}
+          ><span class="fast" aria-hidden="true">{#if speedTier !== 'standard'}{@html speedSvg(speedTier)}{/if}</span><span class="nm-mq" use:chipMarquee><span class="roll" bind:this={nameEl}></span></span><span class="eff roll" data-effort={power.checked ? 'ultra' : power.effort || undefined} bind:this={effEl}></span><Icon name="chev" class="cv" /></button>
+          <SendKey bind:this={sendKey} {st} {deliveryLabel} touch={touch || narrow} rec={recOn} armed={recArmed} onpress={onSendKey} onqueue={() => submit('queue')}
             onholdstart={onHoldStart} onholdmove={onHoldMove} onholdend={onHoldEnd} />
         </div>
       </div>
       <div class="comp-ask" bind:this={askEl}>
         {#if shownAsk}
-          <AskPanel bind:this={askPanel} ask={shownAsk} active={mode === 'ask'} admin={isAdmin()} root={proj?.path || ''} onanswer={onAnswer} />
+          <AskPanel bind:this={askPanel} ask={shownAsk} active={mode === 'ask'} admin={isAdmin()} root={thread.workspacePath || proj?.path || ''} onanswer={onAnswer} />
         {/if}
       </div>
     </div>
@@ -741,14 +820,45 @@
 </div>
 
 <PlusMenu touch={touch || narrow} onfiles={(files) => { addFiles(files); focusInput(); }} onslash={onSlashFromPlus} />
+{#if cxPop.id === 'memories' && isAdmin()}
+  {#key codex.sessionId}<MemoryMenu session={codex.sessionId} {thread} />{/key}
+{/if}
 <SlashMenu items={slashItems} idx={slashIdx} onpick={runSlash} onhover={(i) => { slashIdx = i; }} />
 
 <style>
+  .delivery { display: flex; gap: 2px; width: fit-content; max-width: calc(100% - 20px); margin: 10px 10px 0; padding: 3px; border-radius: 14px; background: var(--fill2); }
+  .delivery button { min-width: 0; flex: 1 1 auto; min-height: 32px; padding: 0 clamp(6px, 3cqw, 14px); border-radius: 11px; color: var(--fg2); font-size: 12.5px; font-weight: 500; transition: background var(--d-2), color var(--d-2); }
+  .delivery button:hover { color: var(--fg); }
+  .delivery button[aria-pressed="true"] { background: var(--elev); box-shadow: 0 1px 4px #0002; color: var(--fg); }
+
   .comp-field { position: relative; }
+  /* 让建议按输入框原有字号自然换行，点文字仍可直接编辑空白草稿。 */
+  .comp-field.predicting { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .predicting textarea { grid-area: 1 / 1 / 2 / 3; min-width: 0; }
+  .comp-field .hint-copy {
+    grid-area: 1 / 1; min-width: 0; padding-right: 0; pointer-events: none; user-select: none;
+    overflow-wrap: anywhere; color: var(--fg3);
+  }
+  .comp-field .hint-accept {
+    grid-area: 1 / 2; align-self: start; position: relative; padding: 13px 15px 5px 9px;
+    color: var(--fg2); font: 500 12px/20px var(--font);
+  }
+  .hint-accept span {
+    display: block; padding: 0 6px; border-radius: 6px; background: var(--fill1);
+    border: 1px solid var(--line3); box-shadow: 0 1px 0 var(--line2);
+  }
+  .hint-accept:is(:hover, :active) span { background: var(--fill3); color: var(--fg); }
+  @media (pointer: coarse) {
+    .comp-field .hint-accept { padding: 10px 12px 7px 9px; font-size: 13px; line-height: 26px; }
+  }
   /* 系统文件拖到输入栏上方：描边提亮一档（不加颜色） */
   .comp.drop { border-color: var(--fg3); }
   .st-line .tx { min-width: 0; overflow-wrap: anywhere; }
-  .st-line.err { height: auto; min-height: 28px; padding: 4px 4px 4px 12px; color: var(--fg); }
+  .st-line.err, .st-line.guide { height: auto; min-height: 28px; padding: 4px 4px 4px 12px; color: var(--fg); }
+  .st-line.guide { gap: 4px; border-radius: 17px; }
+  .st-line.guide .tx { margin-right: 4px; }
+  .st-line.guide .sub { display: block; color: var(--fg2); }
+  .st-line.guide .tbtn { flex: none; border-radius: 13px; background: var(--fill2); }
   .st-line.err > :global(svg) { flex: none; color: var(--warn); }
   .st-line .ibtn { flex: none; }
   /* 模型名太长时（自定义服务的长型号名）：整颗按钮可收窄、只让名字收——右缘渐隐 + 循环滚动播放

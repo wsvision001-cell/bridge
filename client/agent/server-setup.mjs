@@ -392,7 +392,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log('    本机地址  http://127.0.0.1:' + result.port + '/');
     for (const ip of result.lan) console.log('    局域网    http://' + ip.address + ':' + result.port + '/   （' + ip.name + '）');
     if (!result.claude.tokens && !result.claude.apiKeyTail && !result.claude.login) {
-      console.log('    Claude    还没配置：进 bridge 后在「设置 › Claude › 订阅号池」添加令牌');
+      console.log('    Claude    还没配置：进 bridge 后在「设置 › Claude Code › 账号」添加令牌');
     }
     console.log('');
     console.log('  起服务： node agent/server-run.mjs');

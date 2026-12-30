@@ -158,6 +158,9 @@ export const api = {
   projectLocations: () => req('GET', '/api/project/locations'),
 
   // Claude 项目（路径制：项目=工作空间目录=会话 cwd，与 codex projects 同构）
+  // 侧栏「后台」分组：老服务端不认 background 参数，会照回普通列表（调用方先看 backgroundCount）
+  backgroundSessions: (offset, limit) => req('GET', `/api/sessions?quick=2&background=1&offset=${offset}&limit=${limit}`),
+  setSessionBackground: (id, background) => req('POST', '/api/session/background', { id, background }),
   claudeProjects: () => req('GET', '/api/claude/projects?quick=2'),   // quick=2 同上：全部临时对话桶
   createClaudeProject: (name, path) => req('POST', '/api/claude/project/create', { name, path }),
   renameClaudeProject: (id, name) => req('POST', '/api/claude/project/rename', { id, name }),
@@ -170,6 +173,7 @@ export const api = {
   saveQuickChat: (id, base, label) => req('POST', '/api/claude/quick/save', { id, base, quick: 2, ...(label ? { label } : {}) }),
   // 继续保留：回收时钟从头算 → { id, expiresAt }
   keepQuickChat: (id) => req('POST', '/api/claude/quick/keep', { id }),
+  readQuickChats: (items) => req('POST', '/api/claude/quick/read', { items }),   // 看过了：侧栏折着时不再列它们
   // 临时对话回收站 → { items }；恢复 → { project }
   recycledQuickChats: () => req('GET', '/api/claude/quick/recycled'),
   restoreQuickChat: (id) => req('POST', '/api/claude/quick/restore', { id }),
@@ -188,6 +192,12 @@ export const api = {
   answer: (qid, payload) => req('POST', '/api/answer', { qid, ...(payload || {}) }),
   // 单条停止后台任务（任务面板每行的 ⏹）：走这一轮活着的控制通道，轮已结束会 409
   stopTask: (sessionId, taskId) => req('POST', '/api/claude/task/stop', { sessionId, taskId }),
+  // 工作流里单停一个 agent（taskId = workflow_progress 里它的 agentId）
+  stopWorkflowAgent: (sessionId, agentId) => req('POST', '/api/claude/task/stop', { sessionId, taskId: agentId, agent: true }),
+  // 后台 shell / Monitor 的输出末尾：{ output, totalBytes, truncated, live }；拿不到 404
+  taskOutput: (sessionId, taskId) => req('GET', `/api/claude/task/output?session=${encodeURIComponent(sessionId)}&taskId=${encodeURIComponent(taskId)}`),
+  // 自动模式拦下的工具行上「允许一次 / 始终允许」（routes/claude-denied.mjs）
+  allowDenied: (sessionId, tool, input, scope) => req('POST', '/api/claude/denied/allow', { sessionId, tool, input, scope }),
 
   // —— 工作区人机协同上行（uiReport.js 专用）：视图上报 + 截图/草稿应答 ——
   uiState: (payload) => req('POST', '/api/ui/state', payload),

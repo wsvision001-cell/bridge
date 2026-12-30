@@ -6,14 +6,19 @@
   import { toolTaskStatus, toolTaskTitle, toolTaskKind, taskNoun } from '../../lib/taskModel.js';
   import { fmtCompact, fmtDurPanel } from '../../lib/toolVerbs.js';
   import { stageTimeScale, stageTickMs } from '../../lib/stage.js';
-  import { cp, ensureCustomModels, agentModelName, agentEffortName } from '../../lib/claudeProviders.svelte.js';
+  import { cp, isCustomModel, ensureCustomModels, agentModelParts, agentModelTip, agentEffortName } from '../../lib/claudeProviders.svelte.js';
   import { glyph } from '../../lib/claudeIcons.js';
   import { t, tr } from '../../lib/i18n.js';
   import { prefs } from '../../lib/state.svelte.js';
   import { agentTps } from '../../lib/tokRate.js';
   import TokRate from './TokRate.svelte';
+  import ModelName from './ModelName.svelte';
+  import { tick } from 'svelte';
+  import { api } from '../../lib/api.js';
+  import { hasTaskOutput, isLeftover, outputPollMode } from '../../lib/taskActions.js';
 
-  let { tool, focused = false, statusOverride = undefined, onTranscript = undefined, onStop = undefined } = $props();
+  // sessionId：给了才读后台 shell / Monitor 的输出末尾（展开时）；只读场景不给
+  let { tool, focused = false, statusOverride = undefined, onTranscript = undefined, onStop = undefined, sessionId = '' } = $props();
   // 时长显示倍数：演出台把拟真的自然时长压进片子时会给（lib/stage.js），平时是 1
   const ts = $derived(stageTimeScale(tool && tool.id));
 
@@ -39,17 +44,22 @@
     const id = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) now = Date.now(); }, stageTickMs(1000, ts));
     return () => clearInterval(id);
   });
+  // 恢复会话时替上一个进程收掉的遗留任务：起止时刻跨了进程停机的那段，时长没有意义，不显示
+  const leftover = $derived(isLeftover(task));
   const timeText = $derived.by(() => {
+    if (leftover) return '';
     if (running) return task && task.startedAt ? fmtDurPanel(Math.max(0, now - task.startedAt) * ts) : '';
     const ms = (task && task.usage && task.usage.ms) || (task && task.endedAt && task.startedAt ? task.endedAt - task.startedAt : 0) || tool.ms || 0;
     return ms > 0 ? fmtDurPanel(ms * ts) : '';
   });
-  $effect(() => { if (!cp.modelsReady && task && String(task.model || '').startsWith('custom:')) ensureCustomModels(); });
+  $effect(() => { if (!cp.modelsReady && task && (isCustomModel(task.model) || isCustomModel(task.servedModel))) ensureCustomModels(); });
   const rawModel = $derived(task && task.model && !/^(?:default|inherit)$/i.test(String(task.model).trim()) ? String(task.model).trim() : '');
-  const modelText = $derived(rawModel ? agentModelName(rawModel) : '');
+  const served = $derived((task && task.servedModel) || '');
+  const model = $derived(agentModelParts(rawModel, served));
+  // 失败、又没有任何回答：名字只表示点名的是它
+  const unserved = $derived(status === 'failed' && !served && !(task && task.usage && task.usage.tokens));
   const effortText = $derived(task && task.effort ? agentEffortName(task.effort) : '');
-  const modelSpec = $derived([modelText, effortText].filter(Boolean).join(' · '));
-  const modelTitle = $derived(rawModel && rawModel !== modelText ? [modelSpec, rawModel].filter(Boolean).join(' · ') : modelSpec);
+  const modelTitle = $derived([agentModelTip(rawModel, served, { failed: unserved }), effortText].filter(Boolean).join(' · '));
   const tokens = $derived(task && task.usage ? task.usage.tokens : 0);
   const toolUses = $derived(task ? (task.usage ? task.usage.toolUses : task.toolCount) : 0);
   // 运行速度（设置里开）：子 agent 的平均输出速度，排在 tokens 后面（同一行的「量」与「快慢」挨着）
@@ -67,8 +77,45 @@
     if (status === 'failed' && task.error) return tr(task.error);
     return String(task.result || task.summary || '');
   });
-  const expandable = $derived(!!(prompt || output || command));
+  // —— 输出末尾（后台 shell / Monitor）——
+  // 展开时才读：运行中每 2 秒拉一次（页面隐藏时跳过），结束后再拉一次（CLI 在末尾补退出码），收起即停。
+  // 服务端先走这一轮的控制通道，不在就读任务的输出文件；两样都拿不到（404）就不显示输出区。
   let open = $state(false);
+  const outputOn = $derived(!!sessionId && hasTaskOutput(task));
+  let tail = $state(null);          // { output, totalBytes, truncated }
+  let tailGone = $state(false);
+  let fetchedAfterEnd = false;
+  let tailEl = $state();
+  async function pullTail() {
+    if (!outputOn || tailGone) return;
+    try {
+      const r = await api.taskOutput(sessionId, task.taskId);
+      if (r && typeof r.output === 'string') {
+        // 停在底部（第一次展开、或用户本来就在底部）；用户往上翻了就不拽回去
+        const stick = !tailEl || tailEl.scrollHeight - tailEl.scrollTop - tailEl.clientHeight < 24;
+        tail = r;
+        if (stick) tick().then(() => { if (tailEl) tailEl.scrollTop = tailEl.scrollHeight; });
+      }
+    } catch (e) {
+      // 拿不到（404）或无权读（401）：不再显示输出区；网络抖动等其它失败保留上一次的内容，下一拍再试
+      if (e && (e.status === 404 || e.status === 401 || e.status === 403 || e.status === 400)) tailGone = true;
+    }
+  }
+  // 输出框每次出现（首次拿到内容、收起后再展开）都从底部看起
+  function toBottom(node) { node.scrollTop = node.scrollHeight; }
+  $effect(() => {
+    const mode = outputPollMode({ open, running, fetchedAfterEnd });
+    if (!outputOn || tailGone || mode === 'idle') return;
+    if (mode === 'once') { fetchedAfterEnd = true; pullTail(); return; }
+    fetchedAfterEnd = false;
+    pullTail();
+    const id = setInterval(() => { if (typeof document === 'undefined' || !document.hidden) pullTail(); }, 2000);
+    return () => clearInterval(id);
+  });
+  const tailKb = $derived(tail ? Math.max(1, Math.round(tail.totalBytes / 1024)) : 0);
+  // 有输出末尾可看时，CLI 的模板摘要（「Background command … completed」）不再重复摆
+  const showTail = $derived(outputOn && !tailGone && !!tail);
+  const expandable = $derived(!!(prompt || output || command || (outputOn && !tailGone)));
   function toggle() { if (expandable) open = !open; }
 </script>
 
@@ -90,11 +137,12 @@
     <span class="tk-row">
       <span class:t7={running}>{noun}</span>
       {#if !running}<span class:crit={status === 'failed'}>{STATUS_WORD[status] || cap(status)}</span>{/if}
+      {#if leftover}<span title={t('恢复会话时，上次运行未完成的任务已结束')}>{t('上次运行遗留')}</span>{/if}
       {#if timeText}<span class="num">{timeText}</span>{/if}
     </span>
-    {#if modelText || effortText || tokens || rateV || toolUses || lastTool || (kind === 'agent' && onTranscript)}
+    {#if model.name || effortText || tokens || rateV || toolUses || lastTool || (kind === 'agent' && onTranscript)}
       <span class="tk-row">
-        {#if modelText || effortText}<span class="tk-model" title={modelTitle}>{#if modelText}<span class="t7">{modelText}</span>{/if}{#if modelText && effortText}<span class="tk-sep" aria-hidden="true">&nbsp;·&nbsp;</span>{/if}{#if effortText}<span class="tk-eff">{effortText}</span>{/if}</span>{/if}
+        {#if model.name || effortText}<span class="tk-model" title={modelTitle}>{#if model.name}<span class="t7"><ModelName {...model} dim={unserved} wrap /></span>{/if}{#if model.name && effortText}<span class="tk-sep" aria-hidden="true">&nbsp;·&nbsp;</span>{/if}{#if effortText}<span class="tk-eff">{effortText}</span>{/if}</span>{/if}
         {#if tokens}<span><b class:t7={running}>{fmtCompact(tokens)}</b> tokens</span>{/if}
         {#if rateV}<span class="tk-rate" title={t('平均输出速度（含首个 token 等待时间）')}><TokRate value={rateV} tone={running ? 'live' : 'plain'} /></span>{/if}
         {#if toolUses}<span><b class:t7={running}>{toolUses}</b> {toolUses === 1 ? 'tool use' : 'tool uses'}</span>{/if}
@@ -107,8 +155,18 @@
     <div class="tk-body">
       {#if command}<pre class="tk-pre sel-text">{command}</pre>{/if}
       {#if prompt}<pre class="tk-pre sel-text">{prompt}</pre>{/if}
-      {#if output}<div class="tk-out sel-text" class:crit={status === 'failed' && !!task.error}>{output}</div>
-      {:else if running}<div class="tk-note">No output yet</div>{/if}
+      {#if showTail}
+        <div class="tk-tail">
+          <div class="tk-tail-h">
+            <span>{t('输出')}</span>
+            {#if tail.truncated}<span class="num">{t('末尾 8 KB · 共 {n} KB', { n: tailKb })}</span>{/if}
+          </div>
+          {#if tail.output}<pre class="tk-pre tk-tail-pre sel-text" bind:this={tailEl} use:toBottom>{tail.output}</pre>
+          {:else}<div class="tk-note">{t('暂无输出')}</div>{/if}
+        </div>
+      {/if}
+      {#if output && !(showTail && !task.error)}<div class="tk-out sel-text" class:crit={status === 'failed' && !!task.error}>{output}</div>
+      {:else if running && !showTail && !(outputOn && !tailGone)}<div class="tk-note">No output yet</div>{/if}
     </div>
   {/if}
 </div>
@@ -148,6 +206,10 @@
     font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow: auto; color: var(--text); }
   .tk-out { font-size: 13px; line-height: 18px; color: var(--serif); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
   .tk-note { font-size: 13px; line-height: 18px; color: var(--muted); }
+  .tk-tail { display: flex; flex-direction: column; gap: 4px; }
+  .tk-tail-h { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 12px; line-height: 16px; color: var(--muted); }
+  /* 命令输出：等宽、保留空白；比命令框高一些，新内容到时停在底部（用户往上翻了就不拽回去） */
+  .tk-tail-pre { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; line-height: 1.45; max-height: 240px; overflow-wrap: anywhere; }
 
   .shine { color: var(--text); background-image: linear-gradient(120deg, var(--sh-edge) 25%, var(--sh-mid) 50%, var(--sh-edge) 75%);
     background-size: 200% 100%; background-position: 150% 0; -webkit-background-clip: text; background-clip: text;

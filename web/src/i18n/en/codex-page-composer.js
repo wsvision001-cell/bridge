@@ -42,6 +42,7 @@ export default {
   '分支': 'Branch',
   '权限：{p}': 'Permissions: {p}',
   '上下文已用 {p}%': 'Context {p}% used',
+  '预计上下文占用 {p}%': 'Est. {p}% of context',
   '上下文已用 {p}%，即将用尽，点击可压缩': 'Context {p}% used, nearly full. Click to compact.',
 
   // 斜杠命令与 !命令
@@ -69,6 +70,10 @@ export default {
   '上传中 {p}%': 'Uploading… {p}%',
   '移除 {name}': 'Remove {name}',
 
+  '发送时机': 'Send timing',
+  '完成后发送': 'After turn',
+  '择机插入': 'Next step',
+  '立即中断并发送': 'Interrupt and send',
   // 稍后发送
   '编辑待发送消息': 'Edit queued message',
   '立即插话': 'Steer now',

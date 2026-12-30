@@ -1,5 +1,6 @@
 // 停放与接着用：定局后 CLI 留着等同会话的下一条消息；新会话的预热停放。
 
+import { followFamily } from '../../runtime/session-family.mjs';
 import { randomUUID } from 'node:crypto';
 import { startMultiHeartbeat } from '../../runtime/sse.mjs';
 import { tryStartGen, genWrite, genSubscribe } from '../../runtime/gen.mjs';
@@ -20,6 +21,9 @@ import { WARM_IDLE_MS, SUGGEST_WAIT_MS, warmStat, warmRuns, evictWarm, SPARE_MS,
 import { armBgWatch, noteTaskNotification } from './bg-hold.mjs';
 import { notePermMode } from './permission.mjs';
 import { armGen } from './controls.mjs';
+import { takeSide } from './side.mjs';
+import { drifted, retuneRun, retuneCompact } from './retune.mjs';
+import { measureSpare } from './context-usage.mjs';
 
 // ---- 停放与接着用（见 WARM_IDLE_MS）-------------------------------------------------
 // 读循环不用 for-await：停放期要自己拉 q.next()（收输入建议），被新一轮接走时那个还悬着的 next()
@@ -39,12 +43,13 @@ export function readNext(run) {
 // 返回 'taken' = 接走了；'busy' = 并发上限把它挡下（错误帧已回给这条 POST，CLI 原样留着停放）；false = 接不了。
 // adopt = { uuid }：不是推一条新消息，而是接住 CLI 自己已经开起来的那一轮（跨会话消息，见 parkWarm）——
 // 没有发起请求（nres 为空，别的设备经总线 run.start 挂上直播），也不往输入流推东西。
-function warmTake(run, { res: nres, message: nmsg, attachments: natts, pin: npin, source: nsrc, chatPrefs: nprefs, origin: norigin, client: nclient, family: nfam, permMode: nmode, limitReplay: nreplay, auto: nauto, adopt }) {
-  const { ctx, permPolicy, memberCaps, billTo, turnInput } = run.plan;
+function warmTake(run, { res: nres, message: nmsg, attachments: natts, pin: npin, source: nsrc, model: nmodel, effortOpts: neff, chatPrefs: nprefs, origin: norigin, client: nclient, family: nfam, permMode: nmode, limitReplay: nreplay, auto: nauto, pick: npick, adopt }) {
+  const { ctx, permPolicy, memberCaps, billTo, selfPaid, turnInput } = run.plan;
   if (!run.turnClosed || run.userStopped || run.abort.signal.aborted || run.iterDone) return false;
   const g = newGen(run, nmsg, nsrc, run.gen.sessionId, natts);
   g.family = nfam || null;
   g.autoTurn = !!nauto;
+  if (nfam && nfam.userTouched === true) g.userTouched = true;   // 同 lifecycle.mjs seatTurn
   const userCap = ctx.kind === 'user' ? getPolicy().maxUserTurns : 0;
   const perKeyCap = Math.min(MAX_PARALLEL_CHATS, memberCaps.maxParallel);
   const slot = tryStartGen(ctx.key, g, {
@@ -73,7 +78,7 @@ function warmTake(run, { res: nres, message: nmsg, attachments: natts, pin: npin
   // adopt（后台任务完成通知 / 跨会话消息让 CLI 自己开的轮）没有新请求可认：沿用上一轮的，看着这个会话的还是那一端，
   // 按来源兜底会一律推成电脑，手机发起的会话里汇报那一轮的手机文件调用被拒、图表按电脑宽度出。
   setTurnOrigin(run, norigin || (nfam && nfam.origin ? describeOrigin({ family: nfam }) : null), nmsg, adopt ? (nclient || run.turnClient) : nclient);
-  if (billTo) { try { noteTurnStart(billTo); } catch {} }
+  if (billTo && !selfPaid) { try { noteTurnStart(billTo); } catch {} }
   if (nres) genSubscribe(run.gen, nres);
   armGen(run, run.gen);
   run.heartbeat = startMultiHeartbeat(run.gen.subscribers);
@@ -82,7 +87,7 @@ function warmTake(run, { res: nres, message: nmsg, attachments: natts, pin: npin
   run.turnClosed = false;
   run.doneEmitted = false;
   run.bgFinalized = false;
-  run.heldResult = null; run.interimResult = null; run.holdStartedAt = 0;
+  run.heldResult = null; run.heldBusy = false; run.interimResult = null; run.holdStartedAt = 0;
   run.shellSeenAt.clear(); run.cutShells.clear();
   run.softStopping = false;
   run.turnOut = 0; run.turnThink = 0;
@@ -101,15 +106,20 @@ function warmTake(run, { res: nres, message: nmsg, attachments: natts, pin: npin
   // 先换再 announceStart：inflight 台账记的要是眼下这条请求（重启后自动继续靠它重放）
   if (nreplay) run.limitReplay = nreplay;
   announceStart(run);
+  if (npick !== undefined) takeSide(run, npick);
   if (nprefs && run.gen.sessionId) { try { recordChatPrefs(ctx, run.gen.sessionId, nprefs); } catch {} }
   // 权限模式：这一轮要的与停放 / 预热的 CLI 眼下的不同（会话里切过、绕过权限待生效、预热时按另一个默认起的）
   // → 先 setPermissionMode 再推消息（控制请求回了才推，免得第一条在旧模式下跑）
   if (nmode && permPolicy !== 'host') run.askedPermMode = nmode;
   // 接住 CLI 自己开起来的那一轮（adopt，跨会话消息）：没有要推的消息，模式也不在这时切
-  if (!next) { /* adopt：什么都不推 */ }
-  else if (nmode && nmode !== run.runPermMode && permPolicy !== 'host') {
+  // 真人发的这条标 origin human（见 turn-input.mjs 的 whoFields）；服务端替别的会话 / 自动续跑开的不标
+  const who = !(nfam && nfam.origin) && !nauto ? 'human' : null;
+  // 等控制请求期间点了停止：不再送进去（中断已经发过，这时送进去 CLI 会接着跑起来）
+  const push = () => run.gen === g && !run.userStopped && !run.abort.signal.aborted && turnInput.push(next.prompt, next.imageBlocks, uuid, undefined, who);
+  const enter = () => {
+    if (!nmode || nmode === run.runPermMode || permPolicy === 'host') return push();
     const from = run.runPermMode;
-    run.q.setPermissionMode(nmode).then(() => { notePermMode(run, nmode, 'user'); turnInput.push(next.prompt, next.imageBlocks, uuid); }, (e) => {
+    run.q.setPermissionMode(nmode).then(() => { notePermMode(run, nmode, 'user'); push(); }, (e) => {
       console.log('[claude] warm setPermissionMode failed:', e && e.message);
       // 要的比停放进程眼下的更严格却切不过去：这条不推（不能在更宽松的模式下跑），报错收掉这一轮、关掉进程，重发即冷起
       if (stricterMode(nmode, from)) {
@@ -117,9 +127,15 @@ function warmTake(run, { res: nres, message: nmsg, attachments: natts, pin: npin
         try { run.abort.abort(); } catch {}
         return;
       }
-      turnInput.push(next.prompt, next.imageBlocks, uuid);
+      push();
     });
-  } else turnInput.push(next.prompt, next.imageBlocks, uuid);
+  };
+  // 签名（warmSig）记的是进程起来时的参数：停放之前接力 / 会话设置当场换过模型、档位或压缩点的，签名对得上、进程却已经不是那样了
+  // → 先换回这条要的再推。没换过的（绝大多数）不发控制请求
+  if (!next) { /* adopt：什么都不推 */ }
+  else if (drifted(run, { model: nmodel, effortOpts: neff })) {
+    retuneRun(run, nmodel, neff, 'warm').then(() => retuneCompact(run, 'warm')).then(enter, enter);
+  } else enter();
   return 'taken';
 }
 
@@ -238,7 +254,7 @@ export async function parkWarm(run, sid) {
       // 关进程会把那一轮里正在跑的工具调用回成「The user doesn't want to take this action」，模型当成用户拦了它（12-02）。
       // 没有消息要推（adopt），帧塞回 pendingNext 由主循环照常处理（init 要走 onInit）。
       if (selfTurn && run.notifyOwed) {
-        if (warmTake(run, { res: null, message: '', attachments: [], source: 'task-notification', chatPrefs: null, adopt: { uuid: null } }) === 'taken') {
+        if (warmTake(run, { res: null, message: '', attachments: [], source: 'task-notification', chatPrefs: null, family: followFamily(run.gen), adopt: { uuid: null } }) === 'taken') {
           taken = true;
           if (warmRuns.get(lk) === entry) warmRuns.delete(lk);
           finish();
@@ -303,6 +319,7 @@ export async function parkSpare(run) {
   run.q.initializationResult().then(() => {
     entry.readyAt = Date.now();
     console.log(`[claude] spare CLI ready in ${entry.readyAt - entry.parkedAt}ms`);
+    if (!closed) measureSpare(run).catch((e) => { if (!closed) console.log('[claude] spare context usage failed:', e && e.message); });
   }, (e) => {
     if (!closed && !taken) { console.log('[claude] spare CLI init failed:', e && e.message); entry.close(); }
   });

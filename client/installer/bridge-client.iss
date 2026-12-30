@@ -46,6 +46,7 @@
 AppId={{7B3C1E42-9A6D-4F58-8C21-BD5E4A0F91C7}
 AppName={#AppDisplayName}
 AppVersion={#AppVersion}
+AppVerName={#AppDisplayName} {#AppVersion}
 AppPublisher={#AppPublisher}
 DefaultDirName={localappdata}\Programs\bridge-client
 DefaultGroupName=bridge-client
@@ -69,6 +70,8 @@ UninstallDisplayIcon={app}\installer\bridge-client.ico
 ; 安装期间若程序在跑，提示用户关掉，别把文件占住。
 CloseApplications=yes
 RestartApplications=no
+; 两个安装器同时动程序目录，后来的会把前一个装到一半的当成断电残留去还原。静默时后来的那个以 1 退出
+SetupMutex=bridge-client-setup-7B3C1E42-9A6D-4F58-8C21-BD5E4A0F91C7
 
 [Languages]
 Name: "chinese"; MessagesFile: "compiler:Default.isl"
@@ -103,14 +106,17 @@ Source: "{#StageDir}\agent\*"; DestDir: "{app}\agent"; Flags: ignoreversion recu
 Source: "{#StageDir}\web-bridge\*"; DestDir: "{app}\web-bridge"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#StageDir}\app-core\*"; DestDir: "{app}\app"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\installer\*"; DestDir: "{app}\installer"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-Source: "{#StageDir}\version.json"; DestDir: "{app}"; Flags: ignoreversion
 ; 可选：本机服务端（前端、完整依赖、便携 Node）。
 Source: "{#StageDir}\app-server\*"; DestDir: "{app}\app"; Components: server; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\runtime\*"; DestDir: "{app}\runtime"; Components: server; Flags: ignoreversion recursesubdirs createallsubdirs
+; 必须是装进 {app} 的最后一个文件：它在，就表示程序目录里是完整的一版（见 [Code] 的 RecoverInterrupted）。
+Source: "{#StageDir}\version.json"; DestDir: "{app}"; Flags: ignoreversion
 ; 装前清场脚本：只打进安装器数据（dontcopy），PrepareToInstall 解到 {tmp} 执行。
 Source: "kill-stale.ps1"; Flags: dontcopy
 
 [InstallDelete]
+; 本节先于拷贝执行，Inno 回滚时不还原。安装失败后能回到旧版，靠的是 [Code] 里装前做的快照：
+; 这里新增 {app} 下的路径时，要落在 SnapshotOldFiles 列的范围内（installer/upgrade.test.mjs 会查）。
 ; 覆盖升级前先清掉旧版留在程序目录里、新版已经不带的东西（Inno 默认只覆盖、不删多余文件）：
 ; · app\modules / app\harness / app\mcp-media.mjs —— 安装包模块化之后四个功能扩展改由离线包装进数据目录；
 ;   旧文件留着会被 bridge 当成「主程序内置」的扩展加载（registry 内置优先），版本对不上。
@@ -140,10 +146,13 @@ Type: filesandordirs; Name: "{app}\app\node_modules"; Components: not server
 Type: files; Name: "{app}\app\package.json"; Components: not server
 Type: files; Name: "{app}\app\package-lock.json"; Components: not server
 Type: files; Name: "{app}\app\bridge-build.json"; Components: not server
-; 壳目录里历史留下的手工备份（main.cjs.bak-*、*.pre-*.bak，四十多个）与仓库早已删掉的 setup.html：新版不带，覆盖安装又不删多余文件。
-Type: files; Name: "{app}\desktop\resources\app\*.bak"
-Type: files; Name: "{app}\desktop\resources\app\*.bak-*"
-Type: files; Name: "{app}\desktop\resources\app\setup.html"
+; 壳目录已切换为 resources\app.asar + app.asar.unpacked，并裁剪了语言包与 default_app.asar：
+; 覆盖升级前必须把旧版的散文件目录 resources\app 清掉（Electron 优先加载 resources\app 高于 app.asar，留着会导致升级后仍跑旧壳），
+; 同时清掉旧版留下的 50+ 国全量 locales，再拷入精简版。
+Type: filesandordirs; Name: "{app}\desktop\resources\app"
+Type: filesandordirs; Name: "{app}\desktop\resources\app.asar.unpacked"
+Type: files; Name: "{app}\desktop\resources\default_app.asar"
+Type: filesandordirs; Name: "{app}\desktop\locales"
 ; 扩展离线包清单（make-installer 写进 staging 的 installer\modules.json）：这一版没带就别让上一版的留着被 StageServerDist 读到。
 Type: files; Name: "{app}\installer\modules.json"
 ; 本机服务端随包带的手机 App（stage.ps1 的 BRIDGE_STAGE_WITH_APK，开源路线 S1-4）：每版一个文件名，旧版的留着只占地方
@@ -185,10 +194,33 @@ Filename: "{app}\desktop\bridge-client.exe"; Description: "启动 {#AppDisplayNa
 [UninstallDelete]
 ; 程序目录下由运行时生成的东西，卸载时一并清掉。
 Type: filesandordirs; Name: "{app}\app\uploads"
+Type: filesandordirs; Name: "{app}\.previous"
 Type: filesandordirs; Name: "{app}\app\media"
+
+[Messages]
+; 用户守在窗口前点更新时，安装器以 /SILENT 运行，只露出这一页进度（desktop/main.cjs 的 launchInstallerNow）
+SetupWindowTitle=安装 %1
+WizardInstalling=正在安装
+InstallingLabel=正在安装 [name]，请稍候。安装完成前请勿启动 [name]。
+StatusClosingApplications=正在关闭应用程序…
+StatusCreateDirs=正在创建目录…
+StatusExtractFiles=正在写入文件…
+StatusCreateIcons=正在创建快捷方式…
+StatusCreateRegistryEntries=正在写入注册表…
+StatusSavingUninstall=正在保存卸载信息…
+StatusRunProgram=正在完成安装…
+StatusRollback=正在撤销更改…
+ButtonCancel=取消
+SetupAppTitle=安装程序
+SetupAppRunningError=检测到 %1 正在运行。%n%n请先将其关闭，再点击“确定”继续；点击“取消”则退出。
+ExitSetupTitle=退出安装
+ExitSetupMessage=安装尚未完成。现在退出，此次安装不会生效。%n%n是否退出？
 
 [Code]
 var
+  // 旧版快照所在的安装目录：快照做好、旧版从这一刻起可以动时才赋值；新版装好（ssPostInstall）后清空。
+  // 退出时还不为空 = 没装成，要还原。记下目录而不是现取 {app}：交互安装时可以退回去改目录再来
+  SnapshotApp: String;
   PurgeDataCheckBox: TNewCheckBox;
   // 任务页「开机自动启动」的默认值是按哪种组件选择套的（'server' / 'client'；空 = 还没套过）
   StartupDefaultFor: String;
@@ -437,10 +469,274 @@ begin
   end;
 end;
 
+function GetCurrentProcessId(): DWORD;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+function CreateHardLink(lpFileName, lpExistingFileName: String; lpSecurityAttributes: Longint): Longint;
+  external 'CreateHardLinkW@kernel32.dll stdcall';
+
+// —— 覆盖安装要么装成，要么回到完整的旧版 ——
+// Inno 回滚只删它新建的文件：被覆盖的旧文件、[InstallDelete] 删掉的东西都不还原。所以装前给随包的每个文件在 {app}\.previous
+// 里留一个硬链接（不占空间；Inno 替换文件是先删后改名，链接里的旧内容不受影响），没装成就逐个放回。
+// version.json 兼作完成标记：快照做好后先删它，全部装完最后才写它。所以 .previous 与 version.json 同时在 = 快照没用上或
+// 已经用完，删掉即可；只有 .previous = 装到一半，里面是仅存的旧版。断电、被结束也按这个判断。
+
+procedure ListDir(const Dir: String; Files, Dirs: TStringList);
+var
+  Found: TFindRec;
+begin
+  if not FindFirst(Dir + '\*', Found) then exit;
+  try
+    repeat
+      if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
+        Files.Add(Found.Name)
+      // 目录联接不跟进去：那不是安装包放的
+      else if (Found.Name <> '.') and (Found.Name <> '..') and ((Found.Attributes and $400) = 0) then
+        Dirs.Add(Found.Name);
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+// 杀毒软件扫描之类的短暂占用：最多等 3 秒。等满过一次之后不再等，免得大量文件被占时一个个等下去
+var
+  RetryUsedUp: Boolean;
+
+function DeleteWithRetry(const Path: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := not FileExists(Path) or DeleteFile(Path);
+  for I := 1 to 6 do
+  begin
+    if Result or RetryUsedUp then exit;
+    Sleep(500);
+    Result := not FileExists(Path) or DeleteFile(Path);
+  end;
+  RetryUsedUp := not Result;
+end;
+
+// 返回空 = 成功；否则是做不成的那个文件
+function SnapshotFile(const App, Rel: String): String;
+var
+  Source, Link: String;
+begin
+  Result := '';
+  Source := App + '\' + Rel;
+  if not FileExists(Source) then exit;
+  Link := App + '\.previous\' + Rel;
+  // 装在不支持硬链接的盘上（exFAT 等）就实打实复制一份
+  if (CreateHardLink(Link, Source, 0) = 0) and not CopyFile(Source, Link, True) then Result := Rel;
+end;
+
+function SnapshotDir(const App, Rel: String): String;
+var
+  Files, Dirs: TStringList;
+  I: Integer;
+begin
+  Result := '';
+  if not DirExists(App + '\' + Rel) then exit;
+  Files := TStringList.Create;
+  Dirs := TStringList.Create;
+  try
+    ListDir(App + '\' + Rel, Files, Dirs);
+    if not ForceDirectories(App + '\.previous\' + Rel) then Result := Rel;
+    for I := 0 to Files.Count - 1 do
+      if Result = '' then Result := SnapshotFile(App, Rel + '\' + Files[I]);
+    for I := 0 to Dirs.Count - 1 do
+      if Result = '' then Result := SnapshotDir(App, Rel + '\' + Dirs[I]);
+  finally
+    Files.Free;
+    Dirs.Free;
+  end;
+end;
+
+// 随包的全部内容，加上旧版随过、[InstallDelete] 会清掉的。app 下只列随包的那几项：很老的安装把用户数据也放在 app 里，不碰。
+function SnapshotOldFiles(const App: String): String;
+var
+  Items: TStringList;
+  Found: TFindRec;
+  I: Integer;
+begin
+  Result := '';
+  Items := TStringList.Create;
+  try
+    Items.Add('desktop');
+    Items.Add('agent');
+    Items.Add('web-bridge');
+    Items.Add('installer');
+    Items.Add('runtime');
+    Items.Add('host');
+    Items.Add('launcher');
+    Items.Add('app\src');
+    Items.Add('app\public');
+    Items.Add('app\node_modules');
+    Items.Add('app\modules');
+    Items.Add('app\harness');
+    if not ForceDirectories(App + '\.previous\app') then Result := '.previous';
+    for I := 0 to Items.Count - 1 do
+      if Result = '' then Result := SnapshotDir(App, Items[I]);
+    Items.Clear;
+    Items.Add('version.json');
+    Items.Add('app\package.json');
+    Items.Add('app\package-lock.json');
+    Items.Add('app\bridge-build.json');
+    Items.Add('app\mcp-media.mjs');
+    if FindFirst(App + '\app\ClaudeBridge-offline-*.apk', Found) then
+    try
+      repeat
+        Items.Add('app\' + Found.Name);
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+    for I := 0 to Items.Count - 1 do
+      if Result = '' then Result := SnapshotFile(App, Items[I]);
+  finally
+    Items.Free;
+  end;
+end;
+
+function SameContent(const A, B: String): Boolean;
+begin
+  Result := False;
+  try
+    Result := GetSHA256OfFile(A) = GetSHA256OfFile(B);
+  except
+    Log('cannot compare ' + A);
+  end;
+end;
+
+// 只动快照里有的文件，一个一个来，不整目录删。返回 False = 有放不回去的，它还留在快照里
+function RestoreDir(const App, Rel: String): Boolean;
+var
+  Files, Dirs: TStringList;
+  Target: String;
+  I: Integer;
+begin
+  Result := True;
+  Files := TStringList.Create;
+  Dirs := TStringList.Create;
+  try
+    ListDir(App + '\.previous' + Rel, Files, Dirs);
+    ForceDirectories(App + Rel);
+    for I := 0 to Files.Count - 1 do
+    begin
+      Target := Rel + '\' + Files[I];
+      // 放在最后（见 RestoreSnapshot）
+      if Target = '\version.json' then continue;
+      if DeleteWithRetry(App + Target) and RenameFile(App + '\.previous' + Target, App + Target) then continue;
+      // 被占用而删不掉的，多半正是它让安装中止、还没被换掉：内容就是旧版的，不用放
+      if FileExists(App + Target) and SameContent(App + Target, App + '\.previous' + Target) then continue;
+      Log('cannot restore ' + Target);
+      Result := False;
+    end;
+    for I := 0 to Dirs.Count - 1 do
+      if not RestoreDir(App, Rel + '\' + Dirs[I]) then Result := False;
+  finally
+    Files.Free;
+    Dirs.Free;
+  end;
+end;
+
+function RestoreSnapshot(const App: String): Boolean;
+var
+  Marker: String;
+begin
+  RetryUsedUp := False;
+  Marker := App + '\version.json';
+  // 回滚后还留着的只会是新版的那份：先撤掉完成标记，还原到一半再被打断时下次能接着来
+  Result := DeleteWithRetry(Marker) and RestoreDir(App, '') and RenameFile(App + '\.previous\version.json', Marker);
+  if Result then DelTree(App + '\.previous', True, True, True);
+  if Result then Log('previous version restored') else Log('previous version NOT fully restored, kept in .previous');
+end;
+
+// 上次安装留下的 .previous：装到一半被打断的先还原，用完没删干净的删掉
+// 返回 False = 旧版还没还原完。这时不能接着装：.previous 里是仅存的旧文件，再失败一次就回不去了
+function RecoverInterrupted(const App: String): Boolean;
+begin
+  Result := True;
+  if not DirExists(App + '\.previous') then exit;
+  if not FileExists(App + '\version.json') and FileExists(App + '\.previous\version.json') then
+    Result := RestoreSnapshot(App)
+  else
+    DelTree(App + '\.previous', True, True, True);
+end;
+
+// Dir 里（含子目录）随便一个文件的相对路径；没有文件返回空
+function AnyFile(const Dir: String): String;
+var
+  Files, Dirs: TStringList;
+  I: Integer;
+begin
+  Result := '';
+  Files := TStringList.Create;
+  Dirs := TStringList.Create;
+  try
+    ListDir(Dir, Files, Dirs);
+    if Files.Count > 0 then Result := Files[0];
+    for I := 0 to Dirs.Count - 1 do
+      if Result = '' then
+      begin
+        Result := AnyFile(Dir + '\' + Dirs[I]);
+        if Result <> '' then Result := Dirs[I] + '\' + Result;
+      end;
+  finally
+    Files.Free;
+    Dirs.Free;
+  end;
+end;
+
+// 做快照并撤掉完成标记，从这里起旧版可以动了。返回空 = 可以装；否则是卡住的那一项，此时旧版还没有被改动
+function BeginReplace(const App: String): String;
+begin
+  Result := '';
+  if not FileExists(App + '\version.json') then
+  begin
+    // 全新安装：没有旧版可留
+    if not FileExists(App + '\desktop\bridge-client.exe') and not DirExists(App + '\app\src') then exit;
+    // 有旧版却没有版本文件（被删过）：补一份空的，好让完成标记照样成立。壳读到空的与读不到一样处理
+    SaveStringToFile(App + '\version.json', '{}', False);
+  end;
+  // 上次的快照删不掉（有文件被占用）：混在一起就分不清哪份是这次的旧版
+  Result := AnyFile(App + '\.previous');
+  if Result = '' then Result := SnapshotOldFiles(App);
+  RetryUsedUp := False;
+  if (Result = '') and not DeleteWithRetry(App + '\version.json') then Result := 'version.json';
+  if Result = '' then SnapshotApp := App
+  else DelTree(App + '\.previous', True, True, True);
+end;
+
+procedure CommitReplace();
+begin
+  SnapshotApp := '';
+  DelTree(ExpandConstant('{app}\.previous'), True, True, True);
+end;
+
+procedure AbandonReplace();
+begin
+  if SnapshotApp <> '' then RestoreSnapshot(SnapshotApp);
+  SnapshotApp := '';
+end;
+
+// 让 kill-stale.ps1 的看守停手：之后打开的 Bridge 是装好的新版
+procedure StopGuard();
+begin
+  SaveStringToFile(ExpandConstant('{tmp}\guard.stop'), '', False);
+end;
+
+// 安装中止、被取消、出错都会走到这里（Inno 已回滚完它自己写的文件）
+procedure DeinitializeSetup();
+begin
+  AbandonReplace();
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
+    CommitReplace();
+    StopGuard();
     StageServerDist();
     RemoveStrayElectronShortcut();
     RecordStartupChoice();
@@ -450,21 +746,63 @@ end;
 // 装前清场：杀掉安装目录下还在跑的壳与孤儿 node（托盘应用点 × 只是隐藏；
 // 旧版壳退出还会漏杀孙进程），否则升级必撞 "DeleteFile failed; code 5"。
 // CloseApplications 的 Restart Manager 对托盘 + 子进程树关不干净，得自己来。
+// 清完还有文件被占用就不装（返回说明，安装器以 7 退出）：这时什么都没动过，旧版照常可用。
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Params: String;
-  ResultCode: Integer;
+  App, Script, Common, Blocked: String;
+  Busy: TArrayOfString;
+  ResultCode, I: Integer;
+  Free, Total, Need: Int64;
+  Recovered: Boolean;
 begin
   Result := '';
+  App := ExpandConstant('{app}');
+  // 交互安装退回去再来一次：先把上一次准备的撤掉
+  AbandonReplace();
   ExtractTemporaryFile('kill-stale.ps1');
-  Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\kill-stale.ps1')
-    + '" -AppDir "' + ExpandConstant('{app}') + '"'
+  Script := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\kill-stale.ps1') + '"';
+  Common := ' -AppDir "' + App + '"'
     + ' -LogPath "' + ExpandConstant('{localappdata}\bridge-client\updates\kill-stale.log') + '"';
-  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, '',
-    SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    Script + Common + ' -BusyPath "' + ExpandConstant('{tmp}\busy.txt') + '"', '',
+    SW_HIDE, ewWaitUntilTerminated, ResultCode) then ResultCode := -1;
   Log('kill-stale exit=' + IntToStr(ResultCode));
+  // 先于下面的各种拒绝：哪怕这次装不了，也要让上次被打断的旧版回来
+  Recovered := RecoverInterrupted(App);
+  // 3 = 有文件一直被占用。其它非 0（PowerShell 被策略禁了等）不拦：查不了占用不等于装不了
+  if ResultCode = 3 then
+  begin
+    Result := '安装目录中的以下文件正被其他程序占用，本次未作任何更改。请关闭相关程序后重试。' + #13#10;
+    if LoadStringsFromFile(ExpandConstant('{tmp}\busy.txt'), Busy) then
+      for I := 0 to GetArrayLength(Busy) - 1 do Result := Result + #13#10 + Busy[I];
+    exit;
+  end;
+  if not Recovered then
+  begin
+    Result := '上次安装未完成，恢复原来的版本时有文件正被其他程序占用。请重新启动电脑后再次安装，现有数据不受影响。';
+    exit;
+  end;
+  // 装好之前新旧两版同时在盘上：解开后全套约 520 MB，只装客户端约 330 MB
+  if WizardIsComponentSelected('server') then Need := 600 else Need := 400;
+  if FileExists(App + '\version.json') and GetSpaceOnDisk64(App, Free, Total) and (Free < Need * 1024 * 1024) then
+  begin
+    Result := '磁盘可用空间不足，本次未作任何更改。请在安装 Bridge 的磁盘上至少留出 ' + IntToStr(Need) + ' MB 后重试。';
+    exit;
+  end;
   { 句柄释放有惯性，稍等再让 Inno 开始替换文件。 }
   Sleep(800);
+  // 静默安装时屏幕上可能什么都没有，用户会再点一次图标：旧壳一起来就锁住 exe，把安装逼到中止。安装期间打开的一律收掉
+  DeleteFile(ExpandConstant('{tmp}\guard.stop'));
+  if FileExists(App + '\desktop\bridge-client.exe') then
+    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      Script + Common + ' -GuardPid ' + IntToStr(GetCurrentProcessId()) + ' -StopPath "' + ExpandConstant('{tmp}\guard.stop') + '"', '',
+      SW_HIDE, ewNoWait, ResultCode);
+  Blocked := BeginReplace(App);
+  if Blocked <> '' then
+  begin
+    StopGuard();
+    Result := '无法备份安装目录中的以下文件，本次未作任何更改。文件可能正被其他程序占用，或安装路径过长。' + #13#10#13#10 + Blocked;
+  end;
 end;
 
 // 卸载时问一句要不要连数据一起删。默认不删——设备登记、会话和工作空间比程序值钱。

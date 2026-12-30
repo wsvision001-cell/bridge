@@ -7,7 +7,7 @@ import { MODEL_1M, FAR, frames, closing, post, CONTROL, chatArgs, BG_SHELL, BG_S
 import { setPendingRewind } from '../claude-rewind.mjs';
 import { createProvider, deleteProvider } from '../../runtime/claude-providers.mjs';
 import { addAccount, deleteAccount, setActive, activeAccountId, listAccounts } from '../../runtime/claude-account.mjs';
-import { setRouterSettings } from '../../runtime/account-router.mjs';
+import { setRouterSettings, clearTermsHold } from '../../runtime/account-router.mjs';
 
 export const scenarios = [];
 const scenario = (name, fn) => scenarios.push([name, fn]);
@@ -76,6 +76,44 @@ scenario('出错：读循环抛的就是思考块 400 → 清理并给提示', a
   const call = h.chat(chatArgs(ctx, '再干活'));
   await h.done(call);
   h.snapshot();
+});
+
+scenario('系统提示行与半截回答：notice 落一行、info 不出；连接断掉留下的半截回答标出来', async (h) => {
+  const ctx = h.ctx();
+  const sid = h.sid();
+  const f = frames(sid, { cwd: ctx.cwd });
+  h.script(async function* (io) {
+    await io.user();
+    yield f.init(io);
+    yield f.sys('informational', { level: 'info', content: 'only in transcript mode', uuid: 'inf-0' });
+    yield f.sys('informational', { level: 'warning', tag: 'settings_not_in_effect', content: 'Settings not in effect\nYour settings.json failed validation.', uuid: 'inf-1' });
+    yield* f.say('写到一半', { extra: { aborted: true } });
+    yield f.result({ subtype: 'error_during_execution', is_error: true, result: '', api_error_status: null });
+  }, CONTROL);
+  const call = h.chat(chatArgs(ctx, '写个长故事'));
+  await h.done(call);
+  h.snapshot();
+});
+
+scenario('启动失败：会话找不到 / 号没同意新条款 → 按原因出卡', async (h) => {
+  const ctx = h.ctx();
+  const sid = h.sid();
+  const f = frames(sid, { cwd: ctx.cwd });
+  const startup = (reason, errors) => f.result({ subtype: 'error_during_execution', is_error: true, result: undefined, num_turns: 0, duration_api_ms: 0, total_cost_usd: 0, errors, startup_failure_reason: reason });
+  h.script(async function* (io) {
+    await io.user();
+    yield startup('resume_target_not_found', [`No conversation found with session ID: ${sid}`]);
+  }, CONTROL);
+  await h.done(h.chat(chatArgs(ctx, '接着聊', { sessionId: sid })));
+  h.script(async function* (io) {
+    await io.user();
+    yield startup('consumer_terms_accept_on_web', ['Accept the updated Consumer Terms at https://claude.ai/settings/terms to continue.']);
+  }, CONTROL);
+  await h.done(h.chat(chatArgs(ctx, '再来一次')));
+  h.snapshot();
+  // 号池记下的「待同意条款」是进程内状态：撤掉，别让后面的号池换号场景以为激活号被挡着
+  for (const a of listAccounts()) clearTermsHold(a.id);
+  clearTermsHold(activeAccountId());
 });
 
 // =============================================================================================
@@ -401,10 +439,64 @@ scenario('悬停看门狗：任务表清零却没等来续轮、子 agent 全静
   h.snapshot();
 });
 
+scenario('悬停：用户在任务面板把后台任务停空 → 没有续轮就快速定局；停空后 CLI 接着汇报则不掐、照常收尾', async (h) => {
+  const ctx = h.ctx();
+  const clock = h.clock();
+  const stoppedNote = { task_id: 'bg1', tool_use_id: 'toolu_bg1', status: 'stopped', summary: 'Background command "构建" was stopped', output_file: '' };
+  // ① 停空之后 CLI 没续轮：不再干等 2 分钟，下一次看门狗（≥10 秒静默）就以暂存 result 定局
+  const sidA = h.sid('stopped');
+  const fA = frames(sidA, { cwd: ctx.cwd });
+  const cliA = h.script(async function* (io) {
+    await io.user();
+    yield fA.init(io);
+    yield fA.bgChanged([BG_SHELL]);
+    yield* closing(io, fA, '后台在跑，我先停笔。', { bg: [BG_SHELL_INFO] });
+    await io.pause('held');
+    yield fA.bgChanged([]);
+    yield fA.sys('task_notification', stoppedNote);
+    await io.pause('drained');
+  }, CONTROL);
+  const callA = h.chat(chatArgs(ctx, '悬停 stopped'));
+  await h.at(cliA, 'held');
+  await h.stopTask(ctx.key, sidA, 'bg1', { byUser: true });
+  h.resume(cliA, 'held');
+  await h.at(cliA, 'drained');
+  await clock.advance(15_000);
+  await h.done(callA);
+  // ② 停空之后 CLI 开了续轮在写汇报：静默再久也不走快速定局，续轮的 result 照常定局
+  const sidB = h.sid('resumed');
+  const fB = frames(sidB, { cwd: ctx.cwd });
+  const cliB = h.script(async function* (io) {
+    await io.user();
+    yield fB.init(io);
+    yield fB.bgChanged([BG_SHELL]);
+    yield* closing(io, fB, '后台在跑，我先停笔。', { bg: [BG_SHELL_INFO] });
+    await io.pause('held');
+    yield fB.bgChanged([]);
+    yield fB.sys('task_notification', stoppedNote);
+    yield fB.init(io);
+    await io.pause('reporting');
+    yield* closing(io, fB, '构建已按要求停止。', { result: { origin: { kind: 'task-notification' } } });
+    await io.user();
+  }, CONTROL);
+  const callB = h.chat(chatArgs(ctx, '悬停 resumed'));
+  await h.at(cliB, 'held');
+  await h.stopTask(ctx.key, sidB, 'bg1', { byUser: true });
+  h.resume(cliB, 'held');
+  await h.at(cliB, 'reporting');
+  await clock.advance(30_000);
+  h.snapshot('续轮中没被掐');
+  h.resume(cliB, 'reporting');
+  await h.at(cliB, 'user#2');
+  await h.releaseWarm(ctx.key, sidB);
+  await h.done(callB);
+  h.snapshot();
+});
+
 // =============================================================================================
 // 十五、并发上限与额度
 // =============================================================================================
-scenario('并发上限：成员每人同时在跑的轮数、全服注册用户合计、快照通道、同一会话抢着开', async (h) => {
+scenario('并发上限：成员每人同时在跑的轮数、全服注册用户合计、同一会话抢着开', async (h) => {
   const hold = (f) => async function* (io) {
     await io.user();
     yield f.init(io);
@@ -435,17 +527,6 @@ scenario('并发上限：成员每人同时在跑的轮数、全服注册用户�
   const c1 = h.chat(chatArgs(carol, '全服已满'));
   await h.done(c1);
   await end(a1); await end(a2); await end(b1);
-  // 快照通道
-  const dir1 = path.join(h.dirs.data, 'chat-snapshots', 'snap-busy-1');
-  const dir2 = path.join(h.dirs.data, 'chat-snapshots', 'snap-busy-2');
-  mkdirSync(dir1, { recursive: true }); mkdirSync(dir2, { recursive: true });
-  const s1ctx = h.ctx({ kind: 'snap', token: 'snap-busy-1', dir: dir1 });
-  const s2ctx = h.ctx({ kind: 'snap', token: 'snap-busy-2', dir: dir2 });
-  const snapArgs = { origin: null, limitReplay: null, chatPrefs: null, globalMax: 1 };
-  const s1 = await start(s1ctx, 's1', snapArgs);
-  const s2 = h.chat(chatArgs(s2ctx, '通道已满', snapArgs));
-  await h.done(s2);
-  await end(s1);
   // 派生的子会话 id 事先定好：两条都要开同一个 id，后到的回「会话正在启动」
   const admin = h.ctx();
   const child = h.sid('child');
@@ -693,5 +774,220 @@ scenario('停放后 CLI 为后台任务完成通知自己开轮：本轮里就�
   }, CONTROL);
   const callB = h.chat(chatArgs(ctx, '列一下文件'));
   await h.done(callB);
+  h.snapshot();
+});
+
+// =============================================================================================
+// 二十、插话的销账
+// =============================================================================================
+// 服务端替别人送进来的插话（子会话汇报等，isSynthetic）在工具回合之间被并进正在跑的这一轮时，CLI 的 result
+// 不回执它（user_message_uuids 里没有；真人插话有）。名单只靠回执销账时它就一直挂着：之后每个 result 都当
+// 中间轮，后台任务全跑完、最终回答发完这一轮也收不了，后来的消息全被当插话送进去。CLI 报 started 就得销掉。
+scenario('服务端插话被轮中读掉、result 不回执：之后只来任务通知轮与最终 result，这一轮照样定局', async (h) => {
+  const ctx = h.ctx();
+  const sid = h.sid();
+  const f = frames(sid, { cwd: ctx.cwd });
+  const cli = h.script(async function* (io) {
+    await io.user();
+    yield f.init(io);
+    yield* f.call([{ id: 'toolu_r1', name: 'Read', input: { file_path: 'README.md' } }]);
+    await io.pause('tool');
+    const s = await io.user();
+    yield { type: 'command_lifecycle', command_uuid: s.uuid, state: 'queued' };
+    yield { type: 'command_lifecycle', command_uuid: s.uuid, state: 'started' };
+    yield f.toolResult('toolu_r1', '# readme');
+    // 读到汇报后起一个后台构建再停笔：result 只回执首条（CLI 给它的 uuid），没有插话那条
+    const input = { command: 'npm run build', run_in_background: true, description: '构建' };
+    yield* f.call([{ id: 'toolu_bg1', name: 'Bash', input }]);
+    yield f.sys('task_started', { task_id: 'bg1', tool_use_id: 'toolu_bg1', task_type: 'local_bash', description: '构建', is_backgrounded: true });
+    yield f.bgChanged([BG_SHELL]);
+    yield f.toolResult('toolu_bg1', 'Command running in background with ID: bg1');
+    yield { type: 'command_lifecycle', command_uuid: s.uuid, state: 'completed' };
+    yield* closing(io, f, '收到汇报，后台在构建。', { bg: [BG_SHELL_INFO], result: { user_message_uuids: ['cli-assigned-first-message'] } });
+    await io.pause('held');
+    // 后台构建跑完：CLI 注入任务通知自己续轮，这个 result 不带 user_message_uuids
+    yield f.sys('task_notification', { task_id: 'bg1', tool_use_id: 'toolu_bg1', status: 'completed', output_file: 'bg1.output', summary: 'ok' });
+    yield f.bgChanged([]);
+    yield f.init(io);
+    yield* closing(io, f, '构建完成。', { result: { origin: { kind: 'task-notification' } } });
+    await io.user();
+  }, CONTROL);
+  const call = h.chat(chatArgs(ctx, '都做吧'));
+  await h.at(cli, 'tool');
+  h.steer(ctx.key, sid, { message: '<side-sessions-event>子会话做完了</side-sessions-event>', attachments: [] });
+  h.resume(cli, 'tool');
+  await h.at(cli, 'held');
+  h.snapshot('插话已读、已销账：这一轮按后台任务挂起，不是中间轮');
+  h.resume(cli, 'held');
+  await h.at(cli, 'user#3');
+  await h.releaseWarm(ctx.key, sid);
+  await h.done(call);
+  h.snapshot();
+});
+
+// 名单里的消息既没回执、也没报 started（以后再冒出来的未知情形）：中间轮之后 CLI 一直闲着、没有后台任务，
+// 静默两分钟就告警并以暂存的 result 定局，不留一个永远「运行中」的会话。CLI 随后开了轮的不掐。
+scenario('中间轮兜底：等的消息一直没开轮、CLI 闲着 → 两分钟后告警定局；开了轮的不掐', async (h) => {
+  const ctx = h.ctx();
+  const clock = h.clock();
+  const sid = h.sid();
+  const f = frames(sid, { cwd: ctx.cwd });
+  const cli = h.script(async function* (io) {
+    await io.user();
+    yield f.init(io);
+    yield* f.call([{ id: 'toolu_r1', name: 'Read', input: { file_path: 'README.md' } }]);
+    await io.pause('tool');
+    await io.user();
+    yield f.toolResult('toolu_r1', '# readme');
+    yield* closing(io, f, '看完了。', { result: { user_message_uuids: ['cli-assigned-first-message'] } });
+    // 上一轮收尾补发的 completed 不算开轮
+    yield { type: 'command_lifecycle', command_uuid: 'cli-assigned-first-message', state: 'completed' };
+    await io.pause('idle');
+  }, CONTROL);
+  const call = h.chat(chatArgs(ctx, '读一下 README'));
+  await h.at(cli, 'tool');
+  h.steer(ctx.key, sid, { message: '<side-sessions-event>汇报</side-sessions-event>', attachments: [] });
+  h.resume(cli, 'tool');
+  await h.at(cli, 'idle');
+  await clock.advance(60_000);
+  h.snapshot('一分钟：还在等');
+  await clock.advance(90_000);
+  await h.done(call);
+  // B：中间轮之后 CLI 开了轮（init + 一个跑很久的前台工具，一声不吭）：不掐
+  const b = h.sid('B');
+  const fb = frames(b, { cwd: ctx.cwd });
+  const cliB = h.script(async function* (io) {
+    await io.user();
+    yield fb.init(io);
+    yield* fb.call([{ id: 'toolu_r1', name: 'Read', input: { file_path: 'README.md' } }]);
+    await io.pause('tool');
+    const s = await io.user();
+    yield fb.toolResult('toolu_r1', '# readme');
+    yield* closing(io, fb, '看完了。', { result: { user_message_uuids: ['cli-assigned-first-message'] } });
+    yield fb.init(io);
+    yield* fb.call([{ id: 'toolu_long', name: 'Bash', input: { command: 'npm test' } }]);
+    await io.pause('long');
+    yield fb.toolResult('toolu_long', 'ok');
+    yield* closing(io, fb, '测试跑完了。', { result: { user_message_uuids: [s.uuid] } });
+    await io.user();
+  }, CONTROL);
+  const callB = h.chat(chatArgs(ctx, '读一下 README 再跑测试'));
+  await h.at(cliB, 'tool');
+  h.steer(ctx.key, b, { message: '<side-sessions-event>汇报</side-sessions-event>', attachments: [] });
+  h.resume(cliB, 'tool');
+  await h.at(cliB, 'long');
+  await clock.advance(10 * 60_000);
+  h.snapshot('开了轮的不掐');
+  h.resume(cliB, 'long');
+  await h.at(cliB, 'user#3');
+  await h.releaseWarm(ctx.key, b);
+  await h.done(callB);
+  h.snapshot();
+});
+
+// 插话没赶上上一轮、自己开了下一轮（started 时已销账）；这一轮里再插一句还排着的，撤回照常能撤——
+// 不能因为暂存过中间 result、名单只剩一条就按「已读」拒绝。
+scenario('插话自己开了下一轮之后，再插一句还没送出的：照常能撤回，撤完以下一轮的 result 定局', async (h) => {
+  const ctx = h.ctx();
+  const sid = h.sid();
+  const f = frames(sid, { cwd: ctx.cwd });
+  const origin = { kind: 'web', browser: 'Chrome', os: 'Windows' };
+  const cli = h.script(async function* (io) {
+    await io.user();
+    yield f.init(io);
+    yield* f.say('第一条答到一半，');
+    await io.pause('late');
+    await io.hook('Stop', { effort: { level: 'high' }, background_tasks: [] });
+    yield f.result({ result: '第一条答完了。', user_message_uuids: ['cli-assigned-first-message'] });
+    const s = await io.user();
+    yield { type: 'command_lifecycle', command_uuid: 'cli-assigned-first-message', state: 'completed' };
+    yield { type: 'command_lifecycle', command_uuid: s.uuid, state: 'started' };
+    yield f.init(io);
+    yield* f.call([{ id: 'toolu_t1', name: 'Bash', input: { command: 'npm test' } }]);
+    await io.pause('busy');
+    yield f.toolResult('toolu_t1', 'ok');
+    yield* closing(io, f, '这是对插话的回答。', { result: { user_message_uuids: [s.uuid] } });
+    yield { type: 'command_lifecycle', command_uuid: s.uuid, state: 'completed' };
+    await io.user();
+  }, { ...CONTROL, cancelAsyncMessage: () => false });
+  const call = h.chat(chatArgs(ctx, '第一条'));
+  await h.at(cli, 'late');
+  h.steer(ctx.key, sid, { message: '晚到的插话', attachments: [], origin });
+  h.resume(cli, 'late');
+  await h.at(cli, 'busy');
+  const u2 = h.steer(ctx.key, sid, { message: '再补一句（会被撤回）', attachments: [], origin });
+  await h.unsteer(ctx.key, sid, u2);
+  h.resume(cli, 'busy');
+  await h.at(cli, 'user#3');
+  await h.releaseWarm(ctx.key, sid);
+  await h.done(call);
+  h.snapshot();
+});
+
+// —— 断在网络上：带正文的报错 result 照回答渲染，前面多一行说明，并排上自动继续（runtime/net-resume.mjs）——
+const NET_403 = "API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed";
+const netDown = (f, extra = {}) => f.result({ is_error: true, result: NET_403, ...extra });
+
+scenario('断网：403 出口拦截 → 提示行、排上自动继续；用户再发一条就作废', async (h) => {
+  const ctx = h.ctx();
+  const sid = h.sid();
+  const f = frames(sid, { cwd: ctx.cwd });
+  const cli = h.script(async function* (io) {
+    await io.user();
+    yield f.init(io);
+    yield netDown(f);
+    const u2 = await io.user();
+    yield f.init(io);
+    yield* closing(io, f, '接着做完了。', { result: { user_message_uuids: [u2.uuid] } });
+    await io.user();
+  }, CONTROL);
+  const call1 = h.chat(chatArgs(ctx, '干活'));
+  await h.at(cli, 'user#2');
+  h.snapshot('断网之后');
+  const call2 = h.chat(chatArgs(ctx, '继续', { sessionId: sid }));
+  await h.done(call2);
+  await h.at(cli, 'user#3');
+  await h.releaseWarm(ctx.key, sid);
+  await h.done(call1);
+  h.snapshot();
+});
+
+scenario('断网：挂着后台任务的一段断了 → 先排上；后台跑完 CLI 自己接着跑通了就撤掉', async (h) => {
+  const ctx = h.ctx();
+  const sid = h.sid();
+  const f = frames(sid, { cwd: ctx.cwd });
+  const cli = h.script(async function* (io) {
+    await io.user();
+    yield f.init(io);
+    yield f.bgChanged([BG_SHELL]);
+    yield netDown(f);
+    await io.pause('held');
+    yield f.bgChanged([]);
+    yield f.init(io);
+    yield* closing(io, f, '后台跑完了，网络也好了。', { result: { origin: { kind: 'task-notification' } } });
+    await io.user();
+  }, CONTROL);
+  const call = h.chat(chatArgs(ctx, '后台构建一下'));
+  await h.at(cli, 'held');
+  h.snapshot('挂起中');
+  h.resume(cli, 'held');
+  await h.at(cli, 'user#2');
+  await h.releaseWarm(ctx.key, sid);
+  await h.done(call);
+  h.snapshot();
+});
+
+scenario('断网：普通的 403 权限错误不排自动继续', async (h) => {
+  const ctx = h.ctx();
+  const sid = h.sid();
+  const f = frames(sid, { cwd: ctx.cwd });
+  h.script(async function* (io) {
+    await io.user();
+    yield f.init(io);
+    yield f.result({ is_error: true, api_error_status: 403, result: 'API Error: 403 {"type":"error","error":{"type":"permission_error","message":"Your account does not have access."}}' });
+  }, CONTROL);
+  const call = h.chat(chatArgs(ctx, '没权限'));
+  await h.done(call);
+  await h.releaseWarm(ctx.key, sid);
   h.snapshot();
 });

@@ -20,15 +20,24 @@
 import http from 'node:http';
 import { randomBytes, createHmac, createHash } from 'node:crypto';
 import { Agent } from 'undici';
-import { HOST_OWNER, isMemberOwner, providerProxyForced, getProvider, findProvider, providerKey, resolveCustomModel, resolveSubagentModel, customModelId, customSupportsFast, customSpeeds, fastCapableProvider, fastProbe, recordFastProbe } from './claude-providers.mjs';
+import { HOST_OWNER, isMemberOwner, providerProxyForced, getProvider, findProvider, providerKey, resolveCustomModel, resolveSubagentModel, customModelId, customClosedReason, customSupportsFast, customSpeeds, fastCapableProvider, fastProbe, recordFastProbe } from './claude-providers.mjs';
 import { assertPublicUrl, publicDispatcher } from './public-net.mjs';
+import { boxed, doorUrl, registerDoor } from './member-box.mjs';
+import { isLentKey, lentKey, ownerKey, parseOwnerKey } from './principal.mjs';
+import { lentBlock, sharedHeld } from './member-accounts/lease.mjs';
+import { noteLentTokens } from './member-accounts/meter.mjs';
+import { cutMeter } from './claude-usage-cut.mjs';
+import { noteSource } from './member-accounts/sources.mjs';
 import { applyModelMiddleware, hasModelMiddleware } from './model-services.mjs';
 import { speedModelId, speedSeg, speedOfSeg } from './speed-tier.mjs';
 import { KEEPALIVE, withWarm, fetchReconnect, textWithin } from './upstream-conn.mjs';
 import { emitBridgeEvent } from '../plugins/events.mjs';
 import { ensurePublicKnown } from './model-public-catalog.mjs';
 import { isAutoModel, resolveAuto, applyAutoTarget } from './model-ratings.mjs';
+import { checkSubagentTarget } from './subagent-target.mjs';
+import { envModels, isEnvModel } from './claude-model-env.mjs';
 import { applyParams, pickTarget, keepsBetas, isOfficial, stripBillingHeader, toOpenAI, openAIReasoning, OpenAIStream, fromOpenAI, estimateTokens, estimateInputTokens } from './claude-providers-transform.mjs';
+import { officialChat } from './model-hub/official-direct.mjs';
 import { toGemini, fromGemini, GeminiStream, wantsSearch } from './claude-providers-gemini.mjs';
 import {
   claudeSearchPolicy, unifiedSearch, extractClaudeWebSearchQuery, buildAnthropicSearchMessage, buildAnthropicSearchSse,
@@ -52,6 +61,9 @@ const DROP_RES = new Set(['connection', 'keep-alive', 'transfer-encoding', 'cont
 
 let server = null, origin = '', secret = null, starting = null;
 const tokens = new Map();   // 路径令牌 → owner
+// CLI 的环境变量里除主模型以外的型号（服务 id → 型号名）：没点名的子 agent、它们的后台小请求带的是这些，不是谁点的名。
+// 主模型不记：它靠 mainId 认；记下来的话，停用以后别的会话再点它也会被放过去
+const issued = new Map();
 /** owner 的路径令牌（同一进程里固定）。 */
 function tokenFor(owner) {
   owner = owner || HOST_OWNER;
@@ -164,7 +176,8 @@ export function customHeaders(provider) {
 export async function upstreamFetch(provider, url, init, signal) {
   const tries = 1 + (provider.retries ?? 2);
   // 成员的服务：地址得是公网；直连时用连接那一刻再查地址的 dispatcher，走出站代理时 DNS 在代理那边，只能靠这道先查
-  const member = isMemberOwner(provider.owner);
+  // viaGateway：成员自己那份模型中心的服务，这里连的是本机网关，真正的上游由网关那头查（model-hub/pool.mjs publicOnly）
+  const member = isMemberOwner(provider.owner) && !provider.viaGateway;
   if (member) await assertPublicUrl(url);
   // 部署方强制走出站代理（providerProxyForced）时，存档里早先关掉的也照走代理
   const direct = provider.compat?.useProxy === false && !providerProxyForced();
@@ -247,7 +260,7 @@ export function lentMessage(provider, message) {
 export function upstreamError(provider, url, status, text, model = '') {
   const v = vendorText(text);
   // 模型中心发布的服务：地址是本机网关（带随机键），既不是用户填的、也不该出现在报错里，改不了的地方也别指过去
-  const hub = !!provider.plugin;
+  const hub = !!provider.plugin || !!provider.viaGateway;
   const where = hub ? '上游' : `POST ${url}`;
   const fix = `请在「设置 › 模型中心 › ${provider.name}」中`;
   // 余额不足（含披着 429 的）：改成 400，CLI 不再按限流反复重试，错误卡上也说得清
@@ -267,18 +280,20 @@ export function upstreamError(provider, url, status, text, model = '') {
 }
 
 // 流式透传时顺手从 SSE 里抠用量（message_start 的 input、message_delta 的 output）
-function sseUsageTap(onUsage) {
+function sseUsageTap(onUsage, onModel, meter) {
   let buf = '';
   return (chunk) => {
     buf += chunk;
     let i;
     while ((i = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      meter?.line(line);
       if (!line.startsWith('data:') || line.indexOf('usage') < 0) continue;
       try {
         const d = JSON.parse(line.slice(5));
         const u = (d.message && d.message.usage) || d.usage;
         if (u) onUsage(u);
+        if (d.message?.model) onModel?.(String(d.message.model));
       } catch {}
     }
     if (buf.length > 1 << 20) buf = '';
@@ -300,7 +315,7 @@ async function handle(req, res) {
   const resolved = resolveCustomModel(customModelId(pid, mainId), owner);
   // 成员也能用管理员共享的服务（findProvider）：拿到的是管理员那份对象，下面按它的 owner 取 Key、记日志
   let provider = resolved ? resolved.provider : findProvider(pid, owner);
-  if (!provider) { sendJson(res, 400, apiError('此模型服务已被删除', 'invalid_request_error')); return; }
+  if (!provider) { sendJson(res, 400, apiError(customClosedReason(customModelId(pid, mainId), owner) || '此模型服务已被删除', 'invalid_request_error')); return; }
   if (!resolved) { sendJson(res, 400, apiError(`模型「${mainId}」不存在或已停用，请在「设置 › 模型中心 › ${provider.name}」中检查`, 'invalid_request_error')); return; }
   let model = resolved.model;
 
@@ -326,13 +341,37 @@ async function handle(req, res) {
     if (!t) { sendJson(res, 400, apiError(`「${body.model}」这一档没有可用的模型（「设置 › 模型中心」中启用的模型均无评分）`, 'invalid_request_error')); return; }
     body = applyAutoTarget(body, t);
   }
+  // 点名的型号用不了就当场报错：mapModel 认不出名字会退回主模型，那是给后台小任务准备的，不能替点错名的子 agent 花主模型的钱
+  const want = checkSubagentTarget(body.model, {
+    owner, provider, mainId: model.id,
+    background: !req.headers['x-claude-code-agent-id'] || isEnvModel(body.model, issued.get(provider.id) || new Set(), owner === HOST_OWNER),
+  });
+  const counting = /count_tokens/.test(sub);
+  if (!want.ok) {
+    // 算 token 那几次不记：CLI 点错一次名会连着算好几遍，把真实记录挤出去；正文那次照记
+    if (!counting) note(provider, { model: String(body.model).slice(0, 120), effort: '', stream: !!body.stream, status: 400, ms: 0, error: want.message });
+    sendJson(res, 400, apiError(want.message, 'invalid_request_error'));
+    return;
+  }
+  if (want.name !== body.model) body = { ...body, model: want.name };
   // 子 agent 选模型 / 选档（transform 的 pickTarget）：写了别的服务里的模型名就整个换成那个服务（Key、协议、地址、日志跟着走）
   const pick = pickTarget(body, provider, model, effort, (name) => resolveSubagentModel(name, owner));
   provider = pick.provider; model = pick.model; effort = pick.effort;
   body = { ...body, model: model.id };
   if (!isOfficial(provider)) body = stripBillingHeader(body);
+  // 成员在用管理员共享的服务：进沙箱的要有对话正在跑（同 claude-upstream 的代签），不然终端里拼得出地址就能白用
+  const lentTo = isMemberOwner(owner) && (provider.owner || HOST_OWNER) !== owner ? boxed(parseOwnerKey(owner)?.id) : '';
+  if (lentTo && !sharedHeld(lentTo)) { sendJson(res, 403, apiError('只有正在运行的对话可以使用服务器的模型服务', 'permission_error')); return; }
+  const over = lentTo && !counting ? lentBlock(lentTo) : null;
+  if (over) { sendJson(res, 403, apiError(`${over.title}：${over.message}`, 'permission_error')); return; }
   const apiKey = providerKey(provider.id, provider.owner);
-  const counting = /count_tokens/.test(sub);
+  // 用量来源台账：这个会话里这个型号花的是谁的（子 agent 派到第三方时和主线程可能不是一边）
+  const session = String(req.headers['x-claude-code-session-id'] || '');
+  const noteModel = (name) => { if (session && name && isMemberOwner(owner)) noteSource(owner, { agent: 'claude', sid: session, model: name, side: (provider.owner || HOST_OWNER) === owner ? 'own' : 'shared', ref: provider.id }); };
+  if (!counting) noteModel(model.id);
+  // 日志照记；花的是服主的、又进了沙箱的，再按这个请求的 token 入账（主对话、子 agent 都从这里过）
+  const book = (rec, used = rec) => { note(provider, rec); if (lentTo) noteLentTokens({ member: lentTo, sid: session, tokens: (used.inTok || 0) + (used.outTok || 0) }); };
+  let sofar = null;   // 半路断开时已经用掉的
 
   // count_tokens：Anthropic 协议试着转发，失败 / OpenAI 协议粗估（CLI 只拿它算上下文占用）
   if (counting) {
@@ -370,14 +409,14 @@ async function handle(req, res) {
         const logSearch = { model: model.id, effort: effort || '', stream: !!body.stream };
         if (!body.stream) {
           const msg = buildAnthropicSearchMessage(sr, model.id);
-          note(provider, { ...logSearch, status: 200, ms: Date.now() - t0, ...logUsage(msg.usage) });
+          book({ ...logSearch, status: 200, ms: Date.now() - t0, ...logUsage(msg.usage) });
           sendJson(res, 200, msg);
           return;
         }
         const { sse, usage } = buildAnthropicSearchSse(sr, model.id);
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
         res.end(sse);
-        note(provider, { ...logSearch, status: 200, ms: Date.now() - t0, firstMs: Date.now() - t0, ...logUsage(usage) });
+        book({ ...logSearch, status: 200, ms: Date.now() - t0, firstMs: Date.now() - t0, ...logUsage(usage) });
         return;
       }
     }
@@ -442,25 +481,31 @@ async function handle(req, res) {
       const h = {}; up.headers.forEach((v, k) => { if (!DROP_RES.has(k)) h[k] = v; });
       res.writeHead(up.status, h);
       const usage = { in: 0, out: 0, cacheRead: 0, cacheWrite: 0 };
-      let firstMs = 0;
+      const meter = lentTo ? cutMeter() : null;
+      sofar = () => ({ inTok: usage.in, outTok: meter ? meter.output(usage.out) : usage.out });
+      let firstMs = 0, whole = '';
       const tap = sseUsageTap((u) => {
         if (u.input_tokens != null && (u.input_tokens || u.cache_read_input_tokens || u.cache_creation_input_tokens)) {
           usage.in = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
           usage.cacheRead = u.cache_read_input_tokens || 0; usage.cacheWrite = u.cache_creation_input_tokens || 0;
         }
         if (u.output_tokens) usage.out = u.output_tokens;
-      });
+      }, noteModel, meter);   // 会话记录里写的是上游回的型号名，可能和请求的不一样
       const dec = new TextDecoder();
       if (up.body) {
         for await (const c of up.body) {
           if (!firstMs) firstMs = Date.now() - t0;
           if (out.stream) tap(dec.decode(c, { stream: true }));
-          if (!res.write(c)) await new Promise((r) => res.once('drain', r));
+          else if (lentTo && whole.length < 4 << 20) whole += dec.decode(c, { stream: true });
+          // 对面断开了就不再读：不然等一个不会来的 drain，上游连接也一直占着
+          if (!res.write(c) && !res.destroyed) await new Promise((r) => { const go = () => { res.off('drain', go); res.off('close', go); r(); }; res.once('drain', go); res.once('close', go); });
+          if (res.destroyed) throw Object.assign(new Error('aborted'), { aborted: true });
         }
       }
       res.end();
-      if (!out.stream) { /* 非流式：用量在整段 JSON 里，日志不细抠 */ }
-      note(provider, { ...logBase, status: up.status, ms: Date.now() - t0, firstMs, inTok: usage.in, outTok: usage.out, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
+      const rec = { ...logBase, status: up.status, ms: Date.now() - t0, firstMs, inTok: usage.in, outTok: usage.out, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite };
+      // 非流式：用量在整段 JSON 里，日志不细抠，入账要
+      if (whole) { let u = null; try { u = JSON.parse(whole).usage; } catch {} book(rec, logUsage(u)); } else book(rec);
       return;
     }
 
@@ -480,7 +525,9 @@ async function handle(req, res) {
       upUrl = openaiUrl(provider.baseUrl, '/chat/completions');
     }
     const headers = { 'content-type': 'application/json', ...customHeaders(provider), ...authHeaders(provider, apiKey), ...agentHeader(provider), ...sessionHeader(req, provider) };
-    const up = await upstreamFetch(provider, upUrl, { method: 'POST', headers, body: JSON.stringify(upBody) }, ac.signal);
+    const up = gem
+      ? await upstreamFetch(provider, upUrl, { method: 'POST', headers, body: JSON.stringify(upBody) }, ac.signal)
+      : await officialChat(provider, upBody, headers, (sub, init) => upstreamFetch(provider, openaiUrl(provider.baseUrl, sub), init, ac.signal), ac.signal);
     if (!up.ok) {
       const text = await up.text().catch(() => '');
       const mapped = upstreamError(provider, upUrl, up.status, text, target.id);
@@ -491,7 +538,7 @@ async function handle(req, res) {
     if (!out.stream) {
       const j = await up.json();
       const msg = gem ? fromGemini(j, target.id, { search: wantsSearch(out) }) : fromOpenAI(j, target.id);
-      note(provider, { ...logBase, status: 200, ms: Date.now() - t0, ...logUsage(msg.usage) });
+      book({ ...logBase, status: 200, ms: Date.now() - t0, ...logUsage(msg.usage) });
       sendJson(res, 200, msg);
       return;
     }
@@ -499,6 +546,13 @@ async function handle(req, res) {
     // 输入粗估只进 message_start，让 CLI 在回复进行中就有 token 数（见 OpenAIStream#start）
     const inputEstimate = estimateInputTokens(out);
     const tr = gem ? new GeminiStream(target.id, { search: wantsSearch(out), inputEstimate }) : new OpenAIStream(target.id, { inputEstimate });
+    // 用量在最后一块里，半路断开时多半还没到：输入用粗估，输出按收到的正文估。
+    // 上游一个字没给就断开或报错的，当它没有受理，输入不收；是会话自己停下的照收
+    const meter = lentTo ? cutMeter() : null;
+    sofar = (stopped) => {
+      const u = logUsage(tr.usage), outTok = meter ? meter.output(u.outTok) : u.outTok;
+      return { inTok: u.inTok || (outTok || stopped ? inputEstimate : 0), outTok };
+    };
     const dec = new TextDecoder();
     let buf = '', firstMs = 0;
     const flush = (line) => {
@@ -509,20 +563,25 @@ async function handle(req, res) {
       if (!d || d === '[DONE]') return;
       let j; try { j = JSON.parse(d); } catch { return; }
       if (!firstMs) firstMs = Date.now() - t0;   // 首字按第一块真数据算，不算保活注释
-      if (j.error) { res.write(tr.error(j.error.message || JSON.stringify(j.error))); return; }
+      // 上游说不下去了：按断流收尾（下面的 catch），不能再补一个正常结束、记成成功
+      if (j.error) throw new Error(j.error.message || JSON.stringify(j.error));
       const s = tr.push(j);
-      if (s) res.write(s);
+      if (!s) return;
+      if (meter) for (const l of s.split('\n')) meter.line(l);
+      res.write(s);
     };
-    for await (const c of up.body) {
+    for await (const c of readUntil(up.body, ac.signal)) {
       buf += dec.decode(c, { stream: true });
       let i;
       while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i).replace(/\r$/, ''); buf = buf.slice(i + 1); flush(line); }
     }
     if (buf.trim()) flush(buf.trim());
     res.end(tr.end());
-    note(provider, { ...logBase, status: 200, ms: Date.now() - t0, firstMs, ...logUsage(tr.usage) });
+    book({ ...logBase, status: 200, ms: Date.now() - t0, firstMs, ...logUsage(tr.usage) });
   } catch (e) {
-    if (e && e.aborted) { note(provider, { ...logBase, status: 499, ms: Date.now() - t0, error: '客户端中止' }); return; }
+    const stopped = !!(e && e.aborted) || ac.signal.aborted;
+    if (lentTo && sofar) { const u = sofar(stopped); noteLentTokens({ member: lentTo, sid: session, tokens: u.inTok + u.outTok }); }
+    if (stopped) { note(provider, { ...logBase, status: 499, ms: Date.now() - t0, error: '客户端中止' }); return; }
     if (res.headersSent) {
       const why = (e && e.message) || String(e);
       try { res.write(new OpenAIStream(target.id).error(lent() ? lentMessage(provider, why) : why)); res.end(); } catch {}
@@ -530,6 +589,23 @@ async function handle(req, res) {
       return;
     }
     fail((e && e.status) || 502, (e && e.message) || String(e), 'api_error');
+  }
+}
+
+/** 读上游的正文；对面断开（signal）就马上关掉它并抛 aborted，不等下一块来：不然它在后台一直说完，继续耗额度。 */
+async function* readUntil(body, signal) {
+  const rd = body.getReader(), stop = () => { rd.cancel().catch(() => {}); };
+  if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
+  try {
+    for (;;) {
+      const { value, done } = await rd.read();
+      if (signal.aborted) throw Object.assign(new Error('aborted'), { aborted: true });
+      if (done) return;
+      yield value;
+    }
+  } finally {
+    signal.removeEventListener('abort', stop);
+    stop();
   }
 }
 
@@ -544,6 +620,18 @@ async function start() {
   server = srv;
   origin = `http://127.0.0.1:${srv.address().port}`;
   console.log(`[claude-providers] proxy listening on 127.0.0.1:${srv.address().port}`);
+}
+
+// 进沙箱的成员连不到这个端口，从门进来：是谁由门上的令牌认，地址里只剩「哪个服务、哪一档、哪个模型」
+// /lent 开头的是管理员代他发起的轮，只解析得到管理员共享的服务
+registerDoor('providers', (req, res, { id, rest }) => {
+  const lent = rest.startsWith('/lent/'), owner = ownerKey('user', id);
+  req.url = '/' + tokenFor(lent ? lentKey(owner) : owner) + (lent ? rest.slice(5) : rest);
+  return handle(req, res);
+});
+async function engineBase(owner) {
+  const id = owner && owner !== HOST_OWNER ? boxed(parseOwnerKey(owner)?.id) : '';
+  return id ? doorUrl(id, 'providers', isLentKey(owner) ? '/lent' : '') : providersProxyBase(owner);
 }
 
 /** 代理就绪后这个 owner 的根地址（第一次调用时起服务；不传 owner = 主机管理员）。 */
@@ -566,7 +654,7 @@ export async function providersProxyBase(owner) {
 // 按 provider.owner 算就把管理员的令牌塞进成员 CLI 的环境变量里，成员能拿它摸到管理员没共享的服务。按成员算的令牌，
 // 代理那边只解析得到他自己的 + 管理员共享的（findProvider）。不传 = provider.owner（老调用方）。
 export async function providerEngineEnv(base, { provider, model, effort, fast = false, speed = '', owner }) {
-  const root = await providersProxyBase(owner || provider.owner);
+  const root = await engineBase(owner || provider.owner);
   const env = { ...base };
   for (const k of ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_AUTH_TOKEN', '_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX']) delete env[k];
   env.ANTHROPIC_BASE_URL = `${root}/p/${provider.id}/${effort || '-'}${speedSeg(speed || (fast ? 'fast' : 'standard'))}/${encodeURIComponent(model.id)}`;
@@ -577,9 +665,10 @@ export async function providerEngineEnv(base, { provider, model, effort, fast = 
   env.ANTHROPIC_DEFAULT_HAIKU_MODEL = small;
   env.ANTHROPIC_SMALL_FAST_MODEL = small;
   env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(model.maxOutput || 32000);
-  // CLI 不认识第三方型号，上下文窗口一律按 200K 算（settings.autoCompactWindow 也会被它夹回 200K）——
-  // 只有这个变量能告诉它真实窗口（实测 200000 → 1048576）。
-  if (model.contextWindow > 0) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(model.contextWindow); else delete env.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
+  // CLI 不认识第三方型号时按默认窗口算（settings.autoCompactWindow 也会被它夹回去）——只有这个变量能告诉它真实窗口
+  //（实测 200000 → 1048576）。没填窗口的按 200K 注：2.1.323 起认不出的型号默认窗口从 200K 改成 1M，不注的话
+  // 小窗口模型迟迟不压缩，塞满后每一轮都失败；200K 也是用量面板与压缩点对没填窗口的型号的口径（ctx-usage.mjs customCompactPlan）。
+  env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(model.contextWindow > 0 ? model.contextWindow : 200_000);
   // 重试只留一处旋钮：代理按「服务 › 失败重试」重试（认 Retry-After），CLI 自己只补 1 次——
   // 以前两边叠加（CLI 默认 10 次 × 代理 3 次），上游持续 503 时要干等好几分钟才报错。
   env.CLAUDE_CODE_MAX_RETRIES = '1';
@@ -595,6 +684,9 @@ export async function providerEngineEnv(base, { provider, model, effort, fast = 
   // 官方端点照订阅给 1 小时（1h 写入按 2× 计价、读仍 0.1×）；第三方不一定认 cache_control.ttl，不动。
   if (provider.compat?.promptCaching && isOfficial(provider)) env.CLAUDE_CODE_PROMPT_CACHE_TTL = '1h'; else delete env.CLAUDE_CODE_PROMPT_CACHE_TTL;
   for (const k of ['NO_PROXY', 'no_proxy']) if (!/(^|,)\s*127\.0\.0\.1\s*(,|$)/.test(env[k] || '')) env[k] = (env[k] ? env[k] + ',' : '') + '127.0.0.1';
+  const names = issued.get(provider.id) || new Set();
+  for (const name of envModels(env)) if (name !== model.id) names.add(name);
+  issued.set(provider.id, names);
   return env;
 }
 
@@ -660,21 +752,22 @@ async function callOnce(provider, model, key, { messages, maxTokens = 256, tier 
   body.max_tokens = maxTokens;
   if (body.thinking && body.thinking.budget_tokens && body.thinking.budget_tokens >= maxTokens) body.max_tokens = body.thinking.budget_tokens + 256;
   const t0 = Date.now();
-  let url, init;
+  let url, init, oai = null;
   if (provider.protocol === 'gemini') {
     url = geminiUrl(provider.baseUrl, m.id, false);
     init = { method: 'POST', headers: { 'content-type': 'application/json', ...customHeaders(provider), ...authHeaders(provider, key) }, body: JSON.stringify(toGemini({ ...body, stream: false }, prov, m, effort)) };
   } else if (provider.protocol === 'openai') {
-    const oai = openAIReasoning(toOpenAI({ ...body, stream: false }, prov, m), m, effort);
+    oai = openAIReasoning(toOpenAI({ ...body, stream: false }, prov, m), m, effort);
     if (body.openai && typeof body.openai === 'object') Object.assign(oai, body.openai);
     if (oaiPatch) Object.assign(oai, oaiPatch);
     url = openaiUrl(provider.baseUrl, '/chat/completions');
-    init = { method: 'POST', headers: { 'content-type': 'application/json', ...customHeaders(provider), ...authHeaders(provider, key) }, body: JSON.stringify(oai) };
+    init = { headers: { 'content-type': 'application/json', ...customHeaders(provider), ...authHeaders(provider, key) } };
   } else {
     url = anthropicUrl(provider.baseUrl, '/v1/messages');
     init = { method: 'POST', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', ...customHeaders(provider), ...authHeaders(provider, key) }, body: JSON.stringify(body) };
   }
-  const up = await upstreamFetch(quick(provider, timeoutSec), url, init);
+  const q = quick(provider, timeoutSec);
+  const up = oai ? await officialChat(provider, oai, init.headers, (sub, i) => upstreamFetch(q, openaiUrl(provider.baseUrl, sub), i)) : await upstreamFetch(q, url, init);
   const text = await up.text().catch(() => '');
   let json = null; try { json = JSON.parse(text); } catch {}
   let msg = null;

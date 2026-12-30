@@ -7,8 +7,10 @@
   import { onMount, tick, untrack } from 'svelte';
   import { t } from '../../../lib/i18n.js';
   import { studio, mediaSrc, modelLabelOf, jobElapsed, cancelJob } from '../../../modules/studio/media.svelte.js';
+  import { isWaiting, queueText } from '../../../modules/studio/jobs.js';
   import { opOf, parentOf } from '../../../modules/studio/bench/versions.js';
   import { icon } from '../../../modules/studio/icons.js';
+  import { assetDrag } from '../../../modules/studio/assetDrag.js';
   import { SPRING_POP, springEasing } from '../../../modules/studio/motion.js';
   import { quiet } from '../wall/fx.js';
   import { stamp, tookOf } from '../wall/when.js';
@@ -28,6 +30,8 @@
   const op = $derived(opOf(shown, shownJob));
   const par = $derived(parentOf(slots, shown));
   const failSlot = $derived(failOpen ? slots.find((s) => s.kind === 'fail' && s.turn === failOpen) || null : null);
+  // 版本条上那一格的状态：等并发名额时写排到哪了，不计时
+  const queued = $derived(isWaiting(liveJob) ? queueText(liveJob, studio.jobs) : '');
   const liveModel = $derived(liveJob ? modelLabelOf({ model: liveJob.key?.split('/').slice(1).join('/'), provider: liveJob.key?.split('/')[0] }) : '');
   const canStop = $derived(!!liveJob && !liveJob.uncancelable && (liveJob.state === 'queued' || liveJob.state === 'running'));
   const meta = $derived(shown ? [
@@ -72,13 +76,14 @@
       {#if s.kind === 'ver'}
         {@const on = s === shown && !failOpen}
         <button class="bw-ver" class:on class:wide={s.asset.w > s.asset.h} role="tab" aria-selected={on} type="button"
+          use:assetDrag={{ asset: s.asset, allow: (e) => e.pointerType === 'mouse' }}
           aria-label={t('第 {n} 版', { n: s.n })} title={'v' + s.n} onclick={() => onpick?.(s)} use:popIn>
           <span class="fr"><Img src={mediaSrc(s.asset, 'thumb')} alt="" passive draggable="false" />
             {#if logoOf(s.asset)}<span class="vm" aria-hidden="true">{@html logoOf(s.asset)}</span>{/if}</span>
           <b class="mono">{nn(s.n)}</b>
         </button>
       {:else if s.kind === 'live'}
-        <span class="bw-ver live" role="tab" aria-selected="false" aria-label={t('第 {n} 版 · 生成中', { n: s.n })}>
+        <span class="bw-ver live" role="tab" aria-selected="false" aria-label={isWaiting(jobOf(s.turn)) ? t('第 {n} 版 · 排队中', { n: s.n }) : t('第 {n} 版 · 生成中', { n: s.n })}>
           <span class="fr"><i class="inkdot"></i></span><b class="mono">{nn(s.n)}</b>
         </span>
       {:else}
@@ -94,6 +99,7 @@
 {#if strip}
   <div class="bw-vstrip">
     {@render slotRow()}
+    {#if queued}<span class="bw-vq" role="status">{queued}</span>{/if}
     {#if par && !live}
       <button class="bw-ib sm" class:open={holding} type="button" aria-label={t('按住对照上一版')} title={t('按住对照上一版')}
         onpointerdown={cmpDown} onpointerup={cmpUp} onpointerleave={cmpUp} onpointercancel={cmpUp} onkeydown={cmpKey} onkeyup={cmpKey}>{@html icon('compare')}</button>
@@ -112,7 +118,7 @@
       <div class="bw-vline">
         <span class="op">{@html icon(opIcon(lop))}<span class="lb" use:fadeOverflow>{opLabel(lop)}</span></span>
         {#if liveModel}<span class="by" use:fadeOverflow>{liveModel}</span>{/if}
-        <span class="mono tm">{liveJob ? jobElapsed(liveJob) : '0:00'}</span>
+        {#if queued}<span class="par" role="status">{queued}</span>{:else}<span class="mono tm">{liveJob ? jobElapsed(liveJob) : '0:00'}</span>{/if}
         {#if canStop}<button class="bw-ib sm end" type="button" aria-label={t('取消')} title={t('取消')} onclick={() => cancelJob(liveJob.id)}>{@html icon('close')}</button>{/if}
       </div>
     {:else if failSlot}

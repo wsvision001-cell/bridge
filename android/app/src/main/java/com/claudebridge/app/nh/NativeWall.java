@@ -16,18 +16,18 @@ import android.widget.FrameLayout;
 import org.json.JSONObject;
 
 /**
- * 原生壁纸：月尘壁纸 + 主页暗角 + Dock 与账户胶囊两块玻璃由原生 GL 画，垫在 WebView 底下。
+ * 原生壁纸：月尘壁纸 + 主页暗角 + 主页的玻璃（Dock、账户胶囊、协作通览）由原生 GL 画，垫在 WebView 底下。
  * 主页上 WebView 变透明，图标、胶囊上的字、账户卡、菜单、转场都照旧是网页的——这层只替网页画「壁纸那一半」。
  * 网页侧见 web/src/lib/nativeHome.svelte.js。接口（AndroidStore）：
- *   nhVersion() = 3（2 = 没有 nhCollab 的旧包）
- *   nhSync(json)    场景：dpr、明暗、跟着时间的天色、视差开关与幅度、Dock 矩形与圆角与强度、胶囊布局矩形与圆角
+ *   nhWallVersion() = 4（没有这个方法或小于 4，网页就自己画；为什么不叫 nhVersion 见 MainActivity）
+ *   nhSync(json)    场景：dpr、明暗、跟着时间的天色、视差开关与幅度
  *   nhActive(bool)  原生壁纸接管（WebView 底色转透明、垫层显形）/ 交还（网页自己画壁纸）
  *   nhRun(bool)     主页露着就逐帧；被分页整页盖住就停（屏上留最后一帧）
- *   nhSlab(json)    Dock / 胶囊此刻：变换后的矩形与不透明度（开机落位、转场、按压、淡出时逐帧来；没报过就不画）
  *   nhMorph(json)   网页分页转场同步：open / close / reset + 原点 + 弹簧
- *   nhCollab(json)  协作通览的玻璃此刻的样子（块、卡边、详情卡、整屏虚化；有变化才来，见 CollabGL）。nhVersion() = 3 起才有
+ *   nhGlass(json)   主页的玻璃此刻的样子（每块在哪、多大、形变、材质、不透明度、先后，连同整屏虚化；有变化才来，见 JellyGL）
  * 原生 → 网页：__nh.cross(dark)（天色过半，网页这一刻换图标明暗）
- *            __nh.resync()（App 回到前台：请网页把协作玻璃整包重发一次，对齐到现在）
+ *            __nh.resync()（App 回到前台：请网页把玻璃整包重发一次，对齐到现在）
+ *            __nh.fail()（玻璃在这台机器上画不了：网页把壁纸和玻璃都接回去自己画）
  */
 public final class NativeWall implements NhRenderer.Listener, SurfaceHolder.Callback {
     public interface Host {
@@ -36,6 +36,9 @@ public final class NativeWall implements NhRenderer.Listener, SurfaceHolder.Call
 
     /** 安卓 10+（SurfaceView 与 WebView 的叠放、GLES 3 都稳） */
     public static boolean supported() { return Build.VERSION.SDK_INT >= 29; }
+
+    /** 原生壁纸累计画了多少帧（性能监控按段取差）：只有渲染线程写，读的一方差一帧无所谓 */
+    public static volatile int frames;
 
     private final Activity act;
     private final WebView web;
@@ -83,17 +86,6 @@ public final class NativeWall implements NhRenderer.Listener, SurfaceHolder.Call
             s.dark = !"light".equals(o.optString("theme"));
             s.clock = o.optBoolean("clock"); s.sky = (float) o.optDouble("sky", -1); s.skyUp = o.optBoolean("skyUp", true);
             s.themeAnimate = !o.optBoolean("instant");
-            JSONObject dk = o.optJSONObject("dock");
-            if (dk != null) {
-                s.dock = true;
-                s.dockX = px(dk, "x", d); s.dockY = px(dk, "y", d); s.dockW = px(dk, "w", d); s.dockH = px(dk, "h", d); s.dockR = px(dk, "r", d);
-                s.dockStrength = (float) dk.optDouble("strength", 1);
-            }
-            JSONObject p = o.optJSONObject("pill");
-            if (p != null) {
-                s.pill = true;
-                s.pillX = px(p, "x", d); s.pillY = px(p, "y", d); s.pillW = px(p, "w", d); s.pillH = px(p, "h", d); s.pillR = px(p, "r", d);
-            }
             boolean pOn = o.optBoolean("parallax", true);
             float pAmp = (float) (o.optDouble("parallaxAmp", 0.55) / 0.55);
             String pk = pOn + "|" + pAmp;
@@ -101,15 +93,6 @@ public final class NativeWall implements NhRenderer.Listener, SurfaceHolder.Call
             tilt.set(running && !paused && parallaxOn);
             r.setScene(s);
         } catch (Exception e) { Log.w(NhGL.TAG, "sync", e); }
-    }
-
-    /** 玻璃此刻：k = dock / pill，变换后的矩形（CSS px）与不透明度 */
-    public void slab(String json) {
-        if (dbg()) Log.i(NhGL.TAG, "slab " + json);
-        try {
-            JSONObject p = new JSONObject(json);
-            r.slabNow(p.optString("k"), px(p, "x", dpr), px(p, "y", dpr), px(p, "w", dpr), px(p, "h", dpr), (float) p.optDouble("a", 1));
-        } catch (Exception ignored) {}
     }
 
     public void morph(String json) {
@@ -121,35 +104,36 @@ public final class NativeWall implements NhRenderer.Listener, SurfaceHolder.Call
     }
 
     /**
-     * 协作通览的玻璃（任意线程调，在调用方线程解析）。网页动画期间每帧一次。
+     * 主页的玻璃（UI 线程；解析在调用方线程先做好，见 parseGlass）。网页动画期间每帧一次。
      * 不当场交给渲染线程：网页这一帧的字和图标要过一两帧（模拟器的软件渲染要几百毫秒）才真画到屏上，原生这边当场画的话，
      * 玻璃会比它上面的字先到——收起一叠时玻璃已经落到底、字还在半空。等 WebView 报「这一刻的 DOM 下一次 onDraw 就画」
      * （postVisualStateCallback）再交给渲染线程，两层落在同一帧
      */
-    // 兜底：WebView 在换页 / 不出帧时会把这个回调吞掉（实测换页后的第一包一直没回来，块上没有玻璃），过 COLLAB_LATE 毫秒还没回就照样交过去。
+    // 兜底：WebView 在换页 / 不出帧时会把这个回调吞掉（实测换页后的第一包一直没回来，块上没有玻璃），过 GLASS_LATE 毫秒还没回就照样交过去。
     // 只交比已交出的更新的那一包（回调与兜底谁先到都行，旧包不会盖掉新包）
-    private static final long COLLAB_LATE = 48;
-    private long visualSeq, collabDone;
-    public void collab(String json) {
-        CollabGL.Scene s = CollabGL.parse(json);
-        if (s == null) return;
-        if (dbg()) Log.i(NhGL.TAG, "collab ops=" + s.ops.length);
-        ui.post(() -> {
+    private static final long GLASS_LATE = 48;
+    private long visualSeq, glassDone;
+    public static Object parseGlass(String json) { return JellyGL.parse(json); }
+    public void glass(Object parsed) {
+        if (!(parsed instanceof JellyGL.Scene)) return;
+        final JellyGL.Scene s = (JellyGL.Scene) parsed;
+        if (dbg()) Log.i(NhGL.TAG, "glass ops=" + s.ops.length);
+        {
             if (!active) return;
             final long seq = ++visualSeq;
             try {
                 web.postVisualStateCallback(seq, new WebView.VisualStateCallback() {
-                    @Override public void onComplete(long requestId) { applyCollab(seq, s, "visual"); }
+                    @Override public void onComplete(long requestId) { applyGlass(seq, s, "visual"); }
                 });
-            } catch (Throwable e) { applyCollab(seq, s, "direct"); return; }
-            ui.postDelayed(() -> applyCollab(seq, s, "late"), COLLAB_LATE);
-        });
+            } catch (Throwable e) { applyGlass(seq, s, "direct"); return; }
+            ui.postDelayed(() -> applyGlass(seq, s, "late"), GLASS_LATE);
+        }
     }
-    private void applyCollab(long seq, CollabGL.Scene s, String via) {
-        if (!active || seq <= collabDone) return;
-        collabDone = seq;
-        if (dbg() && !"visual".equals(via)) Log.i(NhGL.TAG, "collab via " + via + " #" + seq);
-        r.setCollab(s);
+    private void applyGlass(long seq, JellyGL.Scene s, String via) {
+        if (!active || seq <= glassDone) return;
+        glassDone = seq;
+        if (dbg() && !"visual".equals(via)) Log.i(NhGL.TAG, "glass via " + via + " #" + seq);
+        r.setGlass(s);
     }
 
     /** 接管 / 交还。接管时先让垫层显形、画出第一帧，再把 WebView 底色转透明（反过来会先露一下窗口底色） */
@@ -157,13 +141,16 @@ public final class NativeWall implements NhRenderer.Listener, SurfaceHolder.Call
         if (on == active) return;
         active = on;
         Log.i(NhGL.TAG, "wall active " + on);
+        if (on && dead) tellFailed();   // 用户又把开关打开了：再说一次
         if (on) {
             root.setVisibility(View.VISIBLE);
+            r.reannounce();
         } else {
             web.setBackgroundColor(webBg);
             root.setVisibility(View.GONE);
             setRunning(false);
-            r.setCollab(null);
+            r.setGlass(null);
+            r.forget();
         }
     }
 
@@ -180,7 +167,7 @@ public final class NativeWall implements NhRenderer.Listener, SurfaceHolder.Call
     public void onPause() { paused = true; r.setRunning(false); tilt.set(false); }
     public void onResume() {
         paused = false; r.setRunning(running); tilt.set(running && parallaxOn);
-        // 在后台那段网页不出帧，协作玻璃的最后几包可能没发出来：回到前台请它整包重发一次
+        // 在后台那段网页不出帧，玻璃的最后几包可能没发出来：回到前台请它整包重发一次
         if (active) host.js("window.__nh&&__nh.resync&&__nh.resync()");
     }
     public void release() { tilt.set(false); r.release(); }
@@ -194,6 +181,12 @@ public final class NativeWall implements NhRenderer.Listener, SurfaceHolder.Call
     }
 
     private static float px(JSONObject o, String k, float d) { return (float) (o.optDouble(k, 0) * d); }
+
+    /** 玻璃在这台机器上画不了：之后 nhWallVersion() 报 0（网页重载后直接当成不支持），已经开着的页面当场请它接回去 */
+    private volatile boolean dead;
+    public boolean dead() { return dead; }
+    @Override public void onGlassFailed() { dead = true; ui.post(this::tellFailed); }
+    private void tellFailed() { host.js("window.__nh&&__nh.fail&&__nh.fail()"); }
 
     // ———————————————————————————— Surface ————————————————————————————
     @Override public void surfaceCreated(SurfaceHolder holder) {}

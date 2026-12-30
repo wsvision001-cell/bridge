@@ -11,7 +11,7 @@ import { sanitizeName, sweepStaleParts } from '../runtime/paths.mjs';
 import { safeJoin, isPathInside, withinRoot } from '../runtime/http-file.mjs';
 import { recyclePaths } from '../runtime/recycle.mjs';
 import { authorizeProjectPath } from '../project-paths.mjs';
-import { INTERNAL_IDENTITY } from '../runtime/identity.mjs';
+import { INTERNAL_IDENTITY, requestActor } from '../runtime/identity.mjs';
 import { noteWrites, noteUserWrite, noteUnknownWrite } from '../collab/memory/index.mjs';
 import { guardedTarget, systemWriteViolation } from '../runtime/member-boundary.mjs';
 
@@ -26,15 +26,14 @@ import { guardedTarget, systemWriteViolation } from '../runtime/member-boundary.
 // 回执一律用换 cwd 之前的身份 ctx（scopeCtx 把它挂在 MEMORY_ID_CTX 上）：成员带 ws=<记忆目录> 保存时（记忆卡就这么存），
 // 换过的 ctx 边界就是记忆目录自己，会被记忆内核判成「整个工作空间」而拒掉、记成认不出是谁
 const MEMORY_ID_CTX = Symbol('memory.identityCtx');
-const ACTOR_RE = /^([a-z][a-z0-9-]{1,15}):([A-Za-z0-9_-]{8,100})$/;
 export function memoryReceipt(req, scopedCtx, paths) {
   try {
     const ctx = (scopedCtx && scopedCtx[MEMORY_ID_CTX]) || scopedCtx;
     const list = (Array.isArray(paths) ? paths : [paths]).filter((p) => typeof p === 'string' && p);
     if (!list.length || !ctx || !ctx.dataDir) return;
     if (!req || !req[INTERNAL_IDENTITY]) { noteUserWrite(ctx, list); return; }
-    const m = ACTOR_RE.exec(String(req.headers?.['x-bridge-actor'] || '').trim());
-    if (m && m[1] !== 'user') noteWrites(ctx, { agent: m[1], sid: m[2], files: list, via: 'op' });
+    const by = requestActor(req);
+    if (by && by.agent !== 'user') noteWrites(ctx, { agent: by.agent, sid: by.sid, files: list, via: 'op' });
     else noteUnknownWrite(ctx, list, { via: 'op' });
   } catch (e) { console.warn('[collab] 记忆回执出错（不影响这次保存）：', e?.message || e); }
 }
@@ -68,8 +67,8 @@ export function scopeCtx(ctx, rawWs, res) {
 // win32 的 path.relative 大小写不敏感，startsWith 不是。于是 src='Foo'、dst='foo/x'
 // 在 Windows 上明明是同一棵树，startsWith 却判成两处、把守卫整个放行——cpSync 会把
 // 目录往自己里面无限递归拷（实测 1 个文件 3 分钟长到 3049 个），而且 cpSync 是同步的，
-// 整台单线程服务在它跑完之前完全停止响应。文件路由对 user / 快照访客都开放，
-// 所以这是一条任何持链接的人都能打出来的「冻服务 + 撑爆磁盘」。
+// 整台单线程服务在它跑完之前完全停止响应。文件路由对 user 也开放，
+// 所以这是一条任何成员都能打出来的「冻服务 + 撑爆磁盘」。
 export function relPosition(fromDir, target) {
   const rel = path.relative(path.resolve(fromDir), path.resolve(target));
   if (rel === '') return 'same';
@@ -97,7 +96,7 @@ export function hiddenInList(ctx, name, rel) {
   return false;
 }
 
-// 没有命令行的身份（普通档成员、快照访客）不许往任何一段叫 .git 的路径写（.git 目录本身与 worktree 用的 .git 指针文件）：
+// 没有命令行的身份（普通档成员、插件沙箱）不许往任何一段叫 .git 的路径写（.git 目录本身与 worktree 用的 .git 指针文件）：
 // 工作台审阅、worktree、PR 会由服务端在他的目录里跑 git，仓库配置（core.fsmonitor、钩子、过滤器、凭据助手……）能让 git
 // 执行命令——服务端已用 member-boundary 的 gitInvocation 关掉能关的几项，过滤器这类没有总开关，最后一道防线是成员写不进 .git。
 // agent 那一侧由 gitInternalsViolation 挡住，这里挡上传 / 新建 / 改名 / 解压这一侧。没有 ctx 的调用方按保守默认算。

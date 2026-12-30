@@ -20,7 +20,6 @@
   import { onMdClick } from '../../lib/linkNav.js';
   import { cs, setClaudeSetting } from '../../lib/claudeSettings.svelte.js';
   import { openSettingsFromChat, canOpenSettingsFromChat } from '../../lib/settingsNav.svelte.js';
-  import { IS_CSNAP } from '../../lib/csnap.js';
   import { t as tt } from '../../lib/i18n.js';   // 本文件 whyBody 里有局部变量 t，翻译函数取别名
   import { bandIn, bandOut } from '../../lib/transitions.js';
 
@@ -34,13 +33,14 @@
   const pFrom = $derived(p ? (modelLabel(bareId(p.from)) || bareId(p.from) || 'This model') : '');
   const pTo = $derived(p ? (modelLabel(bareId(p.to)) || bareId(p.to) || 'the fallback model') : '');
   // CLI Hxe/Bv/jj：Opus 5.5 在 cyber/bio/frontier_llm 类别下有专属说明 + 「Edit and retry, or continue with X.」；
+  // Opus 5.6 的栅门比 5.5 更严（官方迁移说明），同一段说明照用。
   // 其余模型 cyber/bio 用「intentionally broad safeguards」句，别的类别用「safe, normal conversations」句。
   const OPUS55_TAIL = { cyber: ', which can sometimes flag non-cybersecurity work', bio: ', which can sometimes flag biology-research-adjacent work', frontier_llm: '' };
   const pCopy = $derived.by(() => {
     if (!p) return { body: '', recovery: '' };
     const cat = String(p.category || '').toLowerCase();
     const bare = String(p.from || '').toLowerCase().replace(/\[[^\]]+\]$/, '');
-    if (/^claude-opus-5-5(-\d{8})?$/.test(bare) && Object.hasOwn(OPUS55_TAIL, cat)) {
+    if (/^claude-opus-5-[56](-\d{8})?$/.test(bare) && Object.hasOwn(OPUS55_TAIL, cat)) {
       return {
         body: `${pFrom}'s safeguards flagged this session. You may be seeing this for the first time on an Opus model: ${pFrom} is more capable and has stronger safeguards as a result${OPUS55_TAIL[cat]}. We're improving these safeguards to reduce the amount of incorrectly flagged messages.`,
         recovery: `Edit and retry, or continue with ${pTo}.`,
@@ -119,11 +119,11 @@
   }
   function dismiss() { why = false; if (n) n.dismissed = true; }
 
-  // —— 不要自动切换模型 ——（快照访客改不了设置，不给）
+  // —— 不要自动切换模型 ——
   let switchOff = $state('');   // '' | 'busy' | 'done' | 'err'
   // 每条新的回退通知重新开始：上一条横条上点过的「已关闭」不带到下一条（期间设置可能又被打开了）
   $effect(() => { void n; switchOff = ''; });
-  const canOptOut = $derived(!IS_CSNAP && cs.values.switchModelsOnFlag === true);
+  const canOptOut = $derived(cs.values.switchModelsOnFlag === true);
   // 「已关闭」只在设置此刻确实是关着时才说（别处又打开了就不再显示过期的状态）
   const offShown = $derived(switchOff === 'done' && cs.values.switchModelsOnFlag !== true);
   async function stopAutoSwitch() {
@@ -136,7 +136,7 @@
   const canOpenSettings = canOpenSettingsFromChat;
   function openClaudeSettings() {
     dismiss();
-    openSettingsFromChat('claude');
+    openSettingsFromChat('agents/claude/chat@claude.switchModelsOnFlag');
   }
 </script>
 
@@ -171,7 +171,7 @@
           <span class="band-note">{tt('已关闭自动切换。')}</span>
           {#if canOpenSettings}<button type="button" class="lnk" onclick={openClaudeSettings}>{tt('打开设置')}</button>{/if}
         {:else if switchOff === 'err'}
-          <span class="band-note">{tt('关闭失败，请在「设置 › Claude」中修改。')}</span>
+          <span class="band-note">{tt('关闭失败，请在「设置 › Claude Code」中修改。')}</span>
           {#if canOpenSettings}<button type="button" class="lnk" onclick={openClaudeSettings}>{tt('打开设置')}</button>{/if}
         {:else if canOptOut}
           <button type="button" class="lnk" disabled={switchOff === 'busy'} onclick={stopAutoSwitch}>{tt('关闭自动切换模型')}</button>

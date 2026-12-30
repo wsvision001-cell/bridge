@@ -21,7 +21,9 @@ param(
   [string]$OutDir = '',
   # 公开发版仓库（publish-github.mjs 的 --repo，两边要一致）。安装包里随包走的扩展清单（installer\modules.json）
   # 只用这个仓库的 GitHub 下载地址做镜像，不带 build\mirrors.json 里的对象存储——见下面「功能扩展离线包」。
-  [string]$ReleaseRepo = 'Wode44398/bridge'
+  [string]$ReleaseRepo = 'Wode44398/bridge',
+  # 同一份安装脚本刚跑过覆盖升级回归、只是重打一次包时用
+  [switch]$SkipUpgradeTest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -150,6 +152,16 @@ if ($stageBuild) {
   } else {
     Write-Warning '没有功能扩展离线包（dist\modules\modules.json）——客户端更新时不会顺带更新扩展'
   }
+}
+
+# 覆盖升级的回归（约一分半）：装到一半失败必须能回到完整的旧版。装坏了用户自己修不了，所以每次出包都跑
+$upgradeTest = Join-Path $ClientRoot 'installer\upgrade.test.mjs'
+if (-not $SkipUpgradeTest -and (Test-Path -LiteralPath $upgradeTest)) {
+  Write-Host "`n  覆盖升级回归" -ForegroundColor Cyan
+  # 告诉它用哪个 ISCC：它自己找不到时会跳过，跳过也算通过
+  $env:BRIDGE_ISCC = $Iscc
+  try { & node --test --test-reporter=spec $upgradeTest } finally { Remove-Item Env:\BRIDGE_ISCC -EA SilentlyContinue }
+  if ($LASTEXITCODE) { throw '安装器的覆盖升级回归没过，不出包' }
 }
 
 Write-Host "`n  用 $Iscc 打包 $version" -ForegroundColor Cyan

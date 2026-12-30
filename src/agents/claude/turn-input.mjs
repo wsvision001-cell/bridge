@@ -45,7 +45,7 @@ function nativeImageBlocks(paths) {
 // 【字符串】时把本次 query 当单轮（isSingleUserTurn），出 result 后自动 endInput() 关
 // stdin——stdin 一关，CLI 进入收尾：权限通道（canUseTool 走同一条控制流）当场死掉
 //（后台子 agent 的 Write 报 "Tool permission request failed: AbortError: Stream closed"），
-// 后台任务在收尾宽限期后被杀、完成通知无人消费（08-27 快照会话「翻译干一半中断」事故）。
+// 后台任务在收尾宽限期后被杀、完成通知无人消费（「翻译干一半中断」事故）。
 // AsyncIterable 输入 SDK 不会自动关 stdin，但【生成器一结束输入流就耗尽 = stdin EOF】，
 // 效果等同（实验证实：后台任务在 result 后 5s 即被 stop）。所以 yield 完本轮消息后
 // 挂在 gate 上不结束：输入流保持开启，CLI 活着、权限通道活着、后台任务完成时 CLI 会
@@ -56,7 +56,15 @@ function nativeImageBlocks(paths) {
 // 探针实测（SDK 0.3.280）：推第二条 5s 内出 result，后台 shell 存活到跑完并触发 task-notification 轮。
 // deferFirst（新会话预热，见 parkSpare）：不先送第一条——CLI 照样起进程、做完初始化，停在等 stdin；
 // 第一条消息由接管时的 push() 送进来。
-export function makeTurnInput(text, blocks, deferFirst = false) {
+// who（消息出处，CLI 2.1.332 起自动模式按它认「是不是用户说的」）：
+//   'human'     真人在输入框里打的字 → origin:{kind:'human'}（官方要求宿主显式标；不标的消息按「出处不明」处理，
+//               过不了 CLI 里严格的 isHuman() 检查，自动模式也不会把它和 Claude 刚问的问题对上）；
+//   'synthetic' 服务端替别人送进正在跑的这一轮的话（会话间消息、子会话汇报、Auto-fix 的 CI 事件）→ isSynthetic:true，
+//               否则 Opus 4.8 起拉不到功能开关的会话（自定义 API 关了非必要流量）会把它当成用户的授权；
+//   null        不标（服务端替别的会话 / 定时任务 / 自动续跑开的新一轮，维持老行为）。旧版 CLI 认得这两个字段，带着无害。
+const whoFields = (who) => (who === 'human' ? { origin: { kind: 'human' } } : who === 'synthetic' ? { isSynthetic: true } : {});
+
+export function makeTurnInput(text, blocks, deferFirst = false, firstWho = null) {
   let release;
   let released = false;
   const gate = new Promise((r) => { release = r; });
@@ -64,14 +72,14 @@ export function makeTurnInput(text, blocks, deferFirst = false) {
   let wake = null;
   // priority（SDK 用户消息字段）：'next' = 插话——CLI 不等这一轮结束，做完手头这一步就读到它
   //（command_lifecycle 帧 queued → started → completed，result 的 user_message_uuids 带回 uuid）。
-  const userMsg = (t, b, uuid, priority) => {
+  const userMsg = (t, b, uuid, priority, who) => {
     const content = [];
     if (t) content.push({ type: 'text', text: t });
     content.push(...(b || []));
-    return { type: 'user', parent_tool_use_id: null, message: { role: 'user', content }, ...(uuid ? { uuid } : {}), ...(priority ? { priority } : {}) };
+    return { type: 'user', parent_tool_use_id: null, message: { role: 'user', content }, ...(uuid ? { uuid } : {}), ...(priority ? { priority } : {}), ...whoFields(who) };
   };
   async function* stream() {
-    if (!deferFirst) yield userMsg(text, blocks);
+    if (!deferFirst) yield userMsg(text, blocks, undefined, undefined, firstWho);
     // 保持输入流开启（见上）。release 前 CLI 不会因 stdin EOF 进入收尾；期间 push 的消息逐条送出。
     while (!released) {
       while (queue.length && !released) yield queue.shift();
@@ -83,9 +91,9 @@ export function makeTurnInput(text, blocks, deferFirst = false) {
   return {
     stream: stream(),
     release: () => { released = true; release(); if (wake) wake(); },
-    push(t, b, uuid, priority) {
+    push(t, b, uuid, priority, who) {
       if (released) return false;
-      queue.push(userMsg(t, b, uuid, priority));
+      queue.push(userMsg(t, b, uuid, priority, who));
       if (wake) wake();
       return true;
     },

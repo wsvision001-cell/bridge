@@ -15,6 +15,7 @@
 // - 会话：session_meta.source 是 { subagent: … }（子线程、guardian 审查）的不算，其余在第一条用量的小时计 1。
 import { readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { readTail } from './tail.mjs';
 import { forEachLine, forEachLineZstd } from '../jsonl-lines.mjs';
 import { cellBook, hourOf, nonNeg } from './cells.mjs';
 
@@ -51,7 +52,7 @@ export const codexSource = {
     }
     return [...best.values()];
   },
-  summarize: (file) => summarizeCodex(file),
+  summarize: (file, cand, state) => summarizeCodex(file, state, cand.side),
 };
 
 const isSubagentSource = (src) => !!src && typeof src === 'object' && 'subagent' in src;
@@ -68,20 +69,24 @@ function convert(u) {
 }
 const isZero = (u) => !nonNeg(u?.input_tokens) && !nonNeg(u?.output_tokens);
 
-export async function summarizeCodex(file) {
+// side(会话, 型号, 毫秒)：见 claude.mjs
+export async function summarizeCodex(file, state, side = null) {
+  const data = state?.data || {};
   const book = cellBook();
-  let ownId = null, sub = false, forked = false, metaMs = NaN;
-  let model = null;
-  const turnModel = new Map();
-  const responses = new Set();
-  let recordSinceCount = false, sawRecord = false, prevTotal = null;
-  const add = (hour, m, u) => {
+  for (const c of data.sum?.c || []) book.add(...c);
+  if (data.sum?.s) book.start(...data.sum.s);
+  let { ownId = null, sub = false, forked = false, metaMs = null, model = null,
+    recordSinceCount = false, sawRecord = false, prevTotal = null } = data;
+  const turnModel = new Map(data.turnModel);
+  const responses = new Set(data.responses);
+  const add = (hour, m, u, at) => {
     const [i, cr, cw, o] = convert(u);
-    book.add(hour, m, i, cr, cw, o, 1);
-    if (!sub) book.start(hour, m);
+    const who = side && ownId ? side(ownId, '', Date.parse(at)) : '';
+    book.add(hour, m, i, cr, cw, o, 1, who);
+    if (!sub) book.start(hour, m, who);
   };
   const reader = file.endsWith('.zst') ? forEachLineZstd : forEachLine;
-  await reader(file, (text) => {
+  const visit = (text) => {
     if (!WANT.some((w) => text.includes(w))) return;
     let r;
     try { r = JSON.parse(text); } catch { return; }
@@ -107,7 +112,7 @@ export async function summarizeCodex(file) {
       sawRecord = true;
       const hour = hourOf(r.timestamp);
       if (hour == null || !p.usage) return;
-      add(hour, (p.turn_id && turnModel.get(p.turn_id)) || model || 'unknown', p.usage);
+      add(hour, (p.turn_id && turnModel.get(p.turn_id)) || model || 'unknown', p.usage, r.timestamp);
       return;
     }
     if (r.type === 'event_msg' && p.type === 'token_count') {
@@ -123,8 +128,13 @@ export async function summarizeCodex(file) {
       if (forked && !sawRecord && ms - metaMs < FORK_REPLAY_MS) return;
       const hour = hourOf(ms);
       if (hour == null) return;
-      add(hour, model || 'unknown', info.last_token_usage);
+      add(hour, model || 'unknown', info.last_token_usage, r.timestamp);
     }
-  });
-  return book.done();
+  };
+  if (state) await readTail(file, state, visit);
+  else await reader(file, visit);
+  const sum = book.done();
+  if (state) state.data = { ownId, sub, forked, metaMs, model, recordSinceCount, sawRecord, prevTotal,
+    turnModel: [...turnModel], responses: [...responses], sum };
+  return sum;
 }

@@ -94,6 +94,8 @@ test('lookupModelContextLimit：实时表优先于兜底表，兼容别名，未
   assert.equal(lookupModelContextLimit('gemini-4-neon', { liveLimits: live }), 900000);
   assert.equal(lookupModelContextLimit('gemini-3-8-flash', { liveLimits: live }), 256000);
   assert.equal(lookupModelContextLimit('claude-opus-4-6-thinking', { liveLimits: null }), 160000);
+  assert.equal(lookupModelContextLimit('gemini-helium', { liveLimits: null }), 512000);
+  assert.equal(lookupModelContextLimit('gemini-helium-tiered-high', { liveLimits: null }), 512000);
   assert.equal(lookupModelContextLimit('gpt-oss-120b-medium', { liveLimits: null }), 80000);
   assert.equal(lookupModelContextLimit('brand-new-unknown-model', { liveLimits: live }), null);
 });
@@ -172,13 +174,13 @@ test('AcpClient：实时 usage_update 与切换模型时同步把 size 换成模
     });
     const usageEvts = events.filter((e) => e.type === 'usage');
     assert.ok(usageEvts.length > 0);
-    assert.equal(usageEvts[usageEvts.length - 1].size, 512000);
-    assert.equal(res.contextUsage?.size, 512000);
+    assert.equal(usageEvts[usageEvts.length - 1].size, 786432);
+    assert.equal(res.contextUsage?.size, 786432);
 
     // 切到 Gemini 3.8 Flash，setConfigOption 返回的 usage 立刻刷新为 256k
     const switched = await client.setConfigOption(res.sessionId, 'model', 'gemini-3.8-flash', { cwd: dir });
     assert.equal(switched.model, 'gemini-3.8-flash');
-    assert.equal(switched.usage?.size, 256000);
+    assert.equal(switched.usage?.size, 917504);
 
     // 切到 Claude Opus 4.6 (Thinking)，立刻刷新为 160k
     const switchedClaude = await client.setConfigOption(res.sessionId, 'model', 'claude-opus-4-6-thinking', { cwd: dir });
@@ -288,7 +290,7 @@ test('AcpClient：磁盘快读预热会话后未挂载即切模型，也能保�
 
     const switched = await client.setConfigOption(snap.sessionId, 'model', 'gemini-3.8-flash', { cwd: dir });
     assert.equal(switched.usage?.used, 313516);
-    assert.equal(switched.usage?.size, 256000);
+    assert.equal(switched.usage?.size, 917504);
   } finally {
     client.shutdown();
   }

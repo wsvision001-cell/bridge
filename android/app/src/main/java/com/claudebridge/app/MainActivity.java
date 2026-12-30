@@ -67,7 +67,7 @@ public class MainActivity extends Activity {
     private static final int FILE_CHOOSER = 1001;
     private static final int LOCAL_PICK = 1003;   // SAF 选「本地工作空间」根文件夹
     private static final int UPLOAD_PICK = 1013;  // 工作空间「上传文件」：原生选文件 → UploadService
-    private static final int TONE_PICK = 1014;    // 设置 › 通用 › 通知 › 提示音 › 手机铃声：系统铃声选择器
+    private static final int TONE_PICK = 1014;    // 设置 › 通知 › 提示音 › 手机铃声：系统铃声选择器
     // 点会话消息通知进来、页面还没起好时先记下要打开的会话（网页 initNotices 经 takeOpenSession 取走）
     private static volatile String pendingOpenSession = null;
     // 选择器打开期间 Activity 可能被重建：上传参数放静态字段，回来时照样接得上
@@ -677,6 +677,7 @@ public class MainActivity extends Activity {
         // 前端 store.js 优先读它，绕开 WebView localStorage 在某些 ROM 上被清的问题。
         store = new NativeStore(getSharedPreferences("bridge", MODE_PRIVATE));
         web.addJavascriptInterface(store, "AndroidStore");
+        PerfWatch.ensure(this);
 
         // 工作区协同：整窗截屏桥（agent 的 workspace.screenshot 手机端路径）。PixelCopy 走
         // 窗口合成像素（硬件加速 WebView 照样截得到），异步回 JS：__bridgeShotDone(token, dataUrl|null)。
@@ -1195,6 +1196,7 @@ public class MainActivity extends Activity {
     /** 主页上的触摸也交给壁纸搅动（网页版月尘在整页捕获阶段听指针：落在图标、Dock 上的也算），不吞事件 */
     @Override public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
         if (nw != null) nw.touch(ev);
+        PerfWatch.touch();
         return super.dispatchTouchEvent(ev);
     }
 
@@ -2991,8 +2993,12 @@ public class MainActivity extends Activity {
         }
 
         // —— 原生壁纸（nh/NativeWall）——
-        /** 3 = 原生壁纸垫层 + 协作通览玻璃（nhCollab）；2 = 只有垫层；旧 apk 没有这个方法，网页照旧自己画壁纸 */
-        @JavascriptInterface public int nhVersion() { return com.claudebridge.app.nh.NativeWall.supported() ? 3 : 0; }
+        /**
+         * 4 = 原生壁纸垫层 + 主页的玻璃（nhGlass）；没有这个方法或报 0 时，网页自己画壁纸。
+         * 不叫 nhVersion：这个对象会注入所有帧（样稿预览里套了几层的也有），以前打包的界面样稿带着整份主页代码，
+         * 认到 nhVersion 就会来开关真的壁纸层。换了名字，它们只当这台不支持，在预览里自己画
+         */
+        @JavascriptInterface public int nhWallVersion() { return com.claudebridge.app.nh.NativeWall.supported() && !(nw != null && nw.dead()) ? 4 : 0; }
         @JavascriptInterface public void nhSync(String json) {
             if (json == null || json.length() > 200_000 || !com.claudebridge.app.nh.NativeWall.supported()) return;
             runOnUiThread(() -> { com.claudebridge.app.nh.NativeWall w = nw(); if (w != null) w.sync(json); });
@@ -3002,13 +3008,23 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> { if (on || nw != null) { com.claudebridge.app.nh.NativeWall w = nw(); if (w != null) w.setActive(on); } });
         }
         @JavascriptInterface public void nhRun(boolean on) { runOnUiThread(() -> { if (nw != null) nw.setRunning(on); }); }
-        @JavascriptInterface public void nhSlab(String json) { if (json != null && json.length() < 2000) runOnUiThread(() -> { if (nw != null) nw.slab(json); }); }
         @JavascriptInterface public void nhMorph(String json) { if (json != null && json.length() < 2000) runOnUiThread(() -> { if (nw != null) nw.morph(json); }); }
-        /** 协作通览的玻璃：动画期间每帧一次，在这个线程解析、直接交给渲染线程（不绕 UI 线程） */
-        @JavascriptInterface public void nhCollab(String json) {
-            com.claudebridge.app.nh.NativeWall w = nw;
-            if (json != null && json.length() < 200_000 && w != null) w.collab(json);
+        /** 主页的玻璃：动画期间每帧一次。在这个线程解析，再到 UI 线程交接——接管（nhActive）也在那边排队，先接管后收包，头一包不会丢 */
+        @JavascriptInterface public void nhGlass(String json) {
+            if (json == null || json.length() > 200_000) return;
+            final Object p = com.claudebridge.app.nh.NativeWall.parseGlass(json);
+            if (p != null) runOnUiThread(() -> { if (nw != null) nw.glass(p); });
         }
+
+        // —— 性能监控（PerfWatch；网页那半边在 web/src/lib/perf/）——
+        /** {on, since, fgMs, sentAt, err}；旧 App 没有这个方法，设置里就不出这一项 */
+        @JavascriptInterface public String perfState() { return PerfWatch.state(MainActivity.this); }
+        @JavascriptInterface public void perfSet(boolean on) {
+            PerfWatch.setOn(MainActivity.this, on);
+            if (on) runOnUiThread(() -> { if (inForeground) PerfWatch.foreground(MainActivity.this, web, true); });
+        }
+        /** 换了画面：新画面的名字 + 上一种画面攒下的数据 */
+        @JavascriptInterface public void perfScene(String scene, String web) { PerfWatch.scene(scene, web); }
 
         // —— 原生视频播放器（vp/）：接口约定 docs/native-video-player.md ——
         /** 1 = 有原生播放器（Android 7+ 都有）；旧 apk 没有这个方法，网页照旧自己播 */
@@ -3635,6 +3651,7 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         inForeground = false;
+        PerfWatch.foreground(this, web, false);
         if (nw != null) nw.onPause();
         if (scanCam != null) scanCam.pause();   // 相机让出来（切后台、选相册图），回来 onResume 再开
         // 把 cookie 落盘，免得划掉 app（进程被杀）时丢登录。
@@ -3645,6 +3662,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         inForeground = true;
+        PerfWatch.foreground(this, web, true);
         syncPipAuto();
         if (nw != null) nw.onResume();
         if (scanCam != null) scanCam.resume();

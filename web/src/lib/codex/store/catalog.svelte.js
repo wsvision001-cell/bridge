@@ -10,7 +10,8 @@ import { tr } from '../../i18n.js';
 import { codexApi } from '../api.js';
 import { visibleCodexAccounts } from '../settings-logic.js';
 import { normTier, effectiveTier } from '../../speedTier.js';
-import { codex } from './state.svelte.js';
+import { codex, current } from './state.svelte.js';
+import { codexPrefs } from '../prefs.svelte.js';
 
 const SEL_KEY = 'bridge-codex-selection';
 
@@ -42,6 +43,7 @@ export function modelGroups() {
     id: x.id, name: x.displayName || x.id, desc: x.description || '',
     efforts: sortEfforts((x.supportedReasoningEfforts || []).map((e) => e.effort)),
     defEffort: x.defaultReasoningEffort || '',
+    ultraBase: x.ultraBase,
     speeds: (x.serviceTiers || []).some((s) => s.id === 'priority') ? ['fast'] : [],
     ctx: x.contextWindow || null,
     // 能不能直接听语音（Codex 目录里的 inputModalities）：输入栏据此出语音键
@@ -63,7 +65,8 @@ export function modelGroups() {
     const items = (s.models || []).map((x) => ({
       id: x.id, name: x.label || x.model, desc: '',
       efforts: sortEfforts(Array.isArray(x.efforts) && x.efforts.length ? x.efforts.map((e) => (typeof e === 'string' ? e : e?.id || e?.value)) : ['medium']),
-      defEffort: '', speeds: hubSpeeds(x.speeds), ctx: x.contextWindow || null, ctxGuess: !!x.contextGuess,
+      defEffort: x.effortDefault || '', speeds: hubSpeeds(x.speeds), ctx: x.contextWindow || null, ctxGuess: !!x.contextGuess,
+      audio: Array.isArray(x.inputModalities) && x.inputModalities.includes('audio'),
       accounts: [], isDefault: !!x.isDefault, hub: true, service: s.service, shared: !!s.shared,
       // 本机模型（插件标了 local）：此刻加载没有，菜单行小字写「已加载 / 用时加载」
       ...(x.local ? { local: true, loaded: !!x.loaded } : {}),
@@ -97,23 +100,41 @@ export function speedOf(m = findModel(codex.model)) {
   return effectiveTier(codex.speed, m?.speeds);
 }
 
+// 同一份投影供滑杆、输入栏和发送使用。只切换布局不写回历史，也不抢占下一轮的手动选择。
+export function powerOf(m = findModel(codex.model)) {
+  const all = m?.efforts || [];
+  const split = codexPrefs.splitUltra && all.includes('ultra') && all.some(e => e !== 'ultra' && e !== 'persistent');
+  const efforts = split ? all.filter(e => e !== 'ultra') : all;
+  const native = codex.effort === 'ultra';
+  const effort = split && native
+    ? [m.ultraBase, 'xhigh', 'max', m.defEffort, ...efforts].find(e => e !== 'persistent' && efforts.includes(e))
+    : codex.effort;
+  return { efforts, effort, split, checked: split && (native || codex.ultra) };
+}
+
 function saveSelection() {
-  try { localStorage.setItem(SEL_KEY, JSON.stringify({ model: codex.model, effort: codex.effort, speed: codex.speed })); } catch {}
+  try { localStorage.setItem(SEL_KEY, JSON.stringify({ model: codex.model, effort: codex.effort, ultra: codex.ultra, speed: codex.speed })); } catch {}
 }
 
 /** 选模型 / 强度 / 速度档（选择器里点的）。会记住，下次新线程默认用它。
  *  speed 记的是想要的档：换到没有这一档的型号不清，换回来照旧（显示与发送走 speedOf）。 */
-export function selectModel({ model, effort, speed } = {}) {
+export function selectModel({ model, effort, speed, ultra } = {}) {
+  const prev = powerOf();
   if (model !== undefined) codex.model = model;
   const m = findModel(codex.model);
-  if (effort !== undefined) codex.effort = effort;
-  codex.effort = clampEffort(m, codex.effort);
+  codex.effort = clampEffort(m, effort ?? prev.effort);
+  codex.ultra = powerOf(m).split && (ultra ?? prev.checked);
   if (speed !== undefined) codex.speed = normTier(speed);
+  // picked：在这条线程上亲手点过的那个型号。只拨了强度时，型号可能是目录里找不到原型号的兜底，不能据此把会话迁到另一边（run 的 crossing）
+  const th = current();
+  th.pendingSelection = { model: codex.model, effort: codex.effort, ultra: codex.ultra, serviceTier: codex.speed, picked: model !== undefined ? codex.model : th.pendingSelection?.picked || '' };
   saveSelection();
 }
 
 /** 目录到了 / 换了：没选过就用上次的，上次的不在目录里就用目录默认。 */
 export function settleSelection() {
+  // 目录有时晚于历史到达，之前找不到型号时在这里再恢复一次。
+  if (restoreSelection(current())) return;
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem(SEL_KEY) || '{}'); } catch {}
   const groups = modelGroups();
@@ -121,21 +142,27 @@ export function settleSelection() {
   if (!all.length) return;
   const pick = (id) => all.find((x) => x.id === id);
   let m = pick(codex.model) || pick(saved.model) || all.find((x) => x.isDefault && !x.hub) || all[0];
+  if (!codex.model && m.id === saved.model) codex.ultra = saved.ultra === true;
   codex.model = m.id;
   codex.effort = clampEffort(m, codex.effort || saved.effort || m.defEffort);
+  if (!m.efforts.includes('ultra')) codex.ultra = false;
   // 想要的档：这次会话里选过就留着；没选过取上次记的（老版本存的 fast: true 当 Fast）
   codex.speed = codex.speed !== 'standard' ? normTier(codex.speed) : normTier(saved.speed, saved.fast === true);
 }
 
-/** 打开旧线程：选择器回到这条线程上一轮实际用的（session.last）。 */
-export function restoreFromLast(last) {
+/** 选择器全页共用，迟到的后台线程只能更新自己的缓存。 */
+export function restoreSelection(th) {
+  if (!th || th.id !== codex.sessionId) return;
+  const last = th.pendingSelection || th.last;
   if (!last?.model) return;
   const m = findModel(last.model);
   if (!m) return;
   codex.model = m.id;
   codex.effort = clampEffort(m, last.effort || codex.effort);
+  codex.ultra = last.ultra === true && m.efforts.includes('ultra');
   // 上一轮记的是生效的档（'fast' / 'ultrafast'；老会话记的是 'priority'）。型号没有速度档时不动想要的档
   if (m.speeds?.length) codex.speed = normTier(last.serviceTier === 'priority' ? 'fast' : last.serviceTier);
+  return true;
 }
 
 export async function loadModels() {
@@ -182,7 +209,7 @@ export async function loadPool() {
 }
 
 export function activeAccount() {
-  const list = visibleCodexAccounts(codex.pool?.accounts);
+  const list = visibleCodexAccounts(codex.pool?.accounts, codex.pool?.activeId);
   const id = codex.pool?.activeId || '';
   return list.find((a) => a.id === id) || list[0] || null;
 }

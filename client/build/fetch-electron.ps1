@@ -69,6 +69,30 @@ Move-Item -LiteralPath $exe -Destination $target -Force
 # 发通知时 Electron 还会在开始菜单根目录自建一张 Electron.lnk。
 & (Join-Path $PSScriptRoot 'set-exe-version.ps1') -Exe $target -ProductName $ProductName
 
+# ── 运行时瘦身：裁剪无用语言包与默认欢迎包 ──
+# 客户端界面仅支持简体中文与英文（保留 zh-TW / en-GB 兜底），裁掉其余 50+ 个语言包可立省 ~45MB 磁盘与安装包负载
+$localesDir = Join-Path $Out 'locales'
+if (Test-Path -LiteralPath $localesDir) {
+  $keepLocales = @('zh-CN.pak', 'zh-TW.pak', 'en-US.pak', 'en-GB.pak')
+  $removedLocales = 0
+  $savedBytes = 0L
+  foreach ($pak in @(Get-ChildItem -LiteralPath $localesDir -File -ErrorAction SilentlyContinue)) {
+    if ($keepLocales -notcontains $pak.Name) {
+      $savedBytes += $pak.Length
+      Remove-Item -LiteralPath $pak.FullName -Force -ErrorAction SilentlyContinue
+      $removedLocales++
+    }
+  }
+  if ($removedLocales -gt 0) {
+    Write-Host ("  裁剪 Electron 语言包：移除 {0} 个，省下 {1} MB" -f $removedLocales, [math]::Round($savedBytes / 1MB, 1)) -ForegroundColor DarkGray
+  }
+}
+# 应用代码直接打包为 resources\app.asar，官方自带的欢迎示例 default_app.asar 永远走不到且易引发目录文件锁
+$defaultAsar = Join-Path $Out 'resources\default_app.asar'
+if (Test-Path -LiteralPath $defaultAsar) {
+  Remove-Item -LiteralPath $defaultAsar -Force -ErrorAction SilentlyContinue
+}
+
 # 核对自带 Node：低于 24.16.0 就是 libuv 缺陷版本，宁可出包失败
 $prevRunAsNode = $env:ELECTRON_RUN_AS_NODE
 $env:ELECTRON_RUN_AS_NODE = '1'

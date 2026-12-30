@@ -18,8 +18,10 @@ export const NATIVE_VENDORS = Object.freeze([
     hosts: [host('api.anthropic.com')], envKey: ['ANTHROPIC_API_KEY'], envBase: [],
     models: [
       M('claude-fable-5-2', 'Fable 5.2', 1_000_000, 128_000, true),
+      M('claude-opus-5-6', 'Opus 5.6', 1_000_000, 128_000, true),
       M('claude-opus-5-5', 'Opus 5.5', 1_000_000, 128_000, true),
       M('claude-opus-5', 'Opus 5', 1_000_000, 128_000, true),
+      M('claude-sonnet-5-6', 'Sonnet 5.6', 1_000_000, 128_000, true),
       M('claude-sonnet-5-5', 'Sonnet 5.5', 1_000_000, 128_000, true),
       M('claude-opus-4-8', 'Opus 4.8', 1_000_000, 128_000, true),
       M('claude-opus-4-7', 'Opus 4.7', 1_000_000, 128_000, true),
@@ -91,6 +93,7 @@ export const NATIVE_VENDORS = Object.freeze([
     id: 'gemini', family: 'google', name: 'Gemini', protocol: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     hosts: [host('generativelanguage.googleapis.com')], envKey: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'], envBase: ['GEMINI_BASE_URL'],
     models: [
+      M('gemini-helium', 'Gemini Helium', 1_048_576, 65_536, true),
       M('gemini-4-neon', 'Gemini 4 Neon', 1_048_576, 65_536, true),
       M('gemini-4-hydrogen', 'Gemini 4 Hydrogen', 1_048_576, 65_536, true),
       M('gemini-4-argon', 'Gemini 4 Argon', 1_048_576, 32_768, true),

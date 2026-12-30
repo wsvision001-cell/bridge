@@ -14,6 +14,7 @@ process.env.BRIDGE_PLUGINS_DIR = path.join(tmp, 'plugins');
 const { kernel } = await import('./state.mjs');
 const { installMixins } = await import('./host.mjs');
 const CT = await import('./claude-tools.mjs');
+const { cliCompatArgs } = await import('../runtime/claude-cli.mjs');
 const CM = await import('../runtime/claude-modes.mjs');
 const chat = await import('./chat.mjs');
 const { recordChatPrefs } = await import('../runtime/chat-prefs.mjs');
@@ -59,7 +60,7 @@ test('菜单清单按身份过滤；形态 = mode:<插件>/<模式>；插件停�
   assert.equal(host[0].labelEn, 'Blank');
   assert.equal(host[0].icon, 'M4 2h8v12H4z');
   assert.deepEqual(CM.runModesFor(MEMBER).filter((m) => m.plugin === id).map((m) => m.label), ['共享'], 'who 缺省只给主机本人');
-  assert.deepEqual(CM.runModesFor({ ...HOST, snap: { token: 't' } }), [], '快照访客没有');
+  assert.deepEqual(CM.runModesFor({ ...HOST, snap: { token: 't' } }), [], '插件沙箱没有');
   assert.ok(CM.modeFor(HOST, shape));
   assert.equal(CM.modeFor(MEMBER, shape), null);
   assert.equal(CM.isModeShape(shape), true);
@@ -170,7 +171,8 @@ test('cleanQueryOptions：自定义提示词、工具清单、只留给的 MCP�
   assert.equal('plugins' in o, false);
   assert.equal('agents' in o, false);
   assert.deepEqual(o.allowedTools, ['mcp__mine__a']);
-  assert.deepEqual(o.extraArgs, { 'no-chrome': null });
+  // 净室同样带续接别的账号会话的兼容参数（只给认得它的 CLI 版本带，见 runtime/claude-cli.mjs cliCompatArgs）
+  assert.deepEqual(o.extraArgs, { 'no-chrome': null, ...cliCompatArgs() });
   assert.equal(o.env.CLAUDE_CODE_OAUTH_TOKEN, 't');
   for (const k of ['CLAUDE_CODE_DISABLE_CLAUDE_MDS', 'CLAUDE_CODE_DISABLE_AUTO_MEMORY', 'CLAUDE_CODE_DISABLE_ATTACHMENTS']) assert.equal(o.env[k], '1', k);
   assert.equal(o.env.CLAUDE_CODE_HARBOR_KITE, '0', 'Claude Code 跨会话通道关掉：别的会话看不到、发不进来');

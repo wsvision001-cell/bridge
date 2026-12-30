@@ -8,12 +8,30 @@ const os = require('node:os');
 const path = require('node:path');
 const { Readable } = require('node:stream');
 const { pipeline: streamPipeline } = require('node:stream/promises');
-const updateDownload = require('./update-download.cjs');
-// 更新不把自己踢下线（S1-5）：等空闲装、装完自动拉起、远程更新的取舍、确认框文案（ut）——纯逻辑在 update-gate.cjs
-const updateGate = require('./update-gate.cjs');
+function lazyObject(loader) {
+  let mod = null;
+  const get = () => (mod || (mod = loader()));
+  return new Proxy({}, {
+    get(_target, prop) {
+      const m = get();
+      const v = m[prop];
+      return typeof v === 'function' ? v.bind(m) : v;
+    },
+  });
+}
+
+const updateDownload = lazyObject(() => require('./update-download.cjs'));
+// 更新不把自己踢下线（S1-5）：等空闲装、装完自动拉起、远程更新的取舍、确认框文案（ut）——纯逻辑在 update-gate.cjs（按需懒加载）
+const updateGate = lazyObject(() => require('./update-gate.cjs'));
 const { getLru, setLru } = require('./bounded-map.cjs');
+const { createDownloadGuard, createFailureNotifier, expectedBodyBytes } = require('./downloads.cjs');
 const { appendRotatingLog } = require('./rotating-log.cjs');
-const { createCdpProxy } = require('./cdp-proxy.cjs');
+const createCdpProxy = (...args) => require('./cdp-proxy.cjs').createCdpProxy(...args);
+const createLayeredInput = (...args) => require('./layered-input.cjs').createLayeredInput(...args);
+const { wireSelectPicker, isPopupTexture } = require('./layered-popup.cjs');
+const { loadWin32Native } = require('./win32-native.cjs');
+const { queryFastAdminStatus } = require('./fast-admin-status.cjs');
+const { createAgentStream } = require('./agent-stream.cjs');
 const { createTrayMenu, toNativeTemplate } = require('./tray-menu.cjs');
 const { createPageWindowManager, pageKeyForAgentFunc, syncMainBackgroundThrottling } = require('./page-windows.cjs');
 // 界面语言（简体中文默认 / English）：t(中文原文) 按当前语言出文案。机制与本地页面怎么接见 i18n.cjs 顶部。
@@ -147,6 +165,9 @@ app.setPath('userData', NATIVE_PROFILE);
 // 旧版留下的 DevToolsActivePort 顺手删掉，别让人以为端口还在。
 try { fs.rmSync(path.join(NATIVE_PROFILE, 'DevToolsActivePort'), { force: true }); } catch {}
 if (macShell.windowsSwitches()) app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+// 本机 bridge 走 HTTP/1.1。总线、对话和工作区的长连接占满同源 6 个槽后，
+// 新窗口连文档都请求不到。仅放宽回环地址，外部站点仍用 Chromium 默认限制。
+app.commandLine.appendSwitch('ignore-connections-limit', '127.0.0.1,localhost');
 // 视频不走 DirectComposition 硬件叠加层（MPO）：NVIDIA 高刷 / 带鱼屏上窗口内放视频时，叠加层切换会让整块屏幕闪黑
 // （Edge 有驱动侧应用配置兜着不闪，我们的 exe 没有）。代价只是视频多一次合成拷贝；BRIDGE_VIDEO_OVERLAY=1 可恢复。
 if (macShell.windowsSwitches() && process.env.BRIDGE_VIDEO_OVERLAY !== '1') app.commandLine.appendSwitch('disable-direct-composition-video-overlays');
@@ -347,7 +368,7 @@ const {
   notificationFor: agentNotificationFor,
   summary: agentSummary,
 } = require('./agent-watch.cjs');
-const { badgeIcon } = require('./badge-icon.cjs');
+const badgeIcon = (...args) => require('./badge-icon.cjs').badgeIcon(...args);
 const shortcutSpec = require('./shortcuts.cjs');
 // 设备能力在各平台上的差异（终端体检、桌面操控的按平台实现、可接管的浏览器）都在 platform/ 下
 const platformPty = require('./platform/pty-support.cjs');
@@ -356,13 +377,13 @@ const webBridgeBrowserList = require('./platform/web-bridge-browsers.cjs');
 const serverProcess = require('./server-process.cjs');
 const keepOnline = require('./keep-online.cjs');
 const autostartLib = require('./autostart.cjs');
-const { createDirSizer } = require('./dir-size.cjs');
-const { createFileClipboard } = require('./file-clipboard.cjs');
-const { openCompressWizard } = require('./compress-wizard.cjs');
+const openCompressWizard = (...args) => require('./compress-wizard.cjs').openCompressWizard(...args);
 const { createLocalPcIndicator } = require('./local-pc-indicator.cjs');
 
-const dirSizer = createDirSizer();
-const fileClipboard = createFileClipboard();
+let _dirSizer = null;
+const dirSizer = lazyObject(() => (_dirSizer || (_dirSizer = require('./dir-size.cjs').createDirSizer())));
+let _fileClipboard = null;
+const fileClipboard = lazyObject(() => (_fileClipboard || (_fileClipboard = require('./file-clipboard.cjs').createFileClipboard())));
 
 function loadJson(file, fallback = {}) {
   try {
@@ -428,6 +449,7 @@ function saveServerChoice(server) {
   forgetPrimaryRoot();
   macWindows.onWindowsChanged();
   macSecureOrigins.noteOriginChanged(serverOrigin());
+  agentStream?.reset();
   return Boolean(ok);
 }
 
@@ -747,7 +769,7 @@ async function askLocalPcAppConsent(app, action, who = {}) {
     if (who.title) lines.push(t('来自会话「{title}」。', { title: who.title }));
     lines.push(sensitive
       ? t('此程序属于密码管理、系统安全或凭据类，仅可按会话授权。「本会话允许」：此会话 1 小时内不再询问。')
-      : t('「本会话允许」：此会话 1 小时内不再询问。「始终允许」：此后操作该程序不再询问，可在「设置 › 设备」中移除。'));
+      : t('「本会话允许」：此会话 1 小时内不再询问。「始终允许」：此后操作该程序不再询问，可在「设置 › 让 agent 操作此电脑」中移除。'));
     const buttons = sensitive ? [t('本会话允许'), t('拒绝')] : [t('本会话允许'), t('始终允许'), t('拒绝')];
     const r = await dialog.showMessageBox(parent, {
       type: 'question',
@@ -1438,13 +1460,21 @@ function createDevice() {
 // 这台电脑托管着本机服务端时只走「空闲时更新 + 自动回来」（不打断任何人的对话）；用临时地址时直接拒绝——服务端一重启
 // 快速隧道就换地址，发起更新的人在外面就再也连不回来（update-gate.cjs 的 remoteDecision）。
 let remoteUpdateBusy = false;
+let updateSettling = false;   // 上次的安装器可能还在跑，等它的回执（见 reconcileInstall）
+// 更新是不是正忙着：只认本进程内存里的标记，不认落盘的 updateState.state（见 update-gate.cjs 的 updateBusy）
+function updateBusyNow({ remoteBusy = false } = {}) {
+  return updateGate.updateBusy({ downloading: downloadFlight.active, remoteBusy, pendingInstall, installLaunching, settling: updateSettling, state: updateState.state });
+}
 async function remoteUpdate() {
   if (!macShell.selfUpdates()) return { status: 'unsupported', reason: macShell.remoteUpdateRefusal() };
   if (isAttach()) return { status: 'unsupported', reason: t('此客户端连接的是本机工程，随工程一并更新') };
   // 已在下载 / 等对话跑完 / 交接安装：回原因（控制台原样显示，别只剩一个英文 busy）
-  if (remoteUpdateBusy || pendingInstall || installLaunching || ['waiting-idle', 'handing-off'].includes(updateState.state)) {
-    return { status: 'busy', reason: updateState.state === 'waiting-idle' ? updateGate.ut('该电脑已在等待对话完成后安装更新') : updateGate.ut('该电脑正在下载或安装更新') };
-  }
+  const busyReply = () => {
+    const busy = updateBusyNow({ remoteBusy: remoteUpdateBusy });
+    return busy && { status: 'busy', reason: busy === 'waiting' ? updateGate.ut('该电脑已在等待对话完成后安装更新') : updateGate.ut('该电脑正在下载或安装更新') };
+  };
+  const busy = busyReply();
+  if (busy) return busy;
   const decision = updateGate.remoteDecision({ hosting: hostsLocalServer(), temporary: publicAddr.kind === 'temporary' });
   if (decision.action === 'refuse') {
     log('[remote-update] 拒绝：托管着本机服务端且用的是临时地址');
@@ -1452,10 +1482,13 @@ async function remoteUpdate() {
   }
   const checked = await checkUpdate();
   if (!checked.available) return { status: 'latest', current: checked.current.version, latest: checked.latest.version };
+  // 查版本的工夫里别处可能已经开始下载 / 安装
+  const busySince = busyReply();
+  if (busySince) return busySince;
   remoteUpdateBusy = true;
   (async () => {
     try {
-      const st = updateState.state === 'ready' && updateState.version === checked.latest.version ? updateState : await downloadUpdate();
+      const st = updateState.state === 'ready' && updateState.version === checked.latest.version && installReady() ? updateState : await downloadUpdate();
       if (st.state === 'ready') await installUpdate({ mode: decision.action === 'idle' ? 'idle' : 'now', source: 'remote' });
     } catch (error) { log('[remote-update] 失败：' + (error.stack || error.message)); }
     finally { remoteUpdateBusy = false; }
@@ -2875,12 +2908,29 @@ function closeBridgeWatchdog(pid, disarm = false) {
   } catch {}
 }
 
-function armBridgeWatchdog(node, pid, attempt = 0) {
+// 归档模式（resources/app.asar）下，交给外部子进程执行的脚本取 app.asar.unpacked 里的真实磁盘路径
+function unpackedDesktopPath(rel) {
+  const p = path.join(__dirname, rel);
+  const unpacked = p.replace(/([\\/])app\.asar(?=[\\/]|$)/i, '$1app.asar.unpacked');
+  return unpacked !== p && fs.existsSync(unpacked) ? unpacked : p;
+}
+
+// 本机服务端与看门狗使用的 Node 运行时：优先用随包 runtime\node.exe（保证子进程 process.execPath 是纯粹的 node.exe），
+// 缺席时自动回落壳自身的可执行文件 + ELECTRON_RUN_AS_NODE=1。
+function resolveNodeRuntime() {
+  const bundled = path.join(INSTALL_ROOT, 'runtime', 'node.exe');
+  if (fs.existsSync(bundled)) return { command: bundled, extraEnv: {} };
+  return { command: process.execPath, extraEnv: { ELECTRON_RUN_AS_NODE: '1' } };
+}
+
+function armBridgeWatchdog(nodeSpec, pid, attempt = 0) {
   if (!Number.isInteger(pid) || pid <= 0) return;
-  const helper = path.join(__dirname, 'process-tree-watchdog.cjs');
-  const guard = spawn(node, [helper, String(pid)], {
+  const spec = typeof nodeSpec === 'string' ? { command: nodeSpec, extraEnv: {} } : nodeSpec;
+  const helper = unpackedDesktopPath('process-tree-watchdog.cjs');
+  const guard = spawn(spec.command, [helper, String(pid)], {
     windowsHide: true,
     stdio: ['pipe', 'ignore', 'ignore'],
+    ...(Object.keys(spec.extraEnv || {}).length ? { env: { ...process.env, ...spec.extraEnv } } : {}),
   });
   const record = { guard, closing: false };
   bridgeWatchdogs.set(pid, record);
@@ -2895,7 +2945,7 @@ function armBridgeWatchdog(node, pid, attempt = 0) {
     if (error || code !== 0) {
       log(`[runtime] bridge watchdog unavailable${error ? `: ${error.message}` : ` (exit ${code})`}`);
       if (attempt < 2) {
-        const retry = setTimeout(() => armBridgeWatchdog(node, pid, attempt + 1), 250 * (attempt + 1));
+        const retry = setTimeout(() => armBridgeWatchdog(spec, pid, attempt + 1), 250 * (attempt + 1));
         retry.unref?.();
       }
     }
@@ -2998,8 +3048,18 @@ async function managedPortClash() {
 let ownRuntimePort = 0;
 let adoptedRuntime = false;
 
-// 端口上正在监听的进程（netstat 的状态列不随系统语言变；按外部地址 *:0 认监听行，不认状态字）
+// 端口上正在监听的进程：优先走 win32-native.node 的 GetExtendedTcpTable（微秒级、零子进程）；
+// 原生件缺席或受限时回落 netstat（按外部地址 *:0 认监听行，不随系统语言变化）。
 function listeningPids(port) {
+  if (process.platform === 'win32') {
+    try {
+      const native = loadWin32Native();
+      const raw = native?.getListeningPids?.(port);
+      if (Array.isArray(raw)) {
+        return Promise.resolve(raw.filter((pid) => Number(pid) > 4 && Number(pid) !== process.pid));
+      }
+    } catch {}
+  }
   return new Promise((resolve) => {
     let out = '';
     try {
@@ -3057,20 +3117,22 @@ async function launchOwnRuntime() {
   if (clash) { setRuntime('error', clash, { error: 'port in use' }); return false; }
   setRuntime('starting', t('正在准备工作空间与本地服务…'));
   await warmWorkspace().catch((error) => log('[workspace] warm failed: ' + error.message));
-  const node = path.join(INSTALL_ROOT, 'runtime', 'node.exe');
+  const nodeRt = resolveNodeRuntime();
   // 本包自带的服务端组件：agent/server-run.mjs 只做环境导向（数据根、监听地址），再起 src/server.mjs。
   const entry = path.join(INSTALL_ROOT, 'agent', 'server-run.mjs');
-  if (!fs.existsSync(node) || !fs.existsSync(entry)) {
-    setRuntime('error', t('此电脑未安装服务端组件，请重新安装并勾选「同时在本机安装 Bridge 服务端」'), { error: 'missing runtime or agent/server-run.mjs' });
+  if (!serverLink.hasServerComponent(INSTALL_ROOT) || !fs.existsSync(nodeRt.command) || !fs.existsSync(entry)) {
+    // 走到这里本机服务端是设置过的（没设置过的在 startBridgeNow 就去了向导），说「未安装」会让人以为数据也没了
+    setRuntime('error', t('本机服务端的程序文件不完整，可能是上次更新未完成。请重新安装 Bridge 并勾选「同时在本机安装 Bridge 服务端」，现有数据将保留。'), { error: 'missing runtime or agent/server-run.mjs' });
     return false;
   }
   const env = { ...process.env };
   // 主进程自己的设备浏览器栈改过这几个变量（只给本进程用），别漏进服务端子进程
   for (const k of ['BRIDGE_DATA_ROOT', 'BRIDGE_DESKTOP_BROKER', 'BRIDGE_DESKTOP_CDP_PORT']) delete env[k];
-  const spawned = spawn(node, [entry, '--no-open'], {
+  const spawned = spawn(nodeRt.command, [entry, '--no-open'], {
     cwd: INSTALL_ROOT,
     env: {
       ...env,
+      ...nodeRt.extraEnv,
       // S10：没有调试端口了，CDP 走 broker 转发（服务端探 <broker>/json/version 认出新壳）
       BRIDGE_DESKTOP_BROKER: brokerUrl,
       BRIDGE_CLIENT_VERSION: currentVersion().version,
@@ -3088,7 +3150,7 @@ async function launchOwnRuntime() {
   ownRuntimeStartedAt = Date.now();
   if (Number.isInteger(spawned.pid) && spawned.pid > 0) {
     ownedBridgePids.add(spawned.pid);
-    armBridgeWatchdog(node, spawned.pid);
+    armBridgeWatchdog(nodeRt, spawned.pid);
   }
   spawned.stdout.on('data', (chunk) => log('[bridge] ' + chunk.toString('utf8').trimEnd()));
   spawned.stderr.on('data', (chunk) => log('[bridge:err] ' + chunk.toString('utf8').trimEnd()));
@@ -3389,8 +3451,8 @@ async function finishBridgeUp(kind = serverSpec().kind) {
   } else {
     await switchMainToBridge();
   }
-  // Quick Ask 浮窗预热：主窗先画完再排，别跟它抢首屏。热键按下时页面已经在那儿了。
-  if (!SMOKE_MODE) setTimeout(warmQuickWindow, 1500).unref?.();
+  // Quick Ask 浮窗预热：错开主窗首屏水合与动画峰值，仅在快捷键启用时静默预热。
+  if (!SMOKE_MODE) setTimeout(warmQuickWindow, 3500).unref?.();
   return true;
 }
 
@@ -3594,13 +3656,20 @@ function prepareBrowserView(view, targetId, tag = 'server', layered = false) {
     if (!hit) return;
     hit.ready = true;
     applyViewMetrics(hit, hit.scale ?? 1, true);
+    hit.input?.start();
   };
   contents.on('did-navigate', () => { changed(); settled(); });
   contents.once('did-finish-load', settled);   // about:blank 不一定报 did-navigate
   const entry = { view: layered ? null : view, contents, parent: null, logicalW: 1280, logicalH: 900, tag };
-  if (layered) Object.assign(entry, { layered: true, osrWin: view, dsf: view.__dsf || 1, sinks: new Map(), pending: null, inflight: false });
+  if (layered) Object.assign(entry, {
+    layered: true, osrWin: view, dsf: view.__dsf || 1, sinks: new Map(), pending: null, inflight: false,
+    fps: 60, lastCdpAt: Date.now(), screencasting: false, idleFpsTimer: null,
+  });
   browserViews.set(targetId, entry);
-  if (layered) wireLayered(entry, targetId);
+  if (layered) {
+    wireLayered(entry, targetId);
+    scheduleLayeredIdleCheck(entry);
+  }
   // 出生即停靠 renderHost：从创建到首次挂面板之间，远端/agent 也能拿到诚实帧（同层视图：按逻辑视口定尺寸）。
   parkToRenderHost(entry);
   return entry;
@@ -3702,19 +3771,6 @@ function layoutLayered(entry) {
   applyViewMetrics(entry, 1);
 }
 
-// 下拉框：离屏渲染里 <select> 的原生弹出层画不进纹理（单独的系统弹窗）。点下去那一刻把它切成
-// Chromium 的页内可定制下拉（appearance: base-select），选项列表就画在页面里、跟着画面走；失焦还原外观。
-const LAYERED_SELECT_CSS = 'select[data-bridge-picker],select[data-bridge-picker]::picker(select){appearance:base-select}';
-const LAYERED_SELECT_JS = `(() => {
-  if (window.__bridgeSelectPicker) return; window.__bridgeSelectPicker = 1;
-  document.addEventListener('mousedown', (e) => {
-    const s = e.target && e.target.closest ? e.target.closest('select') : null;
-    if (!s || s.multiple || s.size > 1 || s.hasAttribute('data-bridge-picker')) return;
-    s.setAttribute('data-bridge-picker', '');
-    s.addEventListener('blur', () => s.removeAttribute('data-bridge-picker'), { once: true });
-  }, true);
-})()`;
-
 function wireLayered(entry, targetId) {
   const contents = entry.contents;
   contents.on('paint', (event) => onLayeredPaint(entry, targetId, event));
@@ -3723,18 +3779,59 @@ function wireLayered(entry, targetId) {
       try { if (!sink.wc.isDestroyed()) sink.wc.send('browser:cursor', targetId, String(type || 'default')); } catch { /* 窗口刚关 */ }
     }
   });
-  contents.on('dom-ready', () => {
-    contents.insertCSS(LAYERED_SELECT_CSS).catch(() => {});
-    contents.executeJavaScript(LAYERED_SELECT_JS, true).catch(() => {});
-  });
+  wireSelectPicker(contents);
+  entry.input = createLayeredInput({ contents, log, size: () => ({ width: entry.logicalW || 1280, height: entry.logicalH || 900 }) });
+  // 输入那边也会附着 debugger，applyViewMetrics 就不一定有机会挂它自己的那次性监听
+  contents.debugger.on('detach', () => { entry.metricsKey = ''; });
   contents.once('destroyed', () => {
+    if (entry.idleFpsTimer) { clearTimeout(entry.idleFpsTimer); entry.idleFpsTimer = null; }
     try { entry.pending?.release(); } catch { /* 已释放 */ }
     entry.pending = null;
     entry.sinks.clear();
   });
 }
 
+// 离屏浏览器帧率自适应：有面板在看、正在远端 screencast 直播或近期有 CDP 指令操作时满帧 60fps；
+// 完全藏在后台无人观看且无 CDP 活动超过 12s 时降到 1fps 保活，消除后台网页无限动画与纹理导入空转。
+const LAYERED_CDP_ACTIVE_MS = 12_000;
+function syncLayeredFrameRate(entry) {
+  if (!entry || !entry.layered || !entry.contents || entry.contents.isDestroyed()) return;
+  const active = entry.sinks.size > 0
+    || Boolean(entry.screencasting)
+    || (Date.now() - (entry.lastCdpAt || 0) < LAYERED_CDP_ACTIVE_MS);
+  const want = active ? 60 : 1;
+  if (entry.fps === want) return;
+  entry.fps = want;
+  try { entry.contents.setFrameRate(want); } catch {}
+}
+function scheduleLayeredIdleCheck(entry) {
+  if (!entry || !entry.layered) return;
+  if (entry.idleFpsTimer) { clearTimeout(entry.idleFpsTimer); entry.idleFpsTimer = null; }
+  if (entry.sinks.size > 0 || entry.screencasting) {
+    syncLayeredFrameRate(entry);
+    return;
+  }
+  const elapsed = Date.now() - (entry.lastCdpAt || 0);
+  const delay = Math.max(2000, LAYERED_CDP_ACTIVE_MS - elapsed + 50);
+  entry.idleFpsTimer = setTimeout(() => {
+    entry.idleFpsTimer = null;
+    syncLayeredFrameRate(entry);
+  }, delay);
+  entry.idleFpsTimer.unref?.();
+}
+function noteLayeredCdpActivity(targetId, method) {
+  const entry = browserViews.get(String(targetId || ''));
+  if (!entry || !entry.layered) return;
+  if (method === 'Page.startScreencast') entry.screencasting = true;
+  else if (method === 'Page.stopScreencast') entry.screencasting = false;
+  entry.lastCdpAt = Date.now();
+  syncLayeredFrameRate(entry);
+  scheduleLayeredIdleCheck(entry);
+}
+
 function onLayeredPaint(entry, targetId, event) {
+  // 弹出层的小纹理不进整页画面，也不计数：补帧那边靠计数判断整页有没有画出来
+  if (isPopupTexture(event?.texture)) { try { event.texture.release(); } catch {} return; }
   const st = entry.stats || (entry.stats = { paint: 0, noTex: 0, sent: 0, err: 0 });
   st.paint++;
   const tex = event?.texture;
@@ -3801,7 +3898,7 @@ function hookSinkOwner(wc) {
   const drop = () => {
     for (const [id, entry] of browserViews) {
       if (!entry.layered || !entry.sinks.delete(wc.id)) continue;
-      if (!entry.sinks.size) entry.parent = null;
+      if (!entry.sinks.size) { entry.parent = null; scheduleLayeredIdleCheck(entry); }
       if (mountedTarget === id && !entry.sinks.size) mountedTarget = '';
     }
   };
@@ -3828,6 +3925,7 @@ function setLayeredSink(sender, payload) {
     const had = entry.sinks.has(sender.id);
     if (!had) entry.sinks.set(sender.id, { wc: sender, kind, fails: 0 });
     hookSinkOwner(sender);
+    syncLayeredFrameRate(entry);
     entry.parent = kind;
     if (kind === 'main') mountedTarget = targetId;
     if (!entry.focusEmu) {
@@ -3850,7 +3948,7 @@ function setLayeredSink(sender, payload) {
     }
   } else {
     entry.sinks.delete(sender.id);
-    if (!entry.sinks.size) entry.parent = null;
+    if (!entry.sinks.size) { entry.parent = null; scheduleLayeredIdleCheck(entry); }
     else {
       const kinds = [...entry.sinks.values()].map((x) => x.kind);
       entry.parent = kinds.includes('main') ? 'main' : kinds.includes('page') ? 'page' : 'device';
@@ -3888,47 +3986,12 @@ function layeredCdp(entry, method, params) {
   dbg.sendCommand(method, params).catch(() => {});
 }
 
-const LAYERED_MOUSE = new Set(['mouseDown', 'mouseUp', 'mouseMove', 'mouseEnter', 'mouseLeave']);
-const LAYERED_KEY = new Set(['keyDown', 'keyUp', 'char']);
-const LAYERED_MODS = new Set(['shift', 'control', 'alt', 'meta', 'isAutoRepeat', 'leftButtonDown', 'middleButtonDown', 'rightButtonDown', 'capsLock', 'numLock']);
-const clampNum = (v, lo, hi) => Math.min(hi, Math.max(lo, Number(v) || 0));
-
-// 画布上的输入 → 离屏页面。坐标已由 preload 换算成页面 CSS 像素；这里只做白名单与夹取。
+// 画布上的输入 → 离屏页面（白名单、夹取与投递见 layered-input.cjs）
 function layeredInput(sender, payload) {
   if (!layeredSinkKind(sender)) return;
   const entry = browserViews.get(String(payload?.targetId || ''));
   if (!entry || !entry.layered || entry.contents.isDestroyed()) return;
-  const ev = payload?.ev || {};
-  const type = String(ev.type || '');
-  const modifiers = Array.isArray(ev.modifiers) ? ev.modifiers.filter((m) => LAYERED_MODS.has(m)) : [];
-  if (type === 'ime') {
-    const text = String(ev.text || '').slice(0, 2000);
-    layeredCdp(entry, 'Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
-    return;
-  }
-  if (type === 'insertText') {
-    layeredCdp(entry, 'Input.insertText', { text: String(ev.text || '').slice(0, 100000) });
-    return;
-  }
-  const W = entry.logicalW || 1280, H = entry.logicalH || 900;
-  try {
-    if (LAYERED_MOUSE.has(type)) {
-      const button = ['left', 'middle', 'right'].includes(ev.button) ? ev.button : 'left';
-      entry.contents.sendInputEvent({
-        type, x: Math.round(clampNum(ev.x, 0, W - 1)), y: Math.round(clampNum(ev.y, 0, H - 1)),
-        button, clickCount: Math.round(clampNum(ev.clickCount || 1, 1, 3)), modifiers,
-      });
-    } else if (type === 'mouseWheel') {
-      entry.contents.sendInputEvent({
-        type, x: Math.round(clampNum(ev.x, 0, W - 1)), y: Math.round(clampNum(ev.y, 0, H - 1)),
-        deltaX: clampNum(ev.deltaX, -10000, 10000), deltaY: clampNum(ev.deltaY, -10000, 10000),
-        canScroll: true, hasPreciseScrollingDeltas: Boolean(ev.precise), modifiers,
-      });
-    } else if (LAYERED_KEY.has(type)) {
-      const keyCode = String(ev.keyCode || '').slice(0, 32);
-      if (keyCode) entry.contents.sendInputEvent({ type, keyCode, modifiers });
-    }
-  } catch { /* 页面刚销毁 */ }
+  entry.input.handle(payload?.ev || {});
 }
 
 // agent 的 browser(resize) 在壳模式下的落点（broker PUT target/<id>/viewport）：把这个
@@ -3996,8 +4059,9 @@ async function startBrowserBroker() {
     getView: (id) => {
       const entry = browserViews.get(String(id));
       // inputScale：几何归壳的设备指标覆盖管（见 applyViewMetrics），CDP 的鼠标/触摸坐标由 proxy 乘上画面比例
+      // input：同层视图与画布共用一个输入路由，远端的点击也进得了独立进程的帧；非同层视图没有
       return entry && entry.tag === tag && !entry.contents.isDestroyed()
-        ? { contents: entry.contents, inputScale: () => entry.scale ?? 1 }
+        ? { contents: entry.contents, inputScale: () => entry.scale ?? 1, input: entry.input }
         : null;
     },
     versionInfo: () => ({
@@ -4006,8 +4070,11 @@ async function startBrowserBroker() {
       'User-Agent': session.fromPartition(AGENT_BROWSER_PARTITION).getUserAgent(),
       'V8-Version': process.versions.v8,
     }),
-    // 设备浏览器：agent 在哪个标签上发命令，「这台电脑上的浏览器」窗口就显示哪个
-    ...(tag === 'device' ? { onActivity: (id) => noteDeviceTarget(id) } : {}),
+    // 跟踪 CDP 指令活动（离屏视图据此在有远程截图/直播时保持 60fps）；设备浏览器同时切换到活跃标签
+    onActivity: (id, method) => {
+      noteLayeredCdpActivity(id, method);
+      if (tag === 'device') noteDeviceTarget(id);
+    },
     log,
   });
   // S10：CDP 转发挂在 broker 上（/json/version、/json/list、/devtools/browser、/devtools/page/<id>），只认 agent 视图
@@ -4449,22 +4516,33 @@ function compareVersions(a, b) {
   return 0;
 }
 
-// 启动时对账上一轮安装：state 停在 installing，说明我们 spawn 完安装器就退出了，
+// 启动时对账上个进程留下的更新状态（规则在 update-gate.cjs 的 leftoverState）：下到一半、等空闲、交接中都随那个进程作废。
+// state 停在 installing，说明我们 spawn 完安装器就退出了，
 // 谁也没确认它到底装没装上。拿真实 version.json 比一比——不一致就是被静默中止了
 // （一个被占用的文件足矣），必须说出来，否则用户只会看到「又提示有新版」而不知道为什么。
+const RECEIPT_POLL_MS = 3000;
 function reconcileInstall() {
-  // 上次正等服务端空闲去装 / 正交接（S1-5），壳却退了（崩溃 / 用户退出）：那次等待作废，包还在就回到「可以装」
-  if (updateState.state === 'waiting-idle' || updateState.state === 'handing-off') {
-    const rest = handoffFree(updateState);
-    setUpdate({ ...rest, state: rest.file && fs.existsSync(rest.file) ? 'ready' : 'none' });
-    return;
-  }
-  if (updateState.state !== 'installing' || !updateState.attempted) return;
+  if (updateState?.state === 'none') return;
   const current = currentVersion().version;
   // 小助手装完写的回执（S1-5）：安装器的退出码，装没装上之外再说清为什么
   let receipt = null;
-  if (updateState.receipt) { try { receipt = updateGate.readReceipt(fs.readFileSync(updateState.receipt, 'utf8')); } catch {} }
-  if (compareVersions(current, updateState.attempted) >= 0) {
+  if (updateState?.receipt) { try { receipt = updateGate.readReceipt(fs.readFileSync(updateState.receipt, 'utf8')); } catch {} }
+  const left = updateGate.leftoverState(updateState, { fileExists: (file) => fs.existsSync(file), current, compare: compareVersions, receipt });
+  if (left?.action === 'wait') {
+    // 安装器还在跑时壳又被打开了：现在就判「没装成」会接着去下载，随后被安装器收尾时结束在半路。等它的回执
+    if (!updateSettling) log(`[update] ${updateState.attempted} 的安装程序还没有回执，等它结束再对账`);
+    updateSettling = true;
+    setTimeout(reconcileInstall, RECEIPT_POLL_MS);
+    return;
+  }
+  updateSettling = false;
+  if (!left) return;
+  if (left.action === 'reset') {
+    if (updateState?.state === 'downloading') log(`[update] 上次下载未完成（${updateState.version || '?'}），已重置，可继续下载`);
+    setUpdate(left.state === 'ready' ? { ...handoffFree(updateState), state: 'ready' } : { state: 'none' });
+    return;
+  }
+  if (left.action === 'installed') {
     log(`[update] ${updateState.attempted} 安装成功${receipt ? `（安装器退出码 ${receipt.exit}）` : ''}`);
     const hosting = Boolean(updateState.hosting);
     setUpdate({ state: 'none', current });
@@ -4537,7 +4615,7 @@ async function checkUpdate() {
   const available = compareVersions(latest.version, current.version) > 0;
   // 正在下 / 正等服务端空闲去装 / 正交接安装时别把状态冲成 none（S1-5）：清单一时回退或回的是当前版本，等服务端为装更新
   // 让位退出后就接不上安装器了
-  if (!available && !pendingInstall && !installLaunching && !['downloading', 'waiting-idle', 'handing-off'].includes(updateState.state)) {
+  if (!available && !updateBusyNow()) {
     setUpdate({ state: 'none', current: current.version, latest: latest.version });
   }
   return { available, current, latest };
@@ -4545,15 +4623,35 @@ async function checkUpdate() {
 
 // 更新下载器（并发分块 + 断点续传）在 update-download.cjs，纯逻辑可单测。
 // 起因：安装包 200MB，回源要经服务端所在电脑的 cloudflared 隧道，单流恒被高 RTT 卡死。
-const UPDATE_WORKERS = Math.max(1, Math.min(16, Number(process.env.BRIDGE_UPDATE_WORKERS) || updateDownload.DEFAULT_WORKERS));
-const UPDATE_CHUNK_BYTES = Math.max(1 << 20, Number(process.env.BRIDGE_UPDATE_CHUNK) || updateDownload.DEFAULT_CHUNK_BYTES);
+const UPDATE_WORKERS = Math.max(1, Math.min(16, Number(process.env.BRIDGE_UPDATE_WORKERS) || 6));
+const UPDATE_CHUNK_BYTES = Math.max(1 << 20, Number(process.env.BRIDGE_UPDATE_CHUNK) || (8 * 1024 * 1024));
+
+// 从查版本到扩展排好，整段算一次下载。downloadInstaller 之外的步骤（改名、建目录…）抛错时状态还停在「下载中」，在这里统一落到 error。
+const downloadFlight = lazyObject(() => updateGate.singleFlight(runDownloadUpdate, (error) => {
+  if (updateState.state === 'downloading') setUpdate({ state: 'error', error: error.message, version: updateState.version });
+}));
 
 async function downloadUpdate() {
   // macOS：只查版本、说清楚请手动替换，不下任何安装包
   if (!macShell.selfUpdates()) return checkManualUpdate();
-  // 已下好、正等服务端空闲去装（S1-5）：别再查一遍把状态冲回 ready
-  if (['downloading', 'waiting-idle', 'handing-off'].includes(updateState.state) || pendingInstall || installLaunching) return updateState;
-  const checked = await checkUpdate();
+  // 正在下，或已下好、正等服务端空闲去装（S1-5）：别再查一遍把状态冲回 ready。界面靠广播看进度，不用等它下完
+  if (updateBusyNow()) return updateState;
+  return downloadFlight.start();
+}
+
+async function runDownloadUpdate() {
+  // 查版本、给本地主包算校验都可能要几秒，这段也算「下载中」：设置页点完半秒就按状态判成败，读到上一次的 none / error 会当成下载失败。
+  // 手上有能装的包时例外：它随时可装，不为重查把它藏起来
+  const before = updateState;
+  const marked = !installReady();
+  if (marked) setUpdate({ state: 'downloading', pct: 0, received: 0, total: 0, speed: 0 });
+  let checked;
+  try { checked = await checkUpdate(); }
+  catch (error) {
+    // 版本都没查成，等于没开始下：放回原来的状态，上次安装失败的说明别被一次断网冲掉
+    if (marked) setUpdate(before);
+    throw error;
+  }
   if (!checked.available) return setUpdate({ state: 'none', current: checked.current.version, latest: checked.latest.version });
   const base = capabilityBase();
   const latest = checked.latest;
@@ -5016,8 +5114,10 @@ async function launchInstallerNow({ hidden = true } = {}, run, fail) {
   const receipt = path.join(dir, 'receipt.json');
   try { fs.mkdirSync(dir, { recursive: true }); } catch {}
   try { fs.rmSync(receipt, { force: true }); } catch {}
+  // 用户守在窗口前点的更新用 /SILENT，露出安装进度：窗口一关什么都不剩，人会以为没反应再去点图标。没人看着的照旧全静默
+  const silent = hidden ? '/VERYSILENT' : '/SILENT';
   // 壳退出后才装，所以不要 /RESTARTAPPLICATIONS（Restart Manager 没有可重启的；拉起交给小助手，免得拉两个）
-  const installerArgs = `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG="${installLog}"`;
+  const installerArgs = `${silent} /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG="${installLog}"`;
   let viaHelper = false;
   if (process.platform === 'win32') {
     let helper = null;
@@ -5060,7 +5160,7 @@ async function launchInstallerNow({ hidden = true } = {}, run, fail) {
       let child;
       try {
         child = spawn(updateState.file, [
-          '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS',
+          silent, '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS',
           '/LOG=' + installLog,
         ], {
           detached: true,
@@ -5078,7 +5178,7 @@ async function launchInstallerNow({ hidden = true } = {}, run, fail) {
   }
   // 记下「这次想装的是哪一版」：下次启动拿它和真实 version.json 对账，装没装上一目了然。
   const rest = handoffFree(updateState);
-  setUpdate({ ...rest, state: 'installing', attempted: updateState.version, logFile: installLog, receipt: viaHelper ? receipt : '', hosting: serverSpec().kind === 'managed' });
+  setUpdate({ ...rest, state: 'installing', attempted: updateState.version, logFile: installLog, receipt: viaHelper ? receipt : '', launchedAt: Date.now(), hosting: serverSpec().kind === 'managed' });
   setTimeout(() => { app.quit(); }, 450);
   return { ok: true };
 }
@@ -5948,12 +6048,21 @@ function adminStatusTtl(memo) {
   const watched = consoleWin && !consoleWin.isDestroyed() && consoleWin.isVisible() && !consoleWin.isMinimized();
   return watched ? ADMIN_STATUS_CONSOLE_TTL_MS : ADMIN_STATUS_TTL_MS;
 }
+function queryAdminStatusFastOrPs() {
+  if (isAttach() && process.platform === 'win32') {
+    const port = Number(process.env.BRIDGE_SERVER_PORT || serverConfig().port || 8787);
+    const fast = queryFastAdminStatus({ root: attachRoot(), phonePort: port });
+    if (fast && fast.ok) return Promise.resolve(fast);
+  }
+  return runAdmin('status');
+}
+
 function adminStatus({ fresh = false } = {}) {
   // 时长按读的这一刻算（不是记下时定死）：控制台打开、稳定窗口开始，已记的那份当场变短
   if (!fresh && adminStatusMemo && Date.now() - adminStatusMemo.at < adminStatusTtl(adminStatusMemo)) return Promise.resolve(adminStatusMemo.value);
   if (adminStatusFlight) return adminStatusFlight;
   const gen = adminStatusGen;
-  const flight = runAdmin('status').then((raw) => {
+  const flight = queryAdminStatusFastOrPs().then((raw) => {
     const at = Date.now();
     const value = { ...raw, at };
     if (gen === adminStatusGen) adminStatusMemo = { at, value };
@@ -6216,6 +6325,7 @@ function onBridgeBack({ reload = true } = {}) {
   consoleAutoShown = false;
   explicitStopAt = 0;
   forgetAdminStatus();   // 进程状态多半变了（admin.ps1 的 status 有 30 秒缓存）
+  agentStream?.reset();
   broadcast('server-process:health', { reachable: true, downSince: 0 });
   if (reload) reloadMainIfStranded();
 }
@@ -6240,6 +6350,10 @@ function pauseServerWatch() {
 async function pollHealth() {
   if (healthProbing || isQuitting) return;
   if (nothingToWatch()) { if (bridgeDownSince || healthFails) pauseServerWatch(); return; }
+  // SSE 事件流最近 12 秒刚收到过服务端字节（含 10s 心跳）且此前未掉线：无需重复发 /healthz 请求
+  if (!bridgeDownSince && !healthFails && agentStream?.isConnected() && (Date.now() - agentStream.lastByteAt() < 12_000)) {
+    return;
+  }
   healthProbing = true;
   try {
     const reachable = await probeBridge();
@@ -6298,6 +6412,9 @@ function startHealthWatch() {
 const AGENT_POLL_LOCAL_MS = 2500;
 const AGENT_POLL_BUSY_MS = 4000;
 const AGENT_POLL_IDLE_MS = 10_000;
+// 连上 /api/stream SSE 总线时：Claude / Antigravity / 提问 / 通知均由推送在 60ms 内触发，轮询退居低频对账兜底
+const AGENT_POLL_STREAM_BUSY_MS = 15_000;
+const AGENT_POLL_STREAM_IDLE_MS = 60_000;
 // AppUserModelID（发行渠道身份）：安装包从 version.json 的 appUserModelId 读（build/stage.ps1 -AppUserModelId 写入，
 // 安装器快捷方式也用同一项）；没有安装器的开发 / 附着形态与老 staging 用下面的默认值（与 stage.ps1、iss 的兜底一致）。
 const APP_USER_MODEL_ID = (() => {
@@ -6314,6 +6431,8 @@ let agentState = EMPTY_AGENT_STATE;
 let agentCounts = { runCount: 0, askCount: 0, busy: false };
 let agentTimer = null;
 let agentPolling = false;
+let agentPollQueued = false;
+let agentStream = null;
 let agentIndicatorKey = '';
 // null = 没在保活。不能用 0 当哨兵：powerSaveBlocker.start() 的第一个 id 就是 0，
 // 真值判断会把「已启动」看成「没启动」，每一拍都再 start 一次，泄漏 blocker。
@@ -6346,21 +6465,27 @@ async function bridgeGet(pathname, timeoutMs = 3000) {
 }
 
 async function pollAgents() {
-  if (agentPolling) return;
+  if (agentPolling) {
+    agentPollQueued = true;
+    return;
+  }
   agentPolling = true;
   try {
-    const [claude, codex, overview] = await Promise.all([
-      bridgeGet('/api/active'),
-      bridgeGet('/api/codex/active'),
-      bridgeGet('/api/overview'),
-    ]);
-    // 三路全哑（bridge 没起来 / 重启中 / 令牌换了）：保持上一拍，什么都不判定。
-    if (!claude && !codex && !overview) return;
-    const step = diffAgentState(agentState, normalizeAgentPolls({ claude, codex, overview }));
-    agentState = step.state;
-    agentCounts = { runCount: step.runCount, askCount: step.askCount, busy: step.busy };
-    applyAgentIndicators();
-    for (const event of step.events) announceAgentEvent(event);
+    do {
+      agentPollQueued = false;
+      const [claude, codex, overview] = await Promise.all([
+        bridgeGet('/api/active'),
+        bridgeGet('/api/codex/active'),
+        bridgeGet('/api/overview'),
+      ]);
+      // 三路全哑（bridge 没起来 / 重启中 / 令牌换了）：保持上一拍，什么都不判定。
+      if (!claude && !codex && !overview) break;
+      const step = diffAgentState(agentState, normalizeAgentPolls({ claude, codex, overview }));
+      agentState = step.state;
+      agentCounts = { runCount: step.runCount, askCount: step.askCount, busy: step.busy };
+      applyAgentIndicators();
+      for (const event of step.events) announceAgentEvent(event);
+    } while (agentPollQueued && agentWatching);
   } finally { agentPolling = false; }
 }
 
@@ -6431,23 +6556,65 @@ function openAgentSession(func, sessionId) {
 }
 
 let agentWatching = false;
+function nextAgentPollDelay() {
+  const busy = agentCounts.busy || agentCounts.askCount > 0;
+  if (agentStream?.isConnected()) {
+    return busy ? AGENT_POLL_STREAM_BUSY_MS : AGENT_POLL_STREAM_IDLE_MS;
+  }
+  return serverSpec().local ? AGENT_POLL_LOCAL_MS : busy ? AGENT_POLL_BUSY_MS : AGENT_POLL_IDLE_MS;
+}
+
+function scheduleNextAgentTick() {
+  if (!agentWatching) return;
+  if (agentTimer) clearTimeout(agentTimer);
+  agentTimer = setTimeout(runAgentTick, nextAgentPollDelay());
+  agentTimer.unref?.();
+}
+
+async function runAgentTick() {
+  agentTimer = null;
+  if (!agentWatching) return;
+  try { await pollAgents(); } catch {}
+  scheduleNextAgentTick();
+}
+
+function nudgeAgentPoll() {
+  if (!agentWatching) return;
+  if (agentTimer) { clearTimeout(agentTimer); agentTimer = null; }
+  void runAgentTick();
+}
+
+function ensureAgentStream() {
+  if (agentStream) return agentStream;
+  agentStream = createAgentStream({
+    getTarget: () => {
+      if (nothingToWatch()) return null;
+      const origin = bridgeUrl().replace(/\/+$/, '');
+      if (!origin) return null;
+      const token = isServerRole() ? String(serverConfig().token || '') : '';
+      return { origin, token };
+    },
+    onSignal: () => nudgeAgentPoll(),
+    onDisconnect: () => {
+      scheduleNextAgentTick();
+      if (healthTimer && !isQuitting) pollHealth().catch(() => {});
+    },
+    log,
+  });
+  return agentStream;
+}
+
 function startAgentWatch() {
   if (agentWatching) return;
   agentWatching = true;
-  const tick = async () => {
-    agentTimer = null;
-    if (!agentWatching) return;
-    try { await pollAgents(); } catch {}
-    if (!agentWatching) return;
-    const busy = agentCounts.busy || agentCounts.askCount > 0;
-    agentTimer = setTimeout(tick, serverSpec().local ? AGENT_POLL_LOCAL_MS : busy ? AGENT_POLL_BUSY_MS : AGENT_POLL_IDLE_MS);
-    agentTimer.unref?.();
-  };
-  tick();
+  ensureAgentStream().start();
+  void runAgentTick();
 }
 
 function stopAgentWatch() {
   agentWatching = false;
+  agentPollQueued = false;
+  agentStream?.stop();
   if (agentTimer) { clearTimeout(agentTimer); agentTimer = null; }
   if (powerBlockerId !== null) { try { powerSaveBlocker.stop(powerBlockerId); } catch {} powerBlockerId = null; }
 }
@@ -6583,10 +6750,11 @@ function createTray() {
         buildModel: buildTrayModel, onAction: runTrayAction,
         onWindow: (panel) => loadWatchdog?.watch(panel, { name: 'tray-menu' }),
       });
-      trayMenu.prewarm();
     } catch (error) { trayMenu = null; log('[tray] 面板初始化失败，回落原生菜单：' + error.message); }
   }
   refreshTray();
+  // 冷启动不提前拉起隐藏的托盘渲染进程：鼠标移向托盘图标时再静默预热，闲置 60s 自动销毁回收
+  tray.on('mouse-enter', () => { trayMenu?.prewarm(); });
   // macOS：左键显示主窗口、右键弹面板（同 Windows 托盘），只有面板改成贴着菜单栏图标往下展开
   if (macApp.wireStatusItem({ tray, panel: () => trayMenu, onShow: () => { trayMenu?.hide(); surfaceWindow(); }, fallback: popNativeTrayMenu })) return;
   tray.on('click', () => { trayMenu?.hide(); win?.show(); win?.focus(); });
@@ -6696,7 +6864,18 @@ function applyShortcuts() {
   const state = shortcutsPublicState();
   broadcast('shortcut:state', state);
   emitLocalPcState();
+  // 用户刚打开 quick-ask 快捷键且运行时已就绪：补一次预热
+  if (!SMOKE_MODE && runtimeState.state === 'ready' && (!quickWin || quickWin.isDestroyed()) && isQuickAskShortcutEnabled()) {
+    setTimeout(warmQuickWindow, 500).unref?.();
+  }
   return state;
+}
+
+function isQuickAskShortcutEnabled() {
+  try {
+    const item = shortcutSpec.resolve(savedShortcuts()).items.find((i) => i.id === 'quick-ask');
+    return Boolean(item && item.enabled && item.accelerator);
+  } catch { return true; }
 }
 
 function shortcutsPublicState() {
@@ -6803,7 +6982,8 @@ function ensureQuickWindow() {
       sandbox: true,
       spellcheck: true,
       additionalArguments: ['--bridge-quick', ...(isAttach() ? ['--bridge-attach'] : [])],
-      backgroundThrottling: false,
+      // 隐藏待命期间开启后台节流（零空转 CPU），呼出瞬间切为 false、收起恢复 true
+      backgroundThrottling: true,
     },
   });
   quickWin.removeMenu();
@@ -6846,7 +7026,7 @@ function ensureQuickWindow() {
 }
 
 function warmQuickWindow() {
-  if (!serverHas('quick')) return;   // 服务端没有快问页（Muse 现行版等）
+  if (!serverHas('quick') || !isQuickAskShortcutEnabled()) return;   // 服务端没有快问页或用户关闭了该热键时不白建渲染进程
   try { ensureQuickWindow(); } catch (error) { log('[quick] 预热失败：' + error.message); }
 }
 
@@ -6855,6 +7035,7 @@ function showQuickWindow() {
   if (!serverHas('quick')) { surfaceWindow(); return; }
   const w = ensureQuickWindow();
   if (!w || w.isDestroyed()) return;
+  try { w.webContents.setBackgroundThrottling(false); } catch {}
   // 加载失败过的（bridge 当时还没起来）在这里补一次，不然浮窗永远是空白。
   if (quickLoadFailed || w.webContents.getURL() === '' || w.webContents.getURL() === 'about:blank') {
     loadQuickWindow('show');
@@ -6881,6 +7062,7 @@ function hideQuickWindow() {
   quickWin.hide();
   log('[quick] 收起');
   quickWin.webContents.send('quick:hidden', {});
+  try { quickWin.webContents.setBackgroundThrottling(true); } catch {}
   // 收起时把高度收回输入条，下次呼出不会先闪一个上次那么高的空壳。
   try { quickWin.setSize(QUICK_WIDTH, QUICK_MIN_HEIGHT); } catch {}
 }
@@ -7280,16 +7462,30 @@ function registerIpc() {
   });
 
   // 页面里任何下载（save-as 队列的、<a download> 直点的）统一走系统「另存为」，
-  // 不再出现浏览器式的静默落盘/无名下载条。
-  const onWillDownload = (_e, item) => {
-    let key = '';
-    try { key = String((item.getURLChain?.()[0]) || item.getURL() || '').split('#')[0]; } catch {}
-    const name = takePendingSaveName(key) || sanitizeSaveName(item.getFilename()) || 'download';
-    try { item.setSaveDialogOptions({ title: t('另存为'), defaultPath: path.join(app.getPath('downloads'), name) }); } catch {}
-  };
-  session.defaultSession.on('will-download', onWillDownload);
+  // 不再出现浏览器式的静默落盘/无名下载条；断线续传与失败清理也在 downloads.cjs。
+  const downloadGuard = createDownloadGuard({
+    takeName: takePendingSaveName,
+    rememberName: rememberPendingSaveName,
+    sanitizeName: sanitizeSaveName,
+    downloadsDir: () => app.getPath('downloads'),
+    isOnline: () => require('electron').net.isOnline(),
+    notify: createFailureNotifier({
+      Notification,
+      showMessage: ({ title, body }) => { dialog.showMessageBox({ type: 'warning', title, message: title, detail: body, buttons: [t('确定')] }).catch(() => {}); },
+      log,
+    }),
+    log,
+  });
+  downloadGuard.attach(session.defaultSession);
   // agent 浏览器在自己的分区里（见 AGENT_BROWSER_PARTITION），面板里点下载也得走系统另存为。
-  try { session.fromPartition(AGENT_BROWSER_PARTITION).on('will-download', onWillDownload); } catch { /* 分区未就绪 */ }
+  try { downloadGuard.attach(session.fromPartition(AGENT_BROWSER_PARTITION)); } catch { /* 分区未就绪 */ }
+  // 挂在 will-quit：before-quit 之后退出仍可能被取消，那时不能把正在下的东西停掉。
+  // 其余 will-quit 监听此刻也都会跑到，清理完用 app.exit 收尾，不再走一遍退出流程。
+  app.on('will-quit', (event) => {
+    if (!downloadGuard.busy()) return;
+    event.preventDefault();
+    downloadGuard.shutdown().finally(() => app.exit());
+  });
   // ── 连接哪台服务端（连接页 / 设置页「服务器」）──
   // 同步版：preload 在页面脚本之前就要知道服务端是不是在本机、本机在它那儿的设备 id。
   // 设备 id 不解密令牌（deviceIdFor）：这是同步 IPC，渲染进程在等它才往下跑。
@@ -7632,6 +7828,7 @@ function registerIpc() {
     }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 20000);
+    let partialDir = '';
     try {
       const res = await e.sender.session.fetch(url, { headers, credentials: 'include', signal: ctrl.signal });
       if (!res.ok) return { ok: false, error: 'HTTP ' + res.status };
@@ -7652,10 +7849,17 @@ function registerIpc() {
       }
       const dir = path.join(DRAG_TMP, randomBytes(6).toString('hex'));
       await fsp.mkdir(dir, { recursive: true });
+      partialDir = dir;
       const file = path.join(dir, name);
       await streamPipeline(Readable.fromWeb(res.body), fs.createWriteStream(file));
+      // 残缺的文件交给资源管理器就会被当成完整的拷走
+      const total = expectedBodyBytes(res.headers);
+      const received = (await fsp.stat(file)).size;
+      if (total !== null && received !== total) throw new Error(t('下载不完整（{received}/{total}）', { received, total }));
+      partialDir = '';
       return await startNativeDrag(e.sender, [file]);
     } catch (error) {
+      if (partialDir) await fsp.rm(partialDir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
       return { ok: false, error: String(error?.message || error) };
     } finally { clearTimeout(timer); }
   });
@@ -7825,6 +8029,7 @@ app.on('before-quit', () => {
   }
   browserViews.clear();
   try { if (renderHost && !renderHost.isDestroyed()) renderHost.destroy(); } catch {}
+  try { trayMenu?.dispose(); } catch {}
   try { tray?.destroy(); } catch {}
 });
 app.on('window-all-closed', () => { /* tray app: explicit quit only */ });

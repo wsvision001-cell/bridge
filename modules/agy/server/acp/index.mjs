@@ -4,16 +4,20 @@ import path from 'node:path';
 import { DATA_ROOT } from '@bridge/core/runtime/paths.mjs';
 import { AcpClient } from './client.mjs';
 import { agySessionStore, agyDataDir, agyDesktopDataDir, AGY_DESKTOP_APP_DATA_DIR, defaultDaemonCwd } from './binary.mjs';
-import { isAgyTenant, tenantClient, peekTenantClient, tenantDataDir, shutdownTenants, liveTenantClients } from '../tenants.mjs';
+import { isAgyTenant, tenantClient, peekTenantClients, holdersOf, tenantDataDir, shutdownTenants, liveTenantClients } from '../tenants.mjs';
 import { setLocalSignedOut, onAccountsChanged, getAccountInternal } from '../pool/accounts.mjs';
+import { createAgentSlot } from '../prompt/agent-file.mjs';
 import { onSlotLoginReady } from '../pool/borrow-login.mjs';
 import { checkHostLogin, onHostLoginChanged, setHostLoginClientInfo } from '../pool/host-login.mjs';
 
 export { AcpClient } from './client.mjs';
 export { locateAgy, agyInstalled, agyCredentialsPresent, agyDataDir, agyDesktopDataDir, agySessionStore, killProcessTree } from './binary.mjs';
 
+/** 自定义代理文件的目录（所有 agy 进程共用，见 ../prompt/agent-file.mjs） */
+export const agyAgentsDir = () => path.join(path.dirname(agyDataDir()), 'config', 'agents');
+
 // 主进程借着号池槽位号的登录时（本机没登录 agy，见 pool/borrow-login.mjs），号池的「默认账号」签出去的就是那个槽位号：退出路由
-let sharedClient = new AcpClient({ dataDir: agyDataDir(), onLoginSource: (src) => setLocalSignedOut(!!src) });
+let sharedClient = new AcpClient({ dataDir: agyDataDir(), agentSlot: createAgentSlot(agyAgentsDir(), { root: DATA_ROOT }), onLoginSource: (src) => setLocalSignedOut(!!src) });
 
 export function getAcpClient() {
   return sharedClient;
@@ -74,17 +78,19 @@ export function allAcpClients() {
 // 凡是处理某个身份的请求，一律经下面这几个取——上面不带身份的那几个只该出现在「明确是管理员 / 主机」的地方
 //（控制台状态、登出、agy 的全局 MCP 与插件管理）。
 
-/** 处理这个身份的某个会话该用哪个进程 */
-export function acpFor(ctx, sessionId = '') {
-  return isAgyTenant(ctx) ? tenantClient(ctx) : getAcpClientFor(sessionId);
+/** 处理这个身份的某个会话该用哪个进程。model：进沙箱的成员按它挑账号（两组模型的额度各算各的） */
+export function acpFor(ctx, sessionId = '', { model = '' } = {}) {
+  return isAgyTenant(ctx) ? tenantClient(ctx, sessionId, { model }) : getAcpClientFor(sessionId);
 }
+/** 这个会话此刻可能开着的进程，要关掉它时逐个关（进沙箱的成员换过账号的，原来那个上面可能还开着） */
+export const acpHolding = (ctx, sessionId) => [...new Set([...(isAgyTenant(ctx) ? holdersOf(ctx, sessionId) : []), acpFor(ctx, sessionId)])];
 /** 这个身份的主进程（列会话、新建会话） */
 export function acpPrimary(ctx) {
   return isAgyTenant(ctx) ? tenantClient(ctx) : sharedClient;
 }
 /** 这个身份名下此刻起着的全部进程（按 requestId 应答审批 / 提问时只在这里面找，答不到别人的） */
 export function acpClientsOf(ctx) {
-  if (isAgyTenant(ctx)) { const c = peekTenantClient(ctx); return c ? [c] : []; }
+  if (isAgyTenant(ctx)) return peekTenantClients(ctx);
   return allAcpClients();
 }
 /** 这个身份的 agy 数据目录（会话库、文字记录、产物都在里面） */
@@ -149,7 +155,7 @@ function liveClients() {
 }
 onSlotLoginReady(() => {
   for (const c of liveClients()) {
-    if (!c.loginSource && c.authState === 'logged_out') c.requestIdleRestart({ remountIdle: true }).catch(() => {});
+    if (!c.launch && !c.loginSource && c.authState === 'logged_out') c.requestIdleRestart({ remountIdle: true }).catch(() => {});
   }
 });
 onAccountsChanged((kind) => {

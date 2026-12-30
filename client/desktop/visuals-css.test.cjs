@@ -60,3 +60,21 @@ test('只给本目录下的 file:// 页注入；没有样式表时为空', async
   assert.equal(injected.length, 1);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
+
+test('归档模式（app.asar）：自动从同级 app.asar.unpacked/visuals 读取真实磁盘字体并注入 app.asar 内的本地页', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vcss-asar-'));
+  try {
+    const asarDir = path.join(tmp, 'resources', 'app.asar');
+    const unpackedVisuals = path.join(tmp, 'resources', 'app.asar.unpacked', 'visuals', 'client');
+    fs.mkdirSync(asarDir, { recursive: true });
+    fs.mkdirSync(unpackedVisuals, { recursive: true });
+    fs.writeFileSync(path.join(unpackedVisuals, 'overlay.css'), '@font-face{src:url(fonts/b.woff2)}');
+
+    const v = createVisualsCss({ pageDir: asarDir });
+    const out = v.css();
+    assert.ok(out.includes('app.asar.unpacked/visuals/client/fonts/b.woff2'), out);
+    assert.equal(v.isLocalPage(pathToFileURL(path.join(asarDir, 'boot.html')).href), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

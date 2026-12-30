@@ -97,6 +97,7 @@ public class FloatingShellService extends Service {
         super.onCreate();
         sInstance = this;
         PhoneControlService.installCrashReporter(this);
+        PerfWatch.ensure(this);
         ensureChannel(this);
     }
 

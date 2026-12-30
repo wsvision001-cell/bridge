@@ -48,13 +48,14 @@ import { cs as claudeCs } from '../claudeSettings.svelte.js';
 import { pendingOutputStyle, markOutputStyleSent, adoptOutputStyleSent, absorbSessionOutputStyle } from '../outputStyle.svelte.js';
 import { noteBrowserMount, refreshBrowserMount } from '../dock.svelte.js';
 import { storeGet } from '../store.js';
-import { IS_CSNAP } from '../csnap.js';
 import { prefsFor, lastPrefs, absorbServerPrefs } from '../chatPrefs.js';
 import { promoteComposerDraft, syncComposerDraftKey } from '../composerDrafts.svelte.js';
 import { prefillComposer, composerHasDraft } from '../composerBridge.svelte.js';   // 插话最终没发出去：原文放回输入栏
 // 权限模式 / 逐次审批卡 / 计划审批卡（2026-10-20）：帧处理与状态都在 permissions.svelte.js，这里只转发
 import { permOnFinish, draftPermissionMode, draftShape, setDraftShape, resetPermDraft, steerWhileWaiting } from '../permissions.svelte.js';
+import { draftPreset, draftNarrow, resetPresetDraft, notePresetSent, presetSettled } from '../promptPresets.svelte.js';
 import { t as tt, tr } from '../i18n.js';   // 本文件的 t 是工具行/任务局部变量，翻译函数取别名 tt
+import { noteLarge } from './largeSession.svelte.js';   // 会话记录过大的提示（输入框上方的横条）
 import { noteSessionArchived } from '../sessionArchive.svelte.js';   // 单条加载带回的归档态（「此会话已归档」横条）
 import { narrowViewport } from '../widgetSeg.js';   // 对话内嵌交互图表（widget_* 帧 → widget 段；窄屏按手机宽度出图）
 import { devices, thisDeviceId } from '../devices.svelte.js';   // 用户的电脑（设备）：发消息带上本机设备 id / 新会话选的电脑
@@ -68,7 +69,8 @@ import { tickHint } from './runHint.js';
 import { newAssistant, cur, hasContent, flushText, dropText } from './turn.js';
 import { pendingNew, notePendingNew, dropPendingNew } from './pending.svelte.js';
 import { queueState, mcpState, noteLimitResume, refreshQueue, takeSteer, attsFromPaths } from './queue.svelte.js';
-import { toUiMessages, trimTurnTail, mergeMessages } from './history.js';
+import { toUiMessages, trimTurnTail, mergeMessages, fillBeforeLive } from './history.js';
+import { beforeTurn } from './gapFill.js';
 import { STATUS_ONLY, TAIL_DROP, applyStatusEvent, applyEvent } from './events.js';
 
 const isTerminal = (ev) => ev && (ev.type === 'done' || ev.type === 'interrupted' || ev.type === 'error');
@@ -113,7 +115,8 @@ function replaceMessages(next) {
 // 失败那条已被分叉锚点截掉），旧对象全对不上，但这不是「用户接手了」。
 const AUTO_RETRY_MAX = 2;
 let sendSeq = 0;   // 每次 reallySend +1
-export function scheduleAutoRetry(m, mode) {
+// changed = 不是额度的事：成员用的那份服务器账号换了，或者不再提供
+export function scheduleAutoRetry(m, mode, changed = false) {
   const i = chat.messages.indexOf(m);
   const u = i > 0 ? chat.messages[i - 1] : null;
   if (!u || u.role !== 'user') return;
@@ -134,7 +137,7 @@ export function scheduleAutoRetry(m, mode) {
       revokeMessageBlobUrls([m]);   // 只清助手气泡；用户附件对象随重发的新气泡沿用，不能吊销
       reallySend(text, atts);
     } else {
-      reallySend(tt('上一个账号的额度已用尽，已自动切换账号。请从中断的地方继续。'), []);
+      reallySend(changed ? tt('请从中断的地方继续。') : tt('上一个账号的额度已用尽，已自动切换账号。请从中断的地方继续。'), []);
     }
     const nu = chat.messages[chat.messages.length - 2];
     if (nu && nu.role === 'user') nu.__autoRetries = n;
@@ -184,7 +187,7 @@ function finishTurn(m) {
   chat.reconnecting = false;
   chat.unverified = false;   // 终止事件 / 服务端确认没在跑 / 用户亲手停 / 明确报错——结局都是确定的
   failingSince = 0;
-  if (session.id && !IS_CSNAP) cacheChat(session.id, chat.messages);   // 缓存这轮结束后的会话快照，供离线浏览（快照模式不落访客本地）
+  if (session.id) cacheChat(session.id, chat.messages);   // 缓存这轮结束后的会话快照，供离线浏览
 }
 
 // 终局化视图（服务端确认没在跑之后调用）：把残留的「流式中」状态收干净。
@@ -283,6 +286,11 @@ function applyLiveEvent(my, ev) {
       if (ev.userText) chat.messages.push({ role: 'user', text: ev.userText, ...(atts.length ? { attachments: atts } : {}) });
     }
     m = newAssistant();
+    if (ev.type === 'attach') {
+      m.noUser = !ev.userText;
+      // 屏上原来没有这一轮，它前面的历史就不一定是最新的（缓存、后台待久了）：另取一次记录核对
+      if (!ev.done && my.target) scheduleGapFill(my.target);
+    }
     session.busy = true;
     startTimer();
     agentStart('Claude');
@@ -458,10 +466,11 @@ async function reconcileFromTranscript(sid) {
   try {
     const data = await timed('reconcile', api.session(sid), 12_000);
     if (ep !== kernelEpoch || sid !== session.id) return 'stale';
+    noteLarge(sid, data);
     const msgs = toUiMessages(data.messages || [], sid);
     if (msgs.length < minLen) return 'behind';   // 落盘慢半拍：这份还不完整，别记指纹
     mergeMessages(msgs);
-    if (!IS_CSNAP) cacheMessages(sid, msgs, data.fp);
+    cacheMessages(sid, msgs, data.fp);
     noteFp(sid, data);
     return 'ok';
   } catch { return 'behind'; }
@@ -478,13 +487,61 @@ async function freshen(sid) {
   try {
     const data = await timed('freshen', api.session(sid, _fp.get(sid)), 12_000);
     if (gen !== loadGen || sid !== session.id || session.busy || live) return;
+    noteLarge(sid, data);
     noteFp(sid, data);
     if (data.unchanged) return;   // 服务端定论：这一份跟你手里的一模一样
     const msgs = toUiMessages(data.messages || [], sid);
     if (!mergeMessages(msgs)) return;
-    if (!IS_CSNAP) cacheMessages(sid, msgs, data.fp);
+    cacheMessages(sid, msgs, data.fp);
   } catch { /* 网络抖动：下个触发源会再来 */ }
   finally { _freshening = false; }
+}
+
+// ---- 直播期间补历史 --------------------------------------------------------------
+// 挂直播只重放当前这一轮，前面接的是屏上已有的历史。那份历史若停在更早的时候（本机缓存），中间几轮就整段缺着；
+// 而直播期间 freshen / loadSession 都不许整表替换，要等这一轮跑完才补得上，长任务里就是几个小时。
+// 所以挂上之后单独取一次记录，只补这一轮之前的部分。
+let _loaded = null;          // 视图最近一次用服务端记录铺成时，那份记录覆盖到的时刻 { sid, upTo }
+const _loading = new Map();  // 正在取记录的 loadSession（会话 → 几个）：它自己会来补，不重复取
+let _gapTimer = null;
+
+function scheduleGapFill(sid, tries = 0, delayMs = 0) {
+  if (_gapTimer) clearTimeout(_gapTimer);
+  _gapTimer = setTimeout(() => { _gapTimer = null; gapFill(sid, tries); }, delayMs);
+}
+
+async function gapFill(sid, tries = 0, data = null) {
+  const here = () => { const m = cur(); return sid && sid === session.id && m && m.role === 'assistant' && m.status === 'streaming' ? m : null; };
+  const m = here();
+  if (!m || (!data && _loading.get(sid))) return;   // 已收轮 / 切走：收轮后的对账会补
+  const prev = m.noUser ? null : chat.messages[chat.messages.length - 2];
+  const user = prev && prev.role === 'user' ? prev : null;
+  try {
+    // 这一轮从哪一刻算起，以服务端的开跑时刻为准。本端亲手发出的气泡没有 turnId，要问一次；挂起接力 / 停止后立刻重发时，
+    // 服务端答的可能还是上一轮，拿它当边界就切错了：发送落地、文字对得上、又不是屏上别的轮，才认。
+    let from = m.turnId || 0;
+    if (!from && !pendingSend) {
+      const run = runsOf(await probeActive()).find((x) => x.sessionId === sid);
+      if (run && user && run.userText === user.text && !chat.messages.some((x) => x.turnId === run.startedAt)) from = run.startedAt || 0;
+    }
+    if (!from) throw new Error('turn start unknown');
+    if (_loaded && _loaded.sid === sid && _loaded.upTo >= from) return;   // 刚用覆盖到这一轮的记录铺过
+    // 手头那份只有读到了这一轮的内容，才说明前面几轮都已写完；否则重取
+    let d = data && (data.messages || []).some((x) => x.ts >= from) ? data : null;
+    if (!d) d = await timed('gap', api.session(sid, _fp.get(sid)), 15_000);
+    noteLarge(sid, d);
+    if (d.unchanged) return;
+    if (here() !== m) { if (here()) scheduleGapFill(sid); return; }   // 途中换了一轮：按新的一轮重来
+    const raw = d.messages || [];
+    // 只发图片的轮屏上没有用户气泡，记录里却有自己的一条，不会和上一轮混在一起
+    const lastOpen = !user && !raw.some((x) => x.role === 'user' && x.ts >= from);
+    if (fillBeforeLive(toUiMessages(beforeTurn(raw, from, user), sid), !!user, lastOpen)) {
+      trace('gap-filled', sid);
+      if (m.bgHold) applyEvent(m, { type: 'bg_hold', ...m.bgHold });   // 补进来的任务行默认按已结束显示，还在等的重新认一遍
+    }
+  } catch {
+    if (here()) scheduleGapFill(sid, tries + 1, Math.min(30_000, 2000 * (tries + 1)));   // 断网会很久：这一轮还在就一直试
+  }
 }
 
 // ---- syncOnce：唯一的收敛路径 ----------------------------------------------------
@@ -832,10 +889,15 @@ function reallySend(t, atts, handoff = false) {
   const params = chatParams(t, atts);
   markOutputStyleSent(params.outputStyle);   // 新会话随第一条带的输出风格：id 回来后转记成这个会话的覆盖（lib/outputStyle）
   if (session.id) delete status.suggestions[session.id];   // 这一轮开跑，上一条输入建议随之作废
+  notePresetSent(session.id);
   openChatStream(params, m);
 }
 
 // 发送与新会话预热共用的请求选项——预热进程的启动参数要和随后那条真消息逐项一致，服务端才会接管它。
+// 接管：下一条发送带上要结束的 Desktop 空闲进程 pid（服务端核对后结束它再续聊，src/runtime/external-holder.mjs）。只用一次。
+let takeoverNext = 0;
+export function armTakeover(pid) { takeoverNext = Number(pid) || 0; }
+
 function chatParams(t, atts) {
   const params = { message: t, agent: 'claude' };
   // 客户端形态：手机 App（apk，有原生桥）才有手机文件/操控的物理通道——后端据此决定
@@ -845,35 +907,38 @@ function chatParams(t, atts) {
   // 用户的电脑（设备）：从桌面客户端发的带上本机设备 id——新会话没选过电脑时默认连这台；
   // 新会话在电脑芯片里选过（某台 / 不连）就随第一条带上（续聊改连走 /api/devices/link）。
   const pc = thisDeviceId();
-  if (pc && !IS_CSNAP) params.fromComputer = pc;
-  if (!session.id && !IS_CSNAP && devices.draft && devices.draft !== 'auto') params.computer = devices.draft;
+  if (pc) params.fromComputer = pc;
+  if (!session.id && devices.draft && devices.draft !== 'auto') params.computer = devices.draft;
   if (session.id) params.sessionId = session.id;
+  if (session.id && takeoverNext) { params.takeoverHolder = takeoverNext; takeoverNext = 0; }
   // 项目制：新会话带上项目（=cwd）；续聊服务端按 transcript 所在目录反查，此值被忽略。
   if (!session.id && session.projectId) params.claudeProjectId = session.projectId;
   // worktree 勾选框：只对新会话、且服务端说这里能开 worktree 会话（wtNew：git 主检出）时生效——芯片上
   // 勾选框也只在这时出现；dock.meta 此刻就是新对话落点的那份。项目本身已是 linked worktree 就不再套一层。
-  if (!session.id && prefs.worktree && !IS_CSNAP && dock.meta?.wtNew) params.worktree = true;
+  if (!session.id && prefs.worktree && dock.meta?.wtNew) params.worktree = true;
   if (settings.model) params.model = settings.model;
   // 自定义模型：芯片藏着（没有档位）或选的不在它的档位表里就不带
   const eff = effectiveEffort(settings.model, settings.effort);
   if (eff) params.effort = eff;
-  // Ultracode 与档位独立（10-30）；快照访客没有它（服务端也会拦），不带
-  if (settings.ultracode && !IS_CSNAP) params.ultracode = true;
+  // Ultracode 与档位独立（10-30）
+  if (settings.ultracode) params.ultracode = true;
   // 速度档（12-12）：带「想要的档」，服务端按这个模型实际有的档往下就近（官方 Opus 只有 Fast；模型中心的官方 OpenAI 型号按 speeds）——
   // 和原来粘性的 fast 开关一样，不支持的模型服务端不发、会话偏好里记的档不清。fast: true 给只认它的老服务端
   if (settings.speed === 'fast' || settings.speed === 'ultrafast') { params.speed = settings.speed; params.fast = true; }
   if (settings.research) params.research = true;
-  // 输入建议：开关开着才让服务端生成（定局后 CLI 预测下一句）。自 2026-10-20 起两项都以服务端设置为准
+  // 输入建议：开关开着才让服务端生成（定局后 CLI 预测下一句）。自 2026-10-20 起以服务端设置为准
   //（claudeCs），这里照带只为与老服务端兼容；新服务端改过的值盖过请求体。
-  if (claudeCs.values.promptSuggestions !== false && !IS_CSNAP) params.suggest = true;
-  if (claudeCs.values.compactFrac && !IS_CSNAP) params.compactFrac = claudeCs.values.compactFrac;   // 自动压缩点（用量弹层滑块）
+  // 自动压缩点不带：服务端设置回到默认时没有值可盖，这台设备（或自动续跑记下的旧请求体）里过时的压缩点会被当真。
+  if (claudeCs.values.promptSuggestions !== false) params.suggest = true;
   // 新会话在加号菜单里单独选了输出风格：随第一条带上，服务端记进这个会话的 chat-prefs（lib/outputStyle）
-  if (!session.id && !IS_CSNAP && pendingOutputStyle()) params.outputStyle = pendingOutputStyle();
+  if (!session.id && pendingOutputStyle()) params.outputStyle = pendingOutputStyle();
   // 权限模式：只有新会话带草稿里选的（续聊用会话自己的记忆，见 src/runtime/permissions.mjs）
-  if (!session.id && !IS_CSNAP && draftPermissionMode()) params.permissionMode = draftPermissionMode();
+  if (!session.id && draftPermissionMode()) params.permissionMode = draftPermissionMode();
   // 项目模式：新对话草稿里选了「项目」——这条对话是协调者（预热也带上，起的就是协调者版 CLI）；
   // 选了插件的运行模式（'mode:…'）同样随第一条带上，服务端不给它备预热
-  if (!session.id && !IS_CSNAP && draftShape()) params.shape = draftShape();
+  if (!session.id && draftShape()) params.shape = draftShape();
+  // 系统提示词预设：草稿里点名选过才带，没选由服务端按文件夹指派的来；项目与插件运行模式不归它管
+  else if (!session.id && draftPreset()) params.promptPreset = draftPreset();
   // 转成项目（convertToProject）：首条真消息带上原会话 id，服务端在前面附一张「原会话」卡；预热（没有正文）不带、也不消费
   if (!session.id && t && fromSessionNext && draftShape() === 'project') { params.fromSession = fromSessionNext; fromSessionNext = null; }
   params.autoRetry = true;   // 声明：号池撞墙被自动换号时本端会自己重发（见 scheduleAutoRetry）
@@ -881,16 +946,23 @@ function chatParams(t, atts) {
   return params;
 }
 
+/** 新对话的预计占用由哪几项决定（lib/claudeDraftContext）：和真发出去时带的同一份 */
+export function draftContextParams() {
+  const { claudeProjectId, model, promptPreset, shape } = chatParams('', []);
+  return { claudeProjectId, model, promptPreset, shape };
+}
+
 // 新会话预热：「新对话」输入框获得焦点 / 开始打字时调。服务端按同一套选项提前起好 CLI（约 300MB，
 // 10 分钟没人用就收），第一条消息不再等 spawn 与 MCP 握手（实测会话帧 1.6s → 0.06s）。
 // 只对主机 admin 生效，其余身份服务端回 204；同一组选项 60 秒内只打一次（服务端同参数也只续期）。
 let lastPrewarm = { key: '', at: 0 };
 export function prewarmNewChat() {
-  if (session.id || session.busy || IS_CSNAP || ui.offline) return;
+  if (session.id || session.busy || ui.offline) return;
   const params = chatParams('', []);
   delete params.message;
   if (params.worktree) return;   // worktree 新会话要先切目录，cwd 事先不知道
   if (String(params.shape || '').startsWith('mode:')) return;   // 插件运行模式（净室）不备预热：启动参数要等第一条消息时由插件现给
+  if (!params.shape && draftNarrow()) return;   // 预设收窄了工具：同一套净室，也不备
   const key = JSON.stringify(params);
   if (key === lastPrewarm.key && Date.now() - lastPrewarm.at < 60_000) return;
   lastPrewarm = { key, at: Date.now() };
@@ -907,6 +979,8 @@ export function prewarmNewChat() {
 async function openChatStream(params, m) {
   const ep = kernelEpoch;
   pendingSend = true;
+  const settled = presetSettled(session.id);
+  if (settled) { await settled; if (m.__stopped) return; }   // 刚换了预设：等服务端认下。等的时候按了停就不发，切走了照发
   const ctrl = new AbortController();
   const attempt = linkAbort(ctrl.signal);
   let res;
@@ -937,10 +1011,12 @@ async function openChatStream(params, m) {
       return;
     }
     // 会话正被 Desktop / 终端 CLI 持有（服务端单写者判活）：重试也不会过，直接把原因摆出来。
+    // Desktop 里只是开着（空闲）时服务端回 takeover:true——错误框里出「结束空闲进程并继续」，点了带 pid 重发（armTakeover）。
     if (res.status === 409) {
-      let msg = '';
-      try { msg = (await res.json())?.error || ''; } catch {}
-      m.status = 'error'; m.error = msg || tt('此会话已在其他位置打开，请先关闭后再继续对话');
+      let body = null;
+      try { body = await res.json(); } catch {}
+      m.status = 'error'; m.error = body?.error || tt('此会话已在其他位置打开，请先关闭后再继续对话');
+      if (body?.code === 'held_elsewhere' && body.takeover && body.holder?.pid) m.takeover = { pid: body.holder.pid, label: body.holder.label || '' };
       finishTurn(m);
       return;
     }
@@ -969,7 +1045,7 @@ export async function rewindToMessage(msg, mode) {
     // 留存气泡的 blob 缩略图；只对移除段做 blob 清理。
     const i = chat.messages.indexOf(msg);
     if (i >= 0) revokeMessageBlobUrls(chat.messages.splice(i));
-    if (session.id && !IS_CSNAP) cacheChat(session.id, chat.messages);
+    if (session.id) cacheChat(session.id, chat.messages);
     refusalBand.notice = null;   // 回滚到被拒消息之前 = 横条使命完成（官方 resolveRefusalFallback）
   }
   return r;
@@ -985,7 +1061,8 @@ export function bgHoldNow() {
 // 后台任务随 CLI 收尾一起结束——这是用户明确要求的语义。后续 bg_release + done 走正常收尾路径。
 export function releaseBgHold() {
   const liveId = (live && live.sessionId) || session.id || null;
-  try { api.stop(liveId || undefined, { release: true }); } catch {}
+  // 收尾后补一次对账：服务端那一轮若已经结束（直播漏了 bg_release / done），本地挂起态靠它退场
+  try { Promise.resolve(api.stop(liveId || undefined, { release: true })).catch(() => {}).finally(() => requestSync('bg-release', 1500)); } catch {}
 }
 
 // opts.resync = false：调用方紧接着就发下一条（插话「立即打断」），软停后不再重挂直播看挂起态——
@@ -1020,6 +1097,7 @@ export function newConversation(projectId) {
   session.pendingQid = null;
   session.projectId = projectId || null;  // 项目上下文：首轮拿到会话 id 时上报归属
   resetPermDraft();                 // 权限模式草稿回到「跟文件夹默认」
+  resetPresetDraft();               // 提示词预设同样
   rememberSession(null);
   applyPrefs(lastPrefs());          // 新对话选择器 = 最近一次的选择（而不是沿用刚看的会话的）
   ui.view = 'greeting';
@@ -1030,7 +1108,7 @@ export function newConversation(projectId) {
 // 原会话不动。返回 false = 这会儿开不了（还在跑 / 没有会话）。
 let fromSessionNext = null;
 export function convertToProject(srcSid, text) {
-  if (!srcSid || session.busy || IS_CSNAP) return false;
+  if (!srcSid || session.busy) return false;
   const pid = session.projectId;
   newConversation(pid);
   setDraftShape(true);
@@ -1065,6 +1143,7 @@ export async function loadSession(id, opts) {
     const cached = await getCachedMessages(id);
     if (cached && cached.length && gen === loadGen && !session.busy) {
       replaceMessages(cached);
+      _loaded = null;
       session.id = id;
       chat.unverified = true;   // 缓存只说明「上次看到时是这样」，在不在跑要等内核探过才知道
       syncComposerDraftKey();
@@ -1077,38 +1156,49 @@ export async function loadSession(id, opts) {
     // 不然点了以后一两秒什么都不变、像没点上，然后整屏突然跳过去
     chat.opening = shown ? '' : id;
   }
+  _loading.set(id, (_loading.get(id) || 0) + 1);
+  // 没能铺上视图、而这个会话正在直播（取记录途中挂上了直播，或人已经发出下一条）：只补当前这一轮之前的部分
+  const fillLive = (data) => { if (!before && id === session.id && session.busy) { if (data) gapFill(id, 0, data); else scheduleGapFill(id); } };
   try {
   let msgs = null;
   let projId = null;
+  let got = null;
   try {
     // 封顶：有缓存垫着时这只是后台刷新，没缓存时它挡着首屏——都不许无限期悬着
     const data = await timed('load', api.session(id), 15_000);
+    got = data;
     projId = data.projectId || null;   // 会话归属（=工作空间/项目）：服务端按 transcript 所在目录判的真值
-    if (!IS_CSNAP) noteSessionArchived(id, data);   // 冷启动恢复 / 助手 open_session 打开的已归档会话也认得出
+    noteSessionArchived(id, data);   // 冷启动恢复 / 助手 open_session 打开的已归档会话也认得出
+    noteLarge(id, data);
     if (data.wt && data.wt.cwd) sessionWt[id] = data.wt;
     let raw = data.messages || [];
     if (before) raw = raw.filter((x) => !x.ts || x.ts < before);
-    else noteFp(id, data);   // 只在未过滤时记：裁过的视图 ≠ 服务端那份，不能拿来短路
     msgs = toUiMessages(raw, id);
-    if (!before && !IS_CSNAP) cacheMessages(id, msgs, data.fp);    // 在线成功 → 写本地缓存（离线可读；截断态不缓存；快照模式不落）
+    if (!before) cacheMessages(id, msgs, data.fp);    // 在线成功 → 写本地缓存（离线可读；截断态不缓存）
     // 连接器状态（最近一轮 init 帧，服务端内存）：重开会话时输入框上方的「需要授权」提示条靠它（流里的 mcp 事件更新的优先）
-    if (!before && !IS_CSNAP && Array.isArray(data.mcp) && !mcpState.bySession[id]) mcpState.bySession[id] = { servers: data.mcp, at: Date.now() };
-    if (!IS_CSNAP && data.prefs) {
+    if (!before && Array.isArray(data.mcp) && !mcpState.bySession[id]) mcpState.bySession[id] = { servers: data.mcp, at: Date.now() };
+    if (data.prefs) {
       absorbServerPrefs(id, data.prefs);                  // 服务端 sidecar（可能来自别的设备）并入本地（服务端为准，本机未确认的新选择除外；并入总是安全的）
       absorbSessionOutputStyle(id, data.prefs);           // 会话级输出风格覆盖（加号菜单 › 输出风格 主行首屏就对）
       if (restorePrefs && gen === loadGen && !session.busy) applyPrefs(prefsFor(id));
     }
   } catch {
-    if (shown) return;                       // 缓存已渲染，网络失败就先看缓存（离线只读）
+    if (shown) { fillLive(null); return; }   // 缓存已渲染，网络失败就先看缓存（离线只读）
     msgs = await getCachedMessages(id);      // 连不上 PC → 读本地缓存（离线浏览）
     if (!msgs) return;
   }
-  if (gen !== loadGen || session.busy) return;   // 期间已切走/开始发送 → 这次刷新作废
+  if (gen !== loadGen || session.busy) { fillLive(got); return; }   // 期间已切走/开始发送 → 不许整表替换
   // 归属跟着会话一起落定。抽屉点会话走的是 pickSession（它自己带 projectId），但
   // 【冷启动恢复】(restoreOnBoot) 与【挂直播续看】(openRun) 都直接进这里，只给得出
   // session.id——归属留空的话，归属芯片与右侧工作台会把它当"没选目录"，双双退回默认
   // 工作空间：在快照对话上就表现为凭空摆出「Claude / main」那颗芯片、工作台也开错目录。
   if (projId) session.projectId = projId;
+  _loaded = null;
+  if (got) {
+    _loaded = { sid: id, upTo: before || (got.messages || []).reduce((a, x) => Math.max(a, x.ts || 0), 0) };
+    // 只在真铺上视图、且没裁过时记指纹：取回来却没用上就记，之后的对账会得到「没变化」，缺的部分再也补不上
+    if (!before) noteFp(id, got);
+  }
   if (shown && sameSnapshot(chat.messages, msgs)) return;   // 内容没变 → 不动 DOM/视口
   replaceMessages(msgs);
   session.id = id;
@@ -1121,6 +1211,8 @@ export async function loadSession(id, opts) {
   } finally {
     // 不论换上了、失败了还是被别的切换作废了，这一次的「正在打开」都到此为止（别的会话的不动）
     if (chat.opening === id) chat.opening = '';
+    const n = (_loading.get(id) || 1) - 1;
+    if (n) _loading.set(id, n); else _loading.delete(id);
   }
 }
 
@@ -1194,7 +1286,7 @@ export function onBusEvent(ev) {
       return;
     case 'restart_resume':
       // 服务意外重启后自动继续（src/runtime/restart-resume.mjs）发出了：新一轮的 run.start 会把直播挂上，这里只交代一声为什么
-      if (ev.fired && ev.sessionId && ev.sessionId === session.id) showToast(tt('服务意外重启，正在继续会话'));
+      if (ev.fired && ev.sessionId && ev.sessionId === session.id) showToast(tt('服务器意外重启，正在继续会话'));
       return;
   }
 }
@@ -1216,15 +1308,14 @@ function steerParams(t, atts, priority) {
   params.client = (typeof window !== 'undefined' && window.AndroidStore) ? 'apk' : 'web';
   if (narrowViewport()) params.narrow = true;   // 内嵌图表：窄屏（手机浏览器）按约 380px 宽出图
   const pc = thisDeviceId();
-  if (pc && !IS_CSNAP) params.fromComputer = pc;
+  if (pc) params.fromComputer = pc;
   if (settings.model) params.model = settings.model;
   const eff = effectiveEffort(settings.model, settings.effort);
   if (eff) params.effort = eff;
-  if (settings.ultracode && !IS_CSNAP) params.ultracode = true;
+  if (settings.ultracode) params.ultracode = true;
   if (settings.speed === 'fast' || settings.speed === 'ultrafast') { params.speed = settings.speed; params.fast = true; }
   if (settings.research) params.research = true;
-  if (claudeCs.values.promptSuggestions !== false && !IS_CSNAP) params.suggest = true;
-  if (claudeCs.values.compactFrac && !IS_CSNAP) params.compactFrac = claudeCs.values.compactFrac;
+  if (claudeCs.values.promptSuggestions !== false) params.suggest = true;
   if (atts.length) params.attachments = atts.map((a) => a.path).filter(Boolean);
   return params;
 }
@@ -1268,7 +1359,7 @@ function sendWhenIdle(t, atts) {
 export async function steer(text, attachments) {
   const t = (text || '').trim();
   const atts = attachments !== undefined ? attachments.slice() : compose.attachments.slice();
-  if ((!t && !atts.length) || !session.id || IS_CSNAP) return false;
+  if ((!t && !atts.length) || !session.id) return false;
   if (attachments === undefined) compose.attachments = [];
   let r;
   try { r = await postChatJSON(steerParams(t, atts, 'next')); } catch { r = { status: 0 }; }
@@ -1287,7 +1378,7 @@ export async function steer(text, attachments) {
 // 不经过输入栏，所以输入框里的草稿不受影响。Claude 抢先读到了就什么都不停，只提示。
 export async function forceSteer(uuid) {
   const sid = session.id;
-  if (!sid || !uuid || IS_CSNAP) return false;
+  if (!sid || !uuid) return false;
   const r = await takeSteer(uuid, 'force');
   if (!r) return false;
   const t = (r.message || '').trim();
@@ -1310,7 +1401,7 @@ export async function forceSteer(uuid) {
 export async function queueSend(text, attachments) {
   const t = (text || '').trim();
   const atts = attachments !== undefined ? attachments.slice() : compose.attachments.slice();
-  if ((!t && !atts.length) || !session.id || IS_CSNAP) return false;
+  if ((!t && !atts.length) || !session.id) return false;
   if (attachments === undefined) compose.attachments = [];
   const sid = session.id;
   let r;
@@ -1322,7 +1413,7 @@ export async function queueSend(text, attachments) {
   return false;
 }
 
-// 兼容旧接线名（ClaudePage 兜底轮询 / SnapPage 镜像轮询 / 回前台对账）——全部等价于 requestSync。
+// 兼容旧接线名（ClaudePage 兜底轮询 / 回前台对账）——全部等价于 requestSync。
 export function mirrorActiveTurn() { requestSync('mirror'); }
 export async function reconcileSession() { requestSync('reconcile'); }
 

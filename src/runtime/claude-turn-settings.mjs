@@ -23,18 +23,17 @@ const NO_ATTRIBUTION = Object.freeze({ commit: '', pr: '', sessionUrl: false });
 
 /**
  * 这一轮该用的设置。
- *   ctx         身份上下文（快照访客 ctx.snap → 一律走老行为：不暂停、不建议、不下发任何偏好）
+ *   ctx         身份上下文（插件沙箱 ctx.snap → 一律走老行为：不暂停、不建议、不下发任何偏好）
  *   suggest     老客户端请求体里的 suggest（输入建议开关，原先存在每台设备的 localStorage）
- *   compactFrac 老客户端请求体里的自动压缩点
  *   sessionId   续聊的会话 id（取会话级输出风格覆盖）
  *   outputStyle 这条请求随带的会话级输出风格（新会话在发出第一条前就选好了的）
- * 返回 { suggest, compactFrac, pauseOnFlag, sdk, autoContinue, debug }（autoContinue 只是开头那一刻的值；撞墙处用 autoContinueDefault 现读）。
+ * 返回 { suggest, compactFrac, pauseOnFlag, sdk, autoContinue, debug, operatorSteps }（autoContinue 只是开头那一刻的值；撞墙处用 autoContinueDefault 现读）。
  * 子 agent 调用策略不在这里：claude.mjs 直接读 policyFor(ctx)（dispatch-policy.mjs），拼系统提示见 dispatchNudge。
  *
- * 输入建议 / 自动压缩点以服务端设置为准；服务端是默认值（没人改过）时才看请求体——老 apk 本机关掉的建议、
- * 拖过的压缩点照旧生效，新前端带的就是服务端值，两边一致。
+ * 输入建议以服务端设置为准；服务端是默认值（没人改过）时才看请求体——老 apk 本机关掉的建议照旧生效。
+ * 自动压缩点只认服务端设置：请求体里的可能是没更新的客户端留着的旧值，改回默认后会把旧窗口带回来。
  */
-export function turnSettings(ctx, { suggest, compactFrac, sessionId, outputStyle } = {}) {
+export function turnSettings(ctx, { suggest, sessionId, outputStyle } = {}) {
   const snap = !!(ctx && ctx.snap);
   if (snap) return { suggest: false, compactFrac: undefined, pauseOnFlag: false, sdk: {}, autoContinue: false, debug: false };
   const v = getClaudeSettings(ctx);
@@ -56,10 +55,10 @@ export function turnSettings(ctx, { suggest, compactFrac, sessionId, outputStyle
   const pauseOnFlag = !v.switchModelsOnFlag;
   sdk.switchModelsOnFlag = !pauseOnFlag;
   const sug = v.promptSuggestions === false ? false : !!suggest;
-  const frac = typeof v.compactFrac === 'number' ? v.compactFrac : compactFrac;
+  const frac = typeof v.compactFrac === 'number' ? v.compactFrac : undefined;
   // 调试模式（注册表 admin:true）：只认主机管理员的非沙箱轮
   const debug = !!(ctx && ctx.kind === 'admin' && !ctx.sandbox && v.debugMode === true);
-  return { suggest: sug, compactFrac: frac, pauseOnFlag, sdk, autoContinue: v.autoContinueOnLimit !== false, debug };
+  return { suggest: sug, compactFrac: frac, pauseOnFlag, sdk, autoContinue: v.autoContinueOnLimit !== false, debug, operatorSteps: v.phoneOperatorMaxTurns };
 }
 
 // —— 子 agent 调用策略（设置 › Claude › 对话 › 子 agent 调用策略；策略文件见 dispatch-policy.mjs）——
@@ -112,7 +111,7 @@ function headLine(sc, workflowOn) {
 
 /**
  * 调用策略管着的轮拼进系统提示的一段（不管 → ''）。
- *   on          这一轮可以拼（快照访客 → false）
+ *   on          这一轮可以拼（插件沙箱 → false）
  *   policy      policyFor(ctx)：总开关、范围、是否调用非 Claude、生效的那套（判定线 / 档位自定义 / 口述备注）
  *   custom      主会话是自定义 API 模型：{ main, small }（型号 id）；官方模型为 null
  *   catalog     subagentModelCatalog()：能派给子 agent 的第三方模型
@@ -154,7 +153,7 @@ export function dispatchNudge({ on = true, policy = null, custom = null, catalog
   }) : [];
   // 破折号左边是写进 agent() 的 id、右边是显示名。不说明的话 Claude 给用户列分工表时照抄 custom:p-xxxx:… 原始 id（10-30 宣传片录屏实遇）。
   const naming = list.length
-    ? `  每行破折号左边是写进 agent() 的模型名，右边是显示名。跟用户说话、列分工表、汇报结果时一律用显示名（如「${cat[0].label}」，Claude 模型说 Sonnet 5.5、Haiku 5.5 这样的名字），custom:<服务>:<型号> 这类 id 只写进代码，不要写给用户看。`
+    ? `  每行破折号左边是写进 agent() 的模型名，右边是显示名。跟用户说话、列分工表、汇报结果时一律用显示名（如「${cat[0].label}」，Claude 模型说 Sonnet 5.6、Haiku 5.5 这样的名字），custom:<服务>:<型号> 这类 id 只写进代码，不要写给用户看。`
     : '';
   const aliasCustom = custom ? `Agent 工具的 model 只能填别名：haiku = ${custom.small}，sonnet / opus = 主会话模型 ${custom.main}。` : '';
   if (custom && sc.workflow) {

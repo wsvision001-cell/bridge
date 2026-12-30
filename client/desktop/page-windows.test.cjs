@@ -212,9 +212,13 @@ test('preload.cjs window:route-action：15s 内暂存并在首个 onRouteAction 
     if (request === 'electron') return fakeElectron;
     return origLoad.call(this, request, parent, isMain);
   };
+  const origLocation = globalThis.location;
+  globalThis.location = { protocol: 'https:' };
   try {
     require(preloadPath);
   } finally {
+    if (origLocation === undefined) delete globalThis.location;
+    else globalThis.location = origLocation;
     Module._load = origLoad;
     delete require.cache[preloadPath];
   }
@@ -244,7 +248,7 @@ test('preload.cjs window:route-action：15s 内暂存并在首个 onRouteAction 
   off2();
 });
 
-test('createPageWindowManager：独立分页窗禁用 backgroundThrottling，主窗按副窗数量动态切换后台节流', () => {
+function windowFixture() {
   const createdWins = [];
   class FakeBrowserWindow extends EventEmitter {
     constructor(opts) {
@@ -276,7 +280,7 @@ test('createPageWindowManager：独立分页窗禁用 backgroundThrottling，主
     removeMenu() {}
     maximize() { this.maximized = true; }
     restore() { this.minimized = false; }
-    show() { this.visible = true; }
+    show() { this.visible = true; this.emit('show'); }
     focus() { this.focused = true; this.emit('focus'); }
     flashFrame() {}
     loadURL(u) { this.loadedUrl = u; return Promise.resolve(); }
@@ -314,8 +318,14 @@ test('createPageWindowManager：独立分页窗禁用 backgroundThrottling，主
     onChanged: (snap) => syncMainBackgroundThrottling(mainWin, snap?.items?.length || 0),
   });
 
+  return { mgr, mainWin, throttleCalls, FakeBrowserWindow };
+}
+
+test('createPageWindowManager：独立分页窗禁用 backgroundThrottling，主窗按副窗数量动态切换后台节流', () => {
+  const { mgr, mainWin, throttleCalls } = windowFixture();
   const r1 = mgr.open(null, { key: 'claude' }, mainWin);
   assert.equal(r1.ok, true);
+  mgr.getAllWindows()[0].emit('ready-to-show');
   const w1 = mgr.findForKey('claude');
   assert.ok(w1);
   assert.equal(w1.opts.webPreferences.backgroundThrottling, false, '独立分页/镜像窗禁用后台节流');
@@ -323,4 +333,43 @@ test('createPageWindowManager：独立分页窗禁用 backgroundThrottling，主
 
   w1.close();
   assert.deepEqual(throttleCalls, [false, true], '副窗全部关闭后恢复主窗后台节流');
+});
+
+test('连续打开四个 Codex 窗口，乱序首帧和加载完成仅各显示一次', () => {
+  const { mgr, mainWin, throttleCalls } = windowFixture();
+  for (let i = 0; i < 4; i++) mgr.open(null, { key: 'chatgpt' }, mainWin);
+  const windows = mgr.getAllWindows();
+  assert.equal(new Set(windows.map(w => w.bounds.x)).size, 4);
+  assert.equal(mgr.list().items.length, 0);
+  assert.equal(mgr.focusByKey('chatgpt').ok, false);
+  for (const i of [2, 0, 3, 1]) {
+    const w = windows[i];
+    if (i % 2) w.emit('ready-to-show');
+    w.webContents.emit('did-finish-load');
+    assert.ok(w.isVisible());
+    w.focused = false;
+    w.emit('ready-to-show');
+    assert.equal(w.isFocused(), false);
+  }
+  assert.equal(throttleCalls.length, 4);
+  windows[1].minimized = true;
+  assert.equal(mgr.list().counts.chatgpt, 4);
+  assert.equal(mgr.closeByKey('chatgpt').closed, 4);
+  assert.deepEqual(mgr.list().counts, {});
+});
+
+test('加载失败和加载中关闭均不残留隐藏窗，迟到的首帧不复活窗口', async () => {
+  const { mgr, mainWin, FakeBrowserWindow } = windowFixture();
+  FakeBrowserWindow.prototype.loadURL = async () => { throw new Error('ERR_FAILED'); };
+  mgr.open(null, { key: 'chatgpt' }, mainWin);
+  mgr.open(null, { key: 'chatgpt' }, mainWin);
+  const [a, b] = mgr.getAllWindows();
+  b.close();
+  await new Promise(resolve => setImmediate(resolve));
+  for (const w of [a, b]) {
+    w.emit('ready-to-show');
+    assert.equal(w.isVisible(), false);
+  }
+  assert.equal(mgr.getAllWindows().length, 0);
+  assert.deepEqual(mgr.list().counts, {});
 });

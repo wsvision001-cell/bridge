@@ -15,21 +15,25 @@ import { mirrorSessionNow } from '../../runtime/desktop-mirror.mjs';
 import { noteTaskLabel } from '../../runtime/account-router.mjs';
 import { noteSessionMcp } from '../../runtime/session-mcp.mjs';
 import { noteLiveQuery } from '../../runtime/mcp-oauth.mjs';
+import { markRunBackground } from './background.mjs';
 import { ensureChromeNativeHost } from '../../runtime/chrome-native-host.mjs';
 import { clearPendingRewind } from '../claude-rewind.mjs';
 import { fastCooling } from '../../runtime/claude-providers-proxy.mjs';
 import { deferredModeFor, bindModeControl } from '../../runtime/permissions.mjs';
 import { bindModelControl } from '../../runtime/session-config.mjs';
-import { retuneRun, canRetune } from './retune.mjs';
+import { retuneRun, retuneCompact, canRetune } from './retune.mjs';
+import { seedContextUsage } from './context-usage.mjs';
 import { cardOf } from '../../plugins/tool-card.mjs';
 import { saveToolImages } from '../../runtime/tool-images.mjs';
-import { emitTaskEvent } from './task-events.mjs';
+import { emitTaskEvent, emitWorkflowLaunch } from './task-events.mjs';
 import { announceStart, recordPrefs, recordPhoneTools, recordOrigin } from './turn-ledger.mjs';
+import { noteClaudeSide } from './side.mjs';
 import { notePermMode } from './permission.mjs';
-import { onBgTasksChanged, noteTaskNotification } from './bg-hold.mjs';
+import { onBgTasksChanged, noteTaskNotification, noteHoldStir } from './bg-hold.mjs';
 import { markPluginOrigin } from './plugin-origin.mjs';
 import { recordStep } from '../../collab/step.mjs';   // 协作在跑表的「最近一步」：O(1) 记一笔，推送由协作内核限频
 import { claudeStepMeta } from './step-meta.mjs';      // 工具 → 结构化活动 { act, obj }（前端落地方案 S2）
+import { infoLine, cutReply } from '../../runtime/info-line.mjs';   // 系统提示行 / 半截回答（历史重建同一份规则）
 
 // 跨会话消息插进了正在跑的这一轮（CLI 在下一个工具回合读到它，流里只有 command_lifecycle）：等 transcript 落盘后
 // 补一个插话段，直播当场看得见（不补的话要刷新才出现）。不是跨会话消息（后台任务通知之类）就什么都不做。
@@ -117,11 +121,14 @@ const FS_EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 function onInit(run, msg) {
   const { message, sessionId, model, fast, ctx, snap, cpOwner, custom, permPolicy, chromeOn, customFast } = run.plan;
   run.notifyOwed = false;   // 新一轮开了：之前欠的通知轮（如果有）就是这一轮
+  const prevSid = run.gen.sessionId;
   run.gen.sessionId = msg.session_id;
+  markRunBackground(run, prevSid, msg.session_id);
   announceStart(run);   // 新会话/分叉后 id 才定下来——总线补播，别的设备这才认得出该挂哪一轮
   recordPrefs(run);     // 新会话此刻才有 id——把本轮选择器记忆落上
   recordPhoneTools(run); // 同上：本轮挂上的手机工具组粘到会话上
   recordOrigin(run);    // 同上：这条消息的发送端
+  noteClaudeSide(run);  // 同上：这个会话花的是谁的
   markBridgeSession(msg.session_id); // this conversation was started from the phone
   markPluginOrigin(run, msg.session_id);
   // 官方 Desktop 侧栏索引：会话 id 一定下来就登记（desktop-mirror.mjs），bridge 会话天生带 Desktop 索引
@@ -169,7 +176,11 @@ function onInit(run, msg) {
     run.unbindModel = bindModelControl(ctx.key, msg.session_id, {
       busy: () => !run.turnClosed && !run.heldResult && !run.doneEmitted && !run.userStopped,
       canRetune: (m) => canRetune(run, m),
-      retune: (m, effortOpts) => retuneRun(run, m, effortOpts, 'configure'),
+      retune: async (m, effortOpts) => {
+        const r = await retuneRun(run, m, effortOpts, 'configure');
+        await retuneCompact(run, 'configure');   // 压缩点按模型窗口的比例算：换了模型要重算
+        return r;
+      },
       // 新会话这一轮的选择器记忆还没落（init 之前）：把改的并进去，免得落盘时盖回旧的
       prefs: (patch) => { if (!run.prefsRecorded && run.chatPrefs) Object.assign(run.chatPrefs, patch); },
     });
@@ -177,13 +188,13 @@ function onInit(run, msg) {
   // 斜杠命令表（输入栏「/」菜单用）：控制接口 supportedCommands() 给全表（内置 + 技能，
   // 带 description/argumentHint），init 帧的 terminal_slash_commands（SDK 0.3.257）标出
   // 绑定本地终端 UX 的命令（doctor/color），手机/远程 UI 该藏。表跟账号/技能走不跟会话，
-  // 按 caller key 缓存 10 分钟，不必每轮都走一趟控制通道。快照访客没有输入栏菜单，跳过。
+  // 按 caller key 缓存 10 分钟，不必每轮都走一趟控制通道。插件沙箱没有输入栏菜单，跳过。
   if (!snap && Date.now() - getCommands(ctx.key).at > 600_000) {
     const termCmds = Array.isArray(msg.terminal_slash_commands) ? msg.terminal_slash_commands : [];
     run.q.supportedCommands().then((list) => applyCommands(ctx.key, list, termCmds)).catch(() => {});
   }
   // 连接器（MCP）状态：init 帧自带全表 [{name,status}]——会话信息面板的「连接器」卡吃这份，
-  // 不必等进程活着时再走控制通道。快照访客没有面板，跳过。
+  // 不必等进程活着时再走控制通道。插件沙箱没有面板，跳过。
   // 同时登记这个活着的 CLI：连接器「授权」按钮直接借它发控制请求（runtime/mcp-oauth.mjs），不必另起进程
   if (!snap && msg.session_id && run.liveSid !== msg.session_id) { if (run.offLive) run.offLive(); run.offLive = noteLiveQuery(ctx.key, msg.session_id, run.q); run.liveSid = msg.session_id; }
   if (!snap && Array.isArray(msg.mcp_servers)) {
@@ -196,22 +207,33 @@ function onInit(run, msg) {
 
 // 插话消息的生命周期（queued → started → completed / cancelled）：started = CLI 已把它读进这一轮。
 function onCommandLifecycle(run, msg) {
+  const awaited = !!msg.command_uuid && run.awaitingUser.has(msg.command_uuid);
+  // 不能只靠 result 回执销账：服务端替别人送进来的插话（isSynthetic）在工具回合之间被并进正在跑的一轮时，
+  // 这一轮 result 的 user_message_uuids 里没有它（探针实测；真人插话有），名单永远销不掉、这一轮再也收不了。
+  // started 时销是安全的：并进这一轮的，这一轮的 result 就是它的回答；没并进、自成下一轮的，started 晚于上一轮的
+  // result（实测帧序：result → 上一条 completed → 这一条 started → init），不会让它提前定局。
+  // 我们自己正在撤回的那条报 cancelled，由 unsteer 按撤回结果销。
+  if (awaited && (msg.state === 'started' || (msg.state === 'cancelled' && !run.steerItems.get(msg.command_uuid)?.pending))) {
+    run.awaitingUser.delete(msg.command_uuid);
+    if (msg.state === 'started') run.gen.familyUnread?.delete(msg.command_uuid);   // 对方读到了，停下时不用再还回收件箱
+  }
   if (msg.command_uuid && run.steerUuids.has(msg.command_uuid) && msg.state !== 'queued') {
     const si = run.steerItems.get(msg.command_uuid);
     // 正在撤回的那条报 cancelled：是我们自己撤的，等 unsteer 发 withdrawn，不另发
     const ours = !!(si && si.pending && msg.state === 'cancelled');
     if (si && !ours) { if (msg.state === 'cancelled') run.steerItems.delete(msg.command_uuid); else si.read = true; }
     if (!ours) run.send({ type: 'steer_state', uuid: msg.command_uuid, state: msg.state });
-  } else if (run.peerAware && msg.state === 'started' && msg.command_uuid && !run.awaitingUser.has(msg.command_uuid) && !run.peerSeen.has(msg.command_uuid)) {
+  } else if (run.peerAware && msg.state === 'started' && msg.command_uuid && !awaited && !run.peerSeen.has(msg.command_uuid)) {
     echoPeer(run, msg.command_uuid);   // 可能是跨会话消息插进来了（session-peers.mjs）
   }
 }
 
-// 自定义 API：第三方的限流跟官方号的额度窗口无关，不记账
+// 自定义 API：第三方的限流跟官方号的额度窗口无关，不记账。成员花服主的那份：服主的号的读数由门按上游的响应头记，
+// 不收他沙箱里的程序报的（服主给的是 API Key 时本来就没有读数）
 function onRateLimitEvent(run, msg) {
-  const { custom, servedAcct } = run.plan;
+  const { custom, pick, servedAcct } = run.plan;
   if (!custom) {
-    applyRateLimit(msg.rate_limit_info, servedAcct(run.gen.sessionId));
+    if (pick?.side !== 'shared') applyRateLimit(msg.rate_limit_info, servedAcct(run.gen.sessionId));
     if (msg.rate_limit_info && msg.rate_limit_info.status === 'rejected') run.turnRejection = msg.rate_limit_info;
     run.send(limitsFrame(run));
   }
@@ -365,6 +387,7 @@ function pushLiveContext(run, lsid, model) {
   const total = getContext(ctx.key, lsid)?.total || getContextUsage(ctx.key, lsid)?.max
     || (custom ? Number(custom.model.contextWindow) || 0 : 0) || nativeWindow(model || modelFor(run.runModel));
   const live = applyLiveContext(lsid, run.lastMainUsage, total, ctx.key);
+  if (live) seedContextUsage(run, lsid);
   if (live && live.used !== run.liveCtxUsed) {
     run.liveCtxUsed = live.used;
     run.send({ type: 'context', used: live.used, total: live.total, pct: live.pct, sessionId: live.sessionId, at: live.at });
@@ -404,7 +427,17 @@ function onAssistant(run, msg) {
     const sup = Array.isArray(msg.supersedes) ? msg.supersedes : (Array.isArray(msg.supersedesUuids) ? msg.supersedesUuids : null);
     if (sup && sup.length) applyRetraction(run, sup);
     run.ledger.frame(msg.uuid || '');
+    // 半截回答（连接中断、没有重试补完，已流出的字保留）→ 回答末尾标出来。停止键 / 插话立即中断也会这样标，那是用户要的，不标。
+    if (cutReply(msg) && !run.softStopping && !run.userStopped && !run.abort.signal.aborted) run.send({ type: 'reply_cut', uuid: msg.uuid || '', at: Date.now() });
   }
+}
+
+// 系统提示行（runtime/info-line.mjs）：notice 及以上在对话流里落一行灰字。CLI 在 result 之后还可能再发，
+// 那时这一轮对界面已收尾，不再往里补（前端也会丢，见 lib/chat/events.js TAIL_DROP）。
+function onInformational(run, msg) {
+  const line = infoLine(msg);
+  if (!line || run.doneEmitted || run.turnClosed) return;
+  run.send({ type: 'sys_line', ...line, uuid: msg.uuid || '', at: Date.now() });
 }
 
 // 主线程的 tool_result：① 工具行收尾（tool_done：状态 + 耗时）② 文件编辑工具成功落盘 → 推 fs 事件
@@ -444,6 +477,7 @@ function onUserFrame(run, msg) {
 // result 以外的帧按类型分派；各分支都不含 await。
 export function onFrame(run, msg) {
   const { ctx, cpOwner, custom } = run.plan;
+  noteHoldStir(run, msg);
   if (msg.type === 'system' && msg.subtype === 'background_tasks_changed') {
     onBgTasksChanged(run, msg);
   } else if (msg.type === 'system' && msg.subtype === 'init') {
@@ -462,21 +496,24 @@ export function onFrame(run, msg) {
   } else if (msg.type === 'system' && msg.subtype === 'permission_denied') {
     // 不经 canUseTool 就被拒的调用（auto 模式分类器 / 规则）：工具行标「被自动模式拦下」
     run.send({ type: 'perm_denied', toolUseId: msg.tool_use_id || '', tool: msg.tool_name || '', kind: msg.decision_reason_type || '', reason: clip(String(msg.decision_reason || msg.message || ''), 400), agentId: msg.agent_id || null, at: Date.now() });
+  } else if (msg.type === 'system' && msg.subtype === 'informational') {
+    onInformational(run, msg);
   } else if (msg.type === 'system' && msg.subtype === 'compact_boundary' && !msg.parent_tool_use_id) {
     onCompactBoundary(run, msg);
   } else if (msg.type === 'system' && typeof msg.subtype === 'string' && msg.subtype.startsWith('model_')) {
     // 模型安全栅门 / 模型切换（refusal → 回退模型重试 → 提示卡 + 撤回半截正文）。聊天轮不再自动切：
-    // 先经 onRefusalDialog 暂停问人，选了「Switch to X」才走到这里；快照轮仍是 CLI 默认的自动切换。
+    // 先经 onRefusalDialog 暂停问人，选了「Switch to X」才走到这里；插件沙箱仍是 CLI 默认的自动切换。
     onModelNotice(run, msg);
   } else if (msg.type === 'system' && typeof msg.subtype === 'string' && msg.subtype.startsWith('task_')) {
     noteTaskNotification(run, msg);
     // Subagent / dynamic-workflow fan-out lifecycle -> Agent 卡 / 工作流卡（挂在对应工具行上）。
-    emitTaskEvent(run.send, msg, run.taskTypes, run.taskGuard, cpOwner ? (name) => autoServed(name, cpOwner, { official: !custom }) : null, run.wfLive);
+    emitTaskEvent(run.send, msg, run.taskTypes, run.taskGuard, cpOwner ? (name) => autoServed(name, cpOwner, { official: !custom }) : null, run.wfLive, run.plan.ctx);
   } else if (msg.type === 'stream_event' && !msg.parent_tool_use_id) {
     onStreamEvent(run, msg);
   } else if (msg.type === 'assistant') {
     onAssistant(run, msg);
   } else if (msg.type === 'user' && !msg.parent_tool_use_id) {
     onUserFrame(run, msg);
+    emitWorkflowLaunch(run.send, msg);   // Workflow 起飞结果里的 runId / 脚本路径 → 任务记录（「从断点继续」用）
   }
 }

@@ -110,7 +110,7 @@
     '可跳过此步骤，稍后在 Bridge 的「设置 › Claude › 订阅账号池」中添加。':
       'You can skip this step and add one later in The Bridge under Settings → Claude → Subscription account pool.',
     '当前使用 Anthropic API Key（尾号 {tail}）。留空则保持不变。': 'Currently using an Anthropic API key (ending in {tail}). Leave this blank to keep it.',
-    '订阅账号池中已有 {n} 个令牌，当前使用「{label}」。留空则保持不变。': { one: 'The subscription account pool has {n} token, and “{label}” is in use. Leave this blank to keep it.', other: 'The subscription account pool has {n} tokens, and “{label}” is in use. Leave this blank to keep it.' },
+    '已添加 {n} 个订阅账号令牌，当前使用「{label}」。留空则保持不变。': { one: '{n} subscription token has been added, and “{label}” is in use. Leave this blank to keep it.', other: '{n} subscription tokens have been added, and “{label}” is in use. Leave this blank to keep it.' },
     '此电脑已登录 Claude Code，留空时将使用该账号。':
       'Claude Code is signed in on this computer. If left blank, that account is used.',
     '这是 API Key，不是订阅令牌。请切换到「API Key」后填写。': 'That’s an API key, not a subscription token. Switch to “API key” and paste it there.',
@@ -459,7 +459,7 @@
     '本机服务端启动后，可在此安装并登录。': 'After the local server starts, you can install and sign in here.',
     '已连接': 'Connected',
     '当前版本的 Bridge 未包含此扩展': 'This version of The Bridge doesn’t include this extension',
-    '无法在此服务器上安装该扩展：{why}。可稍后在「设置 › 扩展」中查看。': 'Can’t install this extension on this server: {why}. Check Settings → Extensions later.',
+    '无法在此服务器上安装该扩展：{why}。可稍后在「设置 › 管理插件」中查看。': 'Can’t install this extension on this server: {why}. Check Settings → Manage plugins later.',
     '请先安装 Codex 扩展，再使用 ChatGPT 账号登录。': 'Install the Codex extension, then sign in with your ChatGPT account.',
     '请先安装 Antigravity 扩展（不含 agy 程序），再使用 Google 账号登录。': 'Install the Antigravity extension (the agy app itself isn’t included), then sign in with your Google account.',
     '请先安装 dimensio 扩展，再填写模型服务的 API Key。': 'Install the dimensio extension, then enter an API key for a model provider.',

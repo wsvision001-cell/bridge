@@ -119,8 +119,8 @@ final class MsgNotify {
             if (nm == null) return;
             if (!refresh && nm.getNotificationChannel(CH_MSG) != null) return;
             NotificationChannel ch = new NotificationChannel(CH_MSG, L.t(c, "会话消息", "Session messages"), NotificationManager.IMPORTANCE_HIGH);
-            ch.setDescription(L.t(c, "Claude 会话待回复、待批准、已完成或失败时发送通知，每个会话单独一条。提示音与振动可在应用的「设置 › 通用 › 通知」中更改。",
-                    "One notification per Claude session when it’s awaiting your reply or approval, completes, or fails. Change sound and vibration in the app under Settings → General → Notifications."));
+            ch.setDescription(L.t(c, "Claude 会话待回复、待批准、已完成或失败时发送通知，每个会话单独一条。提示音与振动可在应用的「设置 › 通知」中更改。",
+                    "One notification per Claude session when it’s awaiting your reply or approval, completes, or fails. Change sound and vibration in the app under Settings → Notifications."));
             ch.setSound(null, null);
             ch.enableVibration(false);
             ch.setShowBadge(true);

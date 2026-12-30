@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const http = require('node:http');
 const { EventEmitter } = require('node:events');
 const { createCdpProxy, CLIENT_METHODS } = require('./cdp-proxy.cjs');
+const { createLayeredInput } = require('./layered-input.cjs');
 
 const SECRET = 'FAKE-DUMMY-broker-secret-0000';
 
@@ -195,4 +196,163 @@ test('壳管几何的视图（带 inputScale）：吞掉客户端的设备指标
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(dbg.attached, true, '壳要靠这次附着维持覆盖：不 detach');
   assert.ok(dbg.sent.includes('Emulation.setTouchEmulationEnabled') && dbg.sent.includes('Input.setInterceptDrags'), '客户端留下的仿真复位');
+});
+
+// 同层（离屏）视图：接真的 createLayeredInput。页面左上角 (100,100) 起有一个 200×100、边框 0 的独立进程帧，会话 S1。
+// seen 只记输入类命令：[会话, 类型或方法, x, y]
+function layeredView(id, { frame = true, press = () => ({}) } = {}) {
+  const seen = [];
+  const opened = []; // 开过自动附着的会话
+  const quad = [100, 100, 300, 100, 300, 200, 100, 200];
+  const dbg = new EventEmitter();
+  const contents = Object.assign(new EventEmitter(), { debugger: dbg, isDestroyed: () => false, sendInputEvent: (ev) => { seen.push(['native', ev.type, ev.x, ev.y]); } });
+  const replies = {
+    'Target.setAutoAttach': (_p, s) => {
+      const event = { sessionId: 'S1', targetInfo: { targetId: 'F1', type: 'iframe' }, waitingForDebugger: false };
+      if (frame && !s) setImmediate(() => dbg.emit('message', {}, 'Target.attachedToTarget', event, ''));
+    },
+    'Page.getLayoutMetrics': () => ({ cssVisualViewport: { pageX: 0, pageY: 0, scale: 1 } }),
+    'DOM.getNodeForLocation': ({ x, y }) => ({ backendNodeId: x >= 100 && x < 300 && y >= 100 && y < 200 ? 7 : 1 }),
+    'DOM.describeNode': ({ backendNodeId }) => ({ node: backendNodeId === 7 ? { frameId: 'F1' } : {} }),
+    'DOM.getBoxModel': () => ({ model: { border: quad, content: quad, width: 200, height: 100 } }),
+  };
+  let attached = false;
+  Object.assign(dbg, {
+    isAttached: () => attached,
+    attach: () => { attached = true; },
+    detach: () => { attached = false; dbg.emit('detach', {}, 'target closed'); },
+    sendCommand: async (method, params, sessionId) => {
+      if (!attached) throw new Error('No target available');
+      if (method === 'Target.setAutoAttach') opened.push(sessionId || 'page');
+      const at = params.touchPoints?.[0] || params;
+      if (method.startsWith('Input.') && method !== 'Input.setInterceptDrags') seen.push([sessionId || 'page', params.type || method, at.x, at.y]);
+      if (params.type === 'mousePressed') return press();
+      return replies[method]?.(params, sessionId) ?? {};
+    },
+  });
+  const input = createLayeredInput({ contents, size: () => ({ width: 800, height: 600 }) });
+  return { id, title: 't', url: 'about:blank', contents, dbg, input, inputScale: () => 1, seen, opened };
+}
+const settle = () => new Promise((r) => setTimeout(r, 30));
+
+async function layeredClient(t, view) {
+  const { port } = await startBroker(t, new Map([[view.id, view]]));
+  return () => connect(`ws://127.0.0.1:${port}/${SECRET}/devtools/page/${view.id}`);
+}
+
+test('同层视图：远端的点击、滚轮、触摸落在独立进程的帧里就发到帧自己的会话；落在外层照旧', async (t) => {
+  const view = layeredView('EEEE55');
+  view.input.start();
+  const c = await (await layeredClient(t, view))();
+  await settle();
+  const at = { x: 150, y: 130, button: 'left', clickCount: 1 };
+  assert.deepEqual((await c.call(1, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...at })).result, {});
+  await c.call(2, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...at });
+  await c.call(3, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: 150, y: 130, deltaX: 0, deltaY: 120 });
+  await c.call(4, 'Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 160, y: 140 }] });
+  await c.call(5, 'Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await c.call(6, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...at, x: 10, y: 20 });
+  assert.deepEqual(view.seen, [
+    ['S1', 'mousePressed', 50, 30], ['S1', 'mouseReleased', 50, 30], ['S1', 'mouseWheel', 50, 30],
+    ['S1', 'touchStart', 60, 40], ['S1', 'touchEnd', undefined, undefined],
+    ['S1', 'mouseMoved', -1, -1], ['page', 'mousePressed', 10, 20], // 离开帧时先清掉帧里的悬停
+  ]);
+});
+
+test('同层视图：用户与远端同时按着，各锁各的，互不抢走松开', async (t) => {
+  const view = layeredView('EEEE56');
+  view.input.start();
+  const c = await (await layeredClient(t, view))();
+  await settle();
+  view.input.handle({ type: 'mouseDown', x: 10, y: 10, button: 'left', clickCount: 1, modifiers: ['leftButtonDown'] });
+  await settle();
+  await c.call(1, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: 150, y: 130, button: 'left', clickCount: 1 });
+  view.input.handle({ type: 'mouseUp', x: 20, y: 20, button: 'left', clickCount: 1, modifiers: [] });
+  await c.call(2, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: 400, y: 400, button: 'left', clickCount: 1 });
+  assert.deepEqual(view.seen, [
+    ['native', 'mouseDown', 10, 10], ['S1', 'mousePressed', 50, 30], ['native', 'mouseUp', 20, 20], ['S1', 'mouseReleased', 300, 300],
+  ]);
+});
+
+test('同层视图：子会话的事件与 Target.* 不转给客户端，页面自己的照转；没有路由器的视图不过滤', async (t) => {
+  const view = layeredView('EEEE57');
+  view.input.start();
+  const c = await (await layeredClient(t, view))();
+  const got = [];
+  c.ws.addEventListener('message', (ev) => got.push(JSON.parse(String(ev.data)).method));
+  await settle();
+  view.dbg.emit('message', {}, 'Page.frameNavigated', { frame: { id: 'F1', url: 'https://ad.test/' } }, 'S1');
+  view.dbg.emit('message', {}, 'Target.detachedFromTarget', { sessionId: 'S1', targetId: 'F1' }, '');
+  view.dbg.emit('message', {}, 'Page.loadEventFired', { timestamp: 1 }, '');
+  await settle();
+  assert.deepEqual(got, ['Page.loadEventFired']);
+
+  const plain = fakeContents('EEEE58');
+  const p = await (await layeredClient(t, plain))();
+  plain.contents.debugger.emit('message', {}, 'Page.frameNavigated', {}, 'S9');
+  assert.equal((await p.next((m) => m.method === 'Page.frameNavigated')).sessionId, 'S9');
+});
+
+test('同层视图：客户端点完不等回包就打字，按键排在帧内按下之后；按键的报错照实回给客户端', async (t) => {
+  let release;
+  const view = layeredView('EEEE59', { press: () => new Promise((r) => { release = () => r({}); }) });
+  view.input.start();
+  const c = await (await layeredClient(t, view))();
+  await settle();
+  const pressed = c.call(1, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: 150, y: 130, button: 'left', clickCount: 1 });
+  const typed = c.call(2, 'Input.insertText', { text: 'a' });
+  const key = c.call(3, 'Input.dispatchKeyEvent', { type: 'keyDown', key: 'b', text: 'b' });
+  await settle();
+  assert.deepEqual(view.seen.map((e) => e[1]), ['mousePressed']);
+  release();
+  await Promise.all([pressed, typed, key]);
+  assert.deepEqual(view.seen.map((e) => `${e[0]} ${e[1]}`), ['S1 mousePressed', 'page Input.insertText', 'page keyDown']);
+
+  const send = view.dbg.sendCommand;
+  view.dbg.sendCommand = async (method, ...rest) => { if (method === 'Input.insertText') throw new Error('boom'); return send(method, ...rest); };
+  assert.match((await c.call(4, 'Input.insertText', { text: 'a' })).error.message, /boom/);
+});
+
+test('同层视图：调试通道被摘掉后客户端重连，不用等用户碰画布，点击照样进帧；页面没就绪时不发附着命令', async (t) => {
+  const view = layeredView('EEEE60');
+  const open = await layeredClient(t, view);
+  const early = await open();
+  await early.call(1, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: 150, y: 130, button: 'left', clickCount: 1 });
+  assert.deepEqual([view.seen, view.opened], [[['page', 'mousePressed', 150, 130]], []]);
+  view.input.start();
+  await settle();
+  view.dbg.detach();
+  await early.closed;
+  const c = await open();
+  await settle();
+  await c.call(2, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: 150, y: 130, button: 'left', clickCount: 1 });
+  assert.deepEqual(view.seen.at(-1), ['S1', 'mousePressed', 50, 30]);
+});
+
+test('同层视图：客户端按着没松就断开，用户在那个帧里的悬停不受影响', async (t) => {
+  const view = layeredView('EEEE61');
+  view.input.start();
+  const c = await (await layeredClient(t, view))();
+  await settle();
+  await c.call(1, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: 150, y: 130, button: 'left', clickCount: 1 });
+  c.ws.close();
+  await c.closed;
+  await settle();
+  view.input.handle({ type: 'mouseMove', x: 160, y: 140, button: 'left', modifiers: [] });
+  await settle();
+  assert.deepEqual(view.seen.slice(1), [['native', 'mouseMove', 160, 140], ['S1', 'mouseMoved', 60, 40]]);
+});
+
+test('同层视图、页面里没有独立进程的帧：参数原样转发，不多发命中命令', async (t) => {
+  const view = layeredView('EEEE62', { frame: false });
+  view.input.start();
+  const c = await (await layeredClient(t, view))();
+  await settle();
+  const sent = [];
+  const send = view.dbg.sendCommand;
+  view.dbg.sendCommand = (method, params, sessionId) => { sent.push([method, params, sessionId]); return send(method, params, sessionId); };
+  const params = { type: 'mousePressed', x: 150.5, y: 130, button: 'left', clickCount: 1 };
+  await c.call(1, 'Input.dispatchMouseEvent', params);
+  await c.call(2, 'Input.insertText', { text: 'a' });
+  assert.deepEqual(sent, [['Input.dispatchMouseEvent', params, undefined], ['Input.insertText', { text: 'a' }, undefined]]);
 });

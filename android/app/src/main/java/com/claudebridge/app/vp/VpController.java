@@ -41,6 +41,7 @@ import androidx.media3.common.text.Cue;
 import androidx.media3.common.text.CueGroup;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.SeekParameters;
@@ -565,9 +566,29 @@ public final class VpController implements VpSession.Cb {
         return base;
     }
 
+    private static int httpStatus(PlaybackException e) {
+        Throwable c = e.getCause();
+        for (int i = 0; i < 6 && c != null; i++, c = c.getCause()) {
+            if (c instanceof HttpDataSource.InvalidResponseCodeException) {
+                return ((HttpDataSource.InvalidResponseCodeException) c).responseCode;
+            }
+        }
+        return 0;
+    }
+    private String httpErrorDetail(int status) {
+        if (status == 404) return "HTTP 404 · " + t("未找到文件", "File not found");
+        if (status == 401) return "HTTP 401 · " + t("登录状态已失效", "Authentication required");
+        if (status == 403) return "HTTP 403 · " + t("无权访问此文件", "Access denied");
+        if (status == 416) return "HTTP 416 · " + t("请求范围无效", "Range not satisfiable");
+        if (status >= 500) return "HTTP " + status + " · " + t("服务器错误", "Server error");
+        if (status > 0) return "HTTP " + status + " · " + t("请求失败", "Request failed");
+        return t("服务器拒绝请求", "Server refused the request");
+    }
+
     // —— 错误：换线路 → 原画解不动换流畅 → 失败页（写明哪一步） ——
     private void onError(PlaybackException e) {
-        Log.w(TAG, "player error " + e.getErrorCodeName() + " " + e.getMessage());
+        int hs = httpStatus(e);
+        Log.w(TAG, "player error " + e.getErrorCodeName() + (hs > 0 ? " HTTP " + hs : "") + " " + e.getMessage());
         double at = pos();
         int code = e.errorCode;
         boolean net = code >= 2000 && code < 3000;
@@ -588,7 +609,7 @@ public final class VpController implements VpSession.Cb {
             case PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES: detail = codec + t("超出这台设备的解码能力", "Beyond this device's decoder"); break;
             case PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED: detail = codec + t("格式不受支持", "Format not supported"); break;
             case PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED: case PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED: detail = t("文件格式无法解析", "Container can't be parsed"); break;
-            case PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS: detail = t("服务器拒绝了请求", "Server refused the request"); break;
+            case PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS: detail = httpErrorDetail(hs); break;
             case PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND: detail = t("文件不存在", "File not found"); break;
             default: detail = net ? t("网络连接失败", "Network connection failed") : e.getErrorCodeName();
         }

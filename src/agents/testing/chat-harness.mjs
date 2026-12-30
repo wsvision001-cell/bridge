@@ -34,10 +34,13 @@ import { chatPrefsFor } from '../../runtime/chat-prefs.mjs';
 import { messageOrigins } from '../../runtime/client-origins.mjs';
 import { listSuggestions } from '../../runtime/suggestions.mjs';
 import { getLimitResume } from '../../runtime/limit-resume.mjs';
+import { _setDepsForTest as setNetResumeDeps } from '../../runtime/net-resume.mjs';
 import { getUsage, usageWindow } from '../../users.mjs';
 import { noteSessionMode } from '../../runtime/permissions.mjs';
 import { setPolicy } from '../../runtime/policy.mjs';
 import { liveQueryFor } from '../../runtime/mcp-oauth.mjs';
+
+setNetResumeDeps({ probe: async () => false });   // 断网的场景会排上探测：别真去连官方接口
 
 const tick = () => new Promise((r) => setImmediate(r));
 const LONG_TEXT = 400;
@@ -198,7 +201,8 @@ function stableUuid(seed) {
  */
 export function makeChatHarness({ dirs, verbose = false }) {
   // 额度策略定死：推荐值里「全服同时在跑的轮数」按本机内存算，会随机器变
-  setPolicy({ preset: 'recommended', maxUserTurns: 3 });
+  // 场景里的成员用服务器的 Claude（新部署默认不向成员提供订阅）
+  setPolicy({ preset: 'recommended', maxUserTurns: 3, member: { hostSubscription: true } });
   initStatus(dirs.data);
   initCtxUsage(dirs.data);
   initSessionStores(dirs.data);
@@ -300,7 +304,10 @@ export function makeChatHarness({ dirs, verbose = false }) {
         }
         await h.idle();
       },
-      async idle(n = 4) { for (let i = 0; i < n; i++) await tick(); },
+      // 有盘还在读写就接着等：盘有多快不是系统的行为，别的流程正读到哪一步不该进基准
+      async idle(n = 4) {
+        for (let i = 0; i < n; i++) { await tick(); if (process.getActiveResourcesInfo().some((r) => /^(FSReq|CloseReq)/.test(r))) i = -1; }
+      },
       /** 等某个假 CLI 走到具名的点（pause 名 / 'user#N' / 'interrupt'）。 */
       at(ref, point) { return h.until(() => ref.proc && ref.proc.state.at === point, `${ref.proc ? ref.proc.tag : 'cli'} 走到 ${point}`); },
       resume(ref, point) { rec('>>', 'resume', ref.proc.tag, point); ref.proc.resume(point); },
@@ -350,9 +357,9 @@ export function makeChatHarness({ dirs, verbose = false }) {
         rec('>>', 'unsteer', uuid, r);
         return r;
       },
-      async stopTask(key, sid, taskId) {
+      async stopTask(key, sid, taskId, opts) {
         const g = findGenBySession(key, sid);
-        const r = await g.stopTask(taskId);
+        const r = await g.stopTask(taskId, opts);
         rec('>>', 'stopTask', taskId, r);
         return r;
       },

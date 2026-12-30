@@ -20,17 +20,19 @@ import { tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import {
   sendFor, linkedSessions, projectChoices, reportOf, defuseEnvelopes, FAMILY_MAX_MSG,
-  targetOf, driverOf, describeSession, configureFor, stopFor, manageFor, describeText, configureText, manageText,
+  targetOf, driverOf, describeSession, configureFor, stopFor, stopExtras, manageFor, describeText, configureText, manageText,
 } from '../../runtime/session-family.mjs';
 import { labelOf, collabDrivers } from '../../collab/drivers.mjs';
 import { collabPolicy, spaceFor } from '../../collab/spaces.mjs';
 import { samePath } from '../../collab/paths.mjs';
 import { resultText } from '../../collab/instructions.mjs';
+import { blocked, needHow, needLine, rowForSession } from '../../collab/need.mjs';
 import { callsOf, callById, CALL_RE } from '../../collab/calls.mjs';
 
 const out = (t, isError = false) => ({ content: [{ type: 'text', text: t }], ...(isError ? { isError: true } : {}) });
 const STATE_TXT = { working: '正在干活', idle: '空闲' };
 const RUN_STATE_TXT = { running: '运行中', 'needs-you': '在等用户', background: '本体停了、后台还在跑' };
+const runText = (r) => (r.state === 'needs-you' && blocked(r.need) ? needLine(r.need) : RUN_STATE_TXT[r.state] || r.state);
 const AGENT_REF_RE = /^[a-z][a-z0-9-]{1,15}:[A-Za-z0-9_-]{8,100}$/;
 const READ_MAX = 6000;
 
@@ -61,6 +63,20 @@ export function sessionVerbTools({ ctx, getGen, host }) {
   const noSid = () => out('当前会话还没有 id。', true);
   const whoName = labelOf(host.agent);
 
+  // 一个会话此刻在做什么：正在用的工具与用了多久、挂着的后台任务。读会话时带上，免得为了看这些去翻转录文件
+  async function nowLine(t) {
+    try {
+      const d = driverOf(ctx, t.agent);
+      const { collectRuns } = await import('../../collab/presence.mjs');
+      const r = rowForSession(collectRuns(ctx, collabDrivers(ctx)).find((x) => x.agent === t.agent && x.sessionId === t.id));
+      if (!r) return d?.netWaiting?.(ctx, t.id) ? '（它因网络中断停着，恢复后会自动继续）\n' : '（它现在空闲）\n';
+      const step = defuseEnvelopes((r.step && r.step.text) || '').slice(0, 160);
+      const mins = r.step && r.step.at ? Math.floor((Date.now() - r.step.at) / 60_000) : 0;
+      const bg = (d?.backgroundTasks?.(ctx, t.id) || []).map(defuseEnvelopes);
+      return `（它现在${runText(r)}${step ? `：${step}` : ''}${mins ? `，这一步 ${mins} 分钟` : ''}${bg.length ? `；挂着的后台任务 ${bg.length} 项：${bg.slice(0, 5).join('、')}` : ''}）\n`;
+    } catch { return ''; }
+  }
+
   // 协作空间里这个工作空间在跑的会话（写成 agent:id 就能点名）；标题与「在做什么」可能转述了外部内容，先过信封改写
   async function runningHere(caller) {
     let pol = null;
@@ -72,10 +88,10 @@ export function sessionVerbTools({ ctx, getGen, host }) {
       const rows = collectRuns(ctx, collabDrivers(ctx)).filter((r) => r.sessionId
         && !(r.agent === host.agent && r.sessionId === caller.sid)
         && (!Array.isArray(space.agents) || space.agents.includes(r.agent))
-        && r.cwd && samePath(spaceFor(ctx, r.cwd)?.path, space.path)).slice(0, 15);
+        && r.cwd && samePath(spaceFor(ctx, r.cwd)?.path, space.path)).slice(0, 15).map(rowForSession);
       if (!rows.length) return '';
       const doing = (r) => defuseEnvelopes((r.step && r.step.text) || r.userText || '');
-      return `\n这个工作空间里在跑的（to 写成 agent:id）：\n${rows.map((r) => `- ${labelOf(r.agent)}「${defuseEnvelopes(r.title) || '（无标题）'}」— ${r.ref}，${RUN_STATE_TXT[r.state] || r.state}${doing(r) ? `，在做：${doing(r).slice(0, 120)}` : ''}`).join('\n')}`;
+      return `\n这个工作空间里在跑的（to 写成 agent:id）：\n${rows.map((r) => `- ${labelOf(r.agent)}「${defuseEnvelopes(r.title) || '（无标题）'}」— ${r.ref}，${runText(r)}${doing(r) ? `，在做：${doing(r).slice(0, 120)}` : ''}`).join('\n')}`;
     } catch (e) { console.warn('[session-tools] 列在跑的会话出错：', (e && e.message) || e); return ''; }
   }
 
@@ -112,7 +128,10 @@ export function sessionVerbTools({ ctx, getGen, host }) {
       if (!sid) return out('当前会话还没有 id。');
       const caller = callerOf(gen);
       const f = await linkedSessions(ctx, sid, { reports: true });
-      const line = (s) => `- [${s.relation}${s.agent && s.agent !== 'claude' ? '，' + labelOf(s.agent) : ''}] ${defuseEnvelopes(s.title) || '（无标题）'} — id: ${s.id}${s.name ? `，name: ${s.name}` : ''}${s.callId ? `，调用: ${s.callId}` : ''}，${STATE_TXT[s.state] || s.state}${host.rowExtra ? host.rowExtra(s) || '' : ''}${s.each ? '，分开汇报' : ''}${s.report ? `\n  最新回复开头：${defuseEnvelopes(s.report).replace(/\s+/g, ' ').slice(0, 300)}` : ''}`;
+      const stateText = (s) => (s.need
+        ? `${needLine(s.need)}（处理之前它不会继续，也不会汇报；${needHow(s.need, refs.manage)}）`
+        : STATE_TXT[s.state] || s.state);
+      const line = (s) => `- [${s.relation}${s.agent && s.agent !== 'claude' ? '，' + labelOf(s.agent) : ''}] ${defuseEnvelopes(s.title) || '（无标题）'} — id: ${s.id}${s.name ? `，name: ${s.name}` : ''}${s.callId ? `，调用: ${s.callId}` : ''}，${stateText(s)}${host.rowExtra ? host.rowExtra(s) || '' : ''}${s.each ? '，分开汇报' : ''}${s.report ? `\n  最新回复开头：${defuseEnvelopes(s.report).replace(/\s+/g, ' ').slice(0, 300)}` : ''}`;
       const rows = [...(f.parent ? [f.parent] : []), ...f.children, ...f.siblings];
       const head = f.self ? `你是${noun}（name: ${f.self.name}）。` : '';
       const linked = Array.isArray(f.linked) && f.linked.length ? `\n有过往来的会话（to 填 id、name 或调用号）：\n${f.linked.map(line).join('\n')}` : '';
@@ -150,10 +169,10 @@ export function sessionVerbTools({ ctx, getGen, host }) {
         const msgs = (r && Array.isArray(r.messages) ? r.messages : []).slice(-n);
         if (!msgs.length) return out(`${who(t).trimStart()}还没有消息。`);
         const body = msgs.map((m) => `[${m.role === 'user' ? '用户方' : '它'}] ${defuseEnvelopes(String(m.text || '')).slice(0, 4000)}`).join('\n\n');
-        return out(`${who(t).trimStart()}最近 ${msgs.length} 条消息${r && r.running ? '（它正在跑，最新一轮还没写进来）' : ''}：\n\n${body}`);
+        return out(`${await nowLine(t)}${who(t).trimStart()}最近 ${msgs.length} 条消息${r && r.running ? '（它正在跑，最新一轮还没写进来）' : ''}：\n\n${body}`);
       }
       const text = await reportOf(ctx, t.id, READ_MAX, t.agent);
-      return out(text ? `会话 ${t.id} 最新一条回复：\n\n${text}` : '这个会话还没有回复（可能刚开跑）。');
+      return out(text ? `${await nowLine(t)}会话 ${t.id} 最新一条回复：\n\n${text}` : '这个会话还没有回复（可能刚开跑）。');
     }),
     tool('configure_session', D.configure, {
       to: z.string().describe(TO_DESC),
@@ -180,8 +199,8 @@ export function sessionVerbTools({ ctx, getGen, host }) {
       if (!gen?.sessionId) return noSid();
       const r = await stopFor(ctx, callerOf(gen), { to: a.to });
       if (!r.ok) return out(r.target ? '没停下：' + r.reason : r.reason, true);
-      if (!r.wasRunning) return out(`${who(r).trimStart()}现在没在跑，不用停。`);
-      return out(`已停下${who(r)}这一轮。它改到一半的东西留在原处；要它接着做，用 ${refs.send} 告诉它。`);
+      if (!r.wasRunning) return out(`${who(r).trimStart()}现在没在跑，不用停。${stopExtras(r)}`);
+      return out(`已停下${who(r)}这一轮。它改到一半的东西留在原处；要它接着做，用 ${refs.send} 告诉它。${stopExtras(r)}`);
     }),
     tool('manage_session', D.manage, {
       to: z.string().describe(TO_DESC),

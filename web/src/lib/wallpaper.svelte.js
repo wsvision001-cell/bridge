@@ -38,7 +38,7 @@ export const WPLIB = {
     thumb: { light: moonLight, dark: moonDark },
     css: { light: 'linear-gradient(180deg, #a9b7c2 0%, #e3e1db 50%, #9aa5ad 100%)', dark: 'linear-gradient(180deg, #05070b 0%, #0e131c 50%, #05070b 100%)' } },
   // 月尘：月桥的悬浊液版本——同一座桥、同一段昼夜，画面是悬在液体里的小颗粒。字段含义同月桥，宿主那边不分两种
-  moondust: { name: t('月尘'), dyn: true, dual: true, native3d: true, sys: 'both', page: 'wallpaper/moondust.html?v=8',
+  moondust: { name: t('月尘'), dyn: true, dual: true, native3d: true, sys: 'both', page: 'wallpaper/moondust.html?v=9',
     thumb: { light: dustLight, dark: dustDark },
     css: { light: 'linear-gradient(180deg, #a3acb2 0%, #ece8e0 49%, #a9afb3 100%)', dark: 'linear-gradient(180deg, #05070b 0%, #0b0e15 50%, #05070b 100%)' } },
   // 两只铜环立在纸面上、中间张丝弦，昼夜朝相反方向各拧一次（样稿 Vault/bridge前端设计/xiandu-refine-demo；第一版在 xiandu-strings-wallpaper-demo）
@@ -115,13 +115,16 @@ function toItem(x) {
   };
 }
 
-// 启动拉取上传壁纸清单（失败静默——离线时上传壁纸不可用，回退默认）。
+// 启动拉取上传壁纸清单（失败静默——离线时上传壁纸不可用，回退默认）。回读没读到：设置页要说得出「读取失败」
 export async function refreshUploads() {
+  let ok = false;
   try {
     const r = await api.wallpaperList();
     wp.uploads = (r && r.items || []).map(toItem);
+    ok = true;
   } catch {}
   if (uploadsKnown) reconcile();
+  return ok;
 }
 (async () => {
   await refreshUploads();
@@ -186,6 +189,14 @@ export async function addUpload(file, sys = 'light', depth = null) {
 // 删除上传壁纸（服务端删文件+清单）。若正被选用则回退默认。
 export async function deleteUpload(id) {
   try { await api.wallpaperDelete(id); } catch {}
+  dropUpload(id);
+}
+// 同上，服务器没删成就抛出来，那张留在列表里；服务器上已经没有了（别的设备删的）算删成
+export async function removeUpload(id) {
+  try { await api.wallpaperDelete(id); } catch (e) { if (e?.status !== 404) throw e; }
+  dropUpload(id);
+}
+function dropUpload(id) {
   wp.uploads = wp.uploads.filter((u) => u.id !== id);
   let changed = false;
   for (const slot of ['light', 'dark']) if (pref[slot] === id) { pref[slot] = null; changed = true; }

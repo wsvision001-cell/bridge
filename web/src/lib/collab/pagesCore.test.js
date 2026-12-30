@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { deriveView } from './viewCore.js';
 import {
   pathKey, inDir, spaceOfFolder, joinsSpace, sharedAgents, mergeGroups, pageViewOf, groupLive, groupsOfSpace, canBlock, groupOfSession, groupShown,
-  blockPlan, pagePlan, arrangeRows, statsOfSpace, splitArchived, chipState, outRow, groupHome, memberAway, awayOf,
+  blockPlan, pagePlan, arrangeRows, statsOfSpace, splitArchived, chipState, outRow, groupHome, memberAway, awayOf, groupAct, sessionGroupOps, stillGroups,
 } from './pagesCore.js';
 import { KEY, T0, sid, ref, ws, collabWs, run, recent, member, group, step, AGENTS } from '../../../scripts/collab-qa/make.mjs';
 
@@ -42,7 +42,7 @@ const trioRuns = () => [
 ];
 
 test('路径键同服务端：反斜杠、尾斜杠、盘符不分大小写；相对路径不算', () => {
-  assert.equal(pathKey('D:\\Notes\\bridge build\\'), 'D:/Notes/bridge build');
+  assert.equal(pathKey('D:\\Projects\\Demo App\\'), 'd:/projects/demo app');
   assert.equal(pathKey('/home/U/Proj/'), '/home/U/Proj', 'POSIX 路径分大小写');
   assert.equal(pathKey('C:'), 'c:/');
   assert.equal(pathKey('src/lib'), '');
@@ -220,6 +220,22 @@ test('块怎么摆：每个组在本页最靠前的那条会话是锚点，组�
   // 没有组、没有视图：空
   assert.deepEqual(blockPlan(view, [], { agent: 'claude', ids }), { space: null, anchors: new Map(), hidden: new Set(), top: [] });
   assert.deepEqual(blockPlan(null, [G1], { agent: 'claude', ids }).anchors.size, 0);
+});
+
+test('块怎么摆：规划者是后台会话的组不顶到文件夹最前、收起时也不计数；有会话等人处理时照样顶上来', () => {
+  const g = { ...trio(), quiet: true };
+  const quietRuns = trioRuns().map(({ need, ...r }) => r);
+  const v = pv({ active: [g], runs: quietRuns }).view;
+  assert.deepEqual(blockPlan(v, [G1], { agent: 'claude', ids: [] }).top, []);
+  assert.deepEqual(pagePlan(v, [BB], { agent: 'dimensio', folders: [{ path: BB.path, ids: [] }] })[0].top, []);
+  assert.deepEqual(statsOfSpace(v, BB), { run: 0, need: 0 });
+  assert.notEqual(statsOfSpace(pv({ active: [trio()], runs: quietRuns }).view, BB).run, 0, '普通的组照数');
+  const asking = pv({ active: [g], runs: quietRuns.map((r, i) => (i ? r : { ...r, need: { kind: 'permission', text: '运行命令' } })) }).view;
+  assert.deepEqual(blockPlan(asking, [G1], { agent: 'dimensio', ids: [] }).top, [G1]);
+  assert.deepEqual(pagePlan(asking, [BB], { agent: 'dimensio', folders: [{ path: BB.path, ids: [] }] })[0].top, [G1]);
+  assert.equal(statsOfSpace(asking, BB).need, 1);
+  assert.deepEqual([...blockPlan(v, [G1], { agent: 'claude', ids: [sid('p1')] }).anchors], [[sid('p1'), G1]]);
+  assert.deepEqual(blockPlan(pv({ active: [trio()], runs: trioRuns() }).view, [G1], { agent: 'claude', ids: [] }).top, [G1]);
 });
 
 test('块怎么摆：本页没有会话参与的组，活动时排在文件夹最前，不活动时不出现；规划者空缺且不活动的不成块', () => {
@@ -405,8 +421,8 @@ test('套娃的协作空间（父目录与子目录都开了协作）：组和�
   assert.deepEqual(statsOfSpace(view, BB, all), { run: 2, need: 1 }, '外层：自己那个组的 Codex 成员 + 自己子目录里那条；里层的三条不算');
   assert.deepEqual(statsOfSpace(view, INNER, all), { run: 3, need: 0 }, '里层：组员 + 散会话 + 它的子目录');
   assert.deepEqual(statsOfSpace(view, BB), { run: 5, need: 1 }, '不给工作空间表就不做这一步（路径在里面的全算）');
-  assert.deepEqual(chipState(view, { agent: 'claude', sessionId: sid('x1'), space: BB, workspaces: all }), { mode: 'space', run: 2, need: 1 });
-  assert.deepEqual(chipState(view, { agent: 'claude', sessionId: sid('l1'), space: INNER, workspaces: all }), { mode: 'space', run: 3, need: 0 });
+  assert.deepEqual(chipState(view, { agent: 'claude', sessionId: sid('x1'), space: BB, workspaces: all }), null);
+  assert.deepEqual(chipState(view, { agent: 'claude', sessionId: sid('l1'), space: INNER, workspaces: all }), null);
   // 文件夹：里层目录认里层的空间，外层别的子目录认外层
   assert.equal(spaceOfFolder(all, 'claude', { path: 'D:\\Notes\\bridge build\\harness\\web' }), INNER);
   assert.equal(spaceOfFolder(all, 'claude', { path: 'D:\\Notes\\bridge build\\docs' }), BB);
@@ -430,18 +446,18 @@ test('协作空间的计数：子目录里在跑的也算；规划者只是在�
   assert.deepEqual(statsOfSpace(pv({ idle: { rev: 1, list: [trio({ planner: null, live: ['idle', 'idle', 'idle'] })] } }).view, BB), { run: 0, need: 0 });
 });
 
-test('芯片：在派出过成员的工作组里是分段环加进度，否则是这个空间的计数', () => {
+test('芯片：在派出过成员的工作组里是分段环加进度，未入组时隐藏', () => {
   const { view } = pv({ active: [trio()], runs: trioRuns() });
   const planner = chipState(view, { agent: 'claude', sessionId: sid('p1'), space: BB });
   assert.deepEqual(planner, { mode: 'group', gid: G1, goal: '为主页添加协作通览', segs: ['seen', 'need', 'run'], done: 1, total: 3 });
   assert.equal(chipState(view, { agent: 'codex', sessionId: sid('m1'), space: BB }).mode, 'group', '成员也是');
-  assert.deepEqual(chipState(view, { agent: 'claude', sessionId: sid('x1'), space: BB }), { mode: 'space', run: 1, need: 1 });
-  assert.deepEqual(chipState(view, { agent: 'codex', sessionId: sid('p1'), space: BB }).mode, 'space', '会话 id 在各家不是一个命名空间');
-  // 刚建的组还没派出过成员：没有进度可写，显示空间的计数
+  assert.deepEqual(chipState(view, { agent: 'claude', sessionId: sid('x1'), space: BB }), null);
+  assert.deepEqual(chipState(view, { agent: 'codex', sessionId: sid('p1'), space: BB }), null, '会话 id 在各家不是一个命名空间');
+  // 刚建的组还没派出过成员：只提供工作组入口
   const solo = group(G1, KEY.bb, { agent: 'claude', id: 'p1', live: 'working' }, [], { goal: '新目标' });
   const v2 = pv({ active: [solo], runs: [run('claude', 'p1', { ws: KEY.bb, startedAt: min(1), step: step('think') })] }).view;
-  assert.deepEqual(chipState(v2, { agent: 'claude', sessionId: sid('p1'), space: BB }), { mode: 'space', run: 1, need: 0 });
-  assert.deepEqual(chipState(null, { agent: 'claude', sessionId: sid('p1'), space: BB }), { mode: 'space', run: 0, need: 0 });
+  assert.deepEqual(chipState(v2, { agent: 'claude', sessionId: sid('p1'), space: BB }), { mode: 'group', gid: G1, goal: '新目标', segs: [], done: 0, total: 0 });
+  assert.deepEqual(chipState(null, { agent: 'claude', sessionId: sid('p1'), space: BB }), null);
 });
 
 test('派出卡的一行：视图里有就用活的状态，没有看台账，再没有用页面给的提示，都没有是单行', () => {
@@ -568,4 +584,32 @@ test('seedOf / seedSpaces / withSeedSpaces / seedExtra / shelvedOf / inAnyGroup'
   const view = deriveView({ workspaces: [BB], groups: [G], now: T0 });
   assert.deepEqual([inAnyGroup(null, seed, 'claude', sid('p1')), inAnyGroup(null, seed, 'claude', sid('z1')), inAnyGroup(null, seed, 'claude', sid('n1')),
     inAnyGroup(view, null, 'agy', sid('a1')), inAnyGroup(view, null, 'agy', sid('zz')), inAnyGroup(view, seed, 'claude', '')], [true, true, false, true, false, false]);
+});
+
+test('整组操作：有会话在跑、在等才出暂停；暂停着的出继续；项目对话的组与没有动静的组不出', () => {
+  const mk = (id, n, o = {}, live = 'idle') => ({ ...group(id, KEY.bb, { agent: 'claude', id: 'p' + n }, [member('codex', 'm' + n, { live, reported: live === 'idle' })]), ...o });
+  const { view } = pv({ active: [mk('grp_1', 1, {}, 'working'), mk('grp_2', 2), mk('grp_3', 3, { paused: true, pausedAt: T0 }), mk('grp_4', 4, { kind: 'project', paused: true })] });
+  assert.deepEqual(['grp_1', 'grp_2', 'grp_3', 'grp_4', 'nope'].map((g) => groupAct(view, view.groups[g])), ['pause', '', 'resume', '', '']);
+  assert.equal(chipState(view, { agent: 'codex', sessionId: sid('m3') }).paused, true);
+  assert.equal('paused' in chipState(view, { agent: 'codex', sessionId: sid('m1') }), false);
+});
+
+test('入组 / 退组：同一空间里没归档、有规划者的组才列；在组里的、有父会话的、dimensio 会话不能加入；加入进来的才能退', () => {
+  const g = (id, n, o = {}, agent = 'claude', ms = []) => ({ ...group(id, KEY.bb, { agent, id: 'p' + n }, ms), ...o });
+  const joined = member('codex', 'j1', { via: 'joined', reported: true });
+  const list = [g('grp_old', 1, { lastAt: min(90) }, 'claude', [joined, member('codex', 'j2', { reported: true })]), g('grp_new', 2, { lastAt: min(5) }), g('grp_proj', 3, { kind: 'project' }),
+    g('grp_dim', 4, {}, 'dimensio'), g('grp_auto', 5, { archived: 'auto' }), { ...group('grp_far', KEY.mr, { agent: 'claude', id: 'p6' }), space: KEY.mr }];
+  const live = g('grp_live', 7, { lastAt: min(50) });
+  const { view } = pv({ active: [live], idle: { rev: 1, list } });
+  const ops = (o) => { const r = sessionGroupOps(view, { agent: 'claude', sessionId: sid('x1'), space: BB, ...o }); return [r.join.map((G) => G.id), r.leave, r.group && r.group.id]; };
+  assert.deepEqual(ops(), [['grp_live', 'grp_new', 'grp_old'], false, null]);
+  for (const o of [{ space: null }, { placed: true }, { parent: true }, { agent: 'dimensio' }, { sessionId: '' }]) assert.deepEqual(ops(o)[0], [], JSON.stringify(o));
+  assert.deepEqual(ops({ agent: 'codex', sessionId: sid('j1') }), [[], true, 'grp_old']);
+  assert.deepEqual(ops({ agent: 'codex', sessionId: sid('j2') }), [[], false, 'grp_old'], '规划者派出去的不能退');
+});
+
+test('冷启动缓存的组表：等网络恢复也算「此刻」的状态，抹掉；暂停照存', () => {
+  const g = { ...group('g', KEY.bb, { agent: 'claude', id: 'p1' }, [{ ...member('codex', 'm1'), offline: true }]), paused: true, pausedAt: T0 };
+  const [s] = stillGroups([g]);
+  assert.deepEqual(['offline' in s.members[0], s.members[0].live, s.paused], [false, 'idle', true]);
 });

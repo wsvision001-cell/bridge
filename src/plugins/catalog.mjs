@@ -46,11 +46,12 @@ export const BUILTIN_PLUGINS = [
   },
   {
     id: 'public-access', name: '公网访问', category: 'network', restart: true,
-    description: '内置托管的 cloudflared 隧道，为服务器提供公网地址。可在「控制台 › 服务控制 › 公网访问」中选择模式。',
+    description: '内置托管的 cloudflared 隧道，为服务器提供公网地址。可在「设置 › 服务器 › 网络 › 公网访问（旧版为『服务器管理 › 运行与网络 › 公网访问』）」中选择模式。',
     load: async () => {
       const { initPublicAccess } = await import('../runtime/public-access.mjs');
       const { onPublicAccessEvent } = await import('../runtime/address-events.mjs');
       const { busPublish } = await import('../runtime/bus.mjs');
+      const { publicLines } = await import('../runtime/public-lines.mjs');
       return {
         apply(ctx) {
           ctx.when('listening', () => {
@@ -61,6 +62,7 @@ export const BUILTIN_PLUGINS = [
               dataRoot: ROOT, programRoot: PROGRAM_ROOT, port: PORT, noAuth: NO_AUTH,
               localTarget: wild ? 'http://127.0.0.1:' + PORT : 'http://' + (host.includes(':') ? '[' + host + ']' : host) + ':' + PORT,
               setOrigin: setRuntimePublicOrigin,
+              sourceWarning: (url) => publicLines().sourceWarning(url),
               // 管理员控制台收完整状态；地址变了 / 马上要变（先接后拆）再转成给所有在线设备的 server.address（S1-1）
               publish: (ev) => { busPublish('admin', ev); onPublicAccessEvent(ev); },
             });
@@ -174,7 +176,7 @@ export const BUILTIN_PLUGINS = [
   },
   {
     id: 'keep-awake', name: '保持唤醒', category: 'system', restart: true,
-    description: 'Claude 工作时阻止此电脑进入睡眠（设置 › Claude › 此电脑）。',
+    description: 'Claude 工作时阻止此电脑进入睡眠，在「设置 › 服务器 › 运行状况（旧版为『Claude › 此电脑』）」中设置。',
     available: () => DEPLOY.keepAwake !== 'none',
     load: async () => {
       const { initKeepAwake, _setKeepAwakeDriver } = await import('../runtime/keep-awake.mjs');
@@ -205,14 +207,6 @@ export const BUILTIN_PLUGINS = [
           registerShareSpaceRoutes(ctx.router, { identify: auth(ctx).identify });
         },
       };
-    },
-  },
-  {
-    id: 'chat-snapshot', name: '快照对话', category: 'sharing',
-    description: '为会话生成可供他人继续对话的快照链接（/c/）；访客仅可访问该段对话与只读工具。',
-    load: async () => {
-      const { registerChatSnapshotRoutes } = await import('../routes/chat-snapshot.mjs');
-      return { apply(ctx) { registerChatSnapshotRoutes(ctx.router, { identify: auth(ctx).identify }); } };
     },
   },
 
@@ -263,6 +257,20 @@ export const BUILTIN_PLUGINS = [
     defaultEnabled: () => PHONE_FS,
     load: gateOnly,
   },
+  {
+    id: 'perf-watch', name: '性能监控', category: 'devices',
+    description: '接收安卓 App 记录的耗电、帧率与卡顿数据，供 agent 分析原因。需在手机 App 的「设置 › 通用」中开启「性能监控」。',
+    load: async () => {
+      const { registerPerfRoutes } = await import('../routes/perf.mjs');
+      const { perfStore } = await import('../runtime/perf/store.mjs');
+      return {
+        apply(ctx) {
+          registerPerfRoutes(ctx.router, { identify: auth(ctx).identify });
+          ctx.when('ready', () => { perfStore().pruneAll(); });
+        },
+      };
+    },
+  },
 
   // ── Claude 的工具 ──────────────────────────────────────────────────────
   {
@@ -273,7 +281,7 @@ export const BUILTIN_PLUGINS = [
       const { registerAgentBrowserRoutes } = await import('../routes/agent-runtime.mjs');
       return {
         apply(ctx) {
-          registerClaudeDockRoutes(pathFilter(ctx.router, (p) => p.startsWith(DOCK_PLUGIN_PATH.browser)), { identify: auth(ctx).identifySnap });
+          registerClaudeDockRoutes(pathFilter(ctx.router, (p) => p.startsWith(DOCK_PLUGIN_PATH.browser)), { identify: auth(ctx).identify });
           // dimensio 的 Browser / ReadPage / Eval / Network 也落在同一个实例池上（同机实例凭据）
           registerAgentBrowserRoutes(ctx.router);
         },
@@ -288,7 +296,7 @@ export const BUILTIN_PLUGINS = [
       const { registerAgentTermRoutes } = await import('../routes/agent-runtime.mjs');
       return {
         apply(ctx) {
-          registerClaudeDockRoutes(pathFilter(ctx.router, (p) => p.startsWith(DOCK_PLUGIN_PATH.terminal)), { identify: auth(ctx).identifySnap });
+          registerClaudeDockRoutes(pathFilter(ctx.router, (p) => p.startsWith(DOCK_PLUGIN_PATH.terminal)), { identify: auth(ctx).identify });
           // dimensio 的 Terminal 工具也落在同一个 PTY 上（同机实例凭据）
           registerAgentTermRoutes(ctx.router);
         },
@@ -299,6 +307,14 @@ export const BUILTIN_PLUGINS = [
     id: 'workspace-tools', name: '工作区协同', category: 'agent-tools',
     description: 'Claude 的 workspace 工具：可获取你当前打开的文件（含未保存的草稿），并在完成后向你展示结果。',
     load: gateOnly,
+  },
+  {
+    id: 'blank-call', name: '空白调用', category: 'agent-tools', defaultEnabled: false,
+    description: 'Claude 的空白调用工具：将一组文件放入不含系统提示词与工具的上下文，单独提问一次，回答可直接写入文件。',
+    load: async () => {
+      const { apply, config } = await import('./blank-call.mjs');
+      return { apply, config };
+    },
   },
   {
     id: 'session-tools', name: '会话协作', category: 'agent-tools',

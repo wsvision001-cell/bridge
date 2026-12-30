@@ -113,6 +113,14 @@
 
   <div class="agy-perm-desc sel-text">{explanation}</div>
 
+  {#if perm.userOnly}
+    <div class="agy-perm-only">
+      {#if perm.by}<div class="lead">{t('插件「{name}」要求确认', { name: perm.by })}</div>{/if}
+      {#if perm.note}<div class="note sel-text">{perm.note}</div>{/if}
+      <div class="who">{t('仅限本人批准')}</div>
+    </div>
+  {/if}
+
   {#if displayCommand}
     <div class="agy-perm-cmd sel-text" title={perm.command || undefined}>
       <span class="ps">$</span>
@@ -153,13 +161,13 @@
 <style>
   .agy-perm {
     margin: 8px 0;
-    padding: 12px 14px;
-    border-radius: 13px;
+    padding: 14px 16px;
+    border-radius: 14px;
     border: 1px solid var(--ag-border-strong);
     background: var(--ag-surface-2);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
     animation: agy-perm-enter var(--ag-dur-quick, 200ms) var(--ag-ease-decel, cubic-bezier(0.05, 0.7, 0.1, 1)) both;
   }
   @keyframes agy-perm-enter {
@@ -171,12 +179,12 @@
   .agy-perm-head {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
     flex-wrap: wrap;
-    font-size: 13px;
+    font-size: 14.5px;
   }
   .agy-perm-ico {
-    font-size: 18px;
+    font-size: 20px;
     color: var(--ag-warn);
   }
   .agy-perm:not(.pending) .agy-perm-ico {
@@ -234,20 +242,31 @@
     color: var(--ag-on-dim);
   }
   .agy-perm-desc {
-    font-size: 12.5px;
-    line-height: 1.48;
+    font-size: 13.5px;
+    line-height: 1.5;
     color: var(--ag-on-sub);
   }
+  .agy-perm-only {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--ag-on-sub);
+  }
+  .agy-perm-only .lead { color: var(--ag-on); font-weight: 540; }
+  .agy-perm-only .note { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .agy-perm-only .who { font-size: 12.5px; color: var(--ag-on-dim); }
   .agy-perm-cmd {
     display: flex;
     align-items: flex-start;
     gap: 7px;
-    padding: 8px 10px;
+    padding: 9px 12px;
     border-radius: 9px;
     background: var(--ag-code-bg);
     border: 1px solid var(--ag-code-bd);
     font-family: var(--ag-mono);
-    font-size: 12px;
+    font-size: 13px;
     line-height: 1.54;
     color: var(--ag-code-on);
     word-break: break-all;
@@ -270,9 +289,10 @@
     padding-top: 2px;
   }
   .agy-perm-btn {
-    padding: 6px 15px;
+    height: 34px;
+    padding: 0 15px;
     border-radius: 999px;
-    font-size: 12.5px;
+    font-size: 13.5px;
     font-weight: 540;
     border: 1px solid var(--ag-border-strong);
     background: var(--ag-surface-1);
@@ -298,4 +318,9 @@
     opacity: 0.55;
     cursor: default;
   }
+  :global(.agy-root.ag-touch) .agy-perm-head { font-size: 15.5px; }
+  :global(.agy-root.ag-touch) .agy-perm-desc,
+  :global(.agy-root.ag-touch) .agy-perm-only { font-size: 14.5px; }
+  :global(.agy-root.ag-touch) .agy-perm-cmd { font-size: 13.5px; }
+  :global(.agy-root.ag-touch) .agy-perm-btn { height: 40px; padding: 0 17px; font-size: 14.5px; }
 </style>

@@ -464,7 +464,7 @@ test('前端第二批 S2 × 预建新会话（spare.mjs）：派活开出来的�
     const pre = await prewarmAgyNewChat(ctx, { cwd: vaultDir });
     assert.equal(pre.ok, true, pre.reason);
     const spareId = pre.sessionId;
-    assert.equal(isAgySpareSession(spareId), true);
+    assert.equal(isAgySpareSession(ctx, spareId), true);
     assert.equal(await listed(spareId), null, '预建着、还没用上的不进列表');
     assert.equal(getSessionMeta(ctx.agyDir, spareId), null, '用上之前不写会话元数据');
     // 这时别的会话往同一个文件夹派活：挂载参数一致，新会话直接拿走预建的那个
@@ -477,7 +477,7 @@ test('前端第二批 S2 × 预建新会话（spare.mjs）：派活开出来的�
     });
     assert.equal(r.id, spareId, '拿走的就是预建的那个会话');
     await findGenBySession(genKey, r.id).settled;
-    assert.equal(isAgySpareSession(spareId), false, '被拿走之后不再算备用');
+    assert.equal(isAgySpareSession(ctx, spareId), false, '被拿走之后不再算备用');
     assert.equal(getSessionMeta(ctx.agyDir, spareId).familyTitle, TITLE);
     assert.equal(agyCollabDriver.title(ctx, spareId), TITLE);
     const row = await listed(spareId);
@@ -1116,4 +1116,29 @@ test('会话工具 configure_session / stop_session（经内核管会话）：�
     assert.equal(agyWording('用 mcp__sessions__configure_session 改，mcp__sessions__stop_session 停'), '用 sessions(action:"configure") 改，sessions(action:"stop") 停');
     assert.equal(agyWording('不必停掉重开，用 configure_session'), '不必停掉重开，用 sessions(action:"configure")');
   } finally { hub._clearHubCacheForTest(); fam._resetFamily(); }
+});
+
+test('会话侧车表读坏：会话树里的会话不当成删了，delete 仍要用户点头；彻底删除过的（有墓碑）不问就移出', async () => {
+  const { noteSessionMeta, markSessionDeleted } = await import('./sessions.mjs');
+  const sid = randomUUID(), kid = randomUUID();
+  noteSessionMeta(ctx.agyDir, sid, { title: '子', cwd: vaultDir });
+  fam.addLink(ctx, sid, { parent: randomUUID(), title: '子', agent: 'agy' });
+  fam.addLink(ctx, kid, { parent: sid, title: '孙', parentAgent: 'agy' });
+  const file = path.join(ctx.agyDir, 'sessions-meta.json');
+  const good = readFileSync(file);
+  let asked = 0;
+  const del = () => fam.manageSession(ctx, 'agy', sid, 'delete', {}, { confirm: async () => { asked++; return false; } });
+  try {
+    // 读坏之后有别的会话写过一笔，表就变成读得出来、只是少了它
+    for (const bad of ['{坏', '{"sessions":{}}']) {
+      writeFileSync(file, bad);
+      assert.equal(agyCollabDriver.exists(ctx, sid), false, '前提：回的是明确的 false');
+      asked = 0;
+      assert.deepEqual([(await del()).code, asked], ['declined', 1]);
+      assert.ok(fam.familyLink(ctx, sid) && fam.familyLink(ctx, kid));
+    }
+  } finally { writeFileSync(file, good); }
+  markSessionDeleted(ctx.agyDir, sid);
+  assert.deepEqual([(await del()).ok, asked], [true, 1]);
+  assert.equal(fam.familyLink(ctx, sid), null);
 });

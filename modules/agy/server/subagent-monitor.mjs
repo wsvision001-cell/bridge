@@ -18,6 +18,7 @@ import {
 } from '@bridge/core/runtime/gen.mjs';
 import { startMultiHeartbeat } from '@bridge/core/runtime/sse.mjs';
 import { questionTimeoutMs } from '@bridge/core/runtime/questions.mjs';
+import { userOnlyOn } from '@bridge/core/runtime/user-only.mjs';
 import { unansweredSenders, sessionBrainDir } from './background.mjs';
 import { AGY_WAKE_PROMPT } from './wake-prompt.mjs';
 import { runAgyPassiveEndHooks, runAgyBackgroundSettledHooks } from './turn-hooks.mjs';
@@ -25,6 +26,8 @@ import { collabPolicy } from '@bridge/core/collab/spaces.mjs';
 import { agyMemoryTurnStart } from './collab-memory.mjs';
 import { collectDeliverableAttachments } from './deliverables.mjs';
 import { getSessionMeta, noteSessionMeta } from './sessions.mjs';
+import { unattendedSession } from './plugin-origin.mjs';
+import { runningLane } from './member/running.mjs';
 import { BYPASS_MODE } from './acp/bypass.mjs';
 import {
   agyGenKey, publishAgyRun, noticeAgyPending, noticeAgyEnd,
@@ -36,6 +39,7 @@ import {
   readFullTranscriptAsUpdates,
   stepsToAcpUpdates,
   readSubagentTree,
+  readSubagentTreeFresh,
   hasProtectedSubagents,
   backgroundBusy,
   backgroundShown,
@@ -49,7 +53,9 @@ const IDLE_DISARM_MS = 60_000;
 const MAX_DORMANT_MS = 4 * 3600_000;
 
 const monitors = new Map();      // `${ctxKey}::${sessionId}` -> monitor state
-const sessionOwners = new Map(); // sessionId -> { ctx, client }
+// 哪个会话是谁的：按进程分开记。编号是进程报上来的，成员沙箱里的程序说什么都行，不能让它把别人的会话认成自己的
+const sessionOwners = new WeakMap(); // AcpClient -> Map(sessionId -> ctx)
+const ownerOf = (client, sid) => (sid && sessionOwners.get(client)?.get(sid)) || null;
 const attachedClients = new WeakSet();
 
 let timing = {
@@ -76,7 +82,8 @@ function monKey(ctxKey, sessionId) {
 export function noteSessionOwner(ctx, client, sessionId) {
   const sid = String(sessionId || '').trim();
   if (!sid || !ctx || !client) return;
-  sessionOwners.set(sid, { ctx, client });
+  if (!sessionOwners.has(client)) sessionOwners.set(client, new Map());
+  sessionOwners.get(client).set(sid, ctx);
   attachAcpBackgroundBridge(client);
 }
 
@@ -95,14 +102,20 @@ export function listBackgroundWaitingSessions(ctxKey) {
   return out;
 }
 
+/** 主轮在不在跑。进沙箱的成员一轮可能分几段跑，中间空着的那一会儿也算（member/running.mjs）。 */
+const onTurn = (mon) => !!mon.client?.hasActiveTurn?.(mon.sessionId) || !!runningLane(mon.ctx, mon.sessionId);
+
 /** 全服（所有账号）有多少个会话的后台还在干活：bridge 的空闲重启据此等它们（见 index.mjs 的 busyRuns） */
 export function countBackgroundBusySessions() {
   let n = 0;
   for (const mon of monitors.values()) {
-    if (!mon.stopped && mon.bgBusy && !mon.client?.hasActiveTurn?.(mon.sessionId)) n += 1;
+    if (!mon.stopped && mon.bgBusy && !onTurn(mon)) n += 1;
   }
   return n;
 }
+
+/** 有没有会话挂着 Cron 或 Timer。空闲重启不等它们，整个实例休眠却会让它们到点不响，所以单独报。 */
+export const hasPlannedTasks = () => [...monitors.values()].some((mon) => !mon.stopped && mon.bgPlanned);
 
 /** 协作在跑表（collab.mjs）：这个身份各会话监视器的后台概况（子代理 / 后台任务数、是否只剩后台在跑、此刻有没有用户轮）。 */
 export function collabMonitors(ctxKey) {
@@ -111,7 +124,7 @@ export function collabMonitors(ctxKey) {
   for (const [k, mon] of monitors) {
     if (!k.startsWith(prefix) || mon.stopped) continue;
     let activeTurn = false;
-    try { activeTurn = !!mon.client?.hasActiveTurn?.(mon.sessionId); } catch {}
+    try { activeTurn = onTurn(mon); } catch {}
     out.push({ sessionId: mon.sessionId, bgActive: !!mon.bgActive, activeTurn, since: mon.bgSince || 0, subagents: mon.collabCounts?.subagents || 0, bg: mon.collabCounts?.bg || 0 });
   }
   return out;
@@ -131,7 +144,7 @@ export function setCollabBgCapForTest(ms) { collabBgCapMs = ms == null ? DEFAULT
 
 function collabWorkingOf(mon, now = Date.now()) {
   if (!mon || mon.stopped) return false;
-  try { if (mon.client?.hasActiveTurn?.(mon.sessionId)) return false; } catch { return false; }
+  try { if (onTurn(mon)) return false; } catch { return false; }
   const passive = !!(mon.passiveGen && !mon.passiveGen.done);
   if (!passive && !mon.bgActive) return false;
   if (!mon.bgBusy) return false;
@@ -168,13 +181,13 @@ function noteCollabBackground(mon, now = Date.now()) {
 }
 
 /** 后台唤醒的审批（不在一轮里）：这个会话的文件夹在协作空间里、而且开着「先问我」吗（拿不到身份或目录就 false = 维持原口径）。 */
-export function collabStrictOf(sessionId) {
-  const owner = sessionOwners.get(sessionId);
-  if (!owner?.ctx) return false;
+export function collabStrictOf(client, sessionId) {
+  const ctx = ownerOf(client, sessionId);
+  if (!ctx) return false;
   try {
-    const cwd = getSessionMeta(owner.ctx.agyDir, sessionId)?.cwd || '';
+    const cwd = getSessionMeta(ctx.agyDir, sessionId)?.cwd || '';
     if (!cwd) return false;
-    const pol = collabPolicy(owner.ctx, cwd, 'agy');
+    const pol = collabPolicy(ctx, cwd, 'agy');
     return !!(pol && pol.on && pol.askFirst);
   } catch { return false; }
 }
@@ -446,7 +459,7 @@ function flushDiskStepsToPassiveGen(mon, steps, isActive = false) {
 async function triggerFallbackWake(mon) {
   if (mon.waking || mon.stopped) return false;
   const { ctx, client, sessionId } = mon;
-  if (client.hasActiveTurn(sessionId)) return false;
+  if (onTurn(mon)) return false;
   const liveGen = findGenBySession(agyGenKey(ctx.key), sessionId);
   if (liveGen && !liveGen.done && !liveGen.backgroundWake) return false;
   if (mon.passiveGen && !mon.passiveGen.done) closePassiveGen(mon, { status: 'completed', notify: false });
@@ -463,6 +476,7 @@ async function triggerFallbackWake(mon) {
       projectId: meta.projectId || null,
       additionalDirectories: Array.isArray(meta.additionalDirectories) ? meta.additionalDirectories : [],
       internalWake: true,
+      ...(unattendedSession(ctx, sessionId) ? { unattended: true, mode: 'default' } : {}),
       ctx,
     });
     return true;
@@ -527,7 +541,8 @@ function attachWaitingSubagents(mon, tree) {
     if (entry.rootSessionId !== sessionId) continue;
     if (!entry.sourceSessionId || entry.sourceSessionId === sessionId) continue;
     if (now - (entry.createdAt || 0) < 3_500) continue;
-    if (!readDbActivity(client.dataDir, entry.sourceSessionId).hasWaiting) {
+    const sub = readDbActivity(client.dataDir, entry.sourceSessionId);
+    if (!sub.hasWaiting && !sub.pending) {
       try { client.retireExternalPermission?.(entry.requestId); } catch {}
     }
   }
@@ -571,12 +586,14 @@ async function pollMonitor(mon) {
     const { ctx, client, sessionId } = mon;
     if (!client.dataDir) return;
 
-    const tree = readSubagentTree(client.dataDir, sessionId);
+    const tree = await readSubagentTreeFresh(client.dataDir, sessionId);
+    if (mon.stopped) return;
     mon.bgActive = backgroundShown(tree);
     mon.bgBusy = backgroundBusy(tree);
+    mon.bgPlanned = (Array.isArray(tree.parentTasks) ? tree.parentTasks : []).some((t) => t.status === 'running' && (t.kind === 'cron' || t.kind === 'timer'));
     // 会话协作：主轮在跑时不算后台（state 由 gen 表给 working）；主轮说完后记下进入后台的时刻（封顶从这里算），再看是不是刚停下
     try {
-      if (client.hasActiveTurn(sessionId)) { mon.bgEnteredAt = 0; mon.collabBg = false; }
+      if (onTurn(mon)) { mon.bgEnteredAt = 0; mon.collabBg = false; }
       else { if (!mon.bgEnteredAt) mon.bgEnteredAt = Date.now(); noteCollabBackground(mon); }
     } catch {}
     // 协作在跑表（collab.mjs）：在跑的子代理 / 后台任务数，与转入「只剩后台在跑」的时刻
@@ -611,7 +628,7 @@ async function pollMonitor(mon) {
     }
 
     // 正常用户轮正在跑：由 runPrompt 自己管流式与历史，监视器只跟进步号和推子代理树
-    if (client.hasActiveTurn(sessionId)) {
+    if (onTurn(mon)) {
       const { stepIndex } = readLatestTranscriptStepIndex(client.dataDir, sessionId);
       if (stepIndex > mon.syncedStep) {
         mon.syncedStep = stepIndex;
@@ -626,6 +643,7 @@ async function pollMonitor(mon) {
     adoptOrphanSubagentPermissions(mon);
 
     const db = readDbActivity(client.dataDir, sessionId);
+    if (db.pending) { scheduleNextPoll(mon, 300); return; }   // 沙箱里的小进程还没读回来：不知道在不在跑，先别下结论
     const newSteps = readTranscriptStepsAfter(client.dataDir, sessionId, mon.emittedStep);
     const hasModelSteps = newSteps.some((s) => s.type === 'PLANNER_RESPONSE' || s.type === 'GENERIC');
     // 只有「晚于已同步步骤」的前台运行步骤才算新的后台自动唤醒；历史轮转入后台的 run_command / schedule
@@ -661,7 +679,8 @@ async function pollMonitor(mon) {
         // DB 存在且已经 idle，或者无 DB 连续静默 1 拍且已有模型输出 → 收尾并通知用户
         const readyToClose = (db.exists && mon.passiveSawActivity) || mon.passiveIdleTicks >= 2;
         if (readyToClose) {
-          closePassiveGen(mon, { status: 'completed', notify: true });
+          // agy 进程中途没了：说到一半的不能当成做完了报出去
+          closePassiveGen(mon, db.orphaned ? { status: 'interrupted', notify: false } : { status: 'completed', notify: true });
         }
       } else {
         mon.passiveIdleTicks = 0;
@@ -671,7 +690,8 @@ async function pollMonitor(mon) {
 
     // 3) 若末尾是子代理汇报（SYSTEM_MESSAGE），给 agy 一个自动唤醒宽限期；超时仍未醒则兜底唤醒
     const unanswered = unansweredSenders(client.dataDir, sessionId);
-    if (unanswered.length > 0 && !db.hasRunning && !mon.waking) {
+    // 断在半路的会话不自动续：用户可能只是打开看一眼，要不要接着做由他说
+    if (unanswered.length > 0 && !db.hasRunning && !db.orphaned && !mon.waking) {
       const now = Date.now();
       if (!mon.unansweredSince) mon.unansweredSince = now;
       const grace = db.exists ? timing.wakeGraceDbMs : timing.wakeGraceNoDbMs;
@@ -685,7 +705,7 @@ async function pollMonitor(mon) {
 
     // 4) 调整下次轮询频率 / 彻底空闲后自动撤防
     const now = Date.now();
-    const stillWaiting = tree.hasActive || unanswered.length > 0;
+    const stillWaiting = tree.hasActive || (unanswered.length > 0 && !db.orphaned);
     if (stillWaiting) {
       mon.idleSince = 0;
       mon.dormantSince = 0;
@@ -805,10 +825,10 @@ export async function syncSessionSubagents(ctx, client, sessionId, { wake = fals
   if (!mon) return { synced: 0, woke: false, tree: readSubagentTree(client?.dataDir, sid) };
   await pollMonitor(mon);
   let woke = false;
-  if (wake && !client.hasActiveTurn(sid)) {
+  if (wake && !onTurn(mon)) {
     const unanswered = unansweredSenders(client.dataDir, sid);
     const db = readDbActivity(client.dataDir, sid);
-    if (unanswered.length > 0 && !db.hasRunning) {
+    if (unanswered.length > 0 && !db.hasRunning && !db.pending) {
       woke = await triggerFallbackWake(mon);
     }
   }
@@ -820,10 +840,9 @@ export async function syncSessionSubagents(ctx, client, sessionId, { wake = fals
 }
 
 function handleBackgroundPermission(client, payload) {
-  const sid = payload?.sessionId;
-  const owner = sid ? sessionOwners.get(sid) : null;
-  if (!owner || owner.client !== client) return null;
-  const mon = armSubagentMonitor(owner.ctx, client, sid, { pollNow: false });
+  const sid = payload?.sessionId, ctx = ownerOf(client, sid);
+  if (!ctx) return null;
+  const mon = armSubagentMonitor(ctx, client, sid, { pollNow: false });
   if (!mon) return null;
 
   const isFromSubagent = Boolean(payload?.sourceSessionId && payload.sourceSessionId !== sid);
@@ -838,20 +857,20 @@ function handleBackgroundPermission(client, payload) {
   mon.passiveSawActivity = true;
   mon.passiveIdleTicks = 0;
   try { genEmit(gen, payload); } catch {}
-  noticeAgyPending(owner.ctx, gen);
-  publishAgyRun(owner.ctx, gen, { live: true });
+  noticeAgyPending(ctx, gen);
+  publishAgyRun(ctx, gen, { live: true });
 
   return {
     handled: true,
     timeoutMs: 0,
     onResolved: (resolved) => {
       if (removeGenPermission(gen, resolved.requestId)) {
-        publishAgyRun(owner.ctx, gen, { live: true });
+        publishAgyRun(ctx, gen, { live: true });
       }
       const resolvedSub = Boolean(resolved.sourceSessionId && resolved.sourceSessionId !== sid);
       if (sid && !resolvedSub && resolved.toolCallId && !resolved.auto) {
         const denied = resolved.outcome === 'cancelled' || /^(?:deny|reject)/i.test(String(resolved.optionId || ''));
-        noteSessionMeta(owner.ctx?.agyDir, sid, {
+        noteSessionMeta(ctx.agyDir, sid, {
           toolApprovals: { [resolved.toolCallId]: denied ? 'denied' : 'allowed' },
         });
       }
@@ -862,10 +881,9 @@ function handleBackgroundPermission(client, payload) {
 }
 
 function handleBackgroundQuestion(client, payload) {
-  const sid = payload?.sessionId;
-  const owner = sid ? sessionOwners.get(sid) : null;
-  if (!owner || owner.client !== client) return null;
-  const mon = armSubagentMonitor(owner.ctx, client, sid, { pollNow: false });
+  const sid = payload?.sessionId, ctx = ownerOf(client, sid);
+  if (!ctx || unattendedSession(ctx, sid)) return null;
+  const mon = armSubagentMonitor(ctx, client, sid, { pollNow: false });
   if (!mon) return null;
 
   // 先把本次后台唤醒已经写出的文字（如「请审阅草案并确认…」）同步到被动 gen，提问卡才会紧跟在说明后面
@@ -877,16 +895,16 @@ function handleBackgroundQuestion(client, payload) {
   mon.passiveSawActivity = true;
   mon.passiveIdleTicks = 0;
   try { genEmit(gen, payload); } catch {}
-  noticeAgyPending(owner.ctx, gen);
-  publishAgyRun(owner.ctx, gen, { live: true });
+  noticeAgyPending(ctx, gen);
+  publishAgyRun(ctx, gen, { live: true });
 
   return {
     handled: true,
-    timeoutMs: questionTimeoutMs(owner.ctx),
+    timeoutMs: questionTimeoutMs(ctx),
     onResolved: (resolved) => {
       if (gen.pendingQuestion?.requestId === resolved.requestId) {
         gen.pendingQuestion = null;
-        publishAgyRun(owner.ctx, gen, { live: true });
+        publishAgyRun(ctx, gen, { live: true });
       }
       try { genEmit(gen, { type: 'question-resolved', ...resolved }); } catch {}
       scheduleNextPoll(mon, 200);
@@ -922,17 +940,19 @@ export function attachAcpBackgroundBridge(client) {
       return false;
     },
     syncDiskTail: (sid) => {
-      const owner = sessionOwners.get(sid);
-      if (owner) syncDiskTailIntoHistory(owner.ctx.key, client, sid);
+      const ctx = ownerOf(client, sid);
+      if (ctx) syncDiskTailIntoHistory(ctx.key, client, sid);
     },
     rebuildHistory: (sid) => (client.dataDir ? readFullTranscriptAsUpdates(client.dataDir, sid).updates : []),
-    hasSessionOwner: (sid) => sessionOwners.has(sid),
+    hasSessionOwner: (sid) => !!ownerOf(client, sid),
     // 不在一轮里的审批：按这个会话的文件夹现算协作空间的「先问我」（整分支审查 M2）
-    collabStrict: (sid) => collabStrictOf(sid),
+    collabStrict: (sid) => collabStrictOf(client, sid),
+    userOnlyCards: (sid) => userOnlyOn(ownerOf(client, sid)),
     isBypass: (sid) => {
-      const owner = sessionOwners.get(sid);
-      return Boolean(owner && getSessionMeta(owner.ctx?.agyDir, sid)?.config?.mode === BYPASS_MODE);
+      const ctx = ownerOf(client, sid);
+      return Boolean(ctx && getSessionMeta(ctx.agyDir, sid)?.config?.mode === BYPASS_MODE);
     },
+    unattended: (sid) => unattendedSession(ownerOf(client, sid), sid),
     onPermission: (payload) => handleBackgroundPermission(client, payload),
     onQuestion: (payload) => handleBackgroundQuestion(client, payload),
     resolveSessionId: () => resolveActiveBackgroundSessionId(client),

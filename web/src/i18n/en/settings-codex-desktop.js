@@ -20,6 +20,9 @@ export default {
   // —— 实验性质功能 / 个性化 ——
   '实验功能': 'Experimental features',
   '请求用户输入': 'Request user input',
+  '提问后等待回答': 'Wait for answers',
+  'Codex 提问后等待回答': 'Codex: wait for answers',
+  'Codex 提问 暂停 等待回答 wait for answer': 'Codex question pause wait for answer',
   '允许 Codex 在对话里向你提问': 'Let Codex ask you questions during a chat',
   '目标': 'Goal',
   '没人看着时 Codex 会按目标自己接着跑，持续消耗额度': 'Codex keeps working toward the goal on its own when no one is watching, using up usage limits',
@@ -42,6 +45,7 @@ export default {
   '上次读取': 'Last known',
   '进程未运行。使用一次后将显示额度数据。': 'Not running. Usage limits appear after it’s been used once.',
   '该账号将退出登录，其在此服务器上的 Codex 目录将被删除。': 'This account will be signed out, and its Codex folder on this server will be deleted.',
+  '该账号将退出登录，其在此服务器上的 Codex 目录将被删除。名下 {n} 个会话将保留，下次发送消息时自动切换至其他可用账号。': { one: 'This account will be signed out, and its Codex folder on this server will be deleted. Its {n} chat is kept and moves to another available account the next time you send a message.', other: 'This account will be signed out, and its Codex folder on this server will be deleted. Its {n} chats are kept and move to another available account the next time you send a message.' },
   '对「{name}」使用重置卡？': 'Use a reset on “{name}”?',
   '该账号的额度将立即重置。重置卡使用后无法撤回。': 'This account’s usage limits reset right away. A used reset can’t be undone.',
   '使用重置卡（剩余 {n} 张）': 'Use a reset ({n} left)',

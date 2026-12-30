@@ -1,5 +1,6 @@
 // Codex 设置（方案第十一节）：管理员读写；成员只读自己的有效值（能选哪些审批 / 沙箱档、同时能跑几轮）。
 
+import { registerMemoryRoutes } from './memory.mjs';
 import path from 'node:path';
 import os from 'node:os';
 import * as accounts from '../pool/accounts.mjs';
@@ -28,7 +29,7 @@ function cliInfo() {
   else if (hit?.appServerArgs) source = 'download';
   else if (under(file, path.join(localapp, 'OpenAI', 'Codex')) || /[\\/]WindowsApps[\\/]OpenAI\.Codex_/i.test(file)) source = 'desktop';   // 后者是商店版
   else if (under(file, path.join(os.homedir(), '.codex'))) source = 'plugin';
-  else if (under(file, path.join(appdata, 'npm'))) source = 'npm';
+  else if (hit?.npm || under(file, path.join(appdata, 'npm'))) source = 'npm';
   let version = null;
   for (const a of [accounts.LOCAL_ID, ...accounts.listAccounts().map((x) => x.id)]) {
     try { version = hostStatus(a)?.version || null; } catch {}
@@ -50,7 +51,11 @@ function adminView(ctx) {
   };
 }
 
+import { registerDesktopRoutes } from './desktop.mjs';
+
 export function registerCodexSettingsRoutes(router, { identify }) {
+  registerDesktopRoutes(router, identify);
+  registerMemoryRoutes(router, identify);
   const codexCtx = codexCtxOf(identify);
   const adminCtx = adminCtxOf(identify);
 

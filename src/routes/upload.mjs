@@ -37,7 +37,7 @@ const RAW_CT = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 
 
 export function registerUploadRoutes(router, { authOk, identify }) {
   // share = 公开只读分享身份，上传属写操作，与 requireCtx 同则一律 401（否则任何拿到
-  // /w/ 链接的人都能往桶里灌 2GB/次）。snap 快照身份可写（聊天附件要传），保留。
+  // /w/ 链接的人都能往桶里灌 2GB/次）。
   const ctxOf = (req) => { const id = identify(req); return id.kind === 'none' || id.kind === 'share' ? null : contextFor(id); };
 
   router.on('POST', '/api/upload', async (req, res) => {
@@ -98,6 +98,7 @@ export function registerUploadRoutes(router, { authOk, identify }) {
         cacheControl: 'private, max-age=31536000, immutable',
         downloadName: name.replace(/^\d{10,}-/, '') || name,
         download: dl,
+        validators: true,       // 同 media-file.mjs：下载中断后凭它从断点接着下
         // 上传目录里的 svg 也是 image/svg+xml 直出：直接打开链接时里面的脚本会在 bridge 源执行——同媒体库，带上 CSP sandbox（<img> 照常显示）
         headers: { 'X-Content-Type-Options': 'nosniff', ...mediaSafetyHeaders(file) },
       });

@@ -8,12 +8,14 @@
 #   WITH_OFFICE=1       额外装 LibreOffice（Word/Excel/PPT 预览转 PDF 用，镜像大约多 600MB）
 #   WITH_CLAUDE_CLI=1   把 Claude Code 运行组件（Agent SDK 的平台包，约 250MB）留在镜像里。默认 0：它是 Anthropic 的
 #                       专有二进制，公开发布的镜像不预装（开源路线 2.2 / N6）；服务端第一次启动时从官方 npm 源下载到
-#                       数据卷 /data/.bin/claude-code（按 SDK 自带的 sha256 校验，进度在「设置 › Claude」），只下一次。
+#                       数据卷 /data/.bin/claude-code（按 SDK 自带的 sha256 校验，进度在「设置 › Claude Code」），只下一次。
 #                       自己构建、离线部署时可以设 1。
 #   WITH_CODEX_CLI=1    构建时就把 Codex 运行组件（OpenAI 的独立 codex-app-server 发行包，Apache-2.0，压缩包约 150MB）下进
 #                       镜像的 /app/.bin/codex。默认 0：镜像小一些，ChatGPT · Codex 分页第一次用到时由服务端从官方源
 #                       （releases.openai.com，不通走 GitHub Releases）下到数据卷 /data/.bin/codex，按固定的 sha256 校验，只下一次。
 #                       构建机要能连外网；走代理时照常传 --build-arg HTTPS_PROXY=...（Docker 预置的构建参数）。
+#   WITH_FEEDBACK_RELAY=0  不带官方反馈中继地址：反馈只存在数据卷里，设置里没有转发开关。默认 1：带地址，但转发默认关，
+#                       要管理员打开、提交人勾选才发。改过源码再分发镜像的请设 0。
 
 # ── 构建阶段：装全部依赖、编译原生模块、构建两套前端 ─────────────────────────────
 FROM node:24-bookworm-slim AS build
@@ -53,6 +55,9 @@ ARG WITH_CODEX_CLI=0
 RUN if [ "$WITH_CODEX_CLI" = "1" ]; then \
       NODE_USE_ENV_PROXY=1 node --input-type=module -e "const m = await import('./src/runtime/codex-cli.mjs'); const p = await m.ensureCodexCli(); if (!p) { console.error('这个平台没有 Codex 运行组件'); process.exit(1); } console.log(p);"; \
     fi
+
+ARG WITH_FEEDBACK_RELAY=1
+RUN case "$WITH_FEEDBACK_RELAY" in 0|false|no|off) node scripts/server/channel.mjs --off ;; *) node scripts/server/channel.mjs ;; esac
 
 # ── 运行阶段 ────────────────────────────────────────────────────────────────────
 FROM node:24-bookworm-slim

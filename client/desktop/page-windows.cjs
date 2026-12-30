@@ -203,7 +203,7 @@ function createPageWindowManager({
     const counts = {};
     const items = [];
     for (const rec of records.values()) {
-      if (!rec.win || rec.win.isDestroyed()) continue;
+      if (!rec.shown || !rec.win || rec.win.isDestroyed()) continue;
       if (rec.key) counts[rec.key] = (counts[rec.key] || 0) + 1;
       items.push({
         id: rec.id,
@@ -326,6 +326,7 @@ function createPageWindowManager({
       key,
       free,
       win: pw,
+      shown: false,
       restoredBounds: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height, maximized: bounds.maximized },
       saveTimer: null,
       createdAt: now,
@@ -378,24 +379,44 @@ function createPageWindowManager({
     for (const ev of ['focus', 'blur', 'minimize', 'restore', 'show', 'hide']) pw.on(ev, emitAttention);
     for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) pw.on(ev, () => scheduleSave(rec));
 
+    // 创建中的窗占用级联位置，但首次显示后才计入菜单。后续最小化仍算已打开。
+    const startupTimer = setTimeout(() => {
+      if (rec.shown || pw.isDestroyed()) return;
+      log(`[page-win:${key}] 等待窗口显示超时`);
+      pw.destroy();
+    }, 30000);
+    startupTimer.unref?.();
+    pw.once('show', () => {
+      clearTimeout(startupTimer);
+      rec.shown = true;
+      notifyChanged();
+    });
     pw.on('close', () => {
       clearTimeout(rec.saveTimer);
       savePageState(rec);
     });
     pw.on('closed', () => {
+      clearTimeout(startupTimer);
       clearTimeout(rec.saveTimer);
       records.delete(id);
       notifyChanged();
     });
 
-    if (bounds.maximized) pw.maximize();
-    pw.once('ready-to-show', () => {
-      if (!pw.isDestroyed()) { pw.show(); pw.focus(); }
-    });
+    // 首帧事件可能漏发，文档加载完成也能亮窗。迟到的事件不能把已切走的窗抢回前台。
+    const reveal = () => {
+      if (rec.shown || pw.isDestroyed()) return;
+      if (bounds.maximized) pw.maximize();
+      pw.show();
+      pw.focus();
+    };
+    pw.once('ready-to-show', reveal);
+    pw.webContents.once('did-finish-load', reveal);
     pw.loadURL(url).catch((error) => {
+      if (pw.isDestroyed()) return;
+      if (error?.code === 'ERR_ABORTED' && pw.webContents.isLoading()) return;
       log(`[page-win:${logTag}] 加载失败：${error?.message || error}`);
+      if (!rec.shown) pw.destroy();
     });
-    notifyChanged();
     return { ok: true, id, key, free };
   }
 
@@ -421,7 +442,7 @@ function createPageWindowManager({
 
   function focusByKey(key) {
     const k = normalizePageKey(key);
-    const alive = [...records.values()].filter((r) => r.key === k && r.win && !r.win.isDestroyed());
+    const alive = [...records.values()].filter((r) => r.shown && r.key === k && r.win && !r.win.isDestroyed());
     if (!alive.length) return { ok: false };
     // 若最前那扇已经聚焦且有多扇同分页窗，轮换切到下一扇；否则聚焦最近活跃的一扇
     alive.sort((a, b) => (b.lastFocusedAt || 0) - (a.lastFocusedAt || 0) || (b.createdAt || 0) - (a.createdAt || 0));
@@ -462,7 +483,7 @@ function createPageWindowManager({
   }
 
   function findForKey(key) {
-    const rec = pickBestPageRecord([...records.values()], key);
+    const rec = pickBestPageRecord([...records.values()].filter((r) => r.shown), key);
     return rec ? rec.win : null;
   }
 

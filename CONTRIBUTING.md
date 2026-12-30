@@ -15,12 +15,12 @@ For anything sizeable (a new feature, a dependency swap, a change to data format
 | `src/` | The server (Node.js ≥ 22.6, ESM, no build step). `agents/` drives each agent, `routes/` is the HTTP API, `runtime/` holds the runtime subsystems, `config/` has configuration and the version number, `modules/` discovers and loads optional modules, `mcp/` has the tools given to agents |
 | `web/` | The frontend (Svelte 5 + Vite), loaded by the Android app, browsers and the desktop app |
 | `harness/` | dimensio, a multi-provider agent workspace (TypeScript run directly by Node), with its own `web/` |
-| `modules/` | Optional modules, each with a `bridge-module.json` manifest: `vertex` (Gemini plus image / video / speech / music generation) and `dimensio` (wires the harness into the server) |
+| `modules/` | Optional modules, each with a `bridge-module.json` manifest: `codex`, `agy` (Antigravity), `dimensio` (wires the harness into the server) and `studio` (Media Studio: image, video, speech and music generation) |
 | `android/` | The Android app (WebView shell plus native parts, Gradle) |
 | `client/` | The Windows desktop app: `desktop/` (Electron shell), `agent/` (local server setup and launch), `installer/` (Inno Setup), `build/` (packaging) |
 | `scripts/server/` | Install, update and migration scripts for Linux and Windows |
 | `scripts/public/` | The asset gate and leak scanner (used by CI and the commit hook) |
-| `scripts/git-hooks/` | Git hooks (`commit-msg` scans commit messages) |
+| `scripts/git-hooks/` | Git hooks (`commit-msg` scans commit messages; `pre-commit` checks that edits to the old settings pages are carried over to the new ones) |
 | `docker/`, `Dockerfile`, `docker-compose.yml` | Container deployment |
 | `docs/` | Public docs: deployment guides, moving a server to another machine, architecture and multi-user constraints, compliance and outbound connections. Internal design notes and handoff docs are not kept here |
 
@@ -39,7 +39,7 @@ PORT=8788 BRIDGE_NO_AUTH=1 BRIDGE_DATA_ROOT=/tmp/bridge-dev VAULT_PATH=/tmp/brid
 ```
 
 - `BRIDGE_NO_AUTH=1` turns the access token off. Such an instance always listens on 127.0.0.1 only, and refuses to start without an explicit `PORT` (or on 8787, the default production port). Never put a tunnel in front of it.
-- `BRIDGE_MODULES_SKIP=all` (or `vertex,dimensio`) simulates the base edition in a full checkout.
+- `BRIDGE_MODULES_SKIP=all` (or a list such as `codex,studio`) simulates the base edition in a full checkout.
 - Frontend: `npm --prefix web run dev` (Vite on port 5173). Its dev proxy forwards `/api` and friends to `http://127.0.0.1:8788`, the instance above; if your backend runs on another port, start Vite with `BRIDGE_API=http://127.0.0.1:<port>`. The proxied backend should be a `BRIDGE_NO_AUTH=1` loopback instance, otherwise every call needs a token.
 - To check a build, write it somewhere else (`npx vite build --outDir <temp dir>` from `web/`) instead of overwriting a `public/app/` that is being served.
 

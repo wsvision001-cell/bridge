@@ -12,11 +12,11 @@ export {
   renameProject, removeProject, reorderProjects, archiveThreads,
 } from './store/sessions.svelte.js';
 export {
-  send, sendVoice, stop, steer, isRunning, enqueue, loadQueue, updateQueued, removeQueued, reorderQueue, answerAsk,
+  send, continueTurn, sendVoice, stop, steer, isRunning, enqueue, loadQueue, updateQueued, deliverQueued, removeQueued, reorderQueue, answerAsk,
   resumeAll, watchBus, stopAll,
 } from './store/run.svelte.js';
 export {
-  EFFORT_LABEL, EFFORT_ORDER, effortLabel, modelGroups, findModel, clampEffort, selectModel, speedOf, loadModels,
+  EFFORT_LABEL, EFFORT_ORDER, effortLabel, modelGroups, findModel, clampEffort, selectModel, speedOf, powerOf, loadModels,
   PERMS, allowedPerms, defaultPerm, permOf, loadSettings, loadPool, activeAccount, loadUsage, switchAccount, isAdmin,
 } from './store/catalog.svelte.js';
 export { prewarm } from './store/warm.js';
@@ -37,7 +37,7 @@ export function bootCodex() {
     loadCodexFonts();
     watchBus();
     // 通知：人是不是正看着某条 Codex 线程，由这一页自己答（lib/notices.svelte.js）
-    registerNoticeAgent('codex', { watching: (sid) => ui.screen === 'chatgpt' && codex.sessionId === sid });
+    registerNoticeAgent('codex', { watching: (sid) => ui.screen === 'chatgpt' && codex.view === 'threads' && codex.sessionId === sid });
     // 侧栏行首「谁开的」、工作记录里认出联系的会话：会话协作的父子关系（拉一次，之后跟着总线）
     watchFamily('codex');
     await Promise.all([refreshSessions(), loadModels(), loadSettings(), loadPool().then(() => loadUsage())]);

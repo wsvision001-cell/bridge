@@ -1,6 +1,6 @@
-// Chat Completions 请求 → 订阅通道收的 Responses 请求（官方 API 的 Pro 推理模式 pro-mode.mjs 也借它翻译）。
+// Chat Completions 请求 → 订阅通道收的 Responses 请求（官方 API 那边 pro-mode.mjs 改道 Responses 时也借它翻译）。
 // 规矩（preview-limitations）：store:false、stream:true；input 带全部上下文；system 角色的条目会被拒，中途的系统消息改成 developer；
-// 开头的系统提示：订阅通道放 input 最前面的 developer 消息（systemIn:'developer'，原因见下），官方 API 照旧放 instructions；
+// 开头的系统提示：两边都放 input 最前面的 developer 消息（systemIn:'developer'，原因见下）；不给 systemIn 时放 instructions；
 // max_output_tokens、temperature、top_p 这些字段一律不带。
 //
 // 提示缓存（12-14 issue #19–#23，本机直连订阅通道四组对照复测）：要命中必须同时满足两条——
@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 const textOf = (c) => (typeof c === 'string' ? c
   : Array.isArray(c) ? c.map((p) => (p && (p.type === 'text' || p.type === 'input_text' || p.type === 'output_text') ? p.text : '')).filter(Boolean).join('\n') : '');
 
-function userParts(content) {
+function userParts(content, audio) {
   if (typeof content === 'string') return content ? [{ type: 'input_text', text: content }] : [];
   const out = [];
   for (const p of Array.isArray(content) ? content : []) {
@@ -23,10 +23,15 @@ function userParts(content) {
     else if (p.type === 'image_url' && p.image_url) {
       const url = typeof p.image_url === 'string' ? p.image_url : p.image_url.url;
       if (url) out.push({ type: 'input_image', image_url: String(url), detail: p.image_url.detail || 'auto' });
+    } else if (audio && p.type === 'input_audio' && typeof p.input_audio?.data === 'string') {
+      // dimensio 使用 data URI，Responses 收裸 base64 与独立的 format。
+      const { data, format } = p.input_audio;
+      const prefix = /^data:audio\/(wav|x-wav|mp3|mpeg);base64,/i.exec(data);
+      const fmt = prefix ? (/wav/i.test(prefix[1]) ? 'wav' : 'mp3') : format;
+      out.push({ type: 'input_audio', input_audio: { data: prefix ? data.slice(prefix[0].length) : data, format: fmt } });
     } else if (p.type === 'file' && p.file && (p.file.file_data || p.file.file_url)) {
       out.push({ type: 'input_file', ...(p.file.file_data ? { file_data: p.file.file_data } : { file_url: p.file.file_url }), ...(p.file.filename ? { filename: p.file.filename } : {}) });
     }
-    // 音频输入这条通道不支持：丢掉，不让整次请求 400
   }
   return out;
 }
@@ -80,10 +85,10 @@ export const developerMessage = (text) => ({ type: 'message', role: 'developer',
 
 /**
  * chat = Chat Completions 请求体；recall({ callIds, text }) → 代存的推理条目 | null（不给 = 不回放）；
- * systemIn = 开头的系统提示放哪：'instructions'（默认，官方 API）| 'developer'（订阅通道，见文件头）。
+ * systemIn = 开头的系统提示放哪：'instructions'（默认）| 'developer'（订阅通道与官方 API 都用它，见文件头）。
  * 返回 Responses 请求体（总是 stream:true、store:false）。
  */
-export function chatToResponses(chat, { recall = null, systemIn = 'instructions' } = {}) {
+export function chatToResponses(chat, { recall = null, systemIn = 'instructions', audio = false } = {}) {
   const c = chat && typeof chat === 'object' ? chat : {};
   const instructions = [];
   const input = [];
@@ -100,7 +105,7 @@ export function chatToResponses(chat, { recall = null, systemIn = 'instructions'
     }
     leading = false;
     if (role === 'user') {
-      const parts = userParts(m.content);
+      const parts = userParts(m.content, audio);
       if (parts.length) input.push({ type: 'message', role: 'user', content: parts });
     } else if (role === 'assistant') {
       const calls = callsOf(m);

@@ -12,6 +12,13 @@ license. The SDK is installed from npm with the other dependencies; the Claude C
 an existing Claude Code installation on the machine or downloaded from the official npm registry the first time
 the server starts.
 
+## Codex CLI (Windows installer only)
+
+The Codex module of the Windows installer ships the official Codex CLI for Windows, unmodified, as published by OpenAI
+on npm (`@openai/codex`): `codex.exe`, its helper programs and `rg.exe`. Copyright 2025 OpenAI, Apache License 2.0; the
+license and notice are included in the module as `codex-LICENSE.txt` and `codex-NOTICE.txt`. `rg.exe` is ripgrep,
+Copyright (c) 2015 Andrew Gallant, MIT License or The Unlicense. This source repository does not contain these programs.
+
 ## Fonts
 
 | Shipped as | Source | License | Full text |
@@ -19,6 +26,7 @@ the server starts.
 | `harness/web/src/assets/fonts/dimensio-sans-var.woff2` | Inter. Copyright 2020 The Inter Project Authors | SIL Open Font License 1.1 | [harness/web/src/assets/fonts/OFL-Inter.txt](harness/web/src/assets/fonts/OFL-Inter.txt) |
 | `harness/web/src/assets/fonts/dimensio-mono-var.woff2` | JetBrains Mono. Copyright 2020 The JetBrains Mono Project Authors | SIL Open Font License 1.1 | [harness/web/src/assets/fonts/OFL-JetBrainsMono.txt](harness/web/src/assets/fonts/OFL-JetBrainsMono.txt) |
 | `harness/web/src/assets/fonts/dimensio-serif-600.woff2` | Subset instance (weight 600) of Noto Serif SC. Copyright 2017-2023 Adobe, with Reserved Font Name "Source" | SIL Open Font License 1.1 | [harness/web/src/assets/fonts/OFL-NotoSerifSC.txt](harness/web/src/assets/fonts/OFL-NotoSerifSC.txt) |
+| `web/src/look/fonts/bridge-song-*.woff2` | Subset instances (weight 600) of Noto Serif SC. Copyright 2017-2023 Adobe, with Reserved Font Name "Source" | SIL Open Font License 1.1 | [web/src/look/fonts/OFL-NotoSerifSC.txt](web/src/look/fonts/OFL-NotoSerifSC.txt) |
 
 ## Icons and logos
 

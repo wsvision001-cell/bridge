@@ -6,7 +6,7 @@
 //   POST /api/claude/peer-hold        { session, action:'accept'|'refuse' } → { ok }
 // offer 卡的「新会话 / 在这里做」走现成的 POST /api/answer（qid + choice），不在这里。
 // 变化一律经总线推：{type:'proposal'}（session-proposals.mjs）、{type:'peer_hold'}（session-peers.mjs）。
-// 身份门与 sessions MCP 一致：管理员与有 shell 的身份；快照访客 / 公开分享一律不给。
+// 身份门与 sessions MCP 一致：管理员与有 shell 的身份；插件沙箱 / 公开分享一律不给。
 import { readBody } from '../runtime/body.mjs';
 import { contextFor, replayHeadersOf } from '../runtime/identity.mjs';
 import { ID_RE } from '../jsonfile.mjs';
@@ -45,7 +45,7 @@ export async function startFromCard(ctx, req, id, { useWorktree, client } = {}) 
     title: p.title, prompt: p.prompt, background: p.background, context: p.context,
     model: p.model && CLAUDE_MODELS.has(p.model) ? p.model : undefined, effort: p.effort || undefined, name: p.name || undefined,
     worktree: pctx.worktree || null, useWorktree: p.context === 'fork' ? undefined : wt, branchName: p.branchName || undefined,
-    task: p.id, toolUseId: p.toolUseId, project,
+    task: p.id, toolUseId: p.toolUseId, project, byUser: true,
   });
   if (!r.ok) {
     const why = r.userReason || r.reason;   // 卡片上给用户看的（session-family.mjs spawnChild）

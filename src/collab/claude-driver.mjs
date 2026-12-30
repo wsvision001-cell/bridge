@@ -10,19 +10,25 @@
 // 没有（本次开机以后没开跑过，比如被跨会话消息扣着、一直停放着的会话）就回退到现有标题链（session-family.mjs sessionTitleOf），
 // 见下面的 titleFor。
 
-import { existsSync, statSync, openSync, readSync, closeSync } from 'node:fs';
+import { existsSync, statSync, openSync, readSync, closeSync, readdirSync } from 'node:fs';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { getLiveGens, findGenBySession } from '../runtime/gen.mjs';
 import { sessionQuestions } from '../runtime/questions.mjs';
 import { peerHoldSessions, peerHoldsOf } from '../runtime/session-peers.mjs';
 import { noticeTitle } from '../runtime/notices.mjs';
+import { netWaiting } from '../runtime/net-resume.mjs';
+import { inBackground } from '../runtime/background-session.mjs';
+import { autoResumeWaiting } from '../runtime/auto-resume.mjs';
 import { listProjects, locateSessionPaths, identityCtx } from '../claude-projects.mjs';
+import { projectsBase } from '../runtime/paths.mjs';
 import { ID_RE } from '../jsonfile.mjs';
 import { CLAUDE_MODELS, CLAUDE_EFFORTS, ULTRACODE, CAPABILITIES } from '../config/capabilities.mjs';
-import { isCustomModelId, customOwner, customModelId, listProviders, sharedProvidersView } from '../runtime/claude-providers.mjs';
+import { isCustomModelId, isMemberOwner, customOwner, customModelId, customModelsView, listProviders } from '../runtime/claude-providers.mjs';
 import { tierOf, resolveAutoFor, claudeAutoPick } from './models.mjs';
 import { registerCollabDriver } from './drivers.mjs';
 import { pokeCollab } from './step.mjs';
+import { userOnlyPending } from '../runtime/claude-pending.mjs';
 import { claudeSettings, claudeConfigureAll, claudeActions, claudePendingList, CLAUDE_API_HINT } from './claude-manage.mjs';
 
 // ── 标题回退 ────────────────────────────────────────────────────────────
@@ -51,16 +57,17 @@ export function _setReportImpl(fn) { reportImpl = typeof fn === 'function' ? fn 
 /** 测试用：换掉标题链（null = 复原），并清空缓存。 */
 export function _setTitleResolver(fn) { titleResolver = typeof fn === 'function' ? fn : null; titleCache.clear(); }
 
-export function titleFor(ctx, sid) {
+// settled = 要侧栏上那个标题（改过的、自动生成的）：通知那份是开跑时记下的，新会话第一轮还没有标题，记的是首句原文。
+export function titleFor(ctx, sid, { settled = false } = {}) {
   const key = ctx && ctx.key;
   if (!key || !sid) return '';
   const known = noticeTitle(key, sid);
-  if (known) return known;
+  if (known && !settled) return known;
   try {
     if (ctx.snap) return '';
     const k = `${key}\n${sid}`;
     const c = titleCache.get(k);
-    if (c && (c.pending || Date.now() - c.at < TITLE_TTL_MS)) return c.title;
+    if (c && (c.pending || Date.now() - c.at < TITLE_TTL_MS)) return c.title || known;
     const slot = c || { at: 0, title: '', pending: false };
     slot.pending = true;
     titleCache.delete(k);
@@ -72,8 +79,8 @@ export function titleFor(ctx, sid) {
       slot.title = t;
       if (changed) pokeCollab(key);
     }, () => {}).finally(() => { slot.at = Date.now(); slot.pending = false; });
-    return slot.title;
-  } catch { return ''; }
+    return slot.title || known;
+  } catch { return known || ''; }
 }
 
 // 会话最近 limit 条用户 / 助手的正文（只读 transcript 末尾 1MB；侧链、只有工具结果的用户消息、没正文的跳过）
@@ -108,13 +115,15 @@ const visibleTo = (e, key) => (e && e.ownerKey ? e.ownerKey === key : key === 'a
 function needOf(key, sid) {
   if (!sid) return null;
   const mine = sessionQuestions.list(sid).filter((e) => visibleTo(e, key) && (!e.agent || e.agent === 'claude'));
-  const e = mine[mine.length - 1];
+  // 同时挂着几张：取最早一张要用户处理才能往下走的，处理掉再轮到下一张；新会话建议不拦住那一轮，只在没有别的卡时才算
+  const e = mine.find((x) => x.kind !== 'offer') || mine[mine.length - 1];
   if (e) {
     const q = Array.isArray(e.questions) ? e.questions[0] || {} : {};
     // S3：登记卡片时记下的工具名与命令 / 路径原文（runtime/permissions.mjs needExtra）；没有就不带
     return {
       kind: NEED_OF[e.kind] || 'question', text: String(q.question || q.header || ''),
       ...(e.obj ? { obj: String(e.obj) } : {}), ...(e.tool ? { tool: String(e.tool) } : {}),
+      ...(e.userOnly ? { userOnly: true } : {}), ...(e.qid ? { id: String(e.qid) } : {}),
     };
   }
   const held = peerHoldsOf(key, sid);
@@ -152,6 +161,7 @@ export function claudeRunView(key, g, ctx = null) {
     cwd: g.collabCwd || '',
     startedAt: g.startedAt || 0,
     state: p.held ? 'background' : 'running',
+    ...(p.held && g.bgWait ? { bgSince: g.bgWait.since, bgStalled: g.bgWait.stalled } : {}),
     need: needOf(key, sid),
     step: g.collabStep || null,
     bg: live.length - subagents,
@@ -205,13 +215,21 @@ export const claudeDriver = {
       return !!(ctx.claudeProjects && existsSync(ctx.claudeProjects) && locateSessionPaths(ctx.claudeProjects, identityCtx(ctx), sid));
     } catch { return false; }
   },
+  // 按项目找不到、对话记录却还在盘上：项目被移除、项目表读坏或读坏后被重写、临时对话进了回收站。目录读不了就抛（没有结论）
+  traces(ctx, sid) {
+    if (!ID_RE.test(String(sid || ''))) return false;
+    const base = projectsBase(ctx.configDir);
+    return readdirSync(base).some((d) => existsSync(path.join(base, d, `${sid}.jsonl`)));
+  },
   // 可选的模型与档位（collab.agents 用）：官方清单 + 这个身份能用的自定义服务（自己的 + 管理员共享的）里开着的对话模型
   models(ctx) {
     const models = CAPABILITIES.claude.models.map((m) => ({ id: m.id, label: m.name, ...(m.id === CAPABILITIES.claude.defaults.model ? { default: true } : {}) }));
     try {
       const owner = customOwner(ctx);
-      if (owner) {
-        for (const p of [...listProviders(owner), ...sharedProvidersView(owner)]) {
+      // 成员的和他的模型菜单同一份：自己模型中心里的也在，停用了的、并进模型中心的原件不在
+      if (owner && isMemberOwner(owner)) for (const x of customModelsView(owner)) { if (!x.hidden) models.push({ id: x.id, label: `${x.name}（${x.providerName}）` }); }
+      else if (owner) {
+        for (const p of listProviders(owner)) {
           if (!p || p.enabled === false) continue;
           for (const x of p.models || []) {
             if (x && x.id && (x.enabled === undefined || x.enabled) && (x.kind === undefined || x.kind === 'chat')) models.push({ id: customModelId(p.id, x.id), label: `${x.label || x.id}（${p.name || p.id}）` });
@@ -246,14 +264,36 @@ export const claudeDriver = {
   configure(ctx, sid, patch = {}) { return claudeConfigureAll(ctx, sid, patch); },
   actions: claudeActions,
   pending(ctx, sid) { return claudePendingList(ctx, sid); },
+  userOnlyPending(ctx, sid) { return userOnlyPending(ctx, sid); },
   apiHint: CLAUDE_API_HINT,
   // 同步、不发请求：这一轮在 gen 表里没收尾就是在跑（同 session-family stateOf 的 Claude 分支）
   state(ctx, sid) {
-    try { const g = sid ? findGenBySession(ctx?.key, sid) : null; return g && !g.done ? 'working' : 'idle'; } catch { return 'idle'; }
+    try { const g = sid ? findGenBySession(ctx?.key, sid) : null; return g && !g.done ? (g.bgWait && probeOf(g).held ? 'background' : 'working') : 'idle'; } catch { return 'idle'; }
+  },
+  waitInfo(ctx, sid) {
+    const g = findGenBySession(ctx.key, sid), w = g?.bgWait;
+    if (!w || !w.canRelease() || needOf(ctx.key, sid)) return null;
+    return { group: w.group, waitId: w.id, count: w.count, since: w.since, lastProgressAt: w.lastAt, stalled: w.stalled };
+  },
+  // 结束不了等待时说清是哪一种（collab.release_wait 的报错用）
+  waitBlock(ctx, sid, group, waitId) {
+    const g = findGenBySession(ctx.key, sid);
+    if (!g || g.done) return '它这一轮已经结束，没有在等的后台任务';
+    if (needOf(ctx.key, sid)) return '它有提问或审批在等人处理';
+    const w = g.bgWait;
+    if (!w) return '它没有在干等：正在处理后台结果或刚收到的消息';
+    if (w.group !== group) return '这次等待属于另一个工作组';
+    if (w.id !== waitId) return `等待号已经换了（后台任务有过新进展），现在是 ${w.id}；重新核实后用新的`;
+    return w.canRelease() ? '状态刚刚变化，请重试' : '它刚收到新消息或后台通知，马上要开始处理';
+  },
+  releaseWait(ctx, sid, group, waitId) {
+    const info = claudeDriver.waitInfo(ctx, sid);
+    if (!info || info.group !== group || info.waitId !== waitId) return false;
+    return findGenBySession(ctx.key, sid)?.releaseHold?.() === true;
   },
   // 同步：通知那份或旁路缓存的标题链（同在跑表），拿不到 ''
-  title(ctx, sid) {
-    try { return titleFor(ctx, sid) || ''; } catch { return ''; }
+  title(ctx, sid, opts) {
+    try { return titleFor(ctx, sid, opts) || ''; } catch { return ''; }
   },
   // 最近一轮的最终回答（transcript 末尾最后一条有正文的助手消息）
   async report(ctx, sid, max = 6000) {
@@ -285,6 +325,18 @@ export const claudeDriver = {
       const { claudeDeliverText } = await familyMod();
       return await claudeDeliverText(ctx, sid, text, opts);
     } catch (e) { return { ok: false, reason: String((e && e.message) || e) }; }
+  },
+  // 因断网停下、在等恢复后自动继续：{ since, attempt }；没有 null
+  netWaiting(ctx, sid) { return netWaiting(ctx.key, sid); },
+  inBackground(ctx, sid) { return inBackground(ctx, sid); },
+  // 没在跑、但排着自动继续（额度重置、服务重启、网络恢复）
+  autoResuming(ctx, sid) { return autoResumeWaiting(ctx.key, sid); },
+  // 此刻挂着的后台任务（停下时一起结束，管会话那边据此回话）
+  backgroundTasks(ctx, sid) {
+    const g = sid ? findGenBySession(ctx?.key, sid) : null;
+    if (!g || g.done) return [];
+    const p = probeOf(g);
+    return (p.bgTasks || []).filter((t) => t && t.task_id && !t.ambient && !p.cutShells?.has(t.task_id)).map((t) => String(t.description || t.task_type || t.task_id).replace(/\s+/g, ' ').slice(0, 80));
   },
   // 停：连后台任务一起停（hardStop 能连 CLI 一起停，没有就 abort）
   async stop(ctx, sid) {

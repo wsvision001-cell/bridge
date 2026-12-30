@@ -44,8 +44,10 @@ const claude5 = { field: "output_config.effort", accepts: ["low", "medium", "hig
 const OFFICIAL: Record<string, Record<string, Official>> = {
   anthropic: {
     "claude-fable-5-2": claude5,
+    "claude-opus-5-6": claude5,
     "claude-opus-5-5": claude5,
     "claude-opus-5": claude5,
+    "claude-sonnet-5-6": claude5,
     "claude-sonnet-5-5": claude5,
     "claude-opus-4-8": claude5,
     "claude-opus-4-7": claude5,
@@ -136,6 +138,8 @@ const OFFICIAL: Record<string, Record<string, Official>> = {
   // 4 Argon：官方 thinking 页未单列，以真打为准（2026-10-13，dev API + Vertex 双通道）：LOW/MEDIUM/HIGH 收，MINIMAL 400，
   // Vertex 拒 thinkingBudget。
   gemini: {
+    // Helium（2026-12-18，models.dev google + Vertex / Dev API 实测）：MINIMAL–XHIGH 五档全收
+    "gemini-helium": { field: "generationConfig.thinkingConfig.thinkingLevel", accepts: ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"], tiers: ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"], off: null, onExtras: { "generationConfig.thinkingConfig.thinkingBudget": undefined } },
     // Hydrogen / Neon：2026-12-02 Vertex 实测 XHIGH 收、MINIMAL 400
     "gemini-4-neon": { field: "generationConfig.thinkingConfig.thinkingLevel", accepts: ["LOW", "MEDIUM", "HIGH", "XHIGH"], tiers: ["LOW", "MEDIUM", "HIGH", "XHIGH"], off: null, onExtras: { "generationConfig.thinkingConfig.thinkingBudget": undefined } },
     "gemini-4-hydrogen": { field: "generationConfig.thinkingConfig.thinkingLevel", accepts: ["LOW", "MEDIUM", "HIGH", "XHIGH"], tiers: ["LOW", "MEDIUM", "HIGH", "XHIGH"], off: null, onExtras: { "generationConfig.thinkingConfig.thinkingBudget": undefined } },

@@ -4,7 +4,7 @@
 
 > For coding agents (Claude Code, Codex and others). Human contributors: see [CONTRIBUTING.md](CONTRIBUTING.md). The rules are the same.
 
-本仓库是 claude-bridge：自托管的 AI agent 工作台，服务端跑 Claude Code（以及可选的 Gemini、dimensio），手机 App、桌面客户端、
+本仓库是 claude-bridge：自托管的 AI agent 工作台，服务端跑 Claude Code（以及可选的 Codex、Antigravity、dimensio 与 Media Studio），手机 App、桌面客户端、
 浏览器连上来用。完整的贡献规则见 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)；这里只写热路径上的铁律。系统怎么工作以代码为准，
 手写的描述跟不上重构。
 

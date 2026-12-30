@@ -9,8 +9,14 @@ import { normalizeAgyPath, foldAgyPath } from './paths.mjs';
 import { reconstructHistoryMessages, extractConfigSummary } from './events.mjs';
 import { loadAgySettings } from './settings.mjs';
 import { findProjectByPath, getProject, authorizeProjectPath } from './projects.mjs';
+import { boxed } from '@bridge/core/runtime/member-box.mjs';
+import { backgroundOn } from '@bridge/core/runtime/background-session.mjs';
+import { getLiveGens } from '@bridge/core/runtime/gen.mjs';
 import { acpPrimary, acpFor } from './acp/index.mjs';
+import { settleData } from './member/records.mjs';
+import { runningLane } from './member/running.mjs';
 import { buildAgySessionTooling } from './mcp/config.mjs';
+import { resolveAgyPrompt } from './prompt/turn.mjs';
 import { readToolOutputs, applyToolOutputs } from './tool-outputs.mjs';
 import { collectDeliverableAttachments } from './deliverables.mjs';
 import { sessionBrainDir } from './background.mjs';
@@ -28,10 +34,12 @@ import { isAgySpareSession, sweepSpareLeftovers } from './spare-ids.mjs';
 import {
   resolveEffectiveContextUsage,
   getAgyContextLimits,
+  linesOpened,
   peekAgyContextLimits,
   warmAgyContextLimits,
 } from './context-limits.mjs';
 import { applyUserMedia } from './user-media.mjs';
+import { stripPluginNotes } from './plugin-note.mjs';
 import {
   getDiskHistoryStamp,
   readDiskSessionHistory,
@@ -144,6 +152,22 @@ export function setSessionFavorite(agyDir, sessionId, favorite) {
   return next;
 }
 
+// 后台标记（background-session.mjs）：同样不动 updatedAt。没有记录的会话不凭空建一条
+export function setSessionBackground(agyDir, sessionId, on) {
+  if (!agyDir || !sessionId) return null;
+  const id = String(sessionId);
+  const store = readMetaStore(agyDir);
+  const prev = store.sessions[id];
+  if (!prev || prev.deleted) return null;
+  const next = { ...prev };
+  if (on) next.background = true;
+  else delete next.background;
+  store.sessions[id] = next;
+  writeMetaStore(agyDir, store);
+  invalidateSessionsCache();
+  return next;
+}
+
 function mergeExtraDirs(prevDirs = [], nextDirs) {
   if (!Array.isArray(nextDirs)) return Array.isArray(prevDirs) ? prevDirs : [];
   const seen = new Set();
@@ -217,11 +241,20 @@ export function noteSessionMeta(agyDir, sessionId, patch = {}) {
     ...(familyTitle ? { familyTitle, title: familyTitle } : (patch.title ? { title: String(patch.title).slice(0, 240) } : {})),
     ...(patch.customTitle !== undefined ? { customTitle: String(patch.customTitle || '').trim().slice(0, 240) } : {}),
     ...(typeof patch.hidden === 'boolean' ? { hidden: patch.hidden } : {}),
+    ...(patch.promptPreset ? { promptPreset: patch.promptPreset } : {}),
+    ...(patch.background === true ? { background: true } : {}),
+    // 插件开的会话（plugin-origin.mjs）
+    ...(patch.origin?.kind === 'plugin'
+      ? { origin: { kind: 'plugin', plugin: String(patch.origin.plugin || '').slice(0, 80), label: String(patch.origin.label || '').slice(0, 60), attended: patch.origin.attended === true } }
+      : {}),
     ...(patch.config && typeof patch.config === 'object'
       ? { config: { ...(prev.config || {}), ...patch.config } }
       : {}),
     ...(patch.toolApprovals && typeof patch.toolApprovals === 'object'
       ? { toolApprovals: { ...(prev.toolApprovals || {}), ...patch.toolApprovals } }
+      : {}),
+    ...(patch.toolApprovalNotes && typeof patch.toolApprovalNotes === 'object'
+      ? { toolApprovalNotes: { ...(prev.toolApprovalNotes || {}), ...patch.toolApprovalNotes } }
       : {}),
     ...(nextInterrupted.length ? { interruptedTurns: nextInterrupted } : {}),
     ...(nextUserMedia.length ? { userMedia: nextUserMedia } : {}),
@@ -231,6 +264,8 @@ export function noteSessionMeta(agyDir, sessionId, patch = {}) {
   };
   if (next.cwd && isDaemonPseudoCwd(next.cwd)) delete next.cwd;
   if (!familyTitle) delete next.familyTitle;
+  const o = patch.appendOwnTurn, cut = (s, n) => String(s || '').trim().slice(0, n);
+  if (o) next.ownTurns = [...(prev.ownTurns || []), { ...o, prompt: cut(o.prompt, 2000), text: cut(o.text, 200), at: Date.now() }].slice(-20);
   store.sessions[id] = next;
   writeMetaStore(agyDir, store);
   invalidateSessionsCache();
@@ -356,6 +391,12 @@ export function filterAgySessionList(rawSessions = [], {
   projectsFile = '',
   query = '',
   includeHidden = false,
+  // 后台会话：'' 不返回（只计数）；'only' 只返回它们；'include' 和普通会话一起返回。已归档的算归档，不算后台
+  background = '',
+  // 用户关闭了后台会话（设置 › 协作）：标记当没有，全部进主列表，也不给 backgroundCount
+  allowBackground = true,
+  // 正在等人处理的会话 id：后台会话停在审批或提问上时按普通会话返回，处理完再回去
+  pendingIds = null,
   platform = process.platform,
   // 对话（不属于任何项目 / 文件夹，见 standalone.mjs）：官方客户端发起的按 id 认，bridge 发起的按工作目录认
   standaloneIds = null,
@@ -371,6 +412,7 @@ export function filterAgySessionList(rawSessions = [], {
   const seen = new Set();
   const merged = [];
   let hiddenCount = 0;
+  let backgroundCount = 0;
 
   const pushItem = (rawId, rawCwd, rawTitle, rawUpdatedAt) => {
     const id = String(rawId || '').trim();
@@ -381,6 +423,10 @@ export function filterAgySessionList(rawSessions = [], {
     if (meta.deleted) return;
     if (meta.hidden) hiddenCount++;
     if (meta.hidden && !includeHidden) return;
+    const tagged = allowBackground && !!meta.background;
+    const inBackground = tagged && !meta.hidden && !pendingIds?.has(id);
+    if (inBackground) backgroundCount++;
+    if (inBackground ? !background : background === 'only') return;
 
     const normFromMeta = meta.cwd && !isDaemonPseudoCwd(meta.cwd, daemonCwd, platform)
       ? normalizeAgyPath(meta.cwd, platform)
@@ -423,6 +469,8 @@ export function filterAgySessionList(rawSessions = [], {
       updatedMs,
       hidden: !!meta.hidden,
       ...(meta.favorite ? { favorite: true } : {}),
+      ...(tagged ? { background: true } : {}),
+      ...(meta.origin?.kind === 'plugin' ? { origin: 'plugin', originLabel: meta.origin.label || meta.origin.plugin } : {}),
       config: meta.config || null,
     });
   };
@@ -440,7 +488,7 @@ export function filterAgySessionList(rawSessions = [], {
   }
 
   merged.sort((a, b) => b.updatedMs - a.updatedMs || a.sessionId.localeCompare(b.sessionId));
-  return { sessions: merged, hiddenCount };
+  return { sessions: merged, hiddenCount, ...(allowBackground ? { backgroundCount } : {}) };
 }
 
 export async function fetchRawSessionList(client, { refresh = false } = {}) {
@@ -468,19 +516,28 @@ export async function fetchRawSessionList(client, { refresh = false } = {}) {
   return inflight;
 }
 
-export async function listAgySessions(ctx, { cwd = '', projectId = '', query = '', includeHidden = false, refresh = false } = {}) {
+// 停在审批或提问上的会话
+function awaitingUser(ctx) {
+  const waiting = (g) => g.sessionId && (g.pendingPermission || g.pendingPermissions?.length || g.pendingQuestion);
+  return new Set(getLiveGens(`agy:${ctx?.key || 'admin'}`).filter(waiting).map((g) => g.sessionId));
+}
+
+export async function listAgySessions(ctx, { cwd = '', projectId = '', query = '', includeHidden = false, background = '', refresh = false } = {}) {
+  const member = boxed(ctx);
+  await settleData(ctx);
   const client = acpPrimary(ctx);
   const store = readMetaStore(ctx?.agyDir);
   let rawSessions = [];
   let warning = '';
   try {
-    rawSessions = await fetchRawSessionList(client, { refresh });
+    // 进沙箱的成员：会话都是在这里开的，侧车表里全有，不为列个表就把进程拉起来（一个两百多 MB）
+    if (!member || client.proc) rawSessions = await fetchRawSessionList(client, { refresh });
   } catch (err) {
     warning = err?.message || String(err);
   }
   // 新建页打字时预建、还没发第一句的会话（spare.mjs）不进列表
   sweepSpareLeftovers(ctx);
-  rawSessions = rawSessions.filter((s) => !isAgySpareSession(s?.sessionId));
+  rawSessions = rawSessions.filter((s) => !isAgySpareSession(ctx, s?.sessionId));
 
   const filtered = filterAgySessionList(rawSessions, {
     metaMap: store.sessions,
@@ -490,6 +547,9 @@ export async function listAgySessions(ctx, { cwd = '', projectId = '', query = '
     projectsFile: ctx?.agyProjects || '',
     query,
     includeHidden,
+    background,
+    allowBackground: backgroundOn(ctx),
+    pendingIds: awaitingUser(ctx),
     standaloneIds: outsideProjectIds(ctx),
     isStandaloneDir: (p) => isStandaloneCwd(ctx, p),
   });
@@ -611,6 +671,24 @@ function userTextMatchesPrompt(rawMsgText, wantPrompt) {
   return stripAttachedPathsPrefix(rawMsgText).trim() === wantPrompt;
 }
 
+/** 成员自己的账号的事（member/lane.mjs）：那一轮换到了哪个（moves），或用不了、没跑成的原因（error）。官方的记录里没有，从新到旧对回各自那一轮后面。 */
+export function applyOwnTurnsMeta(messages = [], meta = {}) {
+  const taken = new Set();
+  for (const o of [...(meta?.ownTurns || [])].reverse()) {
+    const more = { ...(o.error ? { status: 'error', error: o.error, limit: o.limit } : {}), ...(o.moves?.length ? { moves: o.moves } : {}) };
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role !== 'user' || taken.has(messages[i]) || !userTextMatchesPrompt(messages[i].text, o.prompt)) continue;
+      const next = messages[i + 1]?.role === 'assistant' ? messages[i + 1] : null;
+      // 同一句话可能重发过：没跑成的那次后面没有回答，跑成的对得上回答的开头
+      if (o.text ? !String(next?.text || '').trim().startsWith(o.text) : next?.text) continue;
+      taken.add(messages[i]);
+      if (next) Object.assign(next, more); else messages.splice(i + 1, 0, { role: 'assistant', text: '', thinking: '', tools: [], blocks: [], ...more });
+      break;
+    }
+  }
+  return messages;
+}
+
 // ACP 的 session/load 只回放消息与工具块，不下发 stopReason=cancelled；结合本地记录补齐中断标记与未完结工具的取消态
 export function applyInterruptedMeta(messages = [], meta = {}) {
   const out = Array.isArray(messages) ? messages : [];
@@ -722,18 +800,17 @@ export function applyLastTurnStatsMeta(messages = [], meta = {}) {
 export function applyToolApprovalsMeta(messages = [], meta = {}) {
   const approvals = meta?.toolApprovals;
   if (!approvals || typeof approvals !== 'object') return messages;
+  const mark = (t) => {
+    const state = t?.toolCallId && approvals[t.toolCallId];
+    if (!state) return;
+    t.approvalState = state;
+    const note = state === 'denied' ? meta.toolApprovalNotes?.[t.toolCallId] : '';
+    if (note) t.approvalNote = note;
+  };
   for (const m of (Array.isArray(messages) ? messages : [])) {
     if (m?.role !== 'assistant') continue;
-    for (const t of (m.tools || [])) {
-      if (t?.toolCallId && approvals[t.toolCallId]) {
-        t.approvalState = approvals[t.toolCallId];
-      }
-    }
-    for (const b of (m.blocks || [])) {
-      if (b?.type === 'tool' && b.tool?.toolCallId && approvals[b.tool.toolCallId]) {
-        b.tool.approvalState = approvals[b.tool.toolCallId];
-      }
-    }
+    for (const t of (m.tools || [])) mark(t);
+    for (const b of (m.blocks || [])) if (b?.type === 'tool') mark(b.tool);
   }
   return messages;
 }
@@ -744,6 +821,7 @@ export async function loadAgySessionDetail(ctx, sessionId, { cwd = '', fp = '' }
   const reqFp = String(fp || '').trim();
 
   // 桌面版建的会话交给桌面版存储进程载入（主进程载它只回放 0 条）；注册用户的会话在他自己的进程里
+  await settleData(ctx);
   const client = acpFor(ctx, id);
   noteSessionOwner(ctx, client, id);
   const meta = getSessionMeta(ctx?.agyDir, id) || {};
@@ -752,9 +830,11 @@ export async function loadAgySessionDetail(ctx, sessionId, { cwd = '', fp = '' }
 
   // 正在跑的会话（含后台自动唤醒的被动 gen）不能 session/load（会打断这一轮或杀子代理）：
   // 返回本进程记下的「这一轮之前」的历史，前端再挂实时流接上当前轮。
-  const passiveGen = !client.hasActiveTurn?.(id) ? getPassiveBackgroundGen(ctx?.key, id) : null;
-  if (client.hasActiveTurn?.(id) || passiveGen) {
-    let before = client.getLiveHistory?.(id) || null;
+  // 进沙箱的成员这一轮已经跑过一段（在核对用量，或换了账号接着做）：从这一轮的开头截，不是从眼下这一段的开头
+  const base = runningLane(ctx, id)?.base ?? null, onTurn = base != null || !!client.hasActiveTurn?.(id);
+  const passiveGen = !onTurn ? getPassiveBackgroundGen(ctx?.key, id) : null;
+  if (onTurn || passiveGen) {
+    let before = (base != null ? client.historyUpdates?.get(id)?.slice(0, base) : client.getLiveHistory?.(id)) || null;
     if (!before && passiveGen) {
       const fullHist = client.historyUpdates?.get(id) || null;
       if (fullHist) {
@@ -762,8 +842,10 @@ export async function loadAgySessionDetail(ctx, sessionId, { cwd = '', fp = '' }
         before = fullHist.slice(0, base);
       }
     }
-    const history = reconstructHistoryMessages(before || []);
+    const history = reconstructHistoryMessages(before || [], process.platform, { split: !!boxed(ctx) });
+    stripPluginNotes(history.messages, meta);
     applyInterruptedMeta(history.messages, { ...meta, lastTurnStatus: '' });
+    applyOwnTurnsMeta(history.messages, meta);
     applyUserMedia(history.messages, {
       dataDir: client.dataDir,
       sessionId: id,
@@ -787,6 +869,7 @@ export async function loadAgySessionDetail(ctx, sessionId, { cwd = '', fp = '' }
       model: liveCfg.model || meta.config?.model || '',
       thoughtLevel: liveCfg.thoughtLevel || meta.config?.thought_level || '',
       liveLimits,
+      opened: linesOpened(client),
     }) || snap?.usage || history.usage || null;
     return {
       sessionId: id,
@@ -963,8 +1046,9 @@ export async function loadAgySessionDetail(ctx, sessionId, { cwd = '', fp = '' }
 
   // ── 回落路径：缺少可用磁盘记录（极老 .pb / 空会话 / 测试假 agent）→ 原生 session/load 全量回放 ──
   if (!updates) {
+    const prompt = await resolveAgyPrompt(ctx, { record: meta?.promptPreset, cwd: effectiveWorkDir, additionalDirectories: extraDirs });
     const { mcpServers, systemPromptAppend: effectiveSystemPrompt, toolingSig, additionalDirectories: mountDirs } = buildAgySessionTooling({
-      ctx, settings, cwd: effectiveWorkDir, additionalDirectories: extraDirs,
+      ctx, settings, cwd: effectiveWorkDir, additionalDirectories: extraDirs, prompt,
     });
     const loaded = await client.loadSessionWithReplay(id, {
       cwd: verifiedCwd,
@@ -985,8 +1069,10 @@ export async function loadAgySessionDetail(ctx, sessionId, { cwd = '', fp = '' }
     if (diskInfo) client.noteHistoryDiskStamp?.(id, diskInfo.stamp);
   }
 
-  const history = reconstructHistoryMessages(updates);
+  const history = reconstructHistoryMessages(updates, process.platform, { split: !!boxed(ctx) });
+  stripPluginNotes(history.messages, meta);
   applyInterruptedMeta(history.messages, meta);
+  applyOwnTurnsMeta(history.messages, meta);
   applyUserMedia(history.messages, {
     dataDir: client.dataDir,
     sessionId: id,
@@ -1023,6 +1109,7 @@ export async function loadAgySessionDetail(ctx, sessionId, { cwd = '', fp = '' }
     model: resolvedModel || '',
     thoughtLevel: resolvedThought || '',
     liveLimits,
+    opened: linesOpened(client),
   }) || snapshot?.usage || history.usage || null;
 
   // 仅当真正走了 session/load 全量回放时才对齐监视器基线；走内存 / 磁盘快读或 hasAliveBackground 短路时

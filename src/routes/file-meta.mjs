@@ -9,11 +9,12 @@
 // 软链（含 Windows junction）先 realpath 再判作用域：指到作用域外的不算、不探测（safeJoin 只做词法检查，
 // 别让这个端点成为读越界文件尺寸 / 时长 / 子项数的通道）；目录本身经软链落到作用域外时整页不补。
 import path from 'node:path';
-import { execFile } from 'node:child_process';
 import { mkdir, readdir, realpath, rename, stat, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { requireReadCtx } from '../runtime/identity.mjs';
+import { boxed, imageSource, memberExecFile } from '../runtime/member-box.mjs';
 import { DATA_ROOT } from '../runtime/paths.mjs';
+import { imageMetadata, maybeTransient } from '../runtime/image-pool.mjs';
 import { safeJoin, withinRoot } from '../runtime/http-file.mjs';
 import { bad, hiddenInList, okJson, scopeCtx } from './file-core.mjs';
 
@@ -91,7 +92,7 @@ function remember(key, value, persist = true) {
 
 function probe(file) {
   return new Promise((resolve) => {
-    execFile('ffprobe', [
+    memberExecFile(file, 'ffprobe', [
       '-v', 'error', '-select_streams', 'v:0',
       '-show_entries', 'stream=width,height:stream_side_data=rotation:stream_tags=rotate:format=duration',
       '-of', 'json', file,
@@ -106,12 +107,12 @@ const round1 = (n) => Math.round(n * 10) / 10;
 
 async function imageMeta(file) {
   try {
-    const sharp = (await import('sharp')).default;
-    const m = await sharp(file).metadata();
+    const m = await imageMetadata(await imageSource(file));
     if (!m.width || !m.height) return {};
     const swap = m.orientation >= 5 && m.orientation <= 8;
     return swap ? { w: m.height, h: m.width } : { w: m.width, h: m.height };
-  } catch {
+  } catch (e) {
+    if (maybeTransient(e) || e?.code === 'IMAGE_CRASHED') throw e;
     return {};
   }
 }
@@ -145,15 +146,25 @@ async function dirCount(ctx, abs, rel) {
   }
 }
 
+// 没读成但未必是图的问题：这几分钟里当作没有，之后再试。单独放，进了 cache 就会随下一次落盘永久记住
+const RETRY_AFTER_MS = 5 * 60_000;
+const missed = new Map();   // key → 到什么时候再试
+function miss(key) {
+  missed.delete(key);
+  missed.set(key, Date.now() + RETRY_AFTER_MS);
+  while (missed.size > MAX_ENTRIES * 4) missed.delete(missed.keys().next().value);
+}
+const isMissed = (key) => missed.get(key) > Date.now();
+
 const jobs = new Map();
 function compute(key, fn, gateFn, persist) {
   const hit = loadCache().get(key);
-  if (hit) return null;
+  if (hit || isMissed(key)) return null;
   let job = jobs.get(key);
   if (!job) {
     job = gateFn(fn)
       .then((value) => { remember(key, value || {}, persist); })
-      .catch(() => { remember(key, {}, persist); })
+      .catch(() => { miss(key); })
       .finally(() => jobs.delete(key));
     jobs.set(key, job);
   }
@@ -232,7 +243,7 @@ export async function handleFilesMeta(req, res, url, identify) {
     let pending = 0;
     for (const [name, key] of keys) {
       const value = c.get(key);
-      if (!value) { pending++; continue; }
+      if (!value) { if (!isMissed(key)) pending++; continue; }
       if (Object.keys(value).length) items[name] = value;
     }
     okJson(res, { path: here, items, pending });

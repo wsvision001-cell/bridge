@@ -68,6 +68,10 @@ export const SUB_KEYS = Object.freeze({
 export const ALIASES = Object.freeze({
   'gemini-argon': 'gemini-4-argon',
   'gemini-carbon': 'gemini-4-carbon',
+  'gemini-neon': 'gemini-4-neon',
+  'gemini-hydrogen': 'gemini-4-hydrogen',
+  'gemini-helium': 'gemini-4-helium',
+  'gemini-4-helium': 'gemini-helium',
   'deepseek-flash': 'deepseek-v4-1-flash-1017',
   'deepseek-chat': 'deepseek-v4-1-flash-1017',
   'mimo-v2-6-pro-ultraspeed': 'mimo-v2-6-pro',
@@ -75,6 +79,10 @@ export const ALIASES = Object.freeze({
   'claude-sonnet-4-5': 'claude-4-5-sonnet',
   // Fable 5.2（2026-11-09 发布）内置快照里还没有：先借 5.1 的分数排阶梯；快照 / 导入的性价比图里有了正主就自动让位（原样匹配优先），内置快照有了再删这行
   'claude-fable-5-2': 'claude-fable-5-1',
+  // Opus 5.6 / Sonnet 5.6（2026-12-21 发布）内置快照里还没有：先借 5.5 的分数排阶梯（同价位）；快照 / 导入的性价比图里有了正主
+  // 就自动让位（原样匹配优先），内置快照有了再删这两行
+  'claude-opus-5-6': 'claude-opus-5-5',
+  'claude-sonnet-5-6': 'claude-sonnet-5-5',
   k3: 'kimi-k3',
   'k3-256k': 'kimi-k3',
   // Kimi for Coding 端点上的 K3.1 Pro（highspeed 是同一模型的极速档，2 倍计费）

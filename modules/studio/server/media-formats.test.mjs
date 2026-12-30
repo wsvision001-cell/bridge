@@ -61,7 +61,7 @@ test('落盘：image/svg+xml 存成 .svg、image/gif 存成 .gif，侧车带宽�
   assert.equal(r.result[0].mime, 'image/svg+xml');
 });
 
-test('续改链：上一张是 SVG 就整条不带（按文生图出、结果仍进链）；GIF 标对 mime；中间夹着的 SVG 跳过', async () => {
+test('续改链：上一张是单独 SVG 就中止，不回退到文生图；GIF 标对 mime；中间夹着的 SVG 跳过', async () => {
   nextAssets = [{ bytes: gif(64, 64), mime: 'image/gif' }];
   const first = await jobs.startJob(admin, { kind: 'image', key: KEY, prompt: '第一张' }).done;
   const thread = first.result[0].id;
@@ -71,8 +71,10 @@ test('续改链：上一张是 SVG 就整条不带（按文生图出、结果仍
   assert.equal(lastReq.thread.turns[0].mime, 'image/gif');
   nextAssets = [{ bytes: PNG, mime: 'image/png' }];
   const third = await jobs.startJob(admin, { kind: 'image', key: KEY, prompt: '再改', thread }).done;
-  assert.equal(lastReq.thread, null, '最近一张是 SVG：不拿更早的位图顶上');
-  assert.equal(third.result[0].thread, thread);
+  assert.equal(third.state, 'error');
+  assert.match(third.error, /源图/);
+  assert.equal(lastReq.prompt, '矢量版', '没有再调上游');
+  media.save(media.newId(), PNG, 'png', { kind: 'image', sessionId: thread, created: Date.now() + 1 });
   await jobs.startJob(admin, { kind: 'image', key: KEY, prompt: '接着改', thread }).done;
   assert.deepEqual(lastReq.thread.turns.map((t) => t.mime), ['image/gif', 'image/png'], '中间的 SVG 跳过');
 });
@@ -116,6 +118,29 @@ test('SVG 直出：带沙箱 CSP 与 nosniff；别的格式不带', async () => 
   serveMediaFile({ headers: {} }, r2, p);
   assert.equal(r2.headers['Content-Security-Policy'], undefined);
   assert.deepEqual(mediaSafetyHeaders('X.SVG'), { 'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:", 'X-Content-Type-Options': 'nosniff' });
+});
+
+test('媒体直出带校验头：没下完的能凭 If-Range 接着下；文件换过就整份重发', () => {
+  const dir = path.join(tmp, 'media-x');
+  mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, 'c.mp4');
+  writeFileSync(f, '0123456789');
+  const get = (headers = {}) => { const res = fakeRes(); serveMediaFile({ headers }, res, f, { download: true }); return res; };
+  const etag = get().headers.ETag;
+  assert.match(etag || '', /^"/, '续传只认强校验');
+  assert.ok(get().headers['Last-Modified']);
+  const rest = get({ range: 'bytes=4-', 'if-range': etag });
+  assert.equal(rest.status, 206);
+  assert.equal(rest.headers['Content-Range'], 'bytes 4-9/10');
+  assert.equal(get({ 'if-none-match': etag }).status, 304);
+  writeFileSync(f, '换过的内容，长度也不同');
+  assert.equal(get({ range: 'bytes=4-', 'if-range': etag }).status, 200, '两份内容不能拼在一起');
+  const p = path.join(dir, 'c.png');
+  writeFileSync(p, PNG);
+  const img = fakeRes();
+  serveMediaFile({ headers: { range: 'bytes=4-' } }, img, p);
+  assert.equal(img.status, 200, '图片照旧整份发');
+  assert.match(img.headers.ETag || '', /^"/);
 });
 
 test('缩略图：SVG 栅格化成 webp；GIF 不做（回退原图、保留动画）', async () => {

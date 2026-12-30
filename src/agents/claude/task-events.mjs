@@ -3,6 +3,25 @@
 import { annotateWorkflowEfforts, resolveSubagentRuntime, clip, taskUsage, normTaskStatus, readWorkflowOutput } from '../../runtime/tool-summary.mjs';
 import { saveRates } from '../../runtime/tok-rate.mjs';
 import { hostTimer } from '../../runtime/host-timer.mjs';
+import { cliAtLeast } from '../../runtime/claude-cli.mjs';
+
+// 工作流里单停一个 agent：stop_task 认 workflow_progress 里的 agentId（CLI 2.1.333 起）。更早的 CLI 对认不出的 id
+// 也回成功、却什么都不停，所以按版本决定给不给按钮（task_start 上带 agentStop）。
+export const WF_AGENT_STOP_CLI = '2.1.333';
+const RUN_ID_RE = /^[\w-]{1,80}$/;
+
+// Workflow 工具的起飞结果（主线程 user 帧顶层 tool_use_result）：带 runId 与落盘脚本路径——「从断点继续」
+// 要拿它们去调 Workflow(resumeFromRunId)。task_* 帧里只有任务自己的 run_id（每次运行都换），不是这个。
+// 以 task_update 补到对应任务上（task_started 先于工具结果到，任务记录已在）。
+export function emitWorkflowLaunch(send, msg) {
+  const r = msg && msg.tool_use_result;
+  if (!r || typeof r !== 'object' || r.status !== 'async_launched' || !r.taskId) return;
+  if (r.taskType && r.taskType !== 'local_workflow') return;
+  const runId = typeof r.runId === 'string' && RUN_ID_RE.test(r.runId) ? r.runId : '';
+  if (!runId) return;
+  const scriptPath = typeof r.scriptPath === 'string' ? clip(r.scriptPath, 1000) : '';
+  send({ type: 'task_update', taskId: String(r.taskId), runId, ...(scriptPath ? { scriptPath } : {}), at: Date.now() });
+}
 
 // 工具行摘要 toolSummary / 露不露 toolShown：见 runtime/tool-summary.mjs（与历史重建共用，别在这里再抄一份）。
 
@@ -23,23 +42,24 @@ import { hostTimer } from '../../runtime/host-timer.mjs';
 // progress / updated / notification 一并丢）。没有 tool_use_id 的（resume 回来的后台 agent）同样不进时间线。
 const AGENT_TASK_TYPES = new Set(['local_agent', 'remote_agent', 'in_process_teammate']);
 // autoServed(name) → { model, effort }：auto:<档> 的 agent 补上 bridge 改写请求时的真实落点（工作流面板显示真实模型与档位）。
-// wf = { dir(): <会话>/subagents | '', cache: Map }：点名模型的 agent（不是 auto:<档>）档位只在它自己的转录里，
+// wf = { dir(): <会话>/subagents | '', cache: Map, thirdParty: 本轮走自定义服务 }：点名模型的 agent（不是 auto:<档>）档位只在它自己的转录里，
 // 运行中也读出来（按 agent 缓存，见 annotateWorkflowEfforts），不用等收轮后历史重建才显示。
-export function emitTaskEvent(send, msg, taskTypes, guard, autoServed, wf) {
+export function emitTaskEvent(send, msg, taskTypes, guard, autoServed, wf, ctx = null) {
   const subDir = () => {
     try { return wf ? wf.dir() || '' : ''; } catch { return ''; /* 拿不到会话目录就只补 auto agent */ }
   };
+  const final = msg.subtype === 'task_notification';   // 最后一帧：型号 / 档位还没读到的不等重读间隔
   const wfp = (p) => {
     const dir = subDir();
-    return autoServed || dir ? annotateWorkflowEfforts(p, dir, autoServed, wf && wf.cache) : p;
+    return autoServed || dir ? annotateWorkflowEfforts(p, dir, autoServed, wf && wf.cache, { final }) : p;
   };
   const agentSpec = (id, tt) => {
     if (tt ? !AGENT_TASK_TYPES.has(tt) : (Array.isArray(msg.workflow_progress) || /^Dynamic workflow\b/.test(msg.summary || ''))) return null;
     const dir = subDir();
     if (!dir && !autoServed) return null;
-    const info = resolveSubagentRuntime(dir, id, { autoServed, cache: wf && wf.cache });
-    if (!info.model && !info.effort) return null;
-    return { ...(info.model ? { model: info.model } : {}), ...(info.effort ? { effort: info.effort } : {}) };
+    const info = resolveSubagentRuntime(dir, id, { autoServed, cache: wf && wf.cache, thirdParty: !!(wf && wf.thirdParty), final });
+    if (!info.model && !info.effort && !info.servedModel) return null;
+    return { ...(info.model ? { model: info.model } : {}), ...(info.effort ? { effort: info.effort } : {}), ...(info.servedModel ? { servedModel: info.servedModel } : {}) };
   };
   // 输出速度（runtime/tok-rate.mjs）：wf.rates 由 lifecycle 挂上；没挂（测试 / 旧调用方）就不算
   const rates = wf && wf.rates ? wf.rates : null;
@@ -100,6 +120,7 @@ export function emitTaskEvent(send, msg, taskTypes, guard, autoServed, wf) {
       prompt: clip(msg.prompt, 300),   // local_workflow 的 prompt 是整段脚本，只留前 300
       backgrounded: !!msg.is_backgrounded || msg.task_type === 'local_workflow',
       depth: Number(msg.spawn_depth) || 0,
+      ...(msg.task_type === 'local_workflow' && cliAtLeast(WF_AGENT_STOP_CLI) ? { agentStop: true } : {}),
       ...agentSpec(taskId, msg.task_type || ''),
       at,
     });
@@ -126,16 +147,21 @@ export function emitTaskEvent(send, msg, taskTypes, guard, autoServed, wf) {
       at,
     });
   } else if (msg.subtype === 'task_notification') {
-    const tt = taskTypes ? taskTypes.get(taskId) : '';
+    // 恢复会话时替上一个进程收掉的遗留任务（reason:'unfinished_at_resume'）：本进程没发过它的 task_started，
+    // 类型只在这一帧的 task_type 上（agent / 工作流才有，shell 与 Monitor 没有）
+    const tt = (taskTypes ? taskTypes.get(taskId) : '') || (typeof msg.task_type === 'string' ? msg.task_type : '');
+    // 后台 shell 的运行时长（duration_ms，0.3.334 起）：shell 没有 usage，折进同一个字段，任务行照常显示时长
+    const shellMs = !msg.usage && typeof msg.duration_ms === 'number' && isFinite(msg.duration_ms) && msg.duration_ms > 0 ? msg.duration_ms : 0;
     const ev = {
       type: 'task_done', taskId, toolUseId: msg.tool_use_id || null,
       status: normTaskStatus(msg.status), summary: msg.summary || '',
-      usage: taskUsage(msg.usage), outputFile: msg.output_file || '',
+      usage: shellMs ? { tokens: 0, toolUses: 0, ms: shellMs } : taskUsage(msg.usage), outputFile: msg.output_file || '',
+      ...(msg.reason === 'unfinished_at_resume' || msg.reason === 'worker_restart' ? { reason: msg.reason } : {}),
       ...agentSpec(taskId, tt || ''),
       at,
     };
     if (tt === 'local_workflow' || (!tt && /^Dynamic workflow\b/.test(ev.summary))) {
-      const o = readWorkflowOutput(msg.output_file);
+      const o = readWorkflowOutput(msg.output_file, ctx);
       if (o) {
         if (o.progress) ev.progress = wfp(o.progress);
         if (o.result != null) ev.result = o.result;
@@ -151,7 +177,7 @@ export function emitTaskEvent(send, msg, taskTypes, guard, autoServed, wf) {
       if (ar) { ev.rate = { ...ar, live: false }; persist(taskId, at, msg.tool_use_id); }
       settleLater(taskId, msg.tool_use_id);
     }
-    if (AGENT_TASK_TYPES.has(tt) && ev.summary) {
+    if (AGENT_TASK_TYPES.has(tt) && ev.summary && !ev.reason) {   // 遗留任务的 summary 是 CLI 的模板句，不是 agent 的回复
       // 子 agent：SDK 帧的 summary 就是它的最终回复（probe 实测 summary:"ok"）；历史重建从 <task-notification>
       // 拿到的是 summary='Agent "…" finished' + result='ok'——两边都把结论落在 result，刷新前后同一张卡不换文案。
       ev.result = clip(ev.summary, 600);

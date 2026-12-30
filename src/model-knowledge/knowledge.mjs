@@ -142,6 +142,9 @@ export function thinkingTemplate(key, protocol, opts = {}) {
       return gem ? think('effort', levels(['low', 'medium', 'high'], gemLevel), { dflt: d(), always: true }) : generic(true);
     case 'gemini4x':          // Gemini 4 Hydrogen / Neon：多一档 XHIGH（Vertex 2026-12-02 实测收；Argon 发 XHIGH 是 400），MINIMAL 400
       return gem ? think('effort', levels(['low', 'medium', 'high', 'xhigh'], gemLevel), { dflt: d(), always: true }) : generic(true);
+    case 'gemini4h':          // Gemini Helium（2026-12-18，Vertex / Dev API / OpenRouter 实测）：MINIMAL–XHIGH 五档全收，默认 medium，关不掉
+      if (gem) return think('effort', levels(['minimal', 'low', 'medium', 'high', 'xhigh'], gemLevel), { dflt: d('medium'), always: true });
+      return oai ? think('effort', levels(['minimal', 'low', 'medium', 'high', 'xhigh']), { field: 'reasoning_effort', dflt: d('medium'), always: true }) : null;
     case 'gemini35f':         // Gemini 3.5 Flash：多一档 minimal（官方注明 minimal 也不保证完全不想）
       return gem ? think('effort', levels(['minimal', 'low', 'medium', 'high'], gemLevel), { dflt: d(), always: true }) : generic(true);
     case 'gemini25':          // Gemini 2.5 Flash：thinkingBudget，0 = 关
@@ -183,7 +186,8 @@ const TABLE = [
   // Claude：5.x、Opus 4.7+ 是 1M / 128K + adaptive 五档；Opus / Sonnet 4.6 没有 xhigh；Haiku 4.5 及更老是 200K + budget
   { re: /^(?:claude-)?haiku-4-5/, ctx: 200_000, out: 64_000, vision: true, think: 'claude-budget' },
   { re: /^(?:claude-)?(?:opus|sonnet)-4-6/, ctx: 1_000_000, out: 128_000, vision: true, think: 'claude-adaptive-46' },
-  { re: /^(?:claude-)?(?:opus|haiku)-5-5/, ctx: 1_000_000, out: 128_000, vision: true, think: 'claude-adaptive', dflt: 'medium' },
+  // 默认 medium 的：Opus / Haiku 5.5，Opus / Sonnet 5.6（Sonnet 5.5 是 high，落到下一条）
+  { re: /^(?:claude-)?(?:(?:opus|haiku)-5-5|(?:opus|sonnet)-5-6)/, ctx: 1_000_000, out: 128_000, vision: true, think: 'claude-adaptive', dflt: 'medium' },
   { re: /^(?:claude-)?(?:opus|sonnet|haiku|fable)-(?:[5-9]|4-[7-9])/, ctx: 1_000_000, out: 128_000, vision: true, think: 'claude-adaptive' },
   { re: /^claude-/, ctx: 200_000, out: 64_000, vision: true, think: 'claude-budget' },
   // 小米 MiMo V2.6（官方文档 1M 上下文、图 / 视频 / 音频输入；输出上限 131072 是 400 报错里读出来的；默认会思考）
@@ -238,6 +242,8 @@ const TABLE = [
   { re: /^(?:(?:kimi-)?k3|kimi-for-coding)(?!-highspeed)/, ctx: 1_048_576, out: 65_536, vision: true, video: true, think: 'kimi', replay: true },
   { re: /^kimi-for-coding-highspeed/, ctx: 262_144, out: 65_536, vision: true, video: true, think: 'always', replay: true },
   // Gemini（1,048,576 / 65,536；Gemini 4 Argon 输出 32,768）
+  // Helium（12-18）：官方 ID 去掉 -4-（gemini-helium，Dev API 与部分聚合站另带 gemini-4-helium），图/视频/音频，五档 MINIMAL–XHIGH、默认 medium
+  { re: /^gemini-(?:4-)?helium(?:$|[-_.])/, ctx: 1_048_576, out: 65_536, vision: true, video: true, audio: true, think: 'gemini4h', dflt: 'medium', media: GEMINI_MEDIA },
   // Hydrogen / Neon（11-12 / 11-18）：Google 官方目录输出 65,536（端点不校验 maxOutputTokens），思考多一档 XHIGH（实测）
   { re: /^gemini-4-(?:hydrogen|neon)/, ctx: 1_048_576, out: 65_536, vision: true, think: 'gemini4x', media: GEMINI_MEDIA },
   { re: /^gemini-4/, ctx: 1_048_576, out: 32_768, vision: true, think: 'gemini3', media: GEMINI_MEDIA },

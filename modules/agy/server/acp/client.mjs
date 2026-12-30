@@ -1,7 +1,7 @@
 // 常驻 ACP 客户端：单进程承载多会话，负责握手、按行 JSON-RPC 通信、字符串 ID 反向请求应答、
 // 按会话互斥串行化（load / mount / prompt）、请求超时、进程树清理、连续崩溃封顶与配置按序补发。
 
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import os from 'node:os';
@@ -13,10 +13,11 @@ import {
   defaultDaemonCwd, cleanupWorkerLogFiles,
 } from './binary.mjs';
 import { normalizeAgyPath } from '../paths.mjs';
-import { noteAgyProcessStart } from '../proc-epoch.mjs';
-import { purgePendingDeletions } from '../purge-files.mjs';
+import { noteAgyProcessGone, noteAgyProcessStart } from '../proc-epoch.mjs';
+import { isAgySessionId, purgePendingDeletions } from '../purge-files.mjs';
 import { bridgeToolAutoAllow, isCollabAskTool, isConsentTool, consentCallOf, isAlwaysAllowOption } from '../mcp/approval.mjs';
 import { noteConsentApproval } from '../mcp/consent-approvals.mjs';
+import { stripNoteFromTitle } from '../plugin-note.mjs';
 import {
   convertSessionUpdate,
   extractConfigSummary,
@@ -29,9 +30,15 @@ import {
 import {
   resolveEffectiveContextUsage,
   getAgyContextLimits,
+  linesOpened,
   peekAgyContextLimits,
   warmAgyContextLimits,
 } from '../context-limits.mjs';
+
+// 与核心 runtime/user-only.mjs 的 USER_ONLY_CODE 同一个值：那边连着用户表的文件监听，这里引进来单测进程就退不出
+const USER_ONLY = 'user_only';
+const NO_ONE_TIME_APPROVAL = 'Antigravity 未提供单次批准选项，此操作无法执行。';
+const UNATTENDED_REFUSAL = '本轮由插件发起，无人在场批准，此操作已拒绝。';
 
 function withLoopbackNoProxy(baseEnv) {
   const env = { ...(baseEnv || process.env) };
@@ -61,6 +68,9 @@ const HISTORY_KEEP = 24;
 const DEFAULT_MAX_IDLE_MOUNTED_SESSIONS = 6;
 // agy 回的「没登录」：Authentication required / not logged in 一类
 const AUTH_ERROR_RE = /unauth|not logged in|login required|authentication/i;
+// 没登录时 agy 一律拒掉的请求：成功了就说明登录着
+const AUTH_PROOF_METHODS = new Set(['session/list', 'session/new', 'session/resume', 'session/load']);
+const AUTH_RECHECK_GAP_MS = 10_000;
 // session/load 的回放不全在响应之前：会话在常驻进程里热加载过一次后，再 load 时 agy 先回响应、
 // 剩下上百条历史（tool_call / agent_message 等）随后才推过来。session_info_update / available_commands_update
 // 只在冷进程首次 load 时落在结尾；热加载时它们夹在回放中间（实测第 377/487 条），不能当结束信号。
@@ -117,13 +127,14 @@ function buildAntigravityMeta({ systemPromptAppend, additionalDirectories, disab
 /**
  * 一次挂载交给 agy 的参数指纹（工作目录 + MCP + 系统提示追加段 + 附加目录）。预挂载 / 预建的会话只有在
  * 真发消息时算出来的指纹一模一样才接着用——这几样 agy 只在挂载那一刻收，挂上以后改不了。
+ * promptBody 只有建新会话时才有意义（续接时正文已经固定），没换正文的不进指纹。
  */
-export function mountSigOf({ cwd = '', mcpServers = [], systemPromptAppend = '', additionalDirectories = [] } = {}) {
+export function mountSigOf({ cwd = '', mcpServers = [], systemPromptAppend = '', additionalDirectories = [], promptBody = null } = {}) {
   const rawDir = cwd || os.homedir();
   const workDir = normalizeAgyPath(rawDir) || rawDir;
   const dirs = (Array.isArray(additionalDirectories) ? additionalDirectories : []).map((d) => normalizeAgyPath(d) || String(d || ''));
   return createHash('sha256')
-    .update(JSON.stringify([workDir, Array.isArray(mcpServers) ? mcpServers : [], String(systemPromptAppend || ''), dirs]))
+    .update(JSON.stringify([workDir, Array.isArray(mcpServers) ? mcpServers : [], String(systemPromptAppend || ''), dirs, ...(promptBody ? [promptBody] : [])]))
     .digest('hex')
     .slice(0, 32);
 }
@@ -141,8 +152,15 @@ export class AcpClient {
     // 追加在 `acp` 之后的参数（桌面版存储的第二个常驻进程用 --app-data-dir antigravity）
     this.extraArgs = Array.isArray(options.extraArgs) ? options.extraArgs : [];
     this.label = options.label || 'cli';
+    // 能不能替换官方正文（../prompt/agent-file.mjs）：给了才带 --agent 启动。官方正文的会话不受影响
+    this.agentSlot = options.agentSlot || null;
+    this.agentRefusedBy = 0;     // 不认 --agent 的那版程序（文件的修改时间）：同一版不再带，换了版本重新试
     // 本进程用的 agy 数据目录（启动前修被空 .db 遮住的旧格式会话）；测试里的假 agent 不设
     this.dataDir = options.dataDir || null;
+    // 换一种起法：async () => 子进程，占位目录、参数、环境都由它备好（成员在自己沙箱里跑的那些，见 ../member/launch.mjs）；
+    // 这种进程直连 Google，不经上游代理，也不借号池的登录。afterInit(client)：握手完、别的请求之前再做一步（用 API Key 的要先选登录方式）
+    this.launch = typeof options.launch === 'function' ? options.launch : null;
+    this.afterInit = typeof options.afterInit === 'function' ? options.afterInit : null;
     // 每次起进程之前先跑的一步（注册用户的进程用它装工具调用守卫）；抛错 = 这次不起进程
     this.beforeSpawn = typeof options.beforeSpawn === 'function' ? options.beforeSpawn : null;
     // 本机没登录时借号池槽位号的登录（_spawnAndInitialize）：true / false 强制开关，不给 = 真 agy 才借
@@ -177,8 +195,11 @@ export class AcpClient {
 
     this.pending = new Map();            // client request id -> { resolve, reject, timer, method }
     this.mountedSessions = new Map();    // sessionId -> live session snapshot in current process
+    this.mountedAppend = new Map();      // sessionId -> 挂载那一刻带上的说明（knownSessions 里的会随每一轮更新，不代表 agy 手里的）
     this.knownSessions = new Map();      // sessionId -> { cwd, mcpServers, systemPromptAppend, additionalDirectories, desiredConfig }
-    this.sessionLocks = new Map();       // sessionId -> Promise chain (per-session mutex)
+    this.sessionLocks = options.sessionLocks || new Map();       // sessionId -> Promise chain (per-session mutex)
+    // 同一个人有几个进程、共用一份会话数据时（../tenants.mjs）：要挂上一个会话之前先调，让它在别的进程里关掉；那几个进程共用上面这张锁表
+    this.beforeMount = typeof options.beforeMount === 'function' ? options.beforeMount : null;
     this.inflightLoads = new Map();      // sessionId -> Promise (coalesced concurrent session/load)
     this.turns = new Map();              // sessionId -> active turn handler
     this.loadCollectors = new Map();     // sessionId -> array of raw update msgs while session/load runs
@@ -484,7 +505,7 @@ export class AcpClient {
     if (on) {
       for (const entry of [...this.pendingPermissions.values()]) {
         if (entry.sessionId !== id && entry.rootSessionId !== id) continue;
-        if (entry.consent) continue;   // 要用户点头的卡不替他点
+        if (entry.consent || entry.payload?.userOnly) continue;   // 要用户本人点头的卡不替他点
         const allow = pickAllowOption(entry.payload?.options);
         if (allow) this.answerPermission(entry.requestId, { optionId: allow.optionId, auto: true });
       }
@@ -682,7 +703,7 @@ export class AcpClient {
 
   // 真 agy、有数据目录的进程才借；测试里的假 agent（command）要显式 poolLogin:true
   _poolLoginEnabled() {
-    if (!this.dataDir) return false;
+    if (!this.dataDir || this.launch) return false;
     return this.poolLogin === true || (this.poolLogin !== false && !this.command);
   }
 
@@ -701,6 +722,23 @@ export class AcpClient {
     }
   }
 
+  // 记着「没登录」时再问一次 agy（状态接口用）：同时只问一次，隔 AUTH_RECHECK_GAP_MS 才再问；登录着、进程没起来都不问。
+  // 结论由 _handleLine 写进 authState，这里不抛错。force：用户点了「刷新」，不等间隔。
+  // 最多等 waitMs，请求本身留得更久：慢网络下这次没赶上，回来后下一次取状态就是新的
+  async recheckAuth({ force = false, waitMs = 1500 } = {}) {
+    if (this.authState !== 'logged_out' || !this.ready || !this.proc) return;
+    if (!this._authRecheck) {
+      if (!force && Date.now() - (this._authRecheckAt || 0) < AUTH_RECHECK_GAP_MS) return;
+      this._authRecheckAt = Date.now();
+      this._authRecheck = this._requestRaw('session/list', {}, 20_000)
+        .then(() => {}, () => {})
+        .finally(() => { this._authRecheck = null; });
+    }
+    let timer;
+    await Promise.race([this._authRecheck, new Promise((r) => { timer = setTimeout(r, waitMs); })]);
+    clearTimeout(timer);
+  }
+
   // 刚起、还没挂任何会话的进程：悄悄收掉，不算崩溃、不触发自动恢复（_handleProcessExit 见 this.proc 已换掉就不管）
   _discardFreshProcess() {
     const proc = this.proc;
@@ -717,7 +755,7 @@ export class AcpClient {
 
   async _spawnOnce(mySeq, fileStore = false) {
     // 守护进程放到独立空且只读的目录启动：既避免无工作区记录的历史会话混入真实项目，也确保误写 daemon-cwd 当场失败
-    prepareReadOnlyDaemonDir(this.daemonCwd);
+    if (!this.launch) prepareReadOnlyDaemonDir(this.daemonCwd);
     if (this.logFile) {
       try { mkdirSync(path.dirname(this.logFile), { recursive: true }); } catch {}
       if (!this.command) {
@@ -726,7 +764,8 @@ export class AcpClient {
     }
 
     if (this.dataDir && !this.command) {
-      try {
+      // 会话库在成员写得到的目录里时不在服务进程里打开（见 ../member/db.mjs）；那边也没有这种早期版本留下的旧格式
+      if (!this.launch) try {
         const fixed = repairShadowedConversations(this.dataDir);
         if (fixed.length) console.log(`[agy] 恢复 ${fixed.length} 个被空 .db 遮住的会话：${fixed.join(', ')}`);
       } catch {}
@@ -745,12 +784,15 @@ export class AcpClient {
       acpArgs.push('--process-per-session');
     }
     acpArgs.push(...this.extraArgs);
+    const agyBuild = this.agentSlot ? this._agyBuild() : 0;
+    const withAgent = !!this.agentSlot && this.agentRefusedBy !== agyBuild;
+    if (withAgent) acpArgs.push('--agent', this.agentSlot.name);
     if (this.logFile && !this.command) {
       acpArgs.push('--log-file', this.logFile);
     }
 
     let spawnEnv = this.env;
-    if (!this.command && process.env.AGY_NO_UPSTREAM !== '1') {
+    if (!this.command && !this.launch && process.env.AGY_NO_UPSTREAM !== '1') {
       const { ensureAgyUpstream } = await import('../pool/upstream.mjs');
       const upstreamUrl = await ensureAgyUpstream(this.upstreamScope);
       if (upstreamUrl) {
@@ -764,13 +806,14 @@ export class AcpClient {
 
     let proc;
     try {
-      proc = spawnAgyProcess(acpArgs, {
+      proc = this.launch ? await this.launch() : spawnAgyProcess(acpArgs, {
         cwd: this.daemonCwd || os.tmpdir(),
         env: spawnEnv,
         command: this.command,
         args: this.args,
       });
     } catch (err) {
+      if (this.launch) throw err;   // 沙箱里的：起不来的原因已经是给人看的话
       throw new Error('Antigravity ACP 启动失败：' + (err?.message || String(err)));
     }
 
@@ -800,6 +843,7 @@ export class AcpClient {
       this._handleProcessExit(proc, 'Antigravity ACP 进程错误：' + (err?.message || String(err)));
     });
     proc.once('close', (code, signal) => {
+      if (this.launch) noteAgyProcessGone(this.dataDir, proc);
       const tail = this.stderrTail.join('').trim().slice(-600);
       const detail = tail ? '：' + tail : '';
       const codeStr = code != null ? `（退出码 ${code}）` : (signal ? `（信号 ${signal}）` : '');
@@ -821,10 +865,15 @@ export class AcpClient {
       }
 
       this.initInfo = initResult;
+      if (this.afterInit) {
+        await this.afterInit(this);
+        if (mySeq !== this.bootSeq || this.proc !== proc) throw new Error('Antigravity ACP 启动已取消');
+      }
       this.ready = true;
+      if (withAgent) this.agentRefusedBy = 0;   // 升级后这一版认得了
       this.startedAt = Date.now();
       // 换了进程：之前转入后台的命令都随旧进程没了（见 proc-epoch.mjs）
-      noteAgyProcessStart(this.dataDir, this.startedAt);
+      noteAgyProcessStart(this.dataDir, this.startedAt, this.launch ? proc : null);
 
       // 只有连续稳定运行满窗口期才清零崩溃计数，避免启动即崩时因单条请求成功导致无限拉起
       clearTimeout(this.stableTimer);
@@ -844,8 +893,17 @@ export class AcpClient {
         this.proc = null;
         this.ready = false;
       }
+      // 参数不认识时 agy 打出用法说明就退出：去掉 --agent 重起，只是用不了自定义正文，其余照常
+      if (withAgent && mySeq === this.bootSeq && !this.shuttingDown && /^Usage:/m.test(this.stderrTail.join(''))) {
+        this.agentRefusedBy = agyBuild;
+        return this._spawnOnce(mySeq, fileStore);
+      }
       throw new Error('Antigravity ACP 初始化失败：' + (err?.message || String(err)));
     }
+  }
+
+  _agyBuild() {
+    try { return statSync(this.command || locateAgy().file).mtimeMs || 1; } catch { return 1; }
   }
 
   _handleProcessExit(proc, reason) {
@@ -1014,6 +1072,9 @@ export class AcpClient {
         }
         entry.reject(err);
       } else {
+        // 登录类报错可能只是令牌刷新、网络切换的一瞬间：不在这里改回来，「未登录」会一直挂到下次开会话
+        // 登出之前发的请求后到，不算数
+        if (this.authState === 'logged_out' && AUTH_PROOF_METHODS.has(entry.method) && msg.id >= (this._logoutBeforeId || 0)) this.authState = 'authed';
         entry.resolve(msg.result);
       }
       return;
@@ -1095,21 +1156,22 @@ export class AcpClient {
     {
       const turn = rootSid ? this.turns.get(rootSid) : null;
       const inTurn = Boolean(turn && !turn.done && !turn.aborted);
-      const resolved = (outcome, optionId = null) => {
+      const resolved = (outcome, optionId = null, extra = {}) => {
         try {
           turn?.onPermissionResolved?.({
             requestId: key, sessionId: rootSid, sourceSessionId: rawSid, toolCallId: payload.toolCall?.toolCallId || '',
-            outcome, optionId, auto: true,
+            outcome, optionId, auto: true, ...extra,
           });
         } catch {}
       };
-      if (verdict && verdict.behavior === 'deny') {
+      // 不弹卡直接拒：有拒绝项就选它，没有就当取消
+      const refuse = (extra) => {
         const opts = payload.options || [];
         const no = opts.find((o) => String(o.kind).startsWith('reject')) || opts.find((o) => /^(deny|reject)/i.test(String(o.optionId)));
         try { this._send({ id: rpcId, result: { outcome: no ? { outcome: 'selected', optionId: String(no.optionId) } : { outcome: 'cancelled' } } }); } catch {}
-        resolved(no ? 'selected' : 'cancelled', no ? String(no.optionId) : null);
-        return;
-      }
+        resolved(no ? 'selected' : 'cancelled', no ? String(no.optionId) : null, extra);
+      };
+      if (verdict && verdict.behavior === 'deny') { refuse(); return; }
       // 协作空间里开着「先问我」（整分支审查 M2）：派活 / 发消息一定上卡——插件说放行、完全放行都不越过（插件放行当作没表态），
       // 并去掉「始终允许」那一类选项。Claude 那边插件放行后工具里还有一道兜底问答卡，agy 没有，所以在这里挡。
       // 这一轮里按开跑时算好的 turn.collabStrict；不在一轮里按这个会话的文件夹现算（拿不到目录 = false，维持原口径）。
@@ -1142,17 +1204,34 @@ export class AcpClient {
           return;
         }
       }
+      // 设置里关着「敏感操作须本人批准」：要用户点头的那几样照旧一定上卡，但助手也能答
+      // （一轮可以跑很久，开关按弹卡这一刻现取；插件策略自己标了只能本人答的，以它为准）
+      const own = inTurn ? turn.userOnlyCards?.() : this.bgHandlers?.userOnlyCards?.(rootSid);
+      if (own === false && verdict?.userOnly !== true) payload = { ...payload, anyone: true };
       const forceAsk = !!(verdict && verdict.behavior === 'ask');
       if (forceAsk && !inTurn) {
         // 插件要用户批、可这一轮已经收了：没人能批，拒
         try { this._send({ id: rpcId, result: { outcome: { outcome: 'cancelled' } } }); } catch {}
         return;
       }
+      if (forceAsk && verdict.userOnly === true) {
+        // 只能用户本人答的卡不留「始终允许」：点一次就等于以后都替他答了。去掉后没有单次批准项可点，
+        // 编一个 agy 没给的选项它未必认，留着原样又绕开了「每次都问」，所以直接拒并说明原因
+        const kept = (Array.isArray(payload.options) ? payload.options : []).filter((o) => !isAlwaysAllowOption(o));
+        if (!pickAllowOption(kept)) {
+          try { console.warn(`[agy] 审批只能本人批，但 ${payload.toolCall?.name || '?'} 没有单次批准选项，已按拒绝答复（${(payload.options || []).map((o) => `${o?.optionId}:${o?.kind}`).join(', ')}）`); } catch {}
+          refuse({ reason: NO_ONE_TIME_APPROVAL });
+          return;
+        }
+        payload = { ...payload, options: kept, userOnly: true, note: String(verdict.message || '').slice(0, 600), by: String(verdict.by || '').slice(0, 80) };
+      }
 
-      const bypassOn = Boolean(rootSid && (this.isBypass(rootSid) || this.bgHandlers?.isBypass?.(rootSid)));
+      // 没人看着：这一轮是插件代跑的，或两轮之间这段会话最近一次是插件在用
+      const unattended = inTurn ? turn.unattended : this.bgHandlers?.unattended?.(rootSid) === true;
+      const bypassOn = Boolean(rootSid && !unattended && (this.isBypass(rootSid) || this.bgHandlers?.isBypass?.(rootSid)));
       // 「先问我」按这一轮开跑时算好的（turn.collabAskFirst）；不在一轮里（后台唤醒的审批）按开着算
       const askFirst = inTurn ? turn.collabAskFirst !== false : true;
-      const autoAllow = !forceAsk && !strict && (bypassOn || bridgeToolAutoAllow(payload.toolCall, { askFirst })) ? pickAllowOption(payload.options) : null;
+      const autoAllow = !forceAsk && !strict && (bypassOn || bridgeToolAutoAllow(payload.toolCall, { askFirst, unattended, plugin: inTurn ? turn.plugin : '' })) ? pickAllowOption(payload.options) : null;
       if (autoAllow) {
         try {
           this._send({ id: rpcId, result: { outcome: { outcome: 'selected', optionId: String(autoAllow.optionId) } } });
@@ -1170,6 +1249,8 @@ export class AcpClient {
         } catch {}
         return;
       }
+
+      if (unattended) { refuse({ reason: UNATTENDED_REFUSAL }); return; }
 
       let timeoutMs = inTurn ? turn.permissionTimeoutMs : 0;
       let onResolved = inTurn ? (evt) => turn.onPermissionResolved?.(evt) : null;
@@ -1245,6 +1326,11 @@ export class AcpClient {
       const turn = rootSid ? this.turns.get(rootSid) : null;
       const inTurn = Boolean(turn && !turn.done && !turn.aborted);
 
+      if (inTurn && turn.unattended) {
+        try { this._send({ id: rpcId, result: { action: 'cancel' } }); } catch {}
+        return;
+      }
+
       let timeoutMs = inTurn ? turn.questionTimeoutMs : 0;
       let onResolved = inTurn ? (evt) => turn.onQuestionResolved?.(evt) : null;
       if (!inTurn) {
@@ -1291,14 +1377,27 @@ export class AcpClient {
     }
   }
 
-  answerPermission(requestId, { optionId, outcome = 'selected', auto = false } = {}) {
+  /** 这个会话（或它的子代理）是不是有一张编号为 requestId 的卡挂在这个进程上。 */
+  holdsRequest(requestId, sessionId) {
+    const key = String(requestId || '');
+    return [this.pendingPermissions.get(key), this.pendingQuestions.get(key)]
+      .some((e) => e && [e.sessionId, e.rootSessionId, e.sourceSessionId].includes(sessionId));
+  }
+
+  /** 答一张审批卡。auto = bridge 替用户点；assistant = 助手来答。只能用户本人答的卡，这两种都不收、卡留着等他。 */
+  answerPermission(requestId, { optionId, outcome = 'selected', auto = false, assistant = false } = {}) {
     const key = String(requestId || '');
     const entry = this.pendingPermissions.get(key);
     if (!entry) return { ok: false, error: '该权限请求已结束或不存在' };
+    const isCancelled = outcome === 'cancelled' || !optionId;
+    if ((auto || (assistant && !entry.payload?.anyone)) && (entry.payload?.userOnly || entry.consent)) return { ok: false, code: USER_ONLY, error: '这张卡只能用户本人在界面上答' };
+    // 先验选项再收卡：「始终允许」已经从卡上去掉，按编号直接答也不收
+    if (entry.payload?.userOnly && !isCancelled && !entry.payload.options.some((o) => String(o?.optionId) === String(optionId))) {
+      return { ok: false, code: 'bad_option', error: '选项无效' };
+    }
     this.pendingPermissions.delete(key);
     clearTimeout(entry.timer);
 
-    const isCancelled = outcome === 'cancelled' || !optionId;
     const rpcResult = isCancelled
       ? { outcome: { outcome: 'cancelled' } }
       : { outcome: { outcome: 'selected', optionId: String(optionId) } };
@@ -1367,7 +1466,7 @@ export class AcpClient {
   _resolveSessionUsage(sessionId, rawUsage, liveLimits = peekAgyContextLimits(this)) {
     if (!rawUsage) return null;
     const { model, thoughtLevel } = this._sessionModelInfo(sessionId);
-    return resolveEffectiveContextUsage(rawUsage, { model, thoughtLevel, liveLimits });
+    return resolveEffectiveContextUsage(rawUsage, { model, thoughtLevel, liveLimits, opened: linesOpened(this) });
   }
 
   _recordSessionResult(sessionId, result = {}, params = {}) {
@@ -1403,6 +1502,7 @@ export class AcpClient {
       lastActiveAt: Date.now(),
     };
     this.mountedSessions.set(id, snapshot);
+    this.mountedAppend.set(id, String(this.knownSessions.get(id)?.systemPromptAppend || ''));
     warmAgyContextLimits(this);
     if (snapshot.rawUsage) {
       snapshot.usage = this._resolveSessionUsage(id, snapshot.rawUsage) || snapshot.usage;
@@ -1447,7 +1547,7 @@ export class AcpClient {
       } else if (update.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
         mounted.commands = update.availableCommands;
       } else if (update.sessionUpdate === 'session_info_update' && typeof update.title === 'string') {
-        mounted.title = update.title;
+        mounted.title = stripNoteFromTitle(update.title);
       } else if (update.sessionUpdate === 'usage_update') {
         warmAgyContextLimits(this);
         const rawUsage = { used: Math.max(0, Number(update.used) || 0), size: Math.max(0, Number(update.size) || 0) };
@@ -1542,11 +1642,28 @@ export class AcpClient {
     }
   }
 
-  async createSession({ cwd, mcpServers = [], systemPromptAppend = '', additionalDirectories = [], desiredConfig = {} } = {}) {
+  // 新会话的编号。成员在自己沙箱里跑的，说什么都不全信：它要拿来拼路径，不是那种编号就不认
+  _newSessionId(result) {
+    const id = String(result?.sessionId || '');
+    if (!id || (this.launch && !isAgySessionId(id))) throw new Error('Antigravity ACP 未返回 sessionId');
+    return id;
+  }
+
+  // 建新会话。promptBody = { text, tools } 时用它替换官方正文，null = 官方正文
+  async _requestNewSession(cwd, { mcpServers, systemPromptAppend, additionalDirectories, promptBody }) {
+    const meta = buildAntigravityMeta({ systemPromptAppend, additionalDirectories });
+    const send = () => this.request('session/new', { cwd, mcpServers, ...(meta ? { _meta: meta } : {}) }, 45_000);
+    if (!promptBody) return this.agentSlot ? this.agentSlot.official(send) : send();
+    await this.ensureStarted();
+    if (!this.agentSlot || this.agentRefusedBy) throw new Error('当前版本的 Antigravity 不支持替换官方正文，请升级 Antigravity，或改用正文为「官方」的提示词预设');
+    return this.agentSlot.custom(promptBody, send);
+  }
+
+  async createSession({ cwd, mcpServers = [], systemPromptAppend = '', additionalDirectories = [], promptBody = null, desiredConfig = {} } = {}) {
     const rawDir = cwd || os.homedir();
     const workDir = normalizeAgyPath(rawDir) || rawDir;
 
-    const spareId = this._claimSpare(mountSigOf({ cwd, mcpServers, systemPromptAppend, additionalDirectories }));
+    const spareId = this._claimSpare(mountSigOf({ cwd, mcpServers, systemPromptAppend, additionalDirectories, promptBody }));
     if (spareId) {
       this.rememberSession(spareId, {
         cwd: workDir, forceCwd: true, mcpServers, systemPromptAppend, additionalDirectories, desiredConfig,
@@ -1560,15 +1677,8 @@ export class AcpClient {
       return snapshot;
     }
 
-    const meta = buildAntigravityMeta({ systemPromptAppend, additionalDirectories });
-    const result = await this.request('session/new', {
-      cwd: workDir,
-      mcpServers,
-      ...(meta ? { _meta: meta } : {}),
-    }, 45_000);
-
-    const sessionId = String(result.sessionId || '');
-    if (!sessionId) throw new Error('Antigravity ACP 未返回 sessionId');
+    const result = await this._requestNewSession(workDir, { mcpServers, systemPromptAppend, additionalDirectories, promptBody });
+    const sessionId = this._newSessionId(result);
 
     this.rememberSession(sessionId, {
       cwd: workDir,
@@ -1607,26 +1717,20 @@ export class AcpClient {
    * 返回 sessionId。被拿走前它不进任何一轮、受保护不被空闲上限挤掉；用不上时由调用方 discardSpare。
    * onClaim(sessionId)：被 createSession 拿走的那一刻同步调一次（预建方据此不再把它当备用、不收尸）。
    */
-  async prepareSpareSession({ cwd, mcpServers = [], systemPromptAppend = '', additionalDirectories = [], onClaim = null } = {}) {
+  async prepareSpareSession({ cwd, mcpServers = [], systemPromptAppend = '', additionalDirectories = [], promptBody = null, onClaim = null } = {}) {
     return this._whilePreparing(async () => {
       await this.ensureStarted();
       const rawDir = cwd || os.homedir();
       const workDir = normalizeAgyPath(rawDir) || rawDir;
-      const meta = buildAntigravityMeta({ systemPromptAppend, additionalDirectories });
-      const result = await this.request('session/new', {
-        cwd: workDir,
-        mcpServers,
-        ...(meta ? { _meta: meta } : {}),
-      }, 45_000);
-      const sessionId = String(result.sessionId || '');
-      if (!sessionId) throw new Error('Antigravity ACP 未返回 sessionId');
+      const result = await this._requestNewSession(workDir, { mcpServers, systemPromptAppend, additionalDirectories, promptBody });
+      const sessionId = this._newSessionId(result);
       this.rememberSession(sessionId, {
         cwd: workDir, forceCwd: true, mcpServers, systemPromptAppend, additionalDirectories,
       });
       this._recordSessionResult(sessionId, result, { cwd: workDir });
       this._setHistory(sessionId, []);
       this.spareSessions.set(sessionId, {
-        sig: mountSigOf({ cwd, mcpServers, systemPromptAppend, additionalDirectories }),
+        sig: mountSigOf({ cwd, mcpServers, systemPromptAppend, additionalDirectories, promptBody }),
         at: Date.now(),
         onClaim: typeof onClaim === 'function' ? onClaim : null,
       });
@@ -1688,12 +1792,27 @@ export class AcpClient {
     const id = String(sessionId || '');
     const sig = this.premounted.get(id);
     if (sig === undefined) return;
+    const same = sig?.stale ? false : typeof sig === 'object' ? sig.append === String(opts.systemPromptAppend || '') : sig === mountSigOf(opts);
+    // 预设、压缩点改过、但会话有后台任务在跑：关掉会把任务一起停了，先不动，记号留着下一轮再看
+    if (!same && typeof sig === 'object' && this.bgHandlers?.hasAliveBackground?.(id)) return;
     this.premounted.delete(id);
-    if (sig === mountSigOf(opts) || !this.mountedSessions.has(id)) return;
+    if (same || !this.mountedSessions.has(id)) return;
     try {
       await this.request('session/close', { sessionId: id }, 10_000);
     } catch {}
     this.mountedSessions.delete(id);
+  }
+
+  /** 提示词预设改了：已挂着的会话记下现在带的是哪份说明，下一轮的不一样就重挂（说明只在挂载时收） */
+  notePromptChanged() {
+    for (const id of this.mountedSessions.keys()) {
+      if (!this.premounted.has(id) && !this.spareSessions.has(id)) this.premounted.set(id, { append: this.mountedAppend.get(id) ?? String(this.knownSessions.get(id)?.systemPromptAppend || '') });
+    }
+  }
+
+  /** 自动压缩点改了：模型目录只在会话进程起来时取一次，已挂着的会话下一轮重挂 */
+  noteCatalogChanged() {
+    for (const id of this.mountedSessions.keys()) if (!this.spareSessions.has(id)) this.premounted.set(id, { stale: true });
   }
 
   // 按 model -> thought_level -> mode 顺序补发配置：切模型会改变 thought_level 的可选集合，顺序反了可能报档位不存在
@@ -1777,6 +1896,7 @@ export class AcpClient {
       return this.mountedSessions.get(id);
     }
 
+    if (this.beforeMount) await this.beforeMount(this, id);
     const rawDir = known.cwd || opts.cwd || os.homedir();
     const workDir = normalizeAgyPath(rawDir) || rawDir;
     const meta = buildAntigravityMeta({
@@ -1895,7 +2015,7 @@ export class AcpClient {
         if (this.turns.has(id)) {
           throw Object.assign(new Error('该会话正在生成回复，请连接实时输出'), { status: 409 });
         }
-      }
+      } else if (this.beforeMount) await this.beforeMount(this, id);
 
       const collected = [];
       this.loadCollectors.set(id, collected);
@@ -1922,6 +2042,7 @@ export class AcpClient {
       }
 
       this._recordSessionResult(id, result, { cwd: workDir });
+      if (typeof this.premounted.get(id) === 'object') this.premounted.delete(id);
       this._setHistory(id, [...collected]);
       if (known.desiredConfig && Object.keys(known.desiredConfig).length > 0) {
         await this.applyDesiredConfig(id, known.desiredConfig);
@@ -2078,19 +2199,37 @@ export class AcpClient {
     const res = await this.request('session/list', {
       cwd: cwd || this.daemonCwd,
     }, 30_000);
-    return Array.isArray(res?.sessions) ? res.sessions : [];
+    return (Array.isArray(res?.sessions) ? res.sessions : []).map((s) => (typeof s?.title === 'string' ? { ...s, title: stripNoteFromTitle(s.title) } : s));
   }
 
   async closeSession(sessionId) {
     const id = String(sessionId || '');
     if (!id) return;
+    return this._withSessionLock(id, () => this.closeUnlocked(id));
+  }
+
+  /** 同 closeSession，调用方已经拿着这个会话的锁。 */
+  async closeUnlocked(id) {
+    if (!this.mountedSessions.has(id)) return;
+    try {
+      await this.request('session/close', { sessionId: id }, 10_000);
+    } finally {
+      this.mountedSessions.delete(id);
+    }
+  }
+
+  /** 在一个挂着、空闲的会话里发官方支持的 /usage（不跑模型、不进会话记录），回它答的那段文字；会话正忙、没挂着回 ''。 */
+  async readUsage(sessionId, timeoutMs = 15_000) {
+    const id = String(sessionId || ''), free = () => this.ready && this.mountedSessions.has(id) && !this.turns.has(id);
+    if (!free()) return '';
     return this._withSessionLock(id, async () => {
-      if (!this.mountedSessions.has(id)) return;
+      if (!free()) return '';
+      const got = [];
+      this.loadCollectors.set(id, got);   // 有收集器在，这几条不会记进会话历史
       try {
-        await this.request('session/close', { sessionId: id }, 10_000);
-      } finally {
-        this.mountedSessions.delete(id);
-      }
+        await this._requestRaw('session/prompt', { sessionId: id, prompt: [{ type: 'text', text: '/usage' }] }, timeoutMs);
+      } finally { if (this.loadCollectors.get(id) === got) this.loadCollectors.delete(id); }
+      return got.map((m) => (m.params.update.sessionUpdate === 'agent_message_chunk' ? String(m.params.update.content?.text || '') : '')).join('');
     });
   }
 
@@ -2121,6 +2260,7 @@ export class AcpClient {
   async logout() {
     if (!this.ready || !this.proc) await this.ensureStarted();
     await this.request('logout', {}, 15_000);
+    this._logoutBeforeId = this.nextId;
     this.authState = 'logged_out';
     this.lastTier = null;
     return { ok: true };
@@ -2133,6 +2273,7 @@ export class AcpClient {
     mcpServers = [],
     systemPromptAppend = '',
     additionalDirectories = [],
+    promptBody = null,
     desiredConfig = {},
     toolingSig = '',
     signal,
@@ -2150,6 +2291,12 @@ export class AcpClient {
     collabAskFirst = true,
     // 协作空间里且开着「先问我」：派活 / 发消息一定上卡（完全放行也不越过），不给「始终允许」
     collabStrict = false,
+    // 设置「敏感操作须本人批准」：() => boolean，弹卡时才问；回 false = 不区分，助手也能答
+    userOnlyCards = null,
+    // 这一轮没人看着（插件代跑）：不出审批卡和提问卡，要人点头的直接拒 / 取消；完全放行也不算数
+    unattended = false,
+    // 没人看着的那一轮是哪个插件发起的（它自己登记的只读工具免审批）
+    plugin = '',
     onQuestion,
     onQuestionResolved,
     // 这一轮正常收尾时问一句「后台还有没有要等的」：返回一组提示块就接着发（同一轮继续），返回空就真的结束。
@@ -2196,6 +2343,9 @@ export class AcpClient {
         permissionPolicy: typeof permissionPolicy === 'function' ? permissionPolicy : null,
         collabAskFirst: collabAskFirst !== false,
         collabStrict: collabStrict === true,
+        userOnlyCards: typeof userOnlyCards === 'function' ? userOnlyCards : null,
+        unattended: unattended === true,
+        plugin: String(plugin || ''),
         onQuestion,
         onQuestionResolved,
         finish: (status, errorMsg = '', promptResult = null) => {
@@ -2240,6 +2390,7 @@ export class AcpClient {
             errorMsg,
             usage: sumUsage(turn.usageParts) || promptResult?.usage || null,
             contextUsage: mountedNow?.usage || null,
+            historyBase: turn.historyBase ?? null,   // 会话历史里从第几条起是这一轮的
           });
         },
         abort: () => {
@@ -2304,6 +2455,7 @@ export class AcpClient {
           mcpServers,
           systemPromptAppend,
           additionalDirectories,
+          promptBody,
           desiredConfig,
         });
         activeId = snapshot.sessionId;
@@ -2325,7 +2477,7 @@ export class AcpClient {
       turn.historyBase = hist.length;
       for (const block of (Array.isArray(promptBlocks) ? promptBlocks : [])) {
         if (block?.type !== 'text' && block?.type !== 'image') continue;
-        hist.push({ params: { sessionId: activeId, update: { sessionUpdate: 'user_message_chunk', content: block } } });
+        hist.push({ params: { sessionId: activeId, update: { sessionUpdate: 'user_message_chunk', turn: `m${turn.historyBase}`, content: block } } });
       }
     }
 
@@ -2542,7 +2694,7 @@ export class AcpClient {
     if (!keepPendingIdleRestart) {
       this.pendingIdleRestart = false;
       this.pendingIdleRemount = false;
-      unlockDaemonDir(this.daemonCwd);
+      if (!this.launch) unlockDaemonDir(this.daemonCwd);
     }
     this.shuttingDown = true;
     this.bootSeq++;

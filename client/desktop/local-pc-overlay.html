@@ -18,13 +18,16 @@
   html, body { margin: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; pointer-events: none; user-select: none; }
   body { font: 12px/1.35 "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif; color: var(--ink); }
 
-  /* —— 边缘微光（只在可操作档）—— */
-  #glow { position: fixed; inset: 0; opacity: 0; transition: opacity 0.4s ease;
+  /* —— 边缘微光（只在可操作档；双层静态阴影 + 合成器 opacity 呼吸，避免 5K 屏每帧重绘 box-shadow）—— */
+  #glow { position: fixed; inset: 0; opacity: 0; transition: opacity 0.4s ease; will-change: opacity;
     box-shadow: inset 0 0 0 1.5px rgba(var(--clay-rgb), 0.55), inset 0 0 40px rgba(var(--clay-rgb), 0.38), inset 0 0 90px rgba(var(--clay-rgb), 0.18); }
-  body.glow #glow { opacity: 1; animation: breathe 2.4s ease-in-out infinite; }
+  #glow::after { content: ""; position: absolute; inset: 0; opacity: 0; will-change: opacity;
+    box-shadow: inset 0 0 0 1.5px rgba(var(--clay-rgb), 0.75), inset 0 0 52px rgba(var(--clay-rgb), 0.5), inset 0 0 110px rgba(var(--clay-rgb), 0.24); }
+  body.glow #glow { opacity: 1; }
+  body.glow #glow::after { animation: breathe 2.4s ease-in-out infinite; }
   @keyframes breathe {
-    0%, 100% { box-shadow: inset 0 0 0 1.5px rgba(var(--clay-rgb), 0.55), inset 0 0 40px rgba(var(--clay-rgb), 0.38), inset 0 0 90px rgba(var(--clay-rgb), 0.18); }
-    50% { box-shadow: inset 0 0 0 1.5px rgba(var(--clay-rgb), 0.75), inset 0 0 52px rgba(var(--clay-rgb), 0.5), inset 0 0 110px rgba(var(--clay-rgb), 0.24); }
+    0%, 100% { opacity: 0; }
+    50% { opacity: 1; }
   }
 
   /* —— Claude 的指针：盖在真鼠标上（热点对齐），旁边挂名字签 —— */
@@ -82,7 +85,7 @@
   @keyframes scrollDown { from { opacity: 1; transform: translateY(-6px) rotate(180deg); } to { opacity: 0; transform: translateY(10px) rotate(180deg); } }
 
   @media (prefers-reduced-motion: reduce) {
-    body.glow #glow { animation: none; }
+    body.glow #glow::after { animation: none; }
     #ptr { transition: none !important; }
   }
 </style>

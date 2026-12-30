@@ -2,6 +2,7 @@
 // 以及新对话的 Codex 行为（网页搜索、推理摘要、回复详略、联网、提问、自定义指令）。
 // 设置存在号池注册表的 settings 里（pool/accounts.mjs）。
 
+import { styleChoices } from './settings/style.mjs';
 import * as accounts from './pool/accounts.mjs';
 import { policyDefaults } from './approvals/index.mjs';
 
@@ -39,16 +40,20 @@ export function effectiveSettings(ctx) {
 // 建线程时作为线程级 config 覆盖随 thread/start 下发（键名照 Codex 0.171 的 config 结构），所以只对之后新建的对话、
 // 以及进程重启后重新载入的对话生效。枚举项留空 = 不覆盖、跟随 Codex 自己的默认。
 export const BEHAVIOR_CHOICES = Object.freeze({
+  ...styleChoices,
   webSearch: Object.freeze(['live', 'cached', 'indexed', 'disabled']),
   reasoningSummary: Object.freeze(['auto', 'concise', 'detailed', 'none']),
   verbosity: Object.freeze(['low', 'medium', 'high']),
 });
 export const INSTRUCTIONS_MAX = 8000;
 const BEHAVIOR_DEFAULTS = Object.freeze({
+  ...Object.fromEntries(Object.keys(styleChoices).map(key => [key, ''])),
   webSearch: '', reasoningSummary: '', verbosity: '',
   askUser: true,         // 默认模式下也允许 Codex 向用户提问（bridge 有提问卡接得住）
+  askWait: true,         // 异步提问（request_user_input_async）停下来等回答，见 agents/codex/ask-wait.mjs
   networkAccess: false,  // 「可写工作区」沙箱里的命令能不能联网（Codex 默认不能）
   instructions: '',      // 自定义指令：拼在 developerInstructions 末尾
+  compactFrac: null,     // 自动压缩点（占上下文窗口的比例，用量卡的滑块）；null = Codex 的默认，也是能给的最大值
 });
 
 /** 只留认识的键与合法值；枚举给空串 / null = 回到「跟随 Codex」。 */
@@ -60,7 +65,8 @@ export function cleanBehavior(patch = {}) {
     const v = patch[k] == null ? '' : String(patch[k]);
     if (v === '' || list.includes(v)) out[k] = v;
   }
-  for (const k of ['askUser', 'networkAccess']) if (Object.hasOwn(patch, k)) out[k] = patch[k] === true;
+  for (const k of ['askUser', 'askWait', 'networkAccess']) if (Object.hasOwn(patch, k)) out[k] = patch[k] === true;
+  if (Object.hasOwn(patch, 'compactFrac')) { const v = patch.compactFrac; out.compactFrac = typeof v === 'number' && v > 0 && v < 1 ? v : null; }
   if (Object.hasOwn(patch, 'instructions')) out.instructions = String(patch.instructions ?? '').replace(/\r\n?/g, '\n').slice(0, INSTRUCTIONS_MAX);
   return out;
 }
@@ -81,7 +87,7 @@ export function reasoningSummaryOf(b = behaviorSettings()) {
 
 /**
  * 行为设置 → 建线程的参数：config 覆盖、[features] 开关的入参、要追加的指令（空串 = 没有）。
- * @returns {{ config: object, features: { userInputInDefaultMode: boolean }, instructions: string }}
+ * @returns {{ config: object, features: { userInputInDefaultMode: boolean }, instructions: string, compactFrac: number | null }}
  */
 export function behaviorThreadParams(b = behaviorSettings()) {
   const config = {};
@@ -89,5 +95,5 @@ export function behaviorThreadParams(b = behaviorSettings()) {
   config.model_reasoning_summary = reasoningSummaryOf(b);
   if (b.verbosity) config.model_verbosity = b.verbosity;
   if (b.networkAccess) config.sandbox_workspace_write = { network_access: true };
-  return { config, features: { userInputInDefaultMode: b.askUser !== false }, instructions: String(b.instructions || '').trim() };
+  return { config, features: { userInputInDefaultMode: b.askUser !== false }, instructions: String(b.instructions || '').trim(), compactFrac: b.compactFrac ?? null };
 }

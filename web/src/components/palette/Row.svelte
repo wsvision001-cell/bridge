@@ -1,5 +1,5 @@
 <script>
-  // 列表里一行的内容（外面那层可选中的壳在 Palette.svelte）。排法照协作通知块：
+  // 列表里一行的内容（外面那层可选中的壳在 Groups.svelte）。排法照协作通知块：
   //   左  一枚 32 的标志（会话是 agent 标志 + 状态环，别的是线稿图形）
   //   中  第一行标题（15 / 20）；第二行是这一条眼下的事（13 / 18）：［状态词］［活动图形］对象，或所在的位置
   //   右  只放一样东西：时间，或这一项自己的控件（开关、当前值、批准键）
@@ -13,6 +13,7 @@
   import { agentName } from '../../lib/collab/agents.js';
   import { t } from '../../lib/i18n.js';
   import { KIND_ICON, ICONS } from './icons.js';
+  import { canApprove } from '../../lib/palette/approve.js';
 
   let { it, m, dark = false, phone = false, wide = false, sel = false, mutate } = $props();
 
@@ -23,7 +24,7 @@
     : s.st === 'need' ? [s.need?.kind === 'approve' ? t('待批准') : s.need?.kind === 'question' ? t('待回复') : t('待处理'), 'need']
     : s.st === 'done' ? [t('已完成'), 'done'] : s.st === 'err' ? [t('失败'), 'err'] : null);
   // 待批准的那一行：选中时（手机上一直）右边换成两枚键，原地处理
-  const quick = $derived(!!s && s.st === 'need' && s.need?.kind === 'approve' && (sel || phone));
+  const quick = $derived(canApprove(s) && (sel || phone));
   const actIcon = (k) => (ICONS[k] ? k : 'think');
   const go = (e, act) => { e.stopPropagation(); mutate(() => m.run(it, act)); };
 </script>

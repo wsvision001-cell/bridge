@@ -9,10 +9,12 @@ import { classifyError, limitNotice } from '../../runtime/status.mjs';
 import { countToolImages } from '../../runtime/tool-images.mjs';
 import { autoServed } from '../../runtime/model-ratings.mjs';
 import { HOST_OWNER } from '../../runtime/principal.mjs';
+import { isClaudeName } from '../../runtime/claude-names.mjs';
 import { annotateWorkflowEfforts, resolveSubagentRuntime, clip, COMPACT_TOOL, compactMeta, parseTaskNotification, readWorkflowOutput, toolInputSubset, toolJoins, toolShown, toolSummary, workflowMetaFromScript, workflowNameFromInput } from '../../runtime/tool-summary.mjs';
 import { applyWidgetResult, isVizTool, widgetSegFromToolUse } from '../../mcp/visualize.mjs';
 import { splitAttachments } from '../../runtime/client-atts.mjs';
 import { loadRates, applySavedRates } from '../../runtime/tok-rate.mjs';
+import { infoLine, cutReply, USER_INTERRUPT_RE } from '../../runtime/info-line.mjs';   // 系统提示行 / 半截回答（与直播 frames.mjs 同一份规则）
 
 // SDK/CLI-injected turns that aren't real conversation — hidden from the phone.
 const SDK_NOISE = new Set([
@@ -109,7 +111,7 @@ function applyAnswerResult(seg, text, tur) {
   }
 }
 // 空壳判定：notice（模型切换提示）与带 task 的工具行也算内容——「只剩一张切换卡」的轮不能被丢掉。
-const asmHasContent = (m) => m.segments.some((s) => (s.kind === 'text' && s.md.trim()) || (s.kind === 'tools' && s.tools.length) || s.kind === 'ask' || s.kind === 'plan' || s.kind === 'notice' || s.kind === 'media' || s.kind === 'widget');
+const asmHasContent = (m) => m.segments.some((s) => (s.kind === 'text' && s.md.trim()) || (s.kind === 'tools' && s.tools.length) || s.kind === 'ask' || s.kind === 'plan' || s.kind === 'notice' || s.kind === 'sys' || s.kind === 'media' || s.kind === 'widget');
 
 // —— 计划审批卡（ExitPlanMode，2026-10-20，见 runtime/permissions.mjs）——
 // tool_use 的 input 在落盘前已被 CLI 注入了 plan / planFilePath（normalizeToolInput），计划正文直接取；结论按 tool_result 反解：
@@ -281,6 +283,8 @@ function applyToolResult(task, b, tur) {
       if (r.outputFile) task.outputFile = String(r.outputFile);
       if (r.workflowName) { task.workflowName = String(r.workflowName); if (!task.name) task.name = task.workflowName; }
       if (r.runId) task.runId = String(r.runId);
+      // 工作流脚本的落盘路径：「从断点继续」要连同 runId 一起交给 Workflow（resumeFromRunId 要求同一份脚本）
+      if (r.scriptPath && task.taskType === 'local_workflow') task.scriptPath = String(r.scriptPath);
       if (r.summary && !task.description) task.description = String(r.summary);
     }
     return;
@@ -393,13 +397,13 @@ function scanChain(file) {
 
 // 会话 → Markdown（导出 / 引用对话共用）：front matter + 标题 + 一句说明 + 逐条「你 / Claude」正文。
 // 用户消息带过的附件只列名字（路径不出服务器，读的人也用不上）；引用过的对话标成「引用了对话《…》」。
-export function sessionMarkdown(msgs, { id, title, at = new Date(), source = '', note = '' }) {
+export function sessionMarkdown(msgs, { id, title, at = new Date(), source = '', note = '', meta = [] }) {
   const lines = ['---'];
   if (source) lines.push('source: ' + source);
   lines.push('session_id: ' + id);
   lines.push('exported: ' + at.toISOString());
   lines.push('title: ' + String(title).replace(/\n/g, ' '));
-  lines.push('---', '', '# ' + title, '');
+  lines.push(...meta, '---', '', '# ' + title, '');
   if (note) lines.push('> ' + note, '');
   for (const m of msgs) {
     lines.push(m.role === 'user' ? '**你：**' : '**Claude：**', '');
@@ -473,10 +477,13 @@ export function makeHistoryParser(file, opts = {}) {
     // 再开新一轮挂上去；没等到命令记录（CLI 形态不同）就在下一条可见内容前原位挂回。
     let lastCompact = null;
     let pendingManual = null;
+    let pendingCut = null;   // 刚挂上的半截回答标记（下一条 user 记录是停止标记就撤掉）
     const placeCompact = (entry, ts) => { ensureAsm(ts); pushToolEntry(entry); };
     const flushManual = (ts) => { if (pendingManual) { const e = pendingManual; pendingManual = null; placeCompact(e, ts); } };
     const subagentsDir = file ? file.replace(/\.jsonl$/i, '') + path.sep + 'subagents' : '';
     const agentCache = new Map();
+    // 转录里没记这一轮走的是哪个服务，只能看主线程答话的型号：不是 Claude 就是自定义服务会话
+    let mainModel = '';
     // 输出速度：直播收尾时落了盘（runtime/tok-rate.mjs saveRates），这里按会话读一次挂回任务——刷新前后同一张卡不丢数
     let savedRates = null;
     const fillRate = (t, toolUseId) => {
@@ -490,9 +497,11 @@ export function makeHistoryParser(file, opts = {}) {
         model: t.model, effort: t.effort,
         autoServed: (name) => autoServed(name, HOST_OWNER),
         cache: agentCache,
+        thirdParty: !!mainModel && !isClaudeName(mainModel),
       });
       if (info.model) t.model = info.model;
       if (info.effort) t.effort = info.effort;
+      if (info.servedModel) t.servedModel = info.servedModel;
     };
     // 完成通知回填：按 <tool-use-id> 找条目（没有、或命中的是 SendMessage 这类无 task 的恢复调用时按 taskId 反查），
     // 幂等——同一通知在 transcript 里会出现两三次（queue-operation / attachment / user 文本），内容相同，后到的覆盖先到的。
@@ -512,10 +521,11 @@ export function makeHistoryParser(file, opts = {}) {
       if (n.result) t.result = n.result;
       if (n.outputFile) t.outputFile = n.outputFile;
       if (n.usage) t.usage = n.usage;
+      if (n.reason) t.reason = n.reason;
       if (n.status === 'failed' && !t.error) t.error = n.summary || '';
       if (t.taskType === 'local_workflow' && n.outputFile) {
         // 工作流的 .output（JSON，保留期不可靠）：逐 agent 进度 + 最终结果；读不到就只有通知里的状态/摘要
-        const o = readWorkflowOutput(n.outputFile);
+        const o = readWorkflowOutput(n.outputFile, file);   // 按这份记录在谁的目录里认人
         if (o) {
           // 逐 agent 档位不在快照里，从子 agent 转录补（<会话>.jsonl 旁边的 <会话>/subagents）
           // auto:<档> 的落点按主人身份的阶梯补（历史缓存不分人；成员会话少，按主人算）
@@ -663,6 +673,15 @@ export function makeHistoryParser(file, opts = {}) {
         }
         // 模型安全栅门 / 模型切换记录 → notice 段，挂在当前 assistant 轮（没有就新建；夹在轮中间是常态）
         if (/^model_/.test(o.subtype || '')) { flushManual(ts); ensureAsm(ts).segments.push(noticeFromRecord(o, ts)); }
+        // 系统提示行（落了盘的那部分，与直播 sys_line 同形；同一个工具的进度行只留最新一条）
+        const line = infoLine(o);
+        if (line) {
+          flushManual(ts);
+          const segs = ensureAsm(ts).segments;
+          const seg = { kind: 'sys', level: line.level, tag: line.tag, text: line.text, ...(line.toolUseId ? { toolUseId: line.toolUseId } : {}) };
+          const k = line.toolUseId ? segs.findIndex((s) => s.kind === 'sys' && s.toolUseId === line.toolUseId) : -1;
+          if (k >= 0) segs[k] = seg; else segs.push(seg);
+        }
         return;
       }
       if ((o.type !== 'user' && o.type !== 'assistant') || !o.message) return;
@@ -681,6 +700,7 @@ export function makeHistoryParser(file, opts = {}) {
         // 直播时也没有。不滤就会接在被打断的那段正文后面（「48No response requested.」），插件页面的对话历史里也多出一条回复
         if (o.message.model === '<synthetic>' && blocks.length && blocks.every((b) => b.type === 'text' && SDK_NOISE.has(String(b.text || '').trim()))) return;
         if (typeof o.message.id === 'string' && o.message.id) chainReplies.add(o.message.id);
+        if (typeof o.message.model === 'string' && o.message.model && !o.message.model.startsWith('<')) mainModel = o.message.model;
         flushManual(ts);
         ensureAsm(ts);
         // 这一轮落盘时的工作目录（模型 cd 过就会变）：交付链接按它解析，见 resolveDeliverPath。
@@ -707,6 +727,8 @@ export function makeHistoryParser(file, opts = {}) {
           asm.limit = { type: lim.type, resetsAt: lim.resetsAt, text };
           return;
         }
+        // 服务中途退出的留痕（runtime/inflight.mjs）自成一段：消息没送达的那种挂在上一轮答完的正文后面，不能粘成一句
+        if (o.error === 'bridge_interrupted') textBreak = true;
         for (const b of blocks) {
           if (b.type === 'text' && typeof b.text === 'string' && b.text) textSeg().md += b.text;
           else if (b.type === 'tool_use') {
@@ -739,7 +761,15 @@ export function makeHistoryParser(file, opts = {}) {
           }
           // thinking：正文已被 SDK 清空，跳过
         }
+        // 半截回答：先挂上标记，紧跟着的是用户停止记录就撤掉（那是用户要停的，见 info-line.mjs）
+        pendingCut = null;
+        if (cutReply(o)) { pendingCut = { kind: 'cut' }; asm.segments.push(pendingCut); }
       } else {
+        if (pendingCut) {
+          const stop = blocks.some((b) => b.type === 'text' && typeof b.text === 'string' && USER_INTERRUPT_RE.test(b.text));
+          if (stop && asm) { const k = asm.segments.indexOf(pendingCut); if (k >= 0) asm.segments.splice(k, 1); }
+          pendingCut = null;
+        }
         // user 条目：tool_result 先回填——AskUserQuestion 的答案回 ask 块；其余工具回状态，Agent/Workflow 再回任务
         for (const b of blocks) if (b.type === 'tool_result' && b.tool_use_id) takeResult(b, o, ts);
         // 完成通知的 user 文本形态（CLI 注入的 <task-notification>，非 isMeta）——在下面的注入过滤之前抠

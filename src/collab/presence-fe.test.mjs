@@ -44,8 +44,8 @@ function setup({ withRecent = false } = {}) {
   });
 }
 
-test('S10：collabV 为 4', () => {
-  assert.equal(COLLAB_V, 4);
+test('S10：collabV 为 5', () => {
+  assert.equal(COLLAB_V, 5);
 });
 
 test('S2 recordStep：默认文案换成「思考中」「生成回复」；meta 规整（act 认不出按 other、obj 压空白截 120）；不给 meta 不带字段', () => {
@@ -87,6 +87,9 @@ test('S2 / S3 normRun：step 带 act / obj；need 带 obj / tool；驱动没给�
   const long = normRun('claude', { need: { kind: 'permission', text: 't', obj: 'x'.repeat(500), tool: 'T'.repeat(200) } });
   assert.equal(long.need.obj.length, 120);
   assert.equal(long.need.tool.length, 80);
+  // 卡号与「只能用户本人答」：有才带
+  assert.deepEqual(normRun('claude', { need: { kind: 'permission', text: 't', id: 'q1' } }).need, { kind: 'permission', text: 't', id: 'q1' });
+  assert.deepEqual(normRun('claude', { need: { kind: 'permission', text: 't', userOnly: true } }).need, { kind: 'permission', text: 't', userOnly: true });
 });
 
 test('S6 plainOfEnvelope：去掉转发前缀与信封，只留正文；不是转来的原样不动', () => {

@@ -26,7 +26,7 @@ const OPS = new Map();
 const GROUPS = new Map();   // group -> { title, desc }
 
 export class OpError extends Error {
-  // code：bad_args | unauthorized | forbidden | not_found | conflict | quota | unavailable | timeout | failed
+  // code：bad_args | unauthorized | forbidden | not_found | conflict | quota | busy | queue_full | unavailable | timeout | failed
   constructor(code, message, { hint = '', status = 0, data = null } = {}) {
     super(message);
     this.code = code;
@@ -35,7 +35,7 @@ export class OpError extends Error {
     this.data = data;
   }
 }
-const STATUS = { bad_args: 400, unauthorized: 401, forbidden: 403, not_found: 404, conflict: 409, quota: 429, unavailable: 503, timeout: 504, failed: 500 };
+const STATUS = { bad_args: 400, unauthorized: 401, forbidden: 403, not_found: 404, conflict: 409, quota: 429, busy: 429, queue_full: 429, unavailable: 503, timeout: 504, failed: 500 };
 
 export function defineGroup(id, title, desc = '') { GROUPS.set(id, { id, title, desc }); }
 
@@ -65,7 +65,7 @@ export const getOp = (name) => OPS.get(name) || null;
 export const allOps = () => [...OPS.values()].map((op, i) => [op, i]).sort((a, b) => rank(a[0].group) - rank(b[0].group) || a[1] - b[1]).map(([op]) => op);
 export const allGroups = () => [...GROUPS.values()].sort((a, b) => rank(a.id) - rank(b.id));
 
-// 只有登录身份（主机 / 账号）能用这套接口；分享与快照访客一律不行。
+// 只有登录身份（主机 / 账号）能用这套接口；分享访客与插件沙箱一律不行。
 export const apiAllowed = (ctx) => !!ctx && (ctx.kind === 'admin' || ctx.kind === 'user');
 
 // 这个调用者能不能用某个操作：返回 null（能）或一句原因。
@@ -80,7 +80,7 @@ export function whyNot(ctx, op, args = null) {
   const need = args && typeof op.needFor === 'function' ? op.needFor(args) : op.need;
   for (const n of need || []) {
     if (n.startsWith('plugin:')) {
-      if (!pluginOn(n.slice(7))) return '这项功能在这台服务器上关着（设置 › 扩展 › 功能扩展里可以打开）';
+      if (!pluginOn(n.slice(7))) return '这项功能在这台服务器上关着（设置 › 管理插件里可以打开）';
     } else if (n.startsWith('agent:')) {
       const id = n.slice(6);
       if (!(ctx.agents || []).includes(id)) return `「${id}」对你没开（没装、被关了，或管理员没给你勾）`;

@@ -5,8 +5,11 @@ import { CORE_REGISTER_URL } from '@bridge/core/modules/core-resolve.mjs';
 import { PORT } from '@bridge/core/config/index.mjs';
 import { ensureHostSecret } from '@bridge/core/runtime/host-secret.mjs';
 import { mintAgentDeviceToken } from '@bridge/core/runtime/agent-device-token.mjs';
+import { boxed } from '@bridge/core/runtime/member-box.mjs';
+import { allowCallback, callbackUrl } from '@bridge/core/runtime/member-box/callback.mjs';
 import { pluginOn } from '@bridge/core/plugins/state.mjs';
-import { DEFAULT_BRIDGE_TOOLS, buildEffectiveAgySystemPrompt } from '../settings.mjs';
+import { DEFAULT_BRIDGE_TOOLS, agyPromptParts, joinPromptParts } from '../settings.mjs';
+import { agyDispatchText } from '../dispatch.mjs';
 import { agyExtensionParams } from '@bridge/core/extensions.mjs';
 import { enabledHubGroups, hubToolingSig } from './hub.mjs';
 import { pluginPromptsForAgy, pluginPromptSig } from './groups/plugins.mjs';
@@ -15,6 +18,9 @@ import { collabBrief } from '@bridge/core/collab/instructions.mjs';
 import { agyMemoryMount } from '../collab-memory.mjs';
 import { directNpxServer } from './npx-direct.mjs';
 import { AGY_BRIDGE_SERVER } from './call-mcp-tool.mjs';
+
+// 成员在沙箱里跑的 agy：工具服务也在里面，往回调 bridge 只走得通门，门上只放行它用得到的这两类接口
+allowCallback('agy', /^\/(?:agent\/v1|api\/agy\/internal)\//);
 
 // 协作说明：不在协作空间（或没挂会话协作组）回 ''；出错也回 ''（说明拼不出来不能挡住一轮）
 function agyCollabBrief(ctx, hubGroups, cwd) {
@@ -61,7 +67,7 @@ export function buildAgyBridgeMcpServers({
   // 开了哪几类工具不再写进来，由子进程在 tools/list 时向服务端现取（/api/agy/internal/hub/tools）。
   // 会话归属同理不靠环境变量：agy 每次工具调用自带会话 id，服务端内部回调据此认领。
   const env = [
-    { name: 'BRIDGE_API_URL', value: `http://127.0.0.1:${PORT}` },
+    { name: 'BRIDGE_API_URL', value: boxed(ctx) ? callbackUrl(ctx.user) : `http://127.0.0.1:${PORT}` },
     { name: 'BRIDGE_HOST_SECRET', value: secret },
   ];
 
@@ -79,7 +85,9 @@ export function buildAgyBridgeMcpServers({
 // 新会话（agents/agy.mjs）、续接挂载（routes/agy.mjs）、载入回放（sessions.mjs）三处共用，口径不许漂。
 // 返回的 additionalDirectories = 这次挂载实际要交给 agy 的附加目录（协作空间的记忆目录在工作目录之外时并进去；
 // 其余情况就是传进来的那个数组本身）。三处挂载都用它，会话元数据里记的仍是原来那份。
-export function buildAgySessionTooling({ ctx, settings = {}, cwd = '', additionalDirectories = [] } = {}) {
+// prompt = 这条会话用的提示词预设（prompt/turn.mjs resolveAgyPrompt 的结果）；null = 不归预设管，各段照原样相接。
+// 预设不进 toolingSig：它变了只要重挂会话，不用换进程。
+export function buildAgySessionTooling({ ctx, settings = {}, cwd = '', additionalDirectories = [], prompt = null } = {}) {
   // 共用记忆（协作第 5 期，collab-memory.mjs）：规矩 + 索引快照、记忆目录建好、工作目录外的记忆目录并进附加目录。
   // 不要求挂了会话协作组；不进 toolingSig（同协作说明：每改一次记忆就重启常驻进程不划算）。空间外 brief 为 ''、目录原样
   let mem = { brief: '', dirs: additionalDirectories };
@@ -106,17 +114,18 @@ export function buildAgySessionTooling({ ctx, settings = {}, cwd = '', additiona
   }
   // npx 起的连接器改成 node 直跑缓存里那份（npx-direct.mjs）：每开一个会话 agy 都要等它答完 initialize 才建会话
   const mcpServers = [...bridge, ...ext.mcpServers.filter((s) => s.name !== AGY_BRIDGE_SERVER).map((s) => directNpxServer(s))];
-  const systemPromptAppend = buildEffectiveAgySystemPrompt(settings, {
+  const promptParts = agyPromptParts(settings, {
     hasBridgeTools: bridge.length > 0,
     localCategories: bridge.length ? effectiveBridgeToolCategories(settings, { ctx }).filter((c) => c !== 'hub') : [],
     hubGroups,
     // 插件提示与插件工具脱钩：插件没给 agy 工具、或设置里关了插件工具，提示照样带。
     // 跨 agent 协作说明（src/collab/instructions.mjs）：挂了会话协作组、这个目录在协作空间里才有；同插件提示，不进 toolingSig——
     // agy 的说明只在挂载会话时生效，开关协作空间后已挂着的会话要等常驻进程换过一次（落地方案第 9 节第 4 条）
-    extensionInstructions: [ext.instructions, ctx ? pluginPromptsForAgy(ctx, { cwd }) : '', agyCollabBrief(ctx, hubGroups, cwd), mem.brief].filter(Boolean).join('\n'),
+    extensionInstructions: [['extensions', ext.instructions], ['plugins', ctx ? pluginPromptsForAgy(ctx, { cwd }) : ''], ['collab', agyCollabBrief(ctx, hubGroups, cwd)], ['dispatch', agyDispatchText(ctx)], ['memory', mem.brief]],
     cwd,
     additionalDirectories: mountDirs,
     debug,
   });
-  return { mcpServers, systemPromptAppend, hubGroups, toolingSig, additionalDirectories: mountDirs };
+  const systemPromptAppend = prompt ? prompt.compose(promptParts) : joinPromptParts(promptParts);
+  return { mcpServers, systemPromptAppend, promptParts, promptBody: prompt?.body || null, hubGroups, toolingSig, additionalDirectories: mountDirs };
 }

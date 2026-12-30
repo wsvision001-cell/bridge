@@ -38,7 +38,7 @@ export {
   resolveAgyLocalLink,
 } from './session-groups.js';
 
-export { computeDiffLines } from './diff.js';
+export { computeDiffLines, diffStatOf, toolDiffLines } from './diff.js';
 
 export function normalizeLocations(rawLocs) {
   if (!Array.isArray(rawLocs)) return [];
@@ -502,7 +502,21 @@ function resetAssistantContentForAttach(turn) {
   turn.questions = [];
   turn.attachments = [];
   turn.error = '';
+  turn.limit = null;
+  turn.moves = [];
   turn.status = 'streaming';
+}
+
+// 服务端（modules/agy/server/session-page.mjs）在省略处放的记号
+const OMIT_MARK = '\n\n…\n\n';
+
+/** 工具输出要显示的文字：服务端省略了中间一段时，在省略处写明少了多少。 */
+export function clippedOutput(tool) {
+  const s = String(tool?.output || '');
+  const { output: total, at } = tool?.clipped || {};
+  if (!Number.isInteger(at) || !s.startsWith(OMIT_MARK, at)) return s;
+  const n = total - (s.length - OMIT_MARK.length);
+  return `${s.slice(0, at)}\n\n…… ${t('已省略中间 {n} 个字符', { n })} ……\n\n${s.slice(at + OMIT_MARK.length)}`;
 }
 
 function normalizeToolRecord(src, tid, nowMs = null) {
@@ -521,6 +535,7 @@ function normalizeToolRecord(src, tid, nowMs = null) {
     kind: src.kind || 'other',
     status: st,
     approvalState: src.approvalState || null,
+    approvalNote: src.approvalNote || '',
     title: src.title || '',
     args: src.args && typeof src.args === 'object' ? src.args : null,
     locations: normalizeLocations(src.locations),
@@ -528,6 +543,8 @@ function normalizeToolRecord(src, tid, nowMs = null) {
     output: src.output || '',
     exitCode: src.exitCode ?? null,
     diffs: Array.isArray(src.diffs) ? [...src.diffs] : [],
+    ...(src.clipped ? { clipped: src.clipped } : {}),
+    ...(src.diffStat ? { diffStat: src.diffStat } : {}),
     // 自带生图的成品（子代理回报时由 background 事件带来）：{ state, files }
     media: src.media || null,
     startedAt,
@@ -690,6 +707,10 @@ export function applyAgyStreamEvent(turn, ev) {
         locations: normalizeLocations(toolCall.locations || ev.locations),
         args: toolCall.args || null,
         options: Array.isArray(ev.options) ? ev.options : [],
+        // 插件要求只能用户本人批的卡：note 是插件给的说明，by 是插件名
+        userOnly: ev.userOnly === true,
+        note: String(ev.note || ''),
+        by: String(ev.by || ''),
         status: 'pending',
         selectedOptionId: null,
       });
@@ -710,6 +731,11 @@ export function applyAgyStreamEvent(turn, ev) {
     // 自动放行（bridge 自家低风险工具 / 完全放行模式）不挂「已允许」——用户没做过选择，每步都标一下只是噪音
     if (tid && turn.toolsById[tid] && !ev.auto) {
       turn.toolsById[tid].approvalState = decision;
+    }
+    // 没弹卡就直接拒的带着原因：用户没见过卡，得在这一步上写明为什么没执行
+    if (tid && turn.toolsById[tid] && ev.reason) {
+      turn.toolsById[tid].approvalState = 'denied';
+      turn.toolsById[tid].approvalNote = String(ev.reason);
     }
     return turn;
   }
@@ -744,6 +770,12 @@ export function applyAgyStreamEvent(turn, ev) {
     return turn;
   }
 
+  // 成员自己的账号之间换了一个接着做：在这一轮里留一行（管理员号池的切换照旧只提示一下，见 store）
+  if (ev.type === 'account_switch') {
+    if (ev.own) turn.moves = [...(turn.moves || []), { to: String(ev.toLabel || ''), reason: String(ev.reason || '') }];
+    return turn;
+  }
+
   if (ev.type === 'done' || ev.type === 'interrupted' || ev.type === 'error') {
     if (!turn.md && typeof ev.result === 'string' && ev.result) {
       turn.md = ev.result;
@@ -762,6 +794,7 @@ export function applyAgyStreamEvent(turn, ev) {
     if (ev.type === 'error') {
       turn.status = 'error';
       turn.error = String(ev.message || t('请求失败'));
+      if (ev.limit) turn.limit = ev.limit;
     } else if (ev.type === 'interrupted') {
       const nowMs = typeof ev.at === 'number' ? ev.at : Date.now();
       const toolList = Object.values(turn.toolsById || {});
@@ -790,10 +823,12 @@ function foldAttPath(p = '') {
   return /^[A-Za-z]:(\/|$)/.test(s) ? s.toLowerCase() : s;
 }
 
-export function normalizeHistoryMessages(rawMessages = [], sessionId = '') {
+// base = rawMessages[0] 在整条会话里的下标。id 按绝对下标起：翻出更早的一页之后，已在屏幕上的消息 id 不变
+export function normalizeHistoryMessages(rawMessages = [], sessionId = '', base = 0) {
   const out = [];
-  for (let i = 0; i < rawMessages.length; i++) {
-    const m = rawMessages[i];
+  for (let k = 0; k < rawMessages.length; k++) {
+    const m = rawMessages[k];
+    const i = base + k;
     if (!m || typeof m !== 'object') continue;
     if (m.role === 'user') {
       // 附件（含图片原路径与非图片文件）在服务端是拼进原文的一段路径前缀：拆出来还原成附件，气泡里只留用户写的话
@@ -808,8 +843,8 @@ export function normalizeHistoryMessages(rawMessages = [], sessionId = '') {
         if (!p && !dataUrl) continue;
         if (p) seenPaths.add(foldAttPath(p));
         if (origP) seenPaths.add(foldAttPath(origP));
-        const base = p ? (p.split(/[\\/]/).filter(Boolean).pop() || '') : '';
-        const cleanName = String(img.name || '').trim() || base.replace(/^\d{10,}-(?=.)/, '') || `image-${idx + 1}.png`;
+        const fileName = p ? (p.split(/[\\/]/).filter(Boolean).pop() || '') : '';
+        const cleanName = String(img.name || '').trim() || fileName.replace(/^\d{10,}-(?=.)/, '') || `image-${idx + 1}.png`;
         imgAtts.push({
           ...(p ? { path: p } : {}),
           name: cleanName,
@@ -822,6 +857,7 @@ export function normalizeHistoryMessages(rawMessages = [], sessionId = '') {
       const extraAtts = split.atts.filter((a) => !a.path || !seenPaths.has(foldAttPath(a.path)));
       out.push({
         id: `hist-u-${i}`,
+        hi: i,
         role: 'user',
         text: split.text,
         images: Array.isArray(m.images) ? m.images : [],
@@ -832,12 +868,16 @@ export function normalizeHistoryMessages(rawMessages = [], sessionId = '') {
         ? 'interrupted'
         : (m.status === 'error' ? 'error' : 'done');
       const ai = createEmptyAssistantTurn({ id: `hist-a-${i}`, status: turnStatus, sessionId });
+      ai.hi = i;
       ai.thinking = String(m.thinking || '');
       ai.md = String(m.text || '');
       if (Array.isArray(m.attachments) && m.attachments.length) {
         ai.attachments = m.attachments;
       }
       if (m.stats && typeof m.stats === 'object') ai.stats = m.stats;
+      if (m.error) ai.error = String(m.error);
+      if (m.limit) ai.limit = m.limit;
+      if (Array.isArray(m.moves)) ai.moves = m.moves;
 
       const histToolStatus = (rawSt) => {
         if (!rawSt || rawSt === 'in_progress' || rawSt === 'pending') {

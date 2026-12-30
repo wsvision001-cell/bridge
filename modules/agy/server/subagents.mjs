@@ -9,29 +9,29 @@
 // 注意：严禁修改 agy 的任何文件，所有 SQLite 读取使用只读模式并立即关闭，避免占锁。
 
 import {
-  closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync,
+  closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync,
 } from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'node:path';
 import { sessionBrainDir } from './background.mjs';
 import { normalizeAgyPath } from './paths.mjs';
 import { isWakePrompt } from './wake-prompt.mjs';
+import { MAX_TRANSCRIPT_BYTES } from './disk-history.mjs';
 import { extractUserRequestText } from './user-media.mjs';
 import { hasActiveSwarm, listSwarmMemberNodes, readSwarmSummary } from './swarm.mjs';
 import { agyProcessEpoch } from './proc-epoch.mjs';
 import { bridgeCallView } from './mcp/call-mcp-tool.mjs';
+import { readActivity } from './db-activity.mjs';
+import { askActivity, readsInBox } from './member/db.mjs';
 
 const ID_RE = /^[0-9a-f-]{8,64}$/i;
-const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+// 监视器与子代理面板反复在读，整份读的上限比「打开会话」那次（MAX_TRANSCRIPT_BYTES）低；更大的转录只从末尾往前找新步骤
+const POLL_READ_BYTES = 32 * 1024 * 1024;
 const TAIL_BYTES = 256 * 1024;
 const PROMPT_CAP = 120_000;
 const OUTPUT_CAP = 8_000;
 const TEXT_CAP = 24_000;
 const MAX_ENTRIES = 1_500;
 const ORPHAN_STALE_MS = 30 * 60_000;
-const STEP_STATUS_WAITING = 9;
-const ACTIVE_STEP_STATUSES = new Set([1, 2, 8, STEP_STATUS_WAITING]);
-const STEP_TYPE_PLANNER = 15;
 const SUBAGENT_ID_IN_TEXT_RE = /\bconversationId['":\s=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
 const BG_TASK_RE = /background task with task id:\s*([^\s.,;]+)/i;
 const TASK_DONE_RE = /Task id "([^"]+)"\s+(finished|was canceled|failed)/i;
@@ -52,15 +52,6 @@ export function parseModelAndEffort(rawModel = '') {
     return { raw, modelBase, effort: m[2].toLowerCase() };
   }
   return { raw, modelBase: raw, effort: '' };
-}
-
-let sqliteMod;
-function openSqliteReadOnly(file) {
-  if (sqliteMod === undefined) {
-    try { sqliteMod = createRequire(import.meta.url)('node:sqlite'); } catch { sqliteMod = null; }
-  }
-  if (!sqliteMod?.DatabaseSync || !existsSync(file)) return null;
-  return new sqliteMod.DatabaseSync(file, { readOnly: true });
 }
 
 function readJsonSafe(file) {
@@ -249,23 +240,56 @@ export function unwrapSystemMessage(raw) {
   };
 }
 
+const NO_DB = Object.freeze({
+  exists: false, totalSteps: 0, activeSteps: 0, waitingSteps: 0, activeStepIdxs: new Set(), activeTurnStepIdxs: new Set(), waitingStepIdxs: new Set(),
+  hasActiveSteps: false, hasRunning: false, hasWaiting: false, lastIdx: -1, lastStatus: 0, maxPlannerIdx: -1, turnStepAt: 0, orphaned: false,
+});
+const withSets = (r) => (r?.exists ? { ...r, activeStepIdxs: new Set(r.activeStepIdxs), activeTurnStepIdxs: new Set(r.activeTurnStepIdxs), waitingStepIdxs: new Set(r.waitingStepIdxs) } : NO_DB);
+
+// 进沙箱的成员：库在他写得到的目录里，不在服务进程里打开，交给他沙箱里的小进程读（member/db.mjs），读回来进同一份缓存。
+// 这期间先回上一次的结果；一次都没读到过的带 pending（不知道有没有后台，调用方按「有」保守处理）。
+const reading = new Map();   // db 文件 → Promise
+function readLater(dbFile, key) {
+  if (reading.has(dbFile)) return;
+  // 没读到的（正被改写、小进程起不来）过十秒再问，别每拍都去起
+  reading.set(dbFile, askActivity(dbFile).then((r) => cacheSet(dbActivityCache, dbFile, { key, res: withSets(r), ...(r ? {} : { until: Date.now() + 10_000 }) })).catch(() => {}).finally(() => reading.delete(dbFile)));
+}
+/** 等手头在读的都读完（最多等 ms）；没有在读的立刻回 false。 */
+export async function dbReadsSettled(ms = 1500) {
+  if (!reading.size) return false;
+  let t;
+  await Promise.race([Promise.all(reading.values()), new Promise((r) => { t = setTimeout(r, ms); })]);
+  clearTimeout(t);
+  return true;
+}
+/** 同 readSubagentTree，要读的库都等读完。 */
+export async function readSubagentTreeFresh(dataDir, sessionId, opts) {
+  const tree = readSubagentTree(dataDir, sessionId, opts);
+  return await dbReadsSettled() ? readSubagentTree(dataDir, sessionId, opts) : tree;
+}
+
+/**
+ * agy 进程中途没了（断电、崩溃、bridge 重启），它正在跑的步骤会永远停在「运行中 / 排队」，没有谁去收尾。
+ * 全都早于当前进程启动的，不可能还在跑：前台轮按已停算。残留里有不早于最后一次模型回复的，说明会话就断在这里，
+ * 标 orphaned（残留之后模型又回复过的不标；不能只看最后一步，并行的几步里靠后的可能先做完）。不然监视器会把残留当成「agy 自己醒来了」，
+ * 开出一轮永远等不到回复的空轮，既停不掉、又拦着空闲重启。
+ * 不能看库文件的修改时间：新进程列会话时会把旧的 -wal 并进主库，文件照样变新。
+ * activeStepIdxs 与 hasActiveSteps 保持原样：后台命令靠前者显示「已中断」，后者只决定要不要保护会话不被关闭。
+ * 创建时间只取到秒，留一秒余量。
+ */
+function dropOrphanTurn(res, dataDir) {
+  if (!res.hasRunning || !res.turnStepAt || res.turnStepAt + 1000 > agyProcessEpoch(dataDir)) return res;
+  const orphaned = [...res.activeTurnStepIdxs].some((i) => i >= res.maxPlannerIdx);
+  return { ...res, activeTurnStepIdxs: new Set(), waitingStepIdxs: new Set(), hasRunning: false, hasWaiting: false, orphaned };
+}
+
 /** 读取 conversations/<id>.db 里的步骤活动状态（只读，不占锁；db 缺失时安全退化）。 */
 export function readDbActivity(dataDir, sessionId) {
-  const empty = {
-    exists: false,
-    totalSteps: 0,
-    activeSteps: 0,
-    waitingSteps: 0,
-    activeStepIdxs: new Set(),
-    activeTurnStepIdxs: new Set(),
-    waitingStepIdxs: new Set(),
-    hasActiveSteps: false,
-    hasRunning: false,
-    hasWaiting: false,
-    lastIdx: -1,
-    lastStatus: 0,
-    maxPlannerIdx: -1,
-  };
+  return dropOrphanTurn(readDbSteps(dataDir, sessionId), dataDir);
+}
+// 缓存的是库里的原样；进程换没换每次现判，agy 重启后不必等文件变动
+function readDbSteps(dataDir, sessionId) {
+  const empty = NO_DB;
   const id = String(sessionId || '').trim();
   if (!dataDir || !ID_RE.test(id)) return empty;
   const dbFile = path.join(dataDir, 'conversations', id + '.db');
@@ -275,84 +299,11 @@ export function readDbActivity(dataDir, sessionId) {
   // 只读打开 WAL 库会顺手建一个 0 字节的 -wal（不含数据），空 WAL 视同不存在，否则第二次必然失配。
   const key = dbKey + '|' + walKey(dbFile + '-wal');
   const hit = dbActivityCache.get(dbFile);
-  if (hit && hit.key === key) return hit.res;
-  const res = readDbActivityUncached(dbFile, empty);
+  if (hit && hit.key === key && !(hit.until < Date.now())) return hit.res;
+  if (readsInBox(dbFile)) { readLater(dbFile, key); return hit ? hit.res : { ...NO_DB, exists: true, pending: true }; }
+  const res = withSets(readActivity(dbFile));
   if (res.exists) cacheSet(dbActivityCache, dbFile, { key, res });
   return res;
-}
-
-function readDbActivityUncached(dbFile, empty) {
-  let db = null;
-  try {
-    db = openSqliteReadOnly(dbFile);
-    if (!db) return empty;
-    const cols = new Set(db.prepare('PRAGMA table_info(steps)').all().map((c) => c?.name));
-    const hasStepType = cols.has('step_type');
-    const agg = db.prepare(
-      'SELECT count(*) AS total, sum(CASE WHEN status IN (1, 2, 8, 9) THEN 1 ELSE 0 END) AS active, sum(CASE WHEN status = 9 THEN 1 ELSE 0 END) AS waiting, max(idx) AS maxIdx FROM steps'
-    ).get();
-    const totalSteps = Number(agg?.total) || 0;
-    const activeSteps = Number(agg?.active) || 0;
-    const waitingSteps = Number(agg?.waiting) || 0;
-    const lastIdx = agg?.maxIdx != null ? Number(agg.maxIdx) : -1;
-    let lastStatus = 0;
-    if (lastIdx >= 0) {
-      const lastRow = db.prepare('SELECT status FROM steps WHERE idx = ?').get(lastIdx);
-      lastStatus = Number(lastRow?.status) || 0;
-    }
-    let maxPlannerIdx = -1;
-    if (hasStepType) {
-      const pRow = db.prepare('SELECT max(idx) AS maxIdx FROM steps WHERE step_type = ?').get(STEP_TYPE_PLANNER);
-      if (pRow?.maxIdx != null) maxPlannerIdx = Number(pRow.maxIdx);
-    }
-    const activeStepIdxs = new Set();
-    const activeTurnStepIdxs = new Set();
-    const waitingStepIdxs = new Set();
-    if (activeSteps > 0) {
-      const sql = hasStepType
-        ? 'SELECT idx, status, step_type FROM steps WHERE status IN (1, 2, 8, 9)'
-        : 'SELECT idx, status FROM steps WHERE status IN (1, 2, 8, 9)';
-      for (const row of db.prepare(sql).all()) {
-        if (row?.idx == null) continue;
-        const idx = Number(row.idx);
-        const st = Number(row.status) || 0;
-        activeStepIdxs.add(idx);
-        if (st === STEP_STATUS_WAITING) waitingStepIdxs.add(idx);
-        // 转入后台运行的工具命令（run_command / schedule）在模型已继续生成后续 PLANNER_RESPONSE 收尾后
-        // 仍会在 steps 表里保留 status=2(RUNNING)，其 step_type≠15 且 idx < maxPlannerIdx。
-        // 必须把它与前台轮（模型生成中、最新 PLANNER_RESPONSE 之后的同步工具或 status=9 待审批步骤）区分开，
-        // 否则后台监视器会把它误判成「模型正在后台自动唤醒」并永久卡在空直播态。
-        const isTurnStep = !hasStepType
-          || st === STEP_STATUS_WAITING
-          || Number(row.step_type) === STEP_TYPE_PLANNER
-          || maxPlannerIdx < 0
-          || idx >= maxPlannerIdx;
-        if (isTurnStep) activeTurnStepIdxs.add(idx);
-      }
-    }
-    const hasWaiting = waitingSteps > 0 || lastStatus === STEP_STATUS_WAITING;
-    const hasActiveSteps = activeSteps > 0 || ACTIVE_STEP_STATUSES.has(lastStatus);
-    const hasRunning = activeTurnStepIdxs.size > 0 || ACTIVE_STEP_STATUSES.has(lastStatus);
-    return {
-      exists: true,
-      totalSteps,
-      activeSteps,
-      waitingSteps,
-      activeStepIdxs,
-      activeTurnStepIdxs,
-      waitingStepIdxs,
-      hasActiveSteps,
-      hasRunning,
-      hasWaiting,
-      lastIdx,
-      lastStatus,
-      maxPlannerIdx,
-    };
-  } catch {
-    return empty;
-  } finally {
-    try { db?.close(); } catch {}
-  }
 }
 
 function readMessagesRaw(dataDir, sessionId) {
@@ -435,7 +386,7 @@ function readSubagentRefs(dataDir, sessionId) {
   return out.sort((a, b) => a.spawnedAt - b.spawnedAt || a.id.localeCompare(b.id));
 }
 
-function readLinesSafe(file, maxBytes = MAX_TRANSCRIPT_BYTES) {
+function readLinesSafe(file, maxBytes) {
   let st;
   try { st = statSync(file); } catch { return { lines: [], mtimeMs: 0, size: 0 }; }
   if (!st.isFile() || !st.size) return { lines: [], mtimeMs: st.mtimeMs, size: 0 };
@@ -463,6 +414,39 @@ function readLinesSafe(file, maxBytes = MAX_TRANSCRIPT_BYTES) {
     return { lines: [], mtimeMs: st.mtimeMs, size: st.size };
   }
 }
+
+/**
+ * 从文件末尾往前读，窗口逐次放大，直到 enough(行) 说够了、读到文件头，或到 MAX_TRANSCRIPT_BYTES。
+ * 窗口不能写死：单独一步就可能比它长，两次读取之间新增的内容也可能比它多。whole = 已从文件头读起。
+ */
+function readTailLines(file, enough) {
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+    const size = fstatSync(fd).size;
+    const max = Math.min(size, MAX_TRANSCRIPT_BYTES);
+    for (let want = TAIL_BYTES; ; want *= 4) {
+      const len = Math.min(want, max);
+      const buf = Buffer.allocUnsafe(len);
+      readSync(fd, buf, 0, len, size - len);
+      const lines = buf.toString('utf8').split('\n');
+      const whole = len === size;
+      if (!whole) lines.shift();   // 第一行多半不完整
+      const kept = lines.filter((l) => l.trim());
+      if (len === max || enough(kept)) return { lines: kept, whole };
+    }
+  } catch {
+    return { lines: [], whole: false };
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch {} }
+  }
+}
+
+function parseStep(line) {
+  try { const o = JSON.parse(line); return o && typeof o === 'object' ? o : null; } catch { return null; }
+}
+const fileSize = (file) => { try { return statSync(file).size; } catch { return 0; } };
+const hasStepIndex = (o) => Number.isFinite(Number(o?.step_index));
 
 // 在跑的后台任务：agy 把它的输出实时写在 brain/<会话>/.system_generated/tasks/task-N.log。
 // 只读尾部 4KB 取最后一行非空输出与文件修改时间，给界面写「最近输出」和判断有没有动静（只对 running 的任务读，每拍几个文件）。
@@ -675,33 +659,13 @@ function summarizeTranscriptFile(file) {
 export function readLatestTranscriptStepIndex(dataDir, sessionId) {
   const file = transcriptFileOf(dataDir, sessionId);
   if (!file) return { stepIndex: -1, lastStep: null };
-  let fd;
-  try {
-    const size = statSync(file).size;
-    if (!size) return { stepIndex: -1, lastStep: null };
-    const len = Math.min(size, TAIL_BYTES);
-    const buf = Buffer.allocUnsafe(len);
-    fd = openSync(file, 'r');
-    readSync(fd, buf, 0, len, size - len);
-    const lines = buf.toString('utf8').split('\n');
-    const partialHead = len < size;
-    if (partialHead) lines.shift();
-    const nonEmpty = lines.filter((l) => l.trim());
-    for (let i = nonEmpty.length - 1; i >= 0; i--) {
-      let o;
-      try { o = JSON.parse(nonEmpty[i]); } catch { continue; }
-      if (Number.isFinite(Number(o?.step_index))) {
-        return { stepIndex: Number(o.step_index), lastStep: o };
-      }
-      // 无 step_index 字段（如精简/测试日志）：若整文件都在缓冲内直接用行号，否则整读计数
-      if (!partialHead) {
-        return { stepIndex: i, lastStep: o };
-      }
-      const full = readLinesSafe(file, MAX_TRANSCRIPT_BYTES).lines;
-      return { stepIndex: full.length - 1, lastStep: o };
-    }
-  } catch {} finally {
-    if (fd !== undefined) { try { closeSync(fd); } catch {} }
+  const { lines, whole } = readTailLines(file, (ls) => ls.some(parseStep));
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const o = parseStep(lines[i]);
+    if (!o) continue;
+    if (hasStepIndex(o)) return { stepIndex: Number(o.step_index), lastStep: o };
+    // 无 step_index 字段（如精简/测试日志）：若整文件都在缓冲内直接用行号，否则整读计数
+    return { stepIndex: whole ? i : readLinesSafe(file, MAX_TRANSCRIPT_BYTES).lines.length - 1, lastStep: o };
   }
   return { stepIndex: -1, lastStep: null };
 }
@@ -710,7 +674,15 @@ export function readLatestTranscriptStepIndex(dataDir, sessionId) {
 export function readTranscriptStepsAfter(dataDir, sessionId, afterStep = -1) {
   const file = transcriptFileOf(dataDir, sessionId);
   if (!file) return [];
-  const { lines } = readLinesSafe(file, MAX_TRANSCRIPT_BYTES);
+  // 增量读大转录：窗口里已经看得到 afterStep 或更早的步骤，后面的就齐了。
+  // 没有步号的记录只能按行号算，会一直读到文件头
+  const partial = afterStep >= 0 && fileSize(file) > POLL_READ_BYTES;
+  const { lines } = partial
+    ? readTailLines(file, (ls) => {
+      const first = parseStep(ls.find(parseStep));
+      return hasStepIndex(first) && Number(first.step_index) <= afterStep;
+    })
+    : readLinesSafe(file, MAX_TRANSCRIPT_BYTES);
   const out = [];
   for (let i = 0; i < lines.length; i++) {
     let o;
@@ -889,7 +861,7 @@ function addToCounts(acc, status) {
   else acc.done++;
 }
 
-function inferNodeStatus({ ref, summary, db, childNodes, lastDispatchedAt, lastReportAt, now }) {
+function inferNodeStatus({ ref, summary, db, childNodes, lastDispatchedAt, lastReportAt, now, epoch }) {
   if (ref.state === 'SUBAGENT_STATE_KILLED') return 'killed';
   const childActive = childNodes.some((c) => c.status === 'running' || c.status === 'waiting');
   // 真实会话有 .db 时，以 SQLite 实时步骤表为准；transcript_full.jsonl 是只追加日志，
@@ -903,6 +875,8 @@ function inferNodeStatus({ ref, summary, db, childNodes, lastDispatchedAt, lastR
 
   if (stepRunningNow || liveBgActive) return 'running';
   if (childActive) return 'waiting';
+  // 断掉之后又被重新派了活的，按刚派出算（往下走）
+  if (db.orphaned && lastDispatchedAt < epoch) return 'killed';
   if (summary.lastStepType === 'ERROR_MESSAGE' || summary.lastStepStatus === 'ERROR' || (db.exists && db.lastStatus === 7)) {
     return 'error';
   }
@@ -935,10 +909,12 @@ function buildNode(dataDir, parentId, ref, parentMessages, depth, maxDepth, visi
   visited.add(ref.id);
   const summary = summarizeTranscript(dataDir, ref.id);
   const db = readDbActivity(dataDir, ref.id);
-  // 若 DB 存在，修正已完成的后台任务状态，避免界面把旧任务一直标成 running
-  const backgroundTasks = db.exists
+  const epoch = agyProcessEpoch(dataDir);
+  // 若 DB 存在，修正已完成的后台任务状态，避免界面把旧任务一直标成 running；随旧进程没了的命令记成已中断（同主会话的 parentTasks）
+  const backgroundTasks = (db.exists
     ? summary.backgroundTasks.map((t) => (t.status === 'running' && !db.activeStepIdxs?.has(t.stepIndex) ? { ...t, status: 'done' } : t))
-    : summary.backgroundTasks;
+    : summary.backgroundTasks
+  ).map((t) => (t.status === 'running' && t.kind === 'command' && t.at > 0 && t.at < epoch ? { ...t, status: 'lost' } : t));
   const ownMessages = readMessagesRaw(dataDir, ref.id);
 
   // 父→子的指派消息（用于知道最近一次被唤醒的时刻，以及 transcript 尚未落盘时的提示词预览）
@@ -969,6 +945,7 @@ function buildNode(dataDir, parentId, ref, parentMessages, depth, maxDepth, visi
     lastDispatchedAt,
     lastReportAt,
     now,
+    epoch,
   });
 
   // subagent json 的 mtime 在 state 变 KILLED 时会更新，不能晚于真实首步时间；取二者较早值作真实起点
@@ -1157,7 +1134,7 @@ export function hasProtectedSubagents(dataDir, sessionId) {
   const subDir = dir ? path.join(dir, '.system_generated', 'subagents') : '';
   const hasSubDir = Boolean(subDir && existsSync(subDir));
   const db = readDbActivity(dataDir, id);
-  if (db.hasActiveSteps) return true;
+  if (db.hasActiveSteps || db.pending) return true;
   if (hasActiveSwarm(dataDir, id)) return true;
   if (!hasSubDir) return false;
   const tree = readSubagentTree(dataDir, id);
@@ -1281,7 +1258,7 @@ export function readSubagentTranscript(dataDir, rootSessionId, targetAgentId, { 
   const mtime = st.mtimeMs;
   const start = Number.isFinite(from) && from > 0 && from <= size ? Math.floor(from) : 0;
   const delta = start > 0;
-  if (size - start > MAX_TRANSCRIPT_BYTES) throw Object.assign(new Error('too large'), { status: 413 });
+  if (size - start > POLL_READ_BYTES) throw Object.assign(new Error('too large'), { status: 413 });
   if (delta && start === size) {
     return {
       sessionId: rootSessionId,

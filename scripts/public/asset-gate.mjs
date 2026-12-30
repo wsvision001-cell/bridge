@@ -287,6 +287,10 @@ const NAME_END = '(?![A-Za-z0-9_.-])';
 // 名字不是占位符、也不以下划线开头
 const NOT_PLACEHOLDER = `(?!${NOT_A_NAME}${NAME_END}|_)`;
 const PHONE = /(?<![\d\w.+\-/#:=x])(?:\+?86[-\s]?)?1[3-9]\d{9}(?![\d\w])/;
+const IDENTITY = 'Claude Code 身份句（冒充 Claude Code 直连）';
+// 只把 CLI 自己加的这句话显示给人看、不拿它拼请求的文件。加进来之前先看清它不发模型请求
+// 源码树里一处；出安装包时服务端整个放在 app-core/ 下，是同一个文件
+const SHOWS_IDENTITY = new Set(['src/runtime/claude-prompt/preview.mjs', 'app-core/src/runtime/claude-prompt/preview.mjs']);
 export const GENERIC_LEAKS = [
   // Windows 路径不分大小写：C:\Users\x、c:\users\x 都算
   [new RegExp(`[A-Za-z]:(?:\\\\\\\\|\\\\|/)Users(?:\\\\\\\\|\\\\|/)${NOT_PLACEHOLDER}[A-Za-z0-9_.-]+`, 'i'), '个人目录路径（Windows）'],
@@ -312,7 +316,7 @@ export const GENERIC_LEAKS = [
   [/\beyJhIjoi[A-Za-z0-9+/=_-]{40,}/, 'Cloudflare 隧道令牌', 'secret'],
   // 拿订阅令牌、以 Claude Code 身份自己拼请求直连接口（开源路线 2.3）：Claude Code 之外的代码里出现它的身份句
   // 或订阅令牌直连用的 beta 头就失败。依赖目录（SDK 自带的 CLI）不扫。
-  [new RegExp(j('official CLI ', 'for Claude')), 'Claude Code 身份句（冒充 Claude Code 直连）'],
+  [new RegExp(j('official CLI ', 'for Claude')), IDENTITY],
   [new RegExp(j('oauth-2025', '-04-20')), '订阅令牌直连头（冒充 Claude Code 直连）'],
   [new RegExp(j('老', '板')), '私人语境（换成「维护者」或删掉）', 'warn'],
 ];
@@ -460,6 +464,7 @@ export function scanTree(root, { mode = 'source', git = false, leaks = [], allow
         if (kind === 'warn' && self) continue;
         if (!re.test(line)) continue;
         if (kind === 'secret' && isFakeInTest(rel, line)) continue;
+        if (what === IDENTITY && SHOWS_IDENTITY.has(rel)) continue;
         const hit = { rule: kind === 'warn' ? 'warn' : 'leak', rel, line: i + 1, detail: `${what} —— ${excerpt(raw, 120)}` };
         (kind === 'warn' ? warnings : errors).push(hit);
       }

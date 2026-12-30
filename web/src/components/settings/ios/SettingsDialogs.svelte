@@ -79,11 +79,11 @@
     actions={[{ label: tc('开关', '关闭'), role: 'destructive', onclick: ag.confirmAgLast }, { label: t('取消'), role: 'cancel', onclick: () => (ag.agLast = false) }]} />
 {/if}
 
-{#if cl.bypassAsk}
-  <!-- 官方「Allow bypass permissions mode」的确认语义；页面上不写解释，全在这里 -->
-  <Alert title={t('允许绕过权限模式？')} message={t('跳过所有权限检查，使 Claude 不间断地工作，适用于修复 lint 错误、生成样板代码等任务。允许 Claude 执行任意命令存在风险，可能导致数据丢失、系统损坏或数据泄露（例如提示注入攻击）。')}
-    onclose={() => (cl.bypassAsk = false)}
-    actions={[{ label: t('允许'), role: 'destructive', onclick: cl.confirmBypass }, { label: t('取消'), role: 'cancel', onclick: () => (cl.bypassAsk = false) }]} />
+{#if cl.csAsk}
+  <!-- 往放宽那边拨先确认的几项（lib/claudeSettingsAsk.js）；页面上不写解释，全在这里 -->
+  <Alert title={cl.csAsk.title} message={cl.csAsk.body}
+    onclose={() => (cl.csAsk = null)}
+    actions={[{ label: cl.csAsk.yes, role: 'destructive', onclick: cl.confirmCs }, { label: t('取消'), role: 'cancel', onclick: () => (cl.csAsk = null) }]} />
 {/if}
 
 {#if cl.prefixEdit}
@@ -170,7 +170,7 @@
 {/if}
 
 {#if srv.folderEdit}
-  <Alert title={t('默认文件夹')} message={t('输入服务器上文件夹的完整路径。更改后需重启服务端才能生效。')} error={srv.folderEdit.err || ''}
+  <Alert title={t('默认文件夹')} message={t('输入服务器上文件夹的完整路径。更改后需重启服务器才能生效。')} error={srv.folderEdit.err || ''}
     onclose={() => { if (!srv.folderEdit.busy) srv.folderEdit = null; }}
     actions={[
       { label: srv.folderEdit.busy ? t('保存中…') : t('保存'), role: 'default', disabled: srv.folderEdit.busy, onclick: () => srv.saveFolder() },
@@ -187,13 +187,13 @@
 {/if}
 
 {#if srv.restart === 'ask'}
-  <Alert title={t('重启服务端？')} message={t('将在没有运行中的对话时重启。在线用户将短暂断开连接，服务端恢复后自动重新连接。')}
+  <Alert title={t('重启服务器？')} message={t('将在没有运行中的对话时重启。在线用户将短暂断开连接，服务器恢复后自动重新连接。')}
     onclose={() => (srv.restart = '')}
     actions={[{ label: t('重启'), role: 'default', onclick: srv.doRestart }, { label: t('取消'), role: 'cancel', onclick: () => (srv.restart = '') }]} />
 {/if}
 
 {#if ov.restartAsk}
-  <Alert title={t('重启服务端？')} message={t('扩展已安装，重启后可用。将在没有运行中的对话时重启，服务端恢复后自动重新连接。')}
+  <Alert title={t('重启服务器？')} message={t('扩展已安装，重启后可用。将在没有运行中的对话时重启，服务器恢复后自动重新连接。')}
     onclose={() => (ov.restartAsk = false)}
     actions={[{ label: t('重启'), role: 'default', onclick: ov.restartServer }, { label: t('取消'), role: 'cancel', onclick: () => (ov.restartAsk = false) }]} />
 {/if}

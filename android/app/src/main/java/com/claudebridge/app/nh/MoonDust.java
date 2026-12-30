@@ -247,7 +247,8 @@ public final class MoonDust {
   private double flash = 1, intro;
   private double simTime = 20 + Math.random() * 300;
   private boolean wasDark = false;
-  private final double hostFps = Double.POSITIVE_INFINITY;
+  private int thermal;
+  private boolean morphing;
 
   // size
   private int physW, physH;
@@ -537,7 +538,6 @@ public final class MoonDust {
     ptrTx = x; ptrTy = y;
   }
   private void put(int id, float px, float py) {
-    if (hostFps <= 1) return;
     Stir q = stirPts.get(id);
     if (q == null || q.gone) {
       if (q == null && stirPts.size() >= MAX_PTS) return;
@@ -1058,12 +1058,18 @@ public final class MoonDust {
   /** Host: the frames around now are slow for reasons outside the wallpaper (the shell is redrawing glass every frame):
    *  don't count them towards the "can't keep up" resolution drop, which only ever goes down. Render thread. */
   void perfHold() { if (skipPerf < 12) skipPerf = 12; }
+  void setBudget(int level, boolean morph) {
+    thermal = level;
+    morphing = morph;
+    // 切页的快照和合成开销是暂时的，不能触发只降不升的分辨率回退。
+    if (morph) perfHold();
+  }
   // frame-rate cap at this moment (touch tier: 60 while something moves fast, otherwise 30)
   private double rates(double now, double vx, double vy, double pAmp) {
     boolean busy = tSun.moving() || L.moving() || slow || intro < 1 || (now - ptrLast < 1200) || Math.hypot(vx, vy) > 0.002 || (now - stirLast < 1500);
     boolean active = busy || (!lite && (pAmp > 0.01 || fluidLive()));
     rBusy = busy;
-    return Math.min(lite ? (active ? 60 : 30) : ((eco && !active && !need) ? 30 : 120), hostFps);
+    return lite ? WallBudget.fps(thermal, morphing, active) : ((eco && !active && !need) ? 30 : 120);
   }
   // from the lastNow vsync onwards, find the first vsync that must draw or may change the cap; worth sleeping -> ms
   private double napDelay() {

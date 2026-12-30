@@ -2,7 +2,7 @@
 // 调研：bridge build/bridge前端设计/claude页面设计参考资源/桌面端对齐-1020/A1（官方 UI 与文案）、B1（bridge 现状与 SDK 核实）。
 //
 // 一、权限模式——每轮显式传给 SDK（以前不传，CLI 按 GrowthBook 闸自己挑 default / auto，服务端开关一翻全变）：
-//   resolveTurnMode 取值顺序：无人值守（快照访客 / 管理台代聊）固定 default
+//   resolveTurnMode 取值顺序：无人值守（插件沙箱 / 管理台代聊）固定 default
 //     → 这一轮请求里带的（新会话草稿里选的）→ 会话级记忆（chat-prefs 的 permissionMode）
 //     → 父会话的（派生的子会话继承）→ 按文件夹记忆（folderKey；plan 不记）→ 设置默认 defaultPermissionModeFor
 //     → clampMode 夹到这个身份能选的（permissionModesFor：沙箱身份永远没有 bypass / auto）。
@@ -27,6 +27,7 @@ import { needsUserApproval, noteToolApproval } from './tool-approvals.mjs';
 import { getOp } from '../agent-api/registry.mjs';
 import { permissionModesFor, defaultPermissionModeFor, claudeSetting } from './claude-settings.mjs';
 import { runModesFor, sessionModeShape } from './claude-modes.mjs';
+import { carriedPreset, presetEligible } from './claude-prompt/turn.mjs';
 import { chatPrefsFor, setChatPrefsPermissionMode } from './chat-prefs.mjs';
 import { replayChat } from './claude-queue.mjs';
 import { sessionPaths } from './paths.mjs';
@@ -49,7 +50,7 @@ export function folderKey(cwd) {
   if (process.platform === 'win32') p = p.toLowerCase();
   return p.length > 1 ? p.replace(/\/+$/, '') : p;
 }
-// 带身份的版本：快照对话的一次性桶共用一个「scratch:」键（官方 scratch 同款），别给每只桶各记一条
+// 带身份的版本：临时对话的一次性桶共用一个「scratch:」键（官方 scratch 同款），别给每只桶各记一条
 export const folderKeyFor = (ctx, cwd) => (isQuickDir(ctx, cwd) ? 'scratch:' : folderKey(cwd));
 
 // 按身份的小台账（ctx.dataDir/claude-permission-modes.json）：
@@ -156,7 +157,7 @@ function resolveWantedMode(ctx, { sessionId, requested, policy, inheritFrom }) {
   return { mode: clampMode(ctx, want), source };
 }
 
-// CLI 报来的模式（或这一轮按它 spawn 的模式）记进会话记忆。快照访客不记。
+// CLI 报来的模式（或这一轮按它 spawn 的模式）记进会话记忆。插件沙箱不记。
 // ifUnset：只在这个会话还没记过模式时落（init 帧用——见 claude.mjs notePermMode：会话记忆同时承载「待生效的选择」，
 // 后到的 init 只报实况，不许把用户刚选的冲掉）。
 export function noteSessionMode(ctx, sessionId, mode, { ifUnset = false } = {}) {
@@ -280,7 +281,7 @@ function alwaysScope(list) {
 // pr（拉取请求状态 / 绑定 / 同步基线）与 visualize（纯展示；开着时另经 SDK allowedTools 直接放行）也在内——
 // 但 pr 里开长期授权的那两样（needsUserApproval：开自动合并、开 Auto-fix）照官方要用户逐次批准，见 tool-approvals.mjs。
 // project（项目记忆，mcp/project-tools.mjs）只读写 bridge 自己的数据目录，同属这一类。
-const OWN_MCP = new Set(['workspace', 'sessions', 'browser', 'media', 'phone', 'phoneControl', 'snapshot', 'pr', 'visualize', 'project']);
+const OWN_MCP = new Set(['workspace', 'sessions', 'browser', 'media', 'phone', 'phoneControl', 'pr', 'visualize', 'project']);
 // 用户的电脑（mcp/device-tools.mjs）里只看不动的几样：列设备、看屏幕 / 读界面、设备自己那个独立分区的浏览器
 // （与服务器上的 browser 同一取舍）。动鼠标键盘、跑命令、读写文件照常审批——设备端另有档位与授权弹窗，两道都在。
 const OWN_DEVICE_TOOLS = new Set(['mcp__device__devices', 'mcp__device__inspect', 'mcp__device__browser']);
@@ -334,6 +335,8 @@ export function needExtra(name, input, opts) {
 
 // 官方拒绝措辞（Desktop ToolPermissionBroker / CLI 同一句前缀）
 export const REJECT_PREFIX = "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\n";
+// 自动模式检查不了、又没人能批（宿主放行 / 无人值守的轮）：照 CLI 原来的拒法说清楚，别让模型反复重试
+const AUTO_UNCHECKED_NOBODY = "Auto mode's safety check isn't available for this action, and no one is here to approve it. Don't retry it in this turn; tell the user what you wanted to do.";
 const PLAN_NOBODY = 'No one can answer that prompt from plan mode in this session — keep planning in the plan file and raise it with the user in chat; do not retry while plan mode is on.';
 
 /**
@@ -391,7 +394,7 @@ export function makePermissionGate({ ctx, policy = 'interactive', send, sid, cur
     if (onActivity) { try { onActivity(); } catch {} }
   };
   // 交互轮不设超时（停止 / 顶掉的 abort 收场）；无人值守的轮 30 分钟
-  const wait = (qid, signal) => waitForAnswer(qid, signal, unattended && unattended() ? UNATTENDED_WAIT_MS : 0, ctx.key);
+  const wait = (qid, signal, opts) => waitForAnswer(qid, signal, unattended && unattended() ? UNATTENDED_WAIT_MS : 0, ctx.key, opts);
   // 超时 = 没人管的轮：拒掉并停下这一轮（不停的话模型换个工具再要一次，又挂 30 分钟）
   const timedOut = (msg) => { if (onInterrupt) onInterrupt(); return { behavior: 'deny', message: msg, interrupt: true }; };
 
@@ -462,15 +465,18 @@ export function makePermissionGate({ ctx, policy = 'interactive', send, sid, cur
   }
 
   // perCall：这一次必须逐次批准（协作空间「先问我」命中的调用）——同 needsUserApproval 那几样，不给「始终允许」，批准按 tool_use_id 记下
-  async function permCard(name, input, opts, { perCall: forcePerCall = false } = {}) {
+  // userOnly：只能用户本人答（插件策略要的）——必然逐次批，也不给「改用自动」；note / by = 插件给的说明与插件名，只这种卡带
+  async function permCard(name, input, opts, { perCall: forcePerCall = false, userOnly = false, note = '', by = '' } = {}) {
+    // 问插件策略那段时间里用户可能已经停了这一轮：没人在等这张卡，登记再撤只会多发一条「在等你」
+    if (opts && opts.signal && opts.signal.aborted) return { behavior: 'deny', message: '（权限审批没有完成：已取消或连接中断。）', interrupt: false };
     const qid = 'perm-' + randomBytes(6).toString('hex');
     // 要逐次批准的那几样（开自动合并 / 开 Auto-fix）不给「始终允许」：一条 allow 规则会让以后的调用绕过审批卡
-    const perCall = forcePerCall || needsUserApproval(name, input);
+    const perCall = forcePerCall || userOnly || needsUserApproval(name, input);
     const sugg = opts && !opts.suppressAlwaysAllowRule && !perCall ? filterSuggestions(name, opts.suggestions, { sandbox: !!ctx.sandbox }) : [];
     const scope = alwaysScope(sugg);
     const planMode = planModeAsk(opts);
     const mode = currentMode ? currentMode() : '';
-    const canAuto = !planMode && !(opts && opts.defaultToNo) && mode !== 'auto' && permissionModesFor(ctx).includes('auto') && !noAuto();
+    const canAuto = !userOnly && !planMode && !(opts && opts.defaultToNo) && mode !== 'auto' && permissionModesFor(ctx).includes('auto') && !noAuto();
     const mcp = typeof name === 'string' && name.startsWith('mcp__')
       ? { server: (opts && opts.mcpServer && opts.mcpServer.name) || name.split('__')[1] || '', tool: name.split('__').slice(2).join('__'), own: !!(opts && opts.mcpServer && opts.mcpServer.source === 'sdk') }
       : null;
@@ -482,12 +488,15 @@ export function makePermissionGate({ ctx, policy = 'interactive', send, sid, cur
       description: clip(desc, 600),
       preview: permPreview(name, input), blockedPath: clip((opts && opts.blockedPath) || '', 500),
       reason: clip(reason, 600), reasonType: (opts && opts.decisionReasonType) || '',
+      // 自动模式的安全检查够不着这一步（askWhenAutoModeCannotCheck）：卡片上注明为什么要人来批
+      ...(opts && opts.autoModeUnchecked === true ? { autoUnchecked: true } : {}),
       agentId: (opts && opts.agentID) || null, mcp,
       canAlways: sugg.length > 0, always: scope, defaultToNo: !!(opts && opts.defaultToNo),
       planMode, canAuto, at: Date.now(),
-    }, String((opts && opts.displayName) || name || 'Permission request'), title || ('Claude wants to use ' + name), 'permission', needExtra(name, input, opts));
+      ...(userOnly ? { userOnly: true, note: clip(note, 600), by: clip(by, 80) } : {}),
+    }, String((opts && opts.displayName) || name || 'Permission request'), title || ('Claude wants to use ' + name), 'permission', { ...needExtra(name, input, opts), ...(userOnly ? { userOnly: true } : {}) });
     let ans = null, why = '';
-    try { ans = await wait(qid, opts && opts.signal); } catch (e) { why = e && e.message === 'timeout' ? 'timeout' : 'abort'; }
+    try { ans = await wait(qid, opts && opts.signal, { userOnly }); } catch (e) { why = e && e.message === 'timeout' ? 'timeout' : 'abort'; }
     release(qid);
     const decision = ans && !ans.cancelled ? String(ans.decision || '') : '';
     // toolUseId：前端据此把被拒的那条工具行标 Denied（历史重建按 tool_result 措辞标，见 sessions.mjs）
@@ -539,14 +548,17 @@ export function makePermissionGate({ ctx, policy = 'interactive', send, sid, cur
       }
       // 插件的审批策略（ctx.claude.permission，plugins/claude-tools.mjs）：沙箱复检之后问。拒绝随时有效；放行不越过计划模式、
       // 也不越过要用户本人逐次批准的那几样（开自动合并 / Auto-fix）。都没表态就照原来的路走。
-      if (pluginPolicy && !planModeAsk(opts)) {
-        const r = await pluginPolicy(name, input, opts);
+      // 计划模式里只认「只能用户本人批」：那张卡本来就要弹，插件不能替它放行或改判，但可以要求别让助手代答。
+      if (pluginPolicy) {
+        const planMode = planModeAsk(opts);
+        const p = await pluginPolicy(name, input, opts, { planMode });
+        const r = planMode && !(p && p.behavior === 'ask' && p.userOnly) ? null : p;
         if (r && r.behavior === 'deny') return { behavior: 'deny', message: r.message };
         if (r && r.behavior === 'allow' && !needsUserApproval(name, input) && !collabHit) return { behavior: 'allow', updatedInput: r.updatedInput };
         // 插件要用户本人批：直接弹卡（不走下面的宿主放行 / 自家工具免审批 / 绕过权限）；宿主策略的轮没人能批，拒
         if (r && r.behavior === 'ask') {
           if (hostPolicy) return { behavior: 'deny', message: "This tool requires user approval, which isn't available in this context." };
-          return permCard(name, input, opts, { perCall: collabHit });
+          return permCard(name, input, opts, r.userOnly ? { userOnly: true, note: r.message, by: r.by } : { perCall: collabHit });
         }
       }
       // 「先问我」命中：排在插件策略之后、宿主放行 / 自家工具免审 / 绕过权限之前——逐次弹卡、不给「始终允许」；
@@ -558,6 +570,13 @@ export function makePermissionGate({ ctx, policy = 'interactive', send, sid, cur
       // 演出台（src/stage/）：剧本里写了 approve 的调用要这张卡一定出现、等人点——不走自家工具免审、绕过权限这些放行。
       // 只有演员会带这个字段（CLI 从不带）；宿主策略的轮没人能批，照下面的老路走
       if (opts && opts.forceCard === true && !hostPolicy) return permCard(name, input, opts);
+      // 自动模式的安全检查够不着的动作（options.mjs askWhenAutoModeCannotCheck）：以前 CLI 直接拒，现在交给这里。
+      // 只在有真人在场的轮弹卡；宿主放行的轮（管理台代聊等）和无人值守的轮没人能看着批，照旧拒——不许借这条路
+      // 被下面的宿主放行 / 自家工具免审 / 绕过权限放过去。
+      if (opts && opts.autoModeUnchecked === true) {
+        if (hostPolicy || (unattended && unattended())) return { behavior: 'deny', message: AUTO_UNCHECKED_NOBODY };
+        return permCard(name, input, opts);
+      }
       if (hostPolicy) {
         // 无人值守：保持宿主放行；只有计划模式里的写请求没人能批（官方无头措辞）
         if (planModeAsk(opts)) return { behavior: 'deny', message: PLAN_NOBODY };
@@ -610,7 +629,9 @@ async function startClearedSession(ctx, fromSid, { plan, mode, feedback, limitRe
   const body = {
     agent: 'claude', client: b0.client === 'apk' ? 'apk' : 'web', message, attachments: [], permissionMode: mode,
     ...(p.model ? { model: p.model } : {}), ...(p.effort ? { effort: p.effort } : {}), ...(p.ultracode ? { ultracode: true } : {}), ...(p.fast ? { fast: true } : {}),
-    ...(b0.suggest === true ? { suggest: true } : {}), ...(typeof b0.compactFrac === 'number' ? { compactFrac: b0.compactFrac } : {}),
+    ...(b0.suggest === true ? { suggest: true } : {}),
+    // 接着原来那件事做，提示词预设也沿用；没记预设就点名默认，免得落到文件夹指派的那套
+    ...(presetEligible(ctx) ? { promptPreset: carriedPreset(ctx, p) } : {}),
     autoRetry: true,
   };
   const family = { origin: { kind: 'plan', from: fromSid ? [fromSid] : [] }, newSessionId: id, cwd: ctx.cwd, ...(ctx.worktree && ctx.worktree.branch ? { worktree: { branch: ctx.worktree.branch } } : {}) };
@@ -623,7 +644,7 @@ async function startClearedSession(ctx, fromSid, { plan, mode, feedback, limitRe
 
 // ---- 接口 ---------------------------------------------------------------------------------
 // 会话 / 新会话草稿落在哪个目录（folderKey 与 bypass 确认框要用）
-function cwdFor(ctx, { sessionId, projectId }) {
+export function cwdFor(ctx, { sessionId, projectId }) {
   try {
     if (sessionId) return claudeProjects.locateSessionProject(ctx.claudeProjects, ctx, sessionId)?.path || ctx.cwd;
     if (projectId) return claudeProjects.getProject(ctx.claudeProjects, ctx, projectId)?.path || ctx.cwd;
@@ -652,13 +673,15 @@ function viewFor(ctx, { sessionId, projectId }) {
     // 插件运行模式（runtime/claude-modes.mjs）：会话用的是哪个（插件停了也照样报形态，菜单顶上写明「不可用」）；新对话草稿能选哪些
     ...(sessionId && sessionModeShape(ctx, sessionId) ? { shape: sessionModeShape(ctx, sessionId) } : {}),
     runModes: runModesFor(ctx),
+    // 能不能选系统提示词预设（runtime/claude-prompt.mjs）：前端据此决定菜单里出不出那一行，不必拿 403 试
+    ...(presetEligible(ctx) ? { promptPresets: true } : {}),
     // 绕过权限选了、但这一轮还在跑——这一轮定局后生效（官方 kept pick）
     ...(pending ? { pendingMode: pending } : {}),
     modes: permissionModesFor(ctx),
     folderDefault: l.folders[fk] || null,
-    // 快照桶不记绕过权限的确认（官方：scratch 每次都问，确认框也不写「这个工作区以后不会再问」）
+    // 临时对话的桶不记绕过权限的确认（官方：scratch 每次都问，确认框也不写「这个工作区以后不会再问」）
     consent: { auto: !!l.autoConsented, bypass: !scratch && l.bypassAcks.includes(fk) },
-    // 绕过权限确认框用等宽字显示工作区路径——只有主机 admin 能选 bypass，路径不外泄给别的身份；快照桶不给
+    // 绕过权限确认框用等宽字显示工作区路径——只有主机 admin 能选 bypass，路径不外泄给别的身份；临时对话的桶不给
     ...(ctx.kind === 'admin' && !scratch ? { folder: cwd } : {}),
   };
 }
@@ -699,7 +722,7 @@ export function registerPermissionRoutes(router, { identify }) {
       saveLedger(ctx);
     }
     if (!sessionId) {
-      // 新会话草稿：按文件夹记（plan 不记——它是「这一次先出计划」，不是这个文件夹的习惯；快照桶不记绕过权限）
+      // 新会话草稿：按文件夹记（plan 不记——它是「这一次先出计划」，不是这个文件夹的习惯；临时对话的桶不记绕过权限）
       const fk = folderKeyFor(ctx, cwdFor(ctx, { projectId }));
       // project:true = 项目草稿里选的讨论串权限（runtime/project-mode.mjs）：只属于那条项目对话、随首条消息带过去，不当文件夹的习惯记
       if (mode !== 'plan' && b.project !== true && !(fk === 'scratch:' && mode === 'bypassPermissions')) { l.folders[fk] = mode; saveLedger(ctx); }

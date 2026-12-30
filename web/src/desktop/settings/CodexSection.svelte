@@ -9,6 +9,9 @@
   import DSelect from '../kit/DSelect.svelte';
   import DSegmented from '../kit/DSegmented.svelte';
   import DButton from '../kit/DButton.svelte';
+  import { styleFields, styleScope, customized, styleDefaults } from '../../lib/codex/personalization.js';
+  import CodexMemory from './CodexMemory.svelte';
+  import CodexDesktop from './CodexDesktop.svelte';
   import CodexPoolSection from './CodexPoolSection.svelte';
   import { codexPrefs, setCodexPref } from '../../lib/codex/prefs.svelte.js';
   import { chime } from '../../lib/codex/feedback.js';
@@ -129,6 +132,12 @@
 
 {#snippet appearanceGroup()}
   <DGroup label={t('外观')}>
+    <label class="drow cr" class:hl={fl('cx-splitUltra')}>
+      <span class="cr-tx"><span class="cr-t">{t('独立显示 Ultra 开关')}</span></span>
+      <span class="cr-tr">
+        <DSwitch checked={codexPrefs.splitUltra} onchange={(v) => setCodexPref('splitUltra', v)} />
+      </span>
+    </label>
     <div class="drow cr" class:hl={fl('cx-pet')}>
       <span class="cr-tx">
         <span class="cr-t">{t('吉祥物')}</span>
@@ -167,6 +176,14 @@
         <DSwitch checked={codexPrefs.haptics} onchange={(v) => setCodexPref('haptics', v)} />
       </span>
     </div>
+    {#each [['promptSuggestions', t('输入建议')], ['brief', t('简略信息流')], ['tokenUsage', t('本轮 Token 消耗')], ['tokenSpeed', t('Token 平均输出速度')]] as [key, label] (key)}
+      <div class="drow cr" class:hl={fl('cx-' + key)}>
+        <span class="cr-tx"><span class="cr-t">{label}</span></span>
+        <span class="cr-tr">
+          <DSwitch checked={codexPrefs[key]} onchange={(v) => setCodexPref(key, v)} />
+        </span>
+      </div>
+    {/each}
   </DGroup>
 {/snippet}
 
@@ -268,6 +285,14 @@
         <DSwitch checked={bh.askUser !== false} onchange={(v) => saveBehavior('exp', 'askUser', v)} />
       </span>
     </div>
+    <div class="drow cr" class:hl={fl('cx-askwait')}>
+      <span class="cr-tx">
+        <span class="cr-t">{t('提问后等待回答')}</span>
+      </span>
+      <span class="cr-tr">
+        <DSwitch checked={bh.askWait !== false} onchange={(v) => saveBehavior('exp', 'askWait', v)} />
+      </span>
+    </div>
     <div class="drow cr" class:hl={fl('cx-goals')}>
       <span class="cr-tx">
         <span class="cr-t">{t('目标')}</span>
@@ -281,7 +306,23 @@
   {#if cx.errors.settings && settingsFrom === 'exp'}<p class="err">{cx.errors.settings}</p>{/if}
 
   <!-- 6. 个性化 -->
-  <DGroup label={t('个性化')}>
+  <DGroup label={t('个性化')} foot={styleScope()}>
+    {#each styleFields() as field (field.key)}
+      {@const value = bh[field.key] ?? ''}
+      <DRow title={field.title} sub={field.opts.find(o => o.value === value)?.desc} highlight={fl('cx-' + field.key)}>
+        {#snippet trailing()}
+          <DSelect options={plain(field.opts)} {value} onchange={v => saveBehavior('personal', field.key, v)} width="120px" />
+        {/snippet}
+      </DRow>
+    {/each}
+    {#if customized(bh)}
+      <DRow title={t('恢复默认风格')} chevron={false} onclick={() => {
+        behaviorFrom = 'personal';
+        saveCodexSettings({ behavior: styleDefaults() }, 'behavior');
+      }} />
+    {/if}
+  </DGroup>
+  <DGroup>
     <div class="drow cr dsp" class:hl={fl('cx-instructions')}>
       <span class="cr-tx"><span class="cr-t">{t('自定义指令')}</span></span>
       <span class="cr-tr">
@@ -309,6 +350,9 @@
     </div>
   </DGroup>
   {#if cx.errors.behavior && behaviorFrom === 'personal'}<p class="err">{cx.errors.behavior}</p>{/if}
+
+  <CodexMemory {fl} />
+  <CodexDesktop {fl} />
 
   <!-- 7. 运行 -->
   <DGroup label={tc('settings', '运行')}>

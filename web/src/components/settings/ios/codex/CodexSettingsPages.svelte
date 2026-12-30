@@ -39,6 +39,9 @@
     idleOptions,
     maxRunsOptions,
   } from '../../../../lib/codex/settings-logic.js';
+  import { styleFields, customized, styleDefaults, styleScope } from '../../../../lib/codex/personalization.js';
+  import CodexMemory from './CodexMemory.svelte';
+  import CodexDesktop from './CodexDesktop.svelte';
   import CodexPoolSection from './CodexPoolSection.svelte';
   import CodexAccountSubpages from './CodexAccountSubpages.svelte';
   import CodexLoginSubpages from './CodexLoginSubpages.svelte';
@@ -71,13 +74,14 @@
   const adminPol = $derived(approvalOf('admin'));
   const memberPol = $derived(approvalOf('member'));
   const bh = $derived(behavior());
+  const styles = $derived(styleFields());
   const instr = $derived(String(bh.instructions ?? ''));
   const instrPreview = $derived(instr.trim() ? (instr.trim().replace(/\s+/g, ' ').slice(0, 14) + (instr.trim().length > 14 ? '…' : '')) : t('未设置'));
   $effect(() => { if (enabled && pid === 'ag-codex') untrack(() => loadPets()); });
   const noPets = $derived(pets.loaded && !pets.available.length);
   const archivedCount = $derived(cx.archivedLoaded ? t('{n} 个', { n: cx.archived.length }) : '');
   // 头图下面的用量：在用的那个号的各个额度窗口（成员看共享给他的第一个号）；未登录的本机号不计入
-  const accounts = $derived(visibleCodexAccounts(cx.pool?.accounts));
+  const accounts = $derived(visibleCodexAccounts(cx.pool?.accounts, cx.pool?.activeId));
   const curAcct = $derived(accounts.find((a) => a.id === cx.pool?.activeId) || accounts[0] || null);
   const meters = $derived(usageRows(curAcct?.limits).slice(0, 3).map((r) => {
     const tone = usageTone(r.usedPercent);
@@ -100,6 +104,15 @@
 {/snippet}
 
 {#snippet err(text)}{#if text}<p class="gfoot err">{text}</p>{/if}{/snippet}
+
+{#snippet ultraRow()}
+  <div class="r" data-k="splitUltra">
+    <span class="r-main">
+      <span class="r-tx"><span class="r-lbl">{t('独立显示 Ultra 开关')}<span class="pill dev">{t('仅此设备')}</span></span></span>
+      <Toggle checked={codexPrefs.splitUltra} onchange={() => setCodexPref('splitUltra', !codexPrefs.splitUltra)} label={t('独立显示 Ultra 开关')} />
+    </span>
+  </div>
+{/snippet}
 
 {#snippet soundRow()}
   <div class="r" data-k="sound">
@@ -139,6 +152,14 @@
         <Toggle checked={codexPrefs.haptics} onchange={() => setCodexPref('haptics', !codexPrefs.haptics)} label={t('输出时触感反馈')} />
       </span>
     </div>
+    {#each [['promptSuggestions', t('输入建议')], ['brief', t('简略信息流')], ['tokenUsage', t('本轮 Token 消耗')], ['tokenSpeed', t('Token 平均输出速度')]] as [key, label] (key)}
+      <div class="r" data-k={key}>
+        <span class="r-main">
+          <span class="r-tx"><span>{label}</span></span>
+          <Toggle checked={codexPrefs[key]} onchange={() => setCodexPref(key, !codexPrefs[key])} {label} />
+        </span>
+      </div>
+    {/each}
   </div>
 {/snippet}
 
@@ -175,6 +196,7 @@
       {@render pushRow('cx:sandbox', t('沙盒设置'), sandboxLabel(adminPol.sandbox), 'sandbox')}
       {@render pushRow('cx:websearch', t('网页搜索'), optionLabel(webSearchOptions(), bh.webSearch ?? ''), 'websearch')}
       {@render pushRow('cx:summary', t('推理摘要'), optionLabel(summaryOptions(), summaryValue(bh.reasoningSummary)), 'summary')}
+      {@render ultraRow()}
       {@render soundRow()}
     </div>
     {@render err(cx.errors.approval)}
@@ -183,6 +205,9 @@
     <!-- 更多 -->
     <h2 class="ghead">{t('更多')}</h2>
     <div class="ig">
+      {@render pushRow('cx:g:personal', t('个性化'), optionLabel(styles[0].opts, bh.baseStyle))}
+      {@render pushRow('cx:g:memory', t('Codex 记忆'), '')}
+      {@render pushRow('cx:g:desktop', t('桌面端导入与同步'), '')}
       {@render pushRow('cx:g:defaults', t('新对话默认设置'), optionLabel(verbosityOptions(), bh.verbosity ?? ''))}
       {#if ags.multiUser}{@render pushRow('cx:g:member', t('成员默认设置'), approvalLabel(memberPol.approvalPolicy))}{/if}
       {@render pushRow('cx:g:look', t('外观'), codexPrefs.pet && !noPets ? petLabel(codexPrefs.petName) : '')}
@@ -191,8 +216,9 @@
     </div>
   {:else if cx.effective}
     <div in:swap>
-    <!-- 成员视图：只读的有效档 + 外观 + 自己的已归档对话 -->
+    <!-- 成员视图：自己的账号（外壳经 lead 给，服务器允许时才有）+ 只读的有效档 + 外观 + 自己的已归档对话 -->
     <Meters items={meters} />
+    {#if lead}<div class="ig">{@render lead()}</div>{/if}
     <h2 class="ghead">{t('你的默认设置')}</h2>
     <div class="ig">
       <div class="r">
@@ -207,7 +233,7 @@
         </div>
       {/if}
     </div>
-    <div class="ig">{@render soundRow()}</div>
+    <div class="ig">{@render ultraRow()}{@render soundRow()}</div>
     <h2 class="ghead">{t('更多')}</h2>
     <div class="ig">
       {@render pushRow('cx:g:look', t('外观'), '')}
@@ -231,9 +257,33 @@
         <Toggle checked={bh.networkAccess === true} onchange={() => behaviorIn('defaults', 'networkAccess', bh.networkAccess !== true)} label={t('允许网络访问')} />
       </span>
     </div>
-    {@render pushRow('cx:instructions', t('自定义指令'), instrPreview, 'instructions')}
   </div>
   {@render err(errAt('behavior', 'defaults'))}
+{:else if pid === 'cx:g:personal' && cx.admin}
+  <div class="ig">
+    {@render pushRow('cx:style:baseStyle', styles[0].title, optionLabel(styles[0].opts, bh.baseStyle), 'baseStyle')}
+  </div>
+  <h2 class="ghead">{t('特征')}</h2>
+  <div class="ig">
+    {#each styles.slice(1) as field (field.key)}
+      {@render pushRow('cx:style:' + field.key, field.title, optionLabel(field.opts, bh[field.key]), field.key)}
+    {/each}
+    {#if customized(bh)}
+      <button class="r" type="button" onclick={() => settingsIn('style', { behavior: styleDefaults() })}>
+        <span class="r-main"><span class="r-tx accent">{t('恢复默认风格')}</span></span>
+      </button>
+    {/if}
+  </div>
+  <p class="gfoot">{styleScope()}</p>
+  {@render err(errAt('settings', 'style'))}
+  {@render err(cx.errors.behavior)}
+  <div class="ig">
+    {@render pushRow('cx:instructions', t('自定义指令'), instrPreview, 'instructions')}
+  </div>
+{:else if pid === 'cx:g:memory' && cx.admin}
+  <CodexMemory {onModal} />
+{:else if pid === 'cx:g:desktop' && cx.admin}
+  <CodexDesktop />
 {:else if pid === 'cx:g:member'}
   <div class="ig">
     {@render pushRow('cx:member-approval', t('批准策略'), approvalLabel(memberPol.approvalPolicy))}
@@ -250,6 +300,12 @@
       <span class="r-main">
         <span class="r-tx">{t('请求用户输入')}</span>
         <Toggle checked={bh.askUser !== false} onchange={() => behaviorIn('exp', 'askUser', bh.askUser === false)} label={t('请求用户输入')} />
+      </span>
+    </div>
+    <div class="r" data-k="askwait">
+      <span class="r-main">
+        <span class="r-tx">{t('提问后等待回答')}</span>
+        <Toggle checked={bh.askWait !== false} onchange={() => behaviorIn('exp', 'askWait', bh.askWait === false)} label={t('提问后等待回答')} />
       </span>
     </div>
     <div class="r" data-k="goals">

@@ -49,6 +49,7 @@ public class HarnessWatchService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        PerfWatch.ensure(this);
         AgentService.ensureChannels(this);
     }
 

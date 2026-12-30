@@ -15,6 +15,7 @@
 //   · 轮边界：tools/groups/sessions.mjs 登记的开工 / 收工 / 认出真人发话三个钩子，调内核的 familyAgentTurnStart / familyAgentTurnEnded。
 // 管会话（内核 runtime/session-family/manage.mjs 调）：settings / configure / actions / pending / apiHint 的实现在 collab/manage.mjs。
 
+import { chatWorkspace, PROJECTLESS } from './projectless.mjs';
 import path from 'node:path';
 import { getLiveGens, findGenBySession } from '@bridge/core/runtime/gen.mjs';
 import { sessionQuestions } from '@bridge/core/runtime/questions.mjs';
@@ -26,14 +27,16 @@ import { labelOf } from '@bridge/core/collab/drivers.mjs';
 import { codexGenKey } from './agents/codex/gen.mjs';
 import { listProjects, getProject, createProject, authorizeProjectPath } from './codex-projects.mjs';
 import * as codexHist from './codex-history.mjs';
-import { ownsThread } from './ownership.mjs';
+import { ownsThread, threadTraces } from './ownership.mjs';
 import { codexInstalled } from './runtime/binary.mjs';
 import { knownModel, mergedModels } from './models/catalog.mjs';
 import { resolveHubModel } from './hub/provider.mjs';
 import { deliverToCodex, runHeadless, RELAY_NOTE, sourceOf } from './tools/deliver.mjs';
 import { codexWording } from './tools/wording.mjs';
+import { codexAutoTier } from './dispatch.mjs';
 import { cardNeedOf } from './approvals/need-meta.mjs';
-import { codexSettings, configureCodex, codexActions, codexPending, CODEX_API_HINT } from './collab/manage.mjs';
+import { paysSelfAt } from './member/place.mjs';
+import { codexSettings, configureCodex, codexActions, codexPending, codexUserOnlyPending, CODEX_API_HINT } from './collab/manage.mjs';
 
 // 改线程设置的规划（会话管理与老调用点、测试共用）在 collab/manage.mjs
 export { planConfigure } from './collab/manage.mjs';
@@ -44,11 +47,11 @@ export { codexTitleOf };
 function needOf(key, sid) {
   if (!sid) return null;
   const mine = sessionQuestions.list(sid).filter((e) => e && (e.ownerKey ? e.ownerKey === key : key === 'admin'));
-  const e = mine[mine.length - 1];
+  const e = mine[0];   // 同时挂着几张：取最早一张，处理掉再轮到下一张
   if (!e) return null;
   const q = Array.isArray(e.questions) ? e.questions[0] || {} : {};
   // obj / tool：卡片登记时记下的命令或路径原文、工具名（approvals/need-meta.mjs；只带有值的）
-  return { kind: e.kind === 'permission' ? 'permission' : 'question', text: String(q.question || q.header || ''), ...(cardNeedOf(e) || {}) };
+  return { kind: e.kind === 'permission' ? 'permission' : 'question', text: String(q.question || q.header || ''), ...(cardNeedOf(e) || {}), ...(e.userOnly ? { userOnly: true } : {}), ...(e.qid ? { id: String(e.qid) } : {}) };
 }
 
 /** 一个 Codex gen → 在跑记录（原始形状，核心 presence.mjs normRun 再规整）。 */
@@ -106,16 +109,17 @@ export function codexLastReply(ctx, sid, max = 6000) {
   return '';
 }
 
-// 成员：无头开的轮同样过额度这道闸（同 /api/chat 与会话操作的 admitRun）。被挡回原因，放行回 ''
-function quotaReason(ctx) {
+// 成员：无头开的轮同样过额度这道闸（同 /api/chat 与会话操作的 admitRun）。reason = 被挡的原因；billed = 花的是服主的、已经记了一轮。
+// sid = 接在哪个会话上，model = 新会话点名的型号
+function admit(ctx, { sid = null, model = null } = {}) {
   try {
-    const billTo = billingUser(ctx);
-    if (!billTo) return '';
+    const billTo = paysSelfAt(ctx, sid, model) ? '' : billingUser(ctx);
+    if (!billTo) return { billed: false };
     const block = quotaBlock(billTo);
-    if (block) return block.message || block.title || '额度用完了';
+    if (block) return { reason: block.message || block.title || '额度用完了' };
     try { noteTurnStart(billTo); } catch {}
-  } catch {}
-  return '';
+    return { billed: true };
+  } catch { return { billed: false }; }
 }
 
 // 新会话开在哪个 Codex 项目：给了 project 就按 id / 名字 / 绝对路径认（路径没登记过就建一个项目）；
@@ -148,16 +152,16 @@ function spawnProject(ctx, want, cwd) {
 
 const EFFORTS = new Set((CAPABILITIES.codex.efforts || []).map((e) => e.id));
 // 静态表 + 各号目录里出现的档（新模型会带新档，如 GPT-6.3 Astra 的 persistent）
-function knownEfforts() {
+function knownEfforts(ctx) {
   const s = new Set(EFFORTS);
-  try { for (const m of mergedModels() || []) for (const e of m.supportedReasoningEfforts || []) if (e?.effort) s.add(e.effort); } catch {}
+  try { for (const m of mergedModels(ctx) || []) for (const e of m.supportedReasoningEfforts || []) if (e?.effort) s.add(e.effort); } catch {}
   return s;
 }
 const titleCase = (id) => String(id).replace(/(^|[_-])([a-z])/g, (_, sep, c) => (sep ? ' ' : '') + c.toUpperCase());
 // 模型：静态表、任一号拉到的目录、这个身份能用的模型中心模型（<服务>/<模型>）
 function modelOk(ctx, m) {
   if (CODEX_MODELS.has(m)) return true;
-  try { if (knownModel(m)) return true; } catch {}
+  try { if (knownModel(m, ctx)) return true; } catch {}
   try { return m.includes('/') && !!resolveHubModel(m, ctx); } catch { return false; }
 }
 
@@ -191,7 +195,11 @@ export const codexCollabDriver = {
   sessionCwd(ctx, sid) {
     const g = genOf(ctx, sid);
     if (g?.cwd) return g.cwd;
-    const pid = threadMeta(ctx?.codexHist, sid)?.projectId;
+    const meta = threadMeta(ctx?.codexHist, sid);
+    const pid = meta?.projectId;
+    if (pid === PROJECTLESS) {
+      try { return chatWorkspace(ctx, meta).path; } catch { return ''; }
+    }
     if (!pid || !ctx?.codexProjects) return '';
     try { return getProject(ctx.codexProjects, pid)?.path || ''; } catch { return ''; }
   },
@@ -203,6 +211,7 @@ export const codexCollabDriver = {
   exists(ctx, sid) {
     try { return ownsThread(ctx, sid); } catch { return false; }
   },
+  traces: (ctx, sid) => threadTraces(ctx, sid),
   available(ctx) { return !!ctx?.allowCodex && installed(); },
   // 同步、不发请求：这一轮在 gen 表里没收尾就是在跑
   state(ctx, sid) {
@@ -226,17 +235,18 @@ export const codexCollabDriver = {
   },
   // 可选的模型与档位（collab.agents 用）：各号拉到的 model/list 目录并成一张，一个都没拉到就用静态表；
   // 档位照厂商原名（Light / Medium / High / Extra High / Max / Ultra，id 是 low … ultra）。
-  // Codex 没有按难度的档位阶梯（没有 autoTier）：auto:<档> 由内核按默认模型 + 按难度取的档位开（collab/models.mjs）
-  models() {
+  models(ctx) {
     let list = null;
-    try { list = mergedModels(); } catch { list = null; }
+    try { list = mergedModels(ctx); } catch { list = null; }
     const models = list
       ? list.map((m) => ({ id: m.model, label: m.displayName || m.model, efforts: m.supportedReasoningEfforts.map((e) => e.effort), ...(m.isDefault ? { default: true } : {}) }))
       : (CAPABILITIES.codex.models || []).map((m) => ({ id: m.id, label: m.name || m.id, efforts: m.efforts || [], ...(m.id === CAPABILITIES.codex.defaults?.model ? { default: true } : {}) }));
     const efforts = (CAPABILITIES.codex.efforts || []).map((e) => ({ id: e.id, label: e.name || e.id }));
-    for (const id of knownEfforts()) if (!EFFORTS.has(id)) efforts.push({ id, label: titleCase(id) });
+    for (const id of knownEfforts(ctx)) if (!EFFORTS.has(id)) efforts.push({ id, label: titleCase(id) });
     return { models, efforts };
   },
+  // auto:<档>：子智能体调用策略的「发起新会话」范围开着才有落点，没开由内核按默认模型 + 按难度取的档位开（collab/models.mjs）
+  autoTier: codexAutoTier,
   // 模型 / 档位按 Codex 的口径认：认不出的丢掉（编排再按所选号的目录夹紧一次），在 note 里说一句
   normalize(ctx, { model, effort } = {}) {
     const out = {};
@@ -244,7 +254,7 @@ export const codexCollabDriver = {
     const m = typeof model === 'string' ? model.trim() : '';
     if (m) { if (m.length <= 300 && modelOk(ctx, m)) out.model = m; else notes.push(`model「${clip(m, 80)}」不是 Codex 认的模型，按默认模型开`); }
     const e = typeof effort === 'string' ? effort.trim() : '';
-    const efforts = knownEfforts();
+    const efforts = knownEfforts(ctx);
     if (e) { if (efforts.has(e)) out.effort = e; else notes.push(`effort「${clip(e, 40)}」不是 Codex 的档位（${[...efforts].join(' / ')}），按默认档位开`); }
     return { ...out, ...(notes.length ? { note: notes.join('；') + '。' } : {}) };
   },
@@ -252,7 +262,7 @@ export const codexCollabDriver = {
     try {
       const pr = spawnProject(ctx, req.project, req.cwd);
       if (pr.error) return { ok: false, code: pr.code || 'project', reason: pr.error };
-      const block = quotaReason(ctx);
+      const { reason: block, billed } = admit(ctx, { model: req.model || null });
       if (block) return { ok: false, code: 'quota', reason: block };
       const project = pr.project;
       const title = clip(String(req.title || '').trim(), 60);
@@ -271,7 +281,7 @@ export const codexCollabDriver = {
         message: relayText(req.text),
         sessionId: null, codexProject: project, attachments: [], attachmentMeta: [], ctx,
         ...(req.model ? { codexModel: req.model } : {}), ...(req.effort ? { codexEffort: req.effort } : {}),
-        family: req.family || null, titleHint: title || undefined,
+        family: req.family || null, titleHint: title || undefined, billed,
         turnOrigin: spawnOrigin(req),
         onGen: (g) => { gen = g; },
         onSession: (tid) => {
@@ -305,12 +315,13 @@ export const codexCollabDriver = {
       const g = genOf(ctx, sid);
       const running = !!(g && !g.done);
       // 空闲 = 这次会无头开一轮：成员先过额度
-      if (!running) { const block = quotaReason(ctx); if (block) return { ok: false, reason: block }; }
+      const pass = running ? {} : admit(ctx, { sid });
+      if (pass.reason) return { ok: false, reason: pass.reason };
       const src = sourceOf(text);
       const r = await deliverToCodex(ctx, sid, codexWording(String(text || '')), {
         ifBusy: opts?.ifBusy === 'queue' ? 'busy' : 'steer',
         family: opts?.family || null, from: Array.isArray(opts?.from) ? opts.from : null,
-        source: src, turnOrigin: deliverOrigin(src),
+        source: src, turnOrigin: deliverOrigin(src), billed: pass.billed === true,
       });
       if (r && r.ok) return { ok: true, how: r.how === 'inserted' ? 'inserted' : 'woke' };
       if (r && (r.busy || r.reason === 'busy')) return { ok: false, busy: true, reason: '那个 Codex 会话正在跑，这次没插进去' };
@@ -330,6 +341,7 @@ export const codexCollabDriver = {
   configure: configureCodex,
   actions: codexActions,
   pending: codexPending,
+  userOnlyPending: codexUserOnlyPending,
   apiHint: CODEX_API_HINT,
 };
 

@@ -6,10 +6,12 @@
 import { findGenBySession, getLiveGens } from '@bridge/core/runtime/gen.mjs';
 import { ID_RE } from '@bridge/core/jsonfile.mjs';
 import * as codexHist from './codex-history.mjs';
+import { PROJECTLESS } from './projectless.mjs';
 import * as codexProjects from './codex-projects.mjs';
 import { codexGenKey } from './agents/codex/gen.mjs';
 import { ownsThread } from './ownership.mjs';
-import { pendingOfGen, answerPlan } from './pending-cards.mjs';
+import { USER_ONLY_WAITING, userOnlyNote } from '@bridge/core/runtime/user-only.mjs';
+import { pendingOfGen, answerPlan, userOnlyWaiting } from './pending-cards.mjs';
 
 const LABEL = 'Codex';
 const TERMINAL = new Set(['done', 'error', 'interrupted']);
@@ -30,6 +32,7 @@ function needSid(ctx, kit, v) {
 
 // 在等人的卡（卡面、只能用户本人答的过滤、拼答复）在 pending-cards.mjs，协作驱动也用
 export { pendingOfGen, answerPlan };
+const userOnlyNoteOf = (ctx, gens) => userOnlyNote(gens.filter((g) => userOnlyWaiting(ctx, g)).map((g) => g.sessionId));
 
 function partialText(events, max = 2000) {
   let s = '';
@@ -56,7 +59,11 @@ function turnResult(ctx, sid, g) {
   if (interrupted || g.done) return { sessionId: sid, status: 'stopped', partial: interrupted?.result ? clip(interrupted.result, 2000) : partialText(g.events) };
   const pending = pendingOfGen(ctx, g);
   if (pending.length) return { sessionId: sid, status: 'needs_input', pending, partial: partialText(g.events), next: '用 chat.answer（agent:"codex"）回答，再 chat.wait 等结果' };
-  return { sessionId: sid, status: 'running', startedAt: g.startedAt || 0, partial: partialText(g.events), next: '稍后 chat.wait（agent:"codex"）继续等' };
+  const own = userOnlyWaiting(ctx, g);
+  return {
+    sessionId: sid, status: 'running', startedAt: g.startedAt || 0, partial: partialText(g.events),
+    ...(own ? { userOnlyPending: true } : {}), next: own ? `${USER_ONLY_WAITING}用户答完后再用 chat.wait（agent:"codex"）继续等` : '稍后 chat.wait（agent:"codex"）继续等',
+  };
 }
 
 /** 等这个会话当前这一轮。没有这一轮的记录返回 null。 */
@@ -156,13 +163,14 @@ async function send(ctx, args, env, kit) {
   const whenBusy = args.whenBusy || 'queue';
   let live = sid ? findGenBySession(key, sid) : null;
   if (live?.done) live = null;
+  const files = Array.isArray(args.attachments) && args.attachments.length ? { attachments: args.attachments.map(String).slice(0, 20) } : {};
   if (live && whenBusy === 'steer') {
-    const r = await kit.internalRequest(env.identity, 'POST', '/api/codex/thread/steer', { session: sid, text: args.message });
+    const r = await kit.internalRequest(env.identity, 'POST', '/api/codex/thread/steer', { session: sid, text: args.message, ...files });
     if (r.status !== 200) throw new kit.OpError(r.status === 409 ? 'conflict' : 'failed', kit.routeError(r));
     return (await waitCodexTurn(ctx, sid, args.wait || 0, env.signal)) || { sessionId: sid, status: 'running', note: '已插进正在跑的这一轮' };
   }
   if (live && whenBusy === 'queue') {
-    const r = await kit.internalRequest(env.identity, 'POST', '/api/codex/thread/queue/add', { session: sid, text: args.message });
+    const r = await kit.internalRequest(env.identity, 'POST', '/api/codex/thread/queue/add', { session: sid, text: args.message, ...files });
     if (r.status !== 200) throw new kit.OpError('failed', kit.routeError(r));
     return { sessionId: sid, status: 'queued', note: '这一轮结束后 Codex 自动接着跑这条', next: '之后 chat.wait（agent:"codex"）等结果' };
   }
@@ -173,14 +181,12 @@ async function send(ctx, args, env, kit) {
   const body = { message: args.message, agent: 'codex' };
   if (sid) body.sessionId = sid;
   else {
-    const pid = projectIdOf(ctx, kit, args.project);
-    if (!pid) throw new kit.OpError('bad_args', '新开 Codex 会话要给 project（Codex 项目 id 或文件夹绝对路径）', { hint: 'projects.list 看已有项目' });
-    body.codexProjectId = pid;
+    body.codexProjectId = projectIdOf(ctx, kit, args.project) || PROJECTLESS;
   }
   if (args.model) body.codexModel = args.model;
   if (args.effort) body.codexEffort = args.effort;
   if (args.account) body.codexAccount = args.account;
-  if (Array.isArray(args.attachments) && args.attachments.length) body.attachments = args.attachments.map(String).slice(0, 20);
+  Object.assign(body, files);
   const r = await kit.internalRequest(env.identity, 'POST', '/api/chat', body, {
     until: (ev) => ev.type === 'session' || TERMINAL.has(ev.type), timeoutMs: 90_000,
   });
@@ -211,8 +217,8 @@ async function wait(ctx, args, env, kit) {
 
 async function pending(ctx, args, env, kit) {
   const live = liveMap(ctx);
-  if (args.sessionId) return { pending: pendingOfGen(ctx, live.get(needSid(ctx, kit, args.sessionId))) };
-  return { pending: [...live.values()].flatMap((g) => pendingOfGen(ctx, g)) };
+  const gens = args.sessionId ? [live.get(needSid(ctx, kit, args.sessionId))] : [...live.values()];
+  return { pending: gens.flatMap((g) => pendingOfGen(ctx, g)), ...userOnlyNoteOf(ctx, gens) };
 }
 
 async function answer(ctx, args, env, kit) {
@@ -235,7 +241,7 @@ function overview(ctx) {
     running.push({ sessionId: g.sessionId, startedAt: g.startedAt || 0, prompt: String(g.userText || '').slice(0, 200) });
     for (const p of pendingOfGen(ctx, g)) waiting.push({ id: p.id, sessionId: p.sessionId, kind: p.kind, summary: p.title || p.message || p.questions?.[0]?.question || '' });
   }
-  return { agent: 'codex', label: LABEL, running, pending: waiting };
+  return { agent: 'codex', label: LABEL, running, pending: waiting, ...userOnlyNoteOf(ctx, getLiveGens(keyOf(ctx))) };
 }
 
 export const codexAgentOps = { list, search, read, send, wait, pending, answer, overview };

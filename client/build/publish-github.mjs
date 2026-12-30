@@ -138,7 +138,7 @@ const moduleRows = assets.filter((a) => a.id).map((a) => `| \`${a.meta.file}\` |
 const notes = [
   latest.notes || '',
   '',
-  '**Windows**: run `' + latest.file + '`. Optional modules: download the matching package below and install it under **Settings → Extensions → Modules**. Packages must come from this same release.',
+  '**Windows**: run `' + latest.file + '`. Optional modules: download the matching package below and install it under **Settings → Manage plugins** (**Upload offline package**). Packages must come from this same release.',
   '',
   '| Module package | Size |',
   '|---|---|',

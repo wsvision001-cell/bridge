@@ -1,7 +1,7 @@
 // 工作记录写成人话：时长、收起后那一行、合并的「查看了」、bridge 工具与 MCP、子智能体、审批后缀、
 // 生成的媒体、自动审查、换号。只出字和小结构，不碰 DOM（组件照着画；有单测）。
 
-import { t, isEn } from '../../i18n.js';
+import { t, tr, isEn } from '../../i18n.js';
 import { sessionLookup, spawnedSession } from '../../collabRelay.js';
 
 const sep = () => (isEn() ? ', ' : '，');
@@ -57,7 +57,11 @@ export function summaryLine(status, sum) {
   if (status === 'stopped') { parts.push(t('已停止')); if (dur) parts.push(t('用时 {d}', { d: dur })); }
   else if (status === 'error') { parts.push(t('发生错误')); if (dur) parts.push(t('用时 {d}', { d: dur })); }
   else if (dur) parts.push(t('用时 {d}', { d: dur }));
+  if (sum.moved) parts.push(movedText(sum.moved));
+  if (sum.compacted) parts.push(t('已压缩上下文'));
   if (sum.commands) parts.push(t('{n} 条命令', { n: sum.commands }));
+  if (sum.tools) parts.push(t('{n} 次工具调用', { n: sum.tools }));
+  if (sum.agents) parts.push(t('{n} 个子智能体', { n: sum.agents }));
   if (sum.files.length) parts.push(t('已更改 {n} 个文件', { n: sum.files.length }));
   else if (!sum.commands && sum.explored) parts.push(t('已查看 {n} 个文件', { n: sum.explored }));
   if (!parts.length) parts.push(t('工作记录'));
@@ -247,6 +251,8 @@ export function toolView(row) {
       return Object.assign(v, { ico: 'pr', verb: t('已处理拉取请求'), obj: clip(a.title || a.number || tool, 60) });
     case 'sessions':
       return Object.assign(v, { ico: 'msg', verb: t('已联系其他会话'), obj: clip(a.title || a.name || a.session || a.to || tool, 60) });
+    case 'agents':   // 查得到是哪一个的画成子智能体那一行；到这里的没派成，或者记录已随原对话删掉
+      return Object.assign(v, { ico: 'bolt', verb: row.status === 'fail' ? t('子智能体启动失败') : t('已启动子智能体'), obj: clip(a.task_name || a.model, 60) });
     case 'project':
       return Object.assign(v, { ico: 'folder', verb: t('已查看项目'), obj: clip(a.name || a.path || tool, 60) });
     case 'plugins':
@@ -291,6 +297,27 @@ export function mediaCount(row) {
 
 /* ---------------- 子智能体 ---------------- */
 
+/**
+ * 显示名。新版 Codex 派生时由模型起一个任务名，记在路径末段（/root/iris_review → iris_review）；老版本没有路径，
+ * 用 Codex 随机给的昵称。/root 是主智能体自己（子智能体给它发消息时会出现）。
+ */
+export function agentName(a) {
+  if (a?.path === '/root') return t('主智能体');
+  return String(a?.path || '').split('/').filter(Boolean).pop() || a?.nick || a?.role || t('子智能体');
+}
+
+/** 记录里的一条子智能体活动 → { verb, obj }。 */
+export function agentLine(row) {
+  if (!row.act) return { verb: agentVerb(row.tool), obj: firstLine(row.prompt, 120) };
+  const obj = row.paths.map((path) => agentName({ path })).join(t('、'));
+  switch (row.act) {
+    case 'interacted': return { verb: row.paths.every((p) => p === '/root') ? t('已发送消息给') : t('已向子智能体发送消息'), obj };
+    case 'interrupted': return { verb: t('已中断子智能体'), obj };
+    case 'completed': return { verb: t('子智能体已完成'), obj };
+    default: return { verb: t('已启动子智能体'), obj };
+  }
+}
+
 export function agentVerb(tool) {
   const k = String(tool || '').replace(/[_-]/g, '').toLowerCase();
   if (k === 'sendinput' || k === 'send') return t('已向子智能体发送消息');
@@ -314,11 +341,50 @@ export function reviewOf(review) {
 
 /* ---------------- 换号 ---------------- */
 
-/** 额度用完时能换到哪个号：没停用、登录好了、不在冷却、不是刚撞线的那个。先按号池里的顺序。 */
-export function pickAccount(pool, fromId, now = Date.now()) {
-  const list = Array.isArray(pool?.accounts) ? pool.accounts : [];
-  return list.find((a) => a && a.id && a.id !== fromId && a.id !== 'hub' && !a.disabled && !a.pending && a.loggedIn !== false
-    && !(a.cooling && (!a.cooling.until || toMs(a.cooling.until) > now))) || null;
+/**
+ * 额度用完、登录失效、原账号不能用了时能换到哪个号：没停用、没冻结、登录好了、不在冷却、不是出问题的那个。
+ * 当前账号优先（用户多半刚手动切过去），再按号池里的顺序。本机登录的那份可能和池里某个号是同一个 ChatGPT 账号，额度是同一份：
+ * 其中一份用尽了，另一份也不给；因为别的原因（登录失效、停用）换的，和原账号相同的那份排最后。quota = 是因为额度用尽。
+ * 进沙箱的成员（pool.boxed）名单里有服务器的也有他自己的：先在同一边找，这一边没有了才给另一边，按钮上写明换到谁的。
+ */
+export function pickAccount(pool, fromId, now = Date.now(), { quota = false } = {}) {
+  const list = Array.isArray(pool?.accounts) ? pool.accounts : [], cold = (c) => !!c && (!c.until || toMs(c.until) > now);
+  const fit = list.filter((a) => a && a.id && a.id !== fromId && a.id !== 'hub' && !a.disabled && !a.pending && !a.frozen && a.loggedIn !== false && !cold(a.cooling));
+  const from = list.find((a) => a?.id === fromId);
+  if (!pool?.boxed) {
+    const twin = (a) => (from?.sameAsLocal ? a.id === 'local' : fromId === 'local' && !!a.sameAsLocal);
+    const out = (a) => !!a && cold(a.cooling) && a.cooling.reason !== 'auth', local = list.find((a) => a?.id === 'local');
+    const live = fit.filter((a) => !(a.id === 'local' ? list.some((b) => b?.sameAsLocal && out(b)) : a.sameAsLocal && out(local))), rest = live.filter((a) => !twin(a));
+    return rest.find((a) => a.id === pool?.activeId) || rest[0] || (quota ? null : live[0]) || null;
+  }
+  const own = !!from?.own, ok = fit.filter((a) => !cold(a.limits?.cooling));
+  // 从模型中心出来（fromId 是 hub）：不属于哪一边，用他选着的那个，不能替他挑到服务器的账号上
+  return (fromId === 'hub' && ok.find((a) => a.id === pool.activeId)) || ok.find((a) => !!a.own === own) || ok[0] || null;
+}
+
+/** 收起那一行里带的半句：成员这一轮换到了谁的账号上 */
+const movedText = (d) => {
+  if (d.back) return d.back === 'shared' ? t('已恢复使用服务器账号') : t('已恢复使用自己的账号');
+  const side = d.crossed || d.chose;
+  return side === 'shared' ? t('已改用服务器账号') : side === 'own' ? t('已改用自己的账号') : t('已切换账号');
+};
+/** 换号那一行。成员换了边的写清从谁的换到谁的，因为什么；自己的账号之间换的只写原因 @param {any} d @param {string} to */
+export function switchText(d, to) {
+  if (d?.reason === 'member') {
+    const reason = tr(d.because || ''), name = tr(d.label || '');
+    if (d.crossed === 'shared') return t('自己的账号不可用（{reason}），已改用服务器账号', { reason });
+    if (d.crossed === 'own') return t('服务器账号不可用（{reason}），已改用自己的账号「{name}」', { reason, name });
+    if (d.back) return d.back === 'shared' ? t('已恢复使用服务器账号') : t('已恢复使用自己的账号「{name}」', { name });
+    if (d.chose) return d.chose === 'shared' ? t('已改用服务器账号') : t('已改用自己的账号「{name}」', { name });
+    const where = d.own ? name : to;
+    return reason ? t('{reason}，已切换至「{to}」继续运行', { reason, to: where }) : t('已切换至「{to}」继续运行', { to: where });
+  }
+  if (!to) return d?.reason === 'rate-limit' ? t('额度已用尽，已切换账号继续运行') : d?.reason === 'auth' ? t('原账号登录已失效，已切换账号继续运行') : t('已切换账号继续运行');
+  if (d?.reason === 'rate-limit' || !d?.reason) return t('额度已用尽，已切换至 {to} 继续运行', { to });
+  if (d.reason === 'frozen') return t('原账号已被冻结，已切换至 {to} 继续运行', { to });
+  if (d.reason === 'removed') return t('原账号已被移除，已切换至 {to} 继续运行', { to });
+  if (d.reason === 'auth') return t('原账号登录已失效，已切换至 {to} 继续运行', { to });
+  return t('已切换至 {to} 继续运行', { to });
 }
 
 const toMs = (v) => {
@@ -376,6 +442,27 @@ export function inlinePaths(rows) {
     if (r?.kind === 'image' && r.gen && r.path) { out.add(pathKey(r.path)); continue; }
     const mk = mediaKindOf(r);
     if (mk && r.status === 'ok' && !mediaFromText(mk, r.text).length) for (const p of mediaPaths(r.text)) out.add(pathKey(p));
+  }
+  return out;
+}
+
+/**
+ * paths（附件的绝对路径）里，哪些已经在回答正文里用 ![说明](本机路径) 摆出来了，返回 pathKey 的集合。
+ * 正文多写相对项目根的路径，按路径结尾对；对上不止一个就都留着，宁可重复也不藏掉没显示的。paths 只传图片：别的文件在正文里显示不出来。
+ */
+export function answerShows(text, paths) {
+  const all = (paths || []).map(pathKey);
+  const out = new Set();
+  // 代码块、行内代码里的写法不会渲染成图片
+  const src = String(text || '').replace(/^ {0,3}(```|~~~)[\s\S]*?^ {0,3}\1.*$/gm, '').replace(/`[^`\n]*`/g, '');
+  for (const m of src.matchAll(/!\[[^\]]*\]\(\s*(?:<([^>\n]+)>|((?:[^()\s]|\([^()\s]*\))+))(?:\s+"[^"]*")?\s*\)/g)) {
+    let p = m[1] || m[2];
+    if (/^(?!file:)[a-z][a-z0-9+.-]+:/i.test(p)) continue;
+    try { p = decodeURIComponent(p); } catch {}
+    p = pathKey(p).replace(/^file:\/*/, '').replace(/^(?:\.\/)+/, '');
+    if (!p || p.startsWith('../')) continue;
+    const hits = all.includes(p) ? [p] : all.filter((k) => k.endsWith(p.startsWith('/') ? p : '/' + p));
+    if (new Set(hits).size === 1) out.add(hits[0]);
   }
   return out;
 }

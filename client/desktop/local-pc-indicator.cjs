@@ -17,17 +17,66 @@ const path = require('node:path');
 const indicatorWindow = require('./platform/indicator-window.cjs');
 
 const PILL_W = 680, PILL_H = 64;   // 状态条窗口（DIP）：胶囊居中、四周留阴影；透明处鼠标穿透
+const DEFAULT_IDLE_DESTROY_MS = 30_000;   // 隐藏后连续闲置 30 秒自动销毁窗口，释放多屏透明渲染进程与显存表面
 
-function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log = () => {}, captureVisible = false }) {
+function createLocalPcIndicator({
+  BrowserWindow,
+  screen,
+  ipcMain,
+  preload,
+  log = () => {},
+  captureVisible = false,
+  idleDestroyMs = DEFAULT_IDLE_DESTROY_MS,
+}) {
   const pills = new Map();       // variant('local'|'remote') → { win, ready, queue, state }
   let overlays = new Map();      // displayId → { win, ready, queue, bounds }
   let overlayWanted = false;
   let overlayState = { active: false, glow: false, tag: 'Claude' };
   let pointerDisplay = null;
   let hideTimers = new Map();
+  let pillIdleTimers = new Map();
+  let overlayIdleTimer = null;
 
   const alive = (w) => w && !w.isDestroyed();
   const protect = (w) => { if (!captureVisible) { try { w.setContentProtection(true); } catch {} } };
+  const setThrottled = (w, throttled) => {
+    try { if (alive(w)) w.webContents?.setBackgroundThrottling?.(Boolean(throttled)); } catch {}
+  };
+
+  function cancelOverlayIdleDestroy() {
+    if (overlayIdleTimer) { clearTimeout(overlayIdleTimer); overlayIdleTimer = null; }
+  }
+  function scheduleOverlayIdleDestroy() {
+    cancelOverlayIdleDestroy();
+    if (!(idleDestroyMs > 0) || !overlays.size) return;
+    overlayIdleTimer = setTimeout(() => {
+      overlayIdleTimer = null;
+      if (overlayWanted) return;
+      for (const o of overlays.values()) { try { if (alive(o.win)) o.win.destroy(); } catch {} }
+      overlays.clear();
+    }, idleDestroyMs);
+    overlayIdleTimer.unref?.();
+  }
+  function cancelPillIdleDestroy(variant) {
+    const t = pillIdleTimers.get(variant);
+    if (t) { clearTimeout(t); pillIdleTimers.delete(variant); }
+  }
+  function schedulePillIdleDestroy(variant) {
+    cancelPillIdleDestroy(variant);
+    if (!(idleDestroyMs > 0)) return;
+    const entry = pills.get(variant);
+    if (!entry || !alive(entry.win)) return;
+    const timer = setTimeout(() => {
+      pillIdleTimers.delete(variant);
+      const cur = pills.get(variant);
+      if (cur && alive(cur.win) && !cur.win.isVisible()) {
+        try { cur.win.destroy(); } catch {}
+        pills.delete(variant);
+      }
+    }, idleDestroyMs);
+    timer.unref?.();
+    pillIdleTimers.set(variant, timer);
+  }
 
   function send(entry, payload) {
     if (!entry || !alive(entry.win)) return;
@@ -60,7 +109,7 @@ function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log =
       resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false,
       skipTaskbar: true, alwaysOnTop: true, focusable: false, show: false, ...indicatorWindow.extraOptions(),
       title: variant === 'remote' ? 'bridge-local-pc-banner-remote' : 'bridge-local-pc-banner',
-      webPreferences: { preload, contextIsolation: true, nodeIntegration: false },
+      webPreferences: { preload, contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false, backgroundThrottling: false },
     });
     indicatorWindow.pinOnTop(win);
     win.setIgnoreMouseEvents(true, { forward: true });
@@ -107,7 +156,7 @@ function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log =
         ...d.bounds, transparent: true, backgroundColor: '#00000000', frame: false, thickFrame: false, hasShadow: false, roundedCorners: false,
         resizable: false, movable: false, minimizable: false, maximizable: false, fullscreenable: false, enableLargerThanScreen: true,
         skipTaskbar: true, alwaysOnTop: true, focusable: false, show: false, title: 'bridge-local-pc-overlay', ...indicatorWindow.extraOptions(),
-        webPreferences: { preload, contextIsolation: true, nodeIntegration: false },
+        webPreferences: { preload, contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false, backgroundThrottling: false },
       });
       indicatorWindow.pinOnTop(win);
       win.setIgnoreMouseEvents(true);
@@ -146,7 +195,7 @@ function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log =
   }
   const overlayOf = (id) => overlays.get(id);
 
-  // 覆盖层淡出后藏起（藏而不毁）；状态条不动
+  // 覆盖层淡出后藏起并开启后台节流；连续闲置超时后彻底销毁释放渲染进程
   function dropOverlays() {
     if (!overlayWanted) return;
     overlayWanted = false;
@@ -154,26 +203,36 @@ function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log =
     for (const o of overlays.values()) send(o, { type: 'state', ...overlayState });
     pointerDisplay = null;
     setTimeout(() => {
-      if (!overlayWanted) for (const o of overlays.values()) { try { o.win.hide(); } catch {} }
-    }, 260);
+      if (!overlayWanted) {
+        for (const o of overlays.values()) {
+          try { o.win.hide(); } catch {}
+          setThrottled(o.win, true);
+        }
+        scheduleOverlayIdleDestroy();
+      }
+    }, 260).unref?.();
   }
 
   // overlay:false＝只亮状态条、不铺全屏覆盖层（边缘微光 / Claude 指针只属于桌面操作；浏览器、文件、终端不描屏幕）
   function show({ variant = 'local', overlay = true, ...state }) {
     clearTimeout(hideTimers.get(variant));
     hideTimers.delete(variant);
+    cancelPillIdleDestroy(variant);
     const entry = ensurePill(variant);
+    setThrottled(entry.win, false);
     const next = { type: 'state', variant, ...state };
     if (JSON.stringify(entry.state) !== JSON.stringify(next)) { entry.state = next; send(entry, next); }
     if (entry.ready && !entry.win.isVisible()) { try { entry.win.showInactive(); entry.win.moveTop(); } catch {} }
     if (variant === 'local' && !overlay) dropOverlays();
     else if (variant === 'local') {
+      cancelOverlayIdleDestroy();
       overlayWanted = true;
       const os = { type: 'state', active: true, glow: state.mode === 'control', tag: state.tag || 'Claude' };
       const changed = JSON.stringify(os) !== JSON.stringify({ type: 'state', ...overlayState });
       overlayState = { active: os.active, glow: os.glow, tag: os.tag };
       buildOverlays();
       for (const o of overlays.values()) {
+        setThrottled(o.win, false);
         if (changed) send(o, os);
         if (o.ready && !o.win.isVisible()) { try { o.win.showInactive(); o.win.setBounds(o.bounds); } catch {} }
       }
@@ -188,7 +247,7 @@ function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log =
     send(entry, { type: 'action', text });
   }
 
-  // 淡出后再藏窗口；藏而不毁，下次秒出（隐藏的窗口不在可见窗口表里，不影响执行层）
+  // 淡出后再藏窗口并节流；短时间复用秒出，长时间闲置自动销毁归还内存
   function hide(variant = 'local') {
     const entry = pills.get(variant);
     if (entry) send(entry, { type: 'hide' });
@@ -199,15 +258,25 @@ function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log =
       pointerDisplay = null;
     }
     clearTimeout(hideTimers.get(variant));
-    hideTimers.set(variant, setTimeout(() => {
+    const timer = setTimeout(() => {
       hideTimers.delete(variant);
       if (entry && alive(entry.win)) {
         try { entry.win.hide(); } catch {}
+        setThrottled(entry.win, true);
         entry.state = null;
         send(entry, { type: 'reset' });
+        schedulePillIdleDestroy(variant);
       }
-      if (variant === 'local' && !overlayWanted) for (const o of overlays.values()) { try { o.win.hide(); } catch {} }
-    }, 260));
+      if (variant === 'local' && !overlayWanted) {
+        for (const o of overlays.values()) {
+          try { o.win.hide(); } catch {}
+          setThrottled(o.win, true);
+        }
+        scheduleOverlayIdleDestroy();
+      }
+    }, 260);
+    timer.unref?.();
+    hideTimers.set(variant, timer);
   }
 
   // 执行层的实时事件（物理像素）→ 对应屏幕的覆盖层；label＝控件高亮旁的说明（「切换『同意』」），由 main 按动作翻好
@@ -258,6 +327,10 @@ function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log =
 
   function dispose() {
     for (const t of hideTimers.values()) clearTimeout(t);
+    hideTimers.clear();
+    for (const t of pillIdleTimers.values()) clearTimeout(t);
+    pillIdleTimers.clear();
+    cancelOverlayIdleDestroy();
     for (const e of [...pills.values(), ...overlays.values()]) { try { e.win.destroy(); } catch {} }
     pills.clear(); overlays.clear();
     screen.removeListener('display-added', onDisplays);
@@ -265,7 +338,15 @@ function createLocalPcIndicator({ BrowserWindow, screen, ipcMain, preload, log =
     screen.removeListener('display-metrics-changed', onDisplays);
   }
 
-  return { show, hide, setAction, event, guard, dispose };
+  return {
+    show,
+    hide,
+    setAction,
+    event,
+    guard,
+    dispose,
+    stats: () => ({ pills: pills.size, overlays: overlays.size }),
+  };
 }
 
 module.exports = { createLocalPcIndicator, PILL_W, PILL_H };

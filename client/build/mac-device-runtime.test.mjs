@@ -6,7 +6,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { computeClosure, scanImports, stripComments, parseManifest, formatManifest, forbiddenReason, globMatch, FORBIDDEN, MANIFEST_PATH, ENTRIES, REPO_ROOT } from './mac-device-runtime.mjs';
+import { pathToFileURL } from 'node:url';
+import { computeClosure, scanImports, stripComments, parseManifest, formatManifest, forbiddenReason, globMatch, FORBIDDEN, MANIFEST_PATH, STUB_ROOT, STUBS, ENTRIES, REPO_ROOT } from './mac-device-runtime.mjs';
 
 // 用内存里的假 src 目录测失败路径，不依赖真实源码长什么样
 const fakeSrc = (files) => ({
@@ -188,4 +189,29 @@ test('stage-mac.sh 的 src_forbidden / manifest_line_problem 实跑（有 bash �
     if (okLines.includes(line)) assert.equal(got[i], '[]', `${line} 应当合规`);
     else assert.notEqual(got[i], '[]', `${line} 应当被拒`);
   });
+});
+
+test('mac-stubs 构建期桩：无外部依赖、覆盖 claude-browser.mjs 对 member-box.mjs 的全部导入且 stage-mac.sh 优先拷贝', async () => {
+  assert.ok(STUBS.includes('runtime/member-box.mjs'));
+  for (const rel of STUBS) {
+    const stubPath = path.join(STUB_ROOT, ...rel.split('/'));
+    assert.ok(fs.existsSync(stubPath), `缺少桩文件：${rel}`);
+    const { specs, dynamic } = scanImports(fs.readFileSync(stubPath, 'utf8'));
+    assert.deepEqual(specs, [], `桩文件不应有外部 import：${rel}`);
+    assert.deepEqual(dynamic, [], `桩文件不应有动态 import：${rel}`);
+  }
+  const cbSrc = fs.readFileSync(path.join(REPO_ROOT, 'src', 'runtime', 'claude-browser.mjs'), 'utf8');
+  const m = cbSrc.match(/import\s+\{([^}]+)\}\s+from\s+['"]\.\/member-box\.mjs['"]/);
+  assert.ok(m, 'claude-browser.mjs 未找到 member-box.mjs 具名导入');
+  const names = m[1].split(',').map((s) => s.trim().split(/\s+as\s+/)[0]).filter(Boolean);
+  const stubMod = await import(pathToFileURL(path.join(STUB_ROOT, 'runtime', 'member-box.mjs')).href);
+  for (const n of names) assert.equal(typeof stubMod[n], 'function', `member-box 桩缺少导出函数：${n}`);
+  assert.equal(stubMod.boxed(''), '');
+  assert.equal(await stubMod.readyBox('x'), null);
+  assert.equal(stubMod.inboundPort(null, 'browser'), 0);
+  assert.throws(() => stubMod.memberSpawn('x', 'cmd', []), /unavailable/);
+  assert.doesNotThrow(() => stubMod.releaseInbound(null, 'browser'));
+
+  const stageText = fs.readFileSync(STAGE_SH, 'utf8');
+  assert.match(stageText, /mac-stubs\/\$rel/);
 });

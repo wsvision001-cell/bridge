@@ -22,7 +22,7 @@ const P = await import('../runtime/session-proposals.mjs');
 P._setAutoMax(4);
 const { pendingQuestions } = await import('../runtime/questions.mjs');
 const { setQueueReplayer } = await import('../runtime/claude-queue.mjs');
-const { tryStartGen, findGenBySession } = await import('../runtime/gen.mjs');
+const { tryStartGen, findGenBySession, isBackgroundSession, markBackgroundSession, clearBackgroundSession } = await import('../runtime/gen.mjs');
 const S = await import('../runtime/claude-settings.mjs');
 const { listWorktrees } = await import('../claude-worktrees.mjs');
 
@@ -91,6 +91,26 @@ test('ask：offer 只带 title → 卡片阻塞等答；选「新会话」后带
   assert.ok(done.child);
   assert.equal(ev('family_link').at(-1).task, o.taskId);
   assert.equal(F.familyLink(ctx, done.child).task, o.taskId);
+});
+
+test('父会话在后台：用户在卡上点过「新会话」的按普通会话开；没人点、助手自己开的跟着在后台', async () => {
+  const brief = { prompt: '修 `login.svelte` 里的错别字', background: BG };
+  let srv = setup('ask');
+  markBackgroundSession(PARENT);
+  try {
+    const p = call(srv, 'start_session', { initiation: 'offer', title: '修登录页错别字' });
+    const o = await answerOffer('new_session');
+    await p;
+    await call(srv, 'start_session', { proposal_id: o.taskId, ...brief });
+    assert.equal(isBackgroundSession(P.getProposal(ctx, o.taskId).child), false, '用户亲手点的');
+    srv = setup('direct');
+    markBackgroundSession(PARENT);
+    const r = await call(srv, 'start_session', { initiation: 'own_initiative', title: '另一件', tldr: '顺手看到的', ...brief });
+    const child = /id: ([0-9a-f-]{36})/.exec(text(r))?.[1];
+    assert.ok(child, text(r));
+    assert.equal(isBackgroundSession(child), true, '助手自己开的');
+    clearBackgroundSession(child);
+  } finally { clearBackgroundSession(PARENT); }
 });
 
 test('ask：在这里做 / 不再询问 / 用户发了新消息 / 超时之外的撤回', async () => {
@@ -881,7 +901,7 @@ test('list_sessions 多两段（有往来的会话、协作空间里这个工作
   // 发给自己开的子会话：四家同一份文案，说清之后收到的是它的汇报（不许诺对方会回消息）
   await call(srv, 'start_session', { initiation: 'user_asked', title: '子会话', name: 'kid', prompt: 'p', background: BG });
   const plainSend = text(await call(srv, 'send_message', { to: 'kid', message: '补一句' }));
-  assert.match(plainSend, /^对方正在收尾，消息排在它的收件箱里，这一轮一结束就送到。（调用号 call_[0-9a-f]{8}，to 也可以写它）它这一轮结束时你会收到它的汇报，不用轮询。$/);
+  assert.match(plainSend, /^还没送到：对方这一轮正在收尾（通常几秒），消息排在它的收件箱里，收完就送。（调用号 call_[0-9a-f]{8}，to 也可以写它）它这一轮结束时你会收到它的汇报，不用轮询。$/);
   let ls = text(await call(srv, 'list_sessions', {}));
   assert.doesNotMatch(ls, /有过往来的会话|这个工作空间里在跑的/);
   // 和一个 Antigravity 会话有过往来（跨 agent 的调用台账）
@@ -902,6 +922,31 @@ test('list_sessions 多两段（有往来的会话、协作空间里这个工作
   assert.match(msg, /你那边读到第几节了/);
   // 协作空间里的 Claude ⇄ Claude 同样给调用号
   assert.match(text(await call(srv, 'send_message', { to: 'kid', message: '再补一句' })), /调用号 call_/);
+  space(false);
+});
+
+test('list_sessions：停在等用户的卡片上的会话写明在等什么、怎么处理，不写成只是在干活——相关会话与这个工作空间在跑的两段都是', async (t) => {
+  const RUN = uid(79);
+  let need = { kind: 'permission', text: '允许运行命令？', tool: 'Shell', obj: 'npm test' }, step = null;
+  const agy = fakeDriver('agy', 'Antigravity', { cwdOf: () => ctx.cwd, runs: () => [{ sessionId: RUN, title: '跑测试', cwd: ctx.cwd, startedAt: 1, state: 'running', need, step }] });
+  agy.state = () => 'working';
+  t.after(withDrivers([agy]));
+  const srv = setup('ask', { agents: ['claude', 'agy'] });
+  space(true);
+  const inSpace = () => call(srv, 'list_sessions', {}).then(text);
+  let ls = await inSpace();
+  assert.match(ls, new RegExp(`agy:${RUN}[^\\n]*等待批准：允许运行命令？ — Shell：npm test`));
+  F.addLink(ctx, RUN, { parent: PARENT, title: '跑测试', name: 'run-tests', agent: 'agy' });
+  ls = await inSpace();
+  assert.match(ls, new RegExp(`id: ${RUN}[^\\n]*等待批准：允许运行命令？[^\\n]*manage_session`));
+  need = { ...need, userOnly: true };
+  step = { kind: 'tool', text: 'Shell：npm test', at: 1 };
+  assert.doesNotMatch(text(await call(srv, 'read_session', { to: 'agy:' + RUN })), /npm test/, '最近一步就是等批的那次调用，一样不写');
+  ls = await inSpace();
+  assert.match(ls, new RegExp(`id: ${RUN}[^\\n]*等待用户本人处理[^\\n]*请提醒用户打开该会话处理`));
+  assert.doesNotMatch(ls, /允许运行命令|npm test/, '只能用户本人答的卡不写内容');
+  need = null;
+  assert.doesNotMatch(await inSpace(), /等待批准|等待用户本人/);
   space(false);
 });
 
@@ -1091,6 +1136,24 @@ test('configure_session：改相关会话的模型 / 档位——没在跑记进
   assert.equal(chatPrefsFor(ctx, kid).effort, 'max');
   // list_sessions 看得到它眼下的模型 / 档位
   assert.match(text(await call(srv, 'list_sessions', {})), /Fable 5\.2 · max/);
+  // 停在一张卡上的子会话：普通卡说能替它答，只剩「仅限本人」的卡就说清替不了、要提醒用户
+  {
+    const { sessionQuestions } = await import('../runtime/questions.mjs');
+    const { setCurrentGen, clearCurrentGenIfMatches } = await import('../runtime/gen.mjs');
+    const kg = { sessionId: kid, events: [], subscribers: new Set(), done: false, startedAt: 1, abort: new AbortController() };
+    setCurrentGen(ctx.key, kg);
+    ctx.agents = ['claude'];   // 卡片从 Claude 驱动的在跑表里读，要这个身份用得了 Claude
+    try {
+      sessionQuestions.set(kid, { qid: 'own', kind: 'permission', ownerKey: ctx.key, questions: [{ question: '跑 deploy 吗' }], userOnly: true });
+      let l = text(await call(srv, 'list_sessions', {}));
+      assert.match(l, /等待用户本人处理（助手无法代答）（处理之前它不会继续，也不会汇报；请提醒用户打开该会话处理）/);
+      assert.doesNotMatch(l, /替它作答|deploy/);
+      sessionQuestions.delete(kid, 'own');
+      sessionQuestions.set(kid, { qid: 'any', kind: 'permission', ownerKey: ctx.key, questions: [{ question: '跑 test 吗' }] });
+      l = text(await call(srv, 'list_sessions', {}));
+      assert.match(l, /等待批准：跑 test 吗（处理之前它不会继续，也不会汇报；看完整的卡片或替它作答用 manage_session）/);
+    } finally { sessionQuestions.delete(kid); clearCurrentGenIfMatches(ctx.key, kg); }
+  }
   // 在跑：当场换（同一进程 setModel + applyFlagSettings）
   const calls = [];
   const off = bindModelControl(ctx.key, kid, { busy: () => true, canRetune: () => true, retune: async (m, eo) => { calls.push([m, eo]); return { ok: true }; }, prefs: () => {} });

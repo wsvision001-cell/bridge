@@ -21,6 +21,7 @@ export const codex = $state({
   // —— 输入栏 ——
   model: '',
   effort: '',
+  ultra: false,           // 独立勾选，原生 Ultra 仍记在 effort
   speed: 'standard',      // 想要的速度档 'standard' | 'fast' | 'ultrafast'（显示与发送的是型号上生效的档，见 lib/speedTier.js）
   perm: '',                // 'ask' | 'auto' | 'full'（'' = 跟随设置里这个身份的默认档）
   plan: false,             // 计划模式（Shift+Tab）
@@ -31,7 +32,10 @@ export const codex = $state({
   models: null,            // GET /api/codex/models 原样
   settings: null,          // GET /api/codex/settings 的 effective
   // —— 视图 ——
-  view: 'threads',         // 窄栏：threads | tasks | plugins | library
+  view: 'threads',         // 窄栏：threads | inbox | timeline | search
+  jump: null,
+  returnView: null,
+  seen: {},
   sideOpen: true,          // 桌面侧栏
   drawer: false,           // 手机抽屉
   search: '',              // 侧栏搜索
@@ -48,14 +52,18 @@ export function blankThread(id, patch = {}) {
     loading: false,
     error: '',
     cursor: null,            // 更早的轮（thread/turns 的 nextCursor）
-    ask: null,               // 待你决定的审批 / 提问（SSE 的 perm_request / question 原样，带 kind）
+    asks: [],                // 全部待你决定的，先来的在前（store/asks.js）
+    ask: null,               // 其中第一张，界面摆的就是它； 待你决定的审批 / 提问（SSE 的 perm_request / question 原样，带 kind）
     queue: [],               // 排队的消息 [{ id, text }]
     ctx: null,               // 上下文用量 { used, total, pct }
     last: null,              // 上一轮实际用的 { model, effort, serviceTier, sandbox, approvalPolicy }
+    pendingSelection: null,   // 手动为下一轮选的档，历史和当前轮重放都不能覆盖
     accountId: '',
     projectId: '',
+    workspacePath: '',
     title: '',
     running: false,
+    missed: '',              // 为它补读过一次历史的那一轮（store/sync.js）
     ...patch,
   };
 }

@@ -6,25 +6,30 @@ import { pipeline } from 'node:stream';
 import path from 'node:path';
 import { readBody } from '@bridge/core/runtime/body.mjs';
 import { requireCtx } from '@bridge/core/runtime/identity.mjs';
+import { USER_ONLY_CODE, assistantCaller, refuseUserOnly } from '@bridge/core/runtime/user-only.mjs';
+import { boxed } from '@bridge/core/runtime/member-box.mjs';
 import { tagSessions } from '@bridge/core/collab/list-tags.mjs';
 import { writeSseHeaders } from '@bridge/core/runtime/sse.mjs';
 import {
   getCurrentGen, getLiveGens, findGenBySession, genWrite, genSubscribe,
 } from '@bridge/core/runtime/gen.mjs';
 import { isPathInside, streamFile } from '@bridge/core/runtime/http-file.mjs';
+import { sendJson as sendBigJson } from '@bridge/core/routes/static-compress.mjs';
 import { isHtmlFile, respondHtmlSite } from '@bridge/core/runtime/html-site.mjs';
 import { refreshAgentStatus } from '@bridge/core/runtime/agent-status.mjs';
 import { pluginOn } from '@bridge/core/plugins/state.mjs';
 import { CAPABILITIES } from '@bridge/core/config/capabilities.mjs';
-import { getAcpClient, acpFor, acpPrimary, restartAgy } from '../acp/index.mjs';
-import { isAgyTenant } from '../tenants.mjs';
+import { getAcpClient, acpFor, acpClientsOf, acpHolding, acpPrimary, restartAgy } from '../acp/index.mjs';
+import { isAgyTenant, refusalOf } from '../tenants.mjs';
+import { chatAccount, chatQuota } from '../member/view.mjs';
 import { byokFallbackModels } from '../byok/index.mjs';
 import { guardBroken, GUARD_BROKEN_MESSAGE } from '../guard/liveness.mjs';
 import { registerAgyGuardRoutes } from './agy-guard.mjs';
 import { agyDataDir } from '../acp/binary.mjs';
 import { agyGenKey } from '../agents/agy.mjs';
 import { scheduleAgyPremount } from '../premount.mjs';
-import { prewarmAgyNewChat, spareEnabled } from '../spare.mjs';
+import { discardSpares, prewarmAgyNewChat, spareEnabled } from '../spare.mjs';
+import { agyDraftContext, compactView } from '../draft-context.mjs';
 import {
   listAgySessions, loadAgySessionDetail, hideSessions,
   restoreAllHiddenSessions, countHiddenSessions, getSessionMeta, resolveVerifiedSessionCwd,
@@ -40,6 +45,7 @@ import {
   probeCatalogAndTierIfNeeded,
 } from '../cli-ops.mjs';
 import { registerAgySettingsRoutes } from './agy-settings.mjs';
+import { registerAgyPromptRoutes } from '../prompt/routes.mjs';
 import { registerAgyPoolRoutes } from './agy-pool.mjs';
 import { getAgyQuota } from '../quota.mjs';
 import {
@@ -57,6 +63,7 @@ import {
 } from '../pool/index.mjs';
 import { registerAgyInternalRoutes } from './agy-internal.mjs';
 import { registerAgySessionManageRoutes } from './agy-session-manage.mjs';
+import { registerAgySessionHistoryRoutes } from './agy-session-history.mjs';
 import {
   hideAgySession, restoreAgySession, renameAgySession, applyAgyConfig, answerAgyPermission, answerAgyQuestion,
 } from '../session-actions.mjs';
@@ -68,6 +75,7 @@ import { sessionBrainDir } from '../background.mjs';
 import { isSessionArtifact } from '../deliverables.mjs';
 import { isSwarmFrameFile } from '../swarm.mjs';
 import { isStandaloneSession } from '../standalone.mjs';
+import { clampLimit, requestFp, wireDetail } from '../session-page.mjs';
 import { genEmit } from '@bridge/core/runtime/gen.mjs';
 
 const sendJson = (res, code, obj, extraHeaders = {}) => {
@@ -126,17 +134,26 @@ export function registerAgyRoutes(router, { identify }) {
     const ctx = agyCtx(req, res); if (!ctx) return;
     const client = acpPrimary(ctx);
     const host = ctx.kind === 'admin';
-    if (url.searchParams.get('ensure') === '1' && !client.status().running && !client.stoppedAfterCrashes) {
+    // 成员此刻用不了的原因（服主没向他提供、自己没有能用的账号）；进沙箱的成员用的是他自己的账号，主机上那份登录与他无关
+    const no = refusalOf(ctx);
+    const mine = boxed(ctx) ? chatAccount(ctx, client) : null;
+    if (url.searchParams.get('ensure') === '1' && !no && !client.status().running && !client.stoppedAfterCrashes) {
       try { await client.ensureStarted(); } catch {}
     }
-    if (url.searchParams.get('probe') === '1' && !client.stoppedAfterCrashes) {
+    if (url.searchParams.get('probe') === '1' && !mine && !no && !client.stoppedAfterCrashes) {
       await probeCatalogAndTierIfNeeded(client);
+    }
+    // 记着「没登录」的再核实一次，要在进程起来之后（没起来问不了）。没进沙箱的成员，登录状态有一项取自主机进程，那边也问（只更新状态，内容不下发）
+    if (!no) {
+      const force = url.searchParams.get('ensure') === '1';
+      const ask = mine ? [client] : [...new Set([client, getAcpClient()])];
+      await Promise.all(ask.map((c) => c.recheckAuth({ force })));
     }
     // 桌面版 agy 换了号：默认账号跟着换（最多等 1.5 秒，读不完下次再说）
     if (host) await Promise.race([checkHostLogin().catch(() => null), new Promise((r) => setTimeout(r, 1500))]);
     const status = client.status();
     const cliVersion = await getAgyCliVersion(client);
-    const localAccount = readAgyAccountInfo(host ? client : getAcpClient());
+    const localAccount = mine ? {} : readAgyAccountInfo(host ? client : getAcpClient());
     const activeAcct = getActiveAccount();
     const hostAccount = hasNonLocalAccounts() && activeAcct && activeAcct.source !== 'local'
       ? {
@@ -174,14 +191,16 @@ export function registerAgyRoutes(router, { identify }) {
       // 登录与号池属于主机管理员：成员只需要知道「登没登上」，邮箱、号池细节与日志位置不给
       account: host
         ? hostAccount
-        : { authed: hasNonLocalAccounts() || localAccount.authed, email: null, authMethod: null, tier: null },
+        : mine?.account || { authed: hasNonLocalAccounts() || localAccount.authed, email: null, authMethod: null, tier: null },
+      ...(mine ? { catalog: mine.catalog } : {}),
+      ...(no ? { blocked: { title: no.title, message: no.message } } : {}),
       logInfo: host ? resolveAgyLogInfo(client) : null,
       hiddenCount: countHiddenSessions(ctx.agyDir),
       // 没选文件夹就发消息时会话实际落到的目录（工作空间根）：前端文件夹芯片据此如实显示
       defaultCwd: ctx.cwd || '',
       // 外接模型（byok/）也在里面：新对话还没握手时的模型清单，以及菜单里按服务分组、画服务的品牌标
       fallbackCapabilities: CAPABILITIES.agy
-        ? { ...CAPABILITIES.agy, models: [...CAPABILITIES.agy.models, ...byokFallbackModels(isAgyTenant(ctx) ? 'member' : 'host')] }
+        ? { ...CAPABILITIES.agy, models: [...CAPABILITIES.agy.models, ...(mine ? [] : byokFallbackModels(isAgyTenant(ctx) ? 'member' : 'host'))] }
         : null,
     }, { 'Cache-Control': 'no-store' });
   });
@@ -194,6 +213,11 @@ export function registerAgyRoutes(router, { identify }) {
     const force = url.searchParams.get('force') === '1';
     const sid = String(url.searchParams.get('session') || '').trim();
     const model = String(url.searchParams.get('model') || '').trim();
+    // 进沙箱的成员看自己账号的；服主没向他提供的，服务器账号的额度也不给看
+    if (boxed(ctx) || refusalOf(ctx)) {
+      sendJson(res, 200, boxed(ctx) ? await chatQuota(ctx, { model, force }) : { buckets: [], at: 0, error: null }, { 'Cache-Control': 'no-store' });
+      return;
+    }
     const targetId = (smartActive() && sid && boundAccountForSession(sid, model)) || activeAccountId();
     const acct = targetId ? getAccountInternal(targetId) : null;
     const accountTag = host && acct
@@ -236,6 +260,8 @@ export function registerAgyRoutes(router, { identify }) {
 
   router.on('POST', '/api/agy/restart', async (req, res) => {
     const ctx = agyCtx(req, res); if (!ctx) return;
+    const no = refusalOf(ctx);
+    if (no) { sendJson(res, 409, { ok: false, error: `${no.title}。${no.message}` }); return; }
     for (const live of getLiveGens(genKeyOf(ctx))) {
       try { live.abort.abort(); } catch {}
     }
@@ -303,21 +329,27 @@ export function registerAgyRoutes(router, { identify }) {
       return;
     }
     const settings = saveAgySettings(ctx.agyDir, patch);
+    if (prevSettings.compactFrac !== settings.compactFrac && !isAgyTenant(ctx)) {
+      discardSpares(ctx);
+      for (const c of acpClientsOf(ctx)) c.noteCatalogChanged?.();
+    }
     // agy 内部会跨会话池化复用 stdio MCP 子进程；Bridge 工具开关变更时请求在空闲点静默重启刷新工具列表，
     // 若当前有准备中或在跑的轮次则自动顺延至最后一轮收尾后再重启，绝不误杀在途对话。
     // 调试模式同理：它在系统提示里，而系统提示只在挂载会话时带给 agy，换过进程重新挂载才用得上新的。
     if (JSON.stringify(prevSettings.bridgeTools) !== JSON.stringify(settings.bridgeTools)
       || prevSettings.debugMode !== settings.debugMode) {
-      acpPrimary(ctx).requestIdleRestart({ remountIdle: false }).catch(() => {});
+      for (const c of isAgyTenant(ctx) ? acpClientsOf(ctx) : [acpPrimary(ctx)]) c.requestIdleRestart({ remountIdle: false }).catch(() => {});
     }
     sendJson(res, 200, { ok: true, settings, phonePluginOn: pluginOn('phone-files') });
   });
 
   registerAgySettingsRoutes(router, { agyCtx: hostAdminCtx, parseJsonBody, sendJson });
+  registerAgyPromptRoutes(router, { identify });
   registerAgyPoolRoutes(router, { agyCtx: hostAdminCtx, parseJsonBody, sendJson });
   registerAgyGuardRoutes(router, { parseJsonBody, sendJson });
   registerAgyInternalRoutes(router, { parseJsonBody, sendJson });
   registerAgySessionManageRoutes(router, { agyCtx, parseJsonBody, sendJson });
+  registerAgySessionHistoryRoutes(router, { agyCtx, sendJson });
   registerAgySubagentRoutes(router, { agyCtx, parseJsonBody, sendJson });
 
   // ── 项目管理（cwd 分组）────────────────────────────────────────────────────
@@ -413,6 +445,7 @@ export function registerAgyRoutes(router, { identify }) {
       projectId: url.searchParams.get('projectId') || '',
       query: url.searchParams.get('q') || '',
       includeHidden: url.searchParams.get('includeHidden') === '1',
+      background: url.searchParams.get('background') === '1' ? 'only' : '',
       refresh: url.searchParams.get('refresh') === '1',
     });
     // 工作组标记（12-15，核心 collab/list-tags.mjs）：协作空间里在组里的会话带 collab，侧栏第一帧就排出工作组块
@@ -423,14 +456,18 @@ export function registerAgyRoutes(router, { identify }) {
     const ctx = agyCtx(req, res); if (!ctx) return;
     const id = String(explicitId || url.searchParams.get('id') || '').trim();
     if (!id) { sendJson(res, 400, { error: '缺少会话 id' }); return; }
+    const limit = clampLimit(url.searchParams.get('limit'));
     try {
       const detail = await loadAgySessionDetail(ctx, id, {
         cwd: url.searchParams.get('cwd') || '',
-        fp: url.searchParams.get('fp') || '',
+        fp: requestFp(url.searchParams.get('fp') || '', limit),
       });
       // 对话（不属于任何项目 / 文件夹）：顶栏不显示那只临时目录的名字，显示「对话」
       if (detail && typeof detail === 'object' && isStandaloneSession(ctx, id, detail.cwd || '')) detail.standalone = true;
-      sendJson(res, 200, detail);
+      // 瘦身只在出网这一层做：引用会话、协作工具这些内部调用要的是完整内容
+      await sendBigJson(req, res, wireDetail(detail, { limit }), {
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      });
     } catch (err) {
       sendJson(res, err?.status || 500, { error: err?.message || '加载会话失败' });
     }
@@ -464,9 +501,10 @@ export function registerAgyRoutes(router, { identify }) {
     const hidden = hideSessions(ctx.agyDir, ids);
     for (const id of hidden) {
       stopSubagentMonitor(ctx.key, id);
-      const owner = acpFor(ctx, id);
-      await owner.closeSession(id).catch(() => {});
-      owner.forgetSession(id);
+      for (const owner of acpHolding(ctx, id)) {
+        await owner.closeSession(id).catch(() => {});
+        owner.forgetSession(id);
+      }
     }
     if (hidden.length > 0) {
       publishAgySessions(ctx, { why: 'hide' });
@@ -526,9 +564,11 @@ export function registerAgyRoutes(router, { identify }) {
     if (!requestId) { sendJson(res, 400, { error: '缺少 requestId' }); return; }
 
     const outcome = body.outcome === 'cancelled' || body.cancel === true ? 'cancelled' : 'selected';
+    const sessionId = String(body.sessionId || '');
     const optionId = body.optionId || (body.allow === true ? 'allow' : (body.allow === false ? 'deny' : ''));
     try {
-      const r = answerAgyPermission(ctx, requestId, { optionId, outcome });
+      const r = answerAgyPermission(ctx, requestId, { optionId, outcome, sessionId, assistant: assistantCaller(req) });
+      if (r.code === USER_ONLY_CODE) { refuseUserOnly(res, req); return; }
       sendJson(res, r.ok ? 200 : 409, r);
     } catch (err) {
       sendJson(res, 500, { ok: false, error: err?.message || String(err) });
@@ -545,7 +585,7 @@ export function registerAgyRoutes(router, { identify }) {
     const content = body.content && typeof body.content === 'object' ? body.content : {};
     try {
       // bridge 自己弹的确认卡（发短信、开自动合并之类，mcp/ask.mjs）先认，再挨个问 ACP 进程
-      const r = answerAgyQuestion(ctx, requestId, { action, content });
+      const r = answerAgyQuestion(ctx, requestId, { action, content, sessionId: String(body.sessionId || '') });
       sendJson(res, r.ok ? 200 : 409, r);
     } catch (err) {
       sendJson(res, 500, { ok: false, error: err?.message || String(err) });
@@ -589,17 +629,27 @@ export function registerAgyRoutes(router, { identify }) {
 
   // ── 新建页打字：按眼下选的目标在后台预建一个会话备着，第一句发出时直接用（spare.mjs）────────────
   // 请求体与发消息同口径（agyStandalone / agyProjectId / cwd / additionalDirectories）。立即回，预建在后台跑。
-  router.on('POST', '/api/agy/prewarm', async (req, res) => {
-    const ctx = agyCtx(req, res); if (!ctx) return;
-    const body = await parseJsonBody(req, res); if (!body) return;
-    const parsed = {
+  const newChatOf = (body) => ({
       ...(body.agyStandalone === true ? { agyStandalone: true } : {}),
       ...(typeof body.agyProjectId === 'string' && body.agyProjectId ? { agyProjectId: body.agyProjectId.slice(0, 200) } : {}),
       ...(typeof body.cwd === 'string' && body.cwd ? { cwd: body.cwd.slice(0, 1000) } : {}),
       ...(Array.isArray(body.additionalDirectories) ? { additionalDirectories: body.additionalDirectories.slice(0, 8).map((d) => String(d || '').slice(0, 1000)) } : {}),
-    };
+      ...(typeof body.promptPreset === 'string' && body.promptPreset ? { promptPreset: body.promptPreset.slice(0, 60) } : {}),
+  });
+  router.on('POST', '/api/agy/prewarm', async (req, res) => {
+    const ctx = agyCtx(req, res); if (!ctx) return;
+    const body = await parseJsonBody(req, res); if (!body) return;
     sendJson(res, 202, { ok: true, enabled: spareEnabled() });
-    prewarmAgyNewChat(ctx, parsed).catch(() => {});
+    prewarmAgyNewChat(ctx, newChatOf(body)).catch(() => {});
+  });
+
+  // 新对话的预计上下文占用（发第一条消息之前的仪表弹层）与自动压缩点。目标几项同上，另带 model / thoughtLevel；带 sessionId 只回压缩点
+  router.on('POST', '/api/agy/draft-context', async (req, res) => {
+    const ctx = agyCtx(req, res); if (!ctx) return;
+    const body = await parseJsonBody(req, res); if (!body) return;
+    const text = (v) => (typeof v === 'string' ? v.slice(0, 200) : '');
+    try { sendJson(res, 200, body.sessionId ? compactView(ctx) : await agyDraftContext(ctx, newChatOf(body), { model: text(body.model), thoughtLevel: text(body.thoughtLevel) })); }
+    catch (err) { sendJson(res, err?.status || 500, { error: err?.message || '读取预计占用失败' }); }
   });
 
   // ── 排队消息：撤回一条 / 立即发送一条（停下手头这一步，马上把它作为下一轮发出去）──────────

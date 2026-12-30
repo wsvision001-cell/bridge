@@ -1,8 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  groupSessions, sideFolders, arrangeSide, matches, markParts, ago, leadToken, diffTotal, historyEnds, parseFolded, toggleFolded,
-  collectArtifacts, splitRoutines, pool,
+  groupSessions, sideFolders, arrangeSide, sidePage, nextSideLimit, chatsPage, nextChatsLimit, matches, markParts, ago, leadToken, diffTotal, historyEnds, parseFolded, toggleFolded,
   LOGO_C, CLOUD_D, parseCubic, cubicPath, scaleCubic, circleLike, morphPaths, arcFrames,
 } from './logic.js';
 import { bezier } from '../motion.js';
@@ -28,6 +27,62 @@ test('groupSessions：已知项目按顺序，认不出的按名字归组、无�
   assert.equal(g[0].branch, 'main');
   assert.equal(g[1].sessions.length, 0);
   assert.equal(g[2].known, false);
+});
+
+test('侧栏：移除项目后保留历史分组，归档最后一条后清空，重新添加按原 id 认回', () => {
+  const projects = [{ id: 'p', name: '示例' }];
+  const sessions = ['1', '2'].map(id => ({ id, projectId: 'p', projectName: '示例' }));
+  const history = groupSessions([], sessions);
+  assert.deepEqual(history.map(g => [g.known, g.name, g.sessions.length]), [[false, '示例', 2]]);
+  assert.equal(groupSessions([], sessions.slice(1))[0].sessions.length, 1);
+  assert.deepEqual(groupSessions([], []), []);
+  assert.deepEqual(groupSessions(projects, sessions).map(g => [g.known, g.sessions.length]), [[true, 2]]);
+});
+
+test('侧栏分页：首屏十条、每次再放二十条，余一条直接显示，短列表不出收起按钮', () => {
+  const items = arrangeRows(null, Array.from({ length: 51 }, (_, id) => ({ id: String(id) })));
+  const second = nextSideLimit();
+  assert.equal(sidePage(items).items.length, 10);
+  assert.equal(sidePage(items, second).rest, 21);
+  assert.deepEqual(sidePage(items, nextSideLimit(second)), { items, rest: 0, canCollapse: true });
+  assert.equal(sidePage(items.slice(0, 11)).rest, 0);
+  assert.equal(sidePage(items.slice(0, 11), second).canCollapse, false);
+  assert.equal(sidePage([]).canCollapse, false);
+});
+
+test('侧栏分页：只补当前线程或它所在的整块，剩余数扣除补出的行，翻页后不重复', () => {
+  const sessions = Array.from({ length: 23 }, (_, i) => ({ id: 's' + i }));
+  const items = arrangeRows({ top: ['live'], anchors: new Map([['s17', 'team']]), hidden: new Set(['s18']) }, sessions);
+  const page = sidePage(items, undefined, 's18', 'team');
+  assert.equal(page.items[0].gid, 'live');
+  assert.equal(page.items.length, 11);
+  assert.equal(page.items.at(-1).gid, 'team');
+  assert.equal(page.rest, 12);
+  assert.equal(sidePage(items, undefined, 's22').items.at(-1).key, 's22');
+  assert.equal(sidePage(items, undefined, 's1').items.length, 10);
+  assert.equal(sidePage(items, nextSideLimit(), 's18', 'team').items.length, 23);
+  assert.equal(items.length, 23);
+});
+
+test('对话分组：首屏五条、每次再放二十条，余一条直接显示，放完可以收起', () => {
+  const items = arrangeRows(null, Array.from({ length: 40 }, (_, id) => ({ id: String(id) })));
+  assert.equal(chatsPage(items).items.length, 5);
+  assert.equal(chatsPage(items).rest, 35);
+  const second = nextChatsLimit();
+  assert.equal(chatsPage(items, { shown: second }).rest, 15);
+  assert.deepEqual(chatsPage(items, { shown: nextChatsLimit(second) }), { items, rest: 0, canCollapse: true });
+  assert.deepEqual(chatsPage(items.slice(0, 6)), { items: items.slice(0, 6), rest: 0, canCollapse: false });
+  assert.deepEqual(chatsPage([]), { items: [], rest: 0, canCollapse: false });
+});
+
+test('对话分组：折叠或没翻到时，在跑、未查看和当前打开的照样列着，顺序不变、不重复', () => {
+  const items = arrangeRows(null, Array.from({ length: 30 }, (_, id) => ({ id: String(id) })));
+  const keep = (it) => it.key === '2' || it.key === '20';
+  assert.deepEqual(chatsPage(items, { open: false, keep }).items.map((x) => x.key), ['2', '20']);
+  assert.equal(chatsPage(items, { open: false, keep }).rest, 28);
+  assert.deepEqual(chatsPage(items, { keep }).items.map((x) => x.key), ['0', '1', '2', '3', '4', '20']);
+  assert.equal(chatsPage(items, { keep }).rest, 24);
+  assert.deepEqual(chatsPage(items.slice(0, 1), { open: false }), { items: [], rest: 1, canCollapse: false });
 });
 
 test('sideFolders：全部项目照侧栏先后、带全部线程 id；认不出的项目不带 id 与目录（不会是协作空间）', () => {
@@ -179,43 +234,6 @@ test('bezier：数值版 cubic-bezier', () => {
   assert.ok(out(0.2) > 0.6);
 });
 
-test('collectArtifacts：只收助手的附件，按线程分组去重', () => {
-  const g = collectArtifacts([
-    { id: 't1', title: 'A', messages: [
-      { role: 'user', attachments: [{ path: '/u.png' }] },
-      { role: 'assistant', attachments: [{ path: '/a/x.png', name: 'x.png' }, { path: '/a/x.png' }, { path: 'C:\\b\\y.md' }] },
-    ] },
-    { id: 't2', title: 'B', messages: [{ role: 'assistant', attachments: [] }] },
-  ]);
-  assert.equal(g.length, 1);
-  assert.deepEqual(g[0].items.map((x) => x.name), ['x.png', 'y.md']);
-});
-
-test('splitRoutines：工作文件夹在项目里（含子目录）的归前一组', () => {
-  const projects = [{ id: 'p', path: 'C:\\Code\\web\\' }];
-  const r = splitRoutines([
-    { id: '1', cwd: 'c:/code/web' },
-    { id: '2', cwd: 'C:\\Code\\web\\pkg' },
-    { id: '3', cwd: 'C:\\Code\\webx' },
-    { id: '4', cwd: '' },
-  ], projects);
-  assert.deepEqual(r.inProject.map((x) => x.routine.id), ['1', '2']);
-  assert.deepEqual(r.other.map((x) => x.routine.id), ['3', '4']);
-});
-
-test('pool：限并发、保序、失败为 null', async () => {
-  let live = 0, peak = 0;
-  const out = await pool([1, 2, 3, 4, 5], 2, async (x) => {
-    live++; peak = Math.max(peak, live);
-    await new Promise((r) => setTimeout(r, 5));
-    live--;
-    if (x === 3) throw new Error('x');
-    return x * 10;
-  });
-  assert.deepEqual(out, [10, 20, null, 40, 50]);
-  assert.equal(peak, 2);
-});
-
 /* ---------------- 工作组的挂载点（读源码断言）：都在「是不是协作空间」的判断之后，没开协作的项目、线程、托盘逐字不变 ---------------- */
 
 test('侧栏：项目行的标识只在 g.space 有值时挂；块只在摆法给出 group 时挂（没开协作 = 全是 row，见上面 arrangeSide 的例）', () => {
@@ -242,7 +260,7 @@ test('托盘与输入栏：芯片只在 space 有值时挂；卡挂在 .comp-wra
   assert.ok(wrap > 0 && pop > wrap && pop < dockEnd, '在 .comp-wrap 里');
   assert.ok(pop > comp.indexOf('<Tray '), '不在托盘里');
   const theme = read('components', 'codex', 'theme.css');
-  assert.match(theme, /:where\(\.cx-host\) \.cx \{\s*--co-fg: var\(--fg\);/);
+  assert.match(theme, /:where\(\.cx-host\) :is\(\.cx, \.cx-skin\) \{\s*--co-fg: var\(--fg\);/);
   const rules = theme.replace(/\/\*[\s\S]*?\*\//g, '');
   assert.ok(!/(:root|\bhtml\b|\bbody\b)[^{}]*\{[^}]*--co-/.test(rules), '不挂 :root / html / body');
 });
@@ -258,4 +276,16 @@ test('协作空间变空时弹层复位；块菜单的「重命名」等历史�
   assert.match(comp, /\$effect\(\(\) => \{ if \(collabOpen && !collabSpace\) untrack\(\(\) => closePop\('collab'\)\); \}\);/);
   const side = read('components', 'codex', 'Sidebar.svelte');
   assert.match(side, /await openThread\(id\); \}\s*await tick\(\);[\s\S]{0,120}if \(codex\.sessionId !== id\) return;\s*renameInTop\(\);/);
+});
+
+test('无项目单列对话，按置顶和时间排序，不混入普通项目与历史线程', () => {
+  const groups = groupSessions([{ id:'a', name:'对话' }], [
+    { id:'one', projectId:'projectless', mtime:2 },
+    { id:'two', projectId:'projectless', pinned:true, mtime:1 },
+    { id:'old', projectId:'removed' },
+    { id:'normal', projectId:'a' },
+  ]);
+  assert.deepEqual(groups.map(g => g.key), ['chats','p:a','n:']);
+  assert.deepEqual(groups[0].sessions.map(s => s.id), ['two','one']);
+  assert.deepEqual(sideFolders(groups)[0], { ids:['two','one'] });
 });

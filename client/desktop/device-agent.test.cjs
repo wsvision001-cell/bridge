@@ -140,6 +140,8 @@ test('shell（Windows）：中文输出不乱码——PowerShell 自己的输出
     assert.match(r.result.stderr, /错误中文/);
     assert.doesNotMatch(r.result.stderr, /CLIXML/, '错误流是纯文本');
     assert.doesNotMatch(r.result.stdout + r.result.stderr, /�/);
+    const wide = await srv.send('shell', { command: "param($text='测试宽表')\n[pscustomobject]@{('A'*150)=$text} | Format-List" });
+    assert.match(wide.result.stdout, /A{150}\s*:\s*测试宽表/);
   } finally { agent.stop(); srv.close(); }
 });
 

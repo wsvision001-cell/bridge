@@ -30,14 +30,14 @@
 //   spaceOf(agent, folder) / groupOf(agent, sessionId) / sharedWith(space, agent) / pageView() / pageNow()
 import { tick } from 'svelte';
 import { busOn } from '../bus.js';
-import { hub, collabOn, collabDenied, collabWords, collabFrozen, onCollabDerive, LK_GROUPS_ALL } from './hub.svelte.js';
+import { hub, collabOn, collabDenied, collabWords, collabFrozen, onCollabDerive, onGroupNoted, LK_GROUPS_ALL } from './hub.svelte.js';
 import { me } from '../state.svelte.js';
 import { recall, remember } from '../lastKnown.js';
 import { getGroups, isGone } from './api.js';
 import { deriveView, diffFx, EMPTY_VIEW } from './viewCore.js';
 import {
   splitArchived, stillGroups, mergeGroups, pageViewOf, spaceOfFolder, pagePlan, arrangeRows, groupOfSession, groupShown, sharedAgents, statsOfSpace,
-  chipState, awayOf, groupHome, memberAway, seedOf, withSeedSpaces, seedExtra, shelvedOf, inAnyGroup,
+  chipState, awayOf, groupHome, memberAway, seedOf, withSeedSpaces, seedExtra, shelvedOf, inAnyGroup, placedNow, sessionGroupOps,
 } from './pagesCore.js';
 
 export { arrangeRows };
@@ -208,6 +208,14 @@ onCollabDerive((inp, { silent = false, allRev: rev = null } = {}) => {
   if (allRev !== null && gotAllRev !== undefined && allRev !== gotAllRev) refetch();
   derive({ silent });
   settle();
+});
+
+// 本机刚做过整组操作：完整列表里的那一份先换成接口回的，再去抖重取一次。暂停 / 继续一个不活动的组时服务端的版本号不一定变，
+// 不在这里换的话界面要等到下一次有别的动静才跟上
+onGroupNoted((g) => {
+  if (idle && idle.list.some((x) => x && x.id === g.id)) idle = { ...idle, list: idle.list.map((x) => (x && x.id === g.id ? { ...g, ws: x.ws } : x)) };
+  derive({ silent: true });
+  refetch();
 });
 
 // —— 完整列表 ——
@@ -395,6 +403,14 @@ export function inGroup(agent, sessionId) {
   const c = cur();
   return inAnyGroup(c.view, c.seed, agent, String(sessionId));
 }
+/**
+ * 一条会话在工作组这件事上能做什么（见 pagesCore.sessionGroupOps）。只在它的菜单开着时问——它读页内视图，放进侧栏的派生里
+ * 侧栏会跟着每次总线事件重算。folder = 这条会话所在的文件夹 { id?, path? }；parent = 它有父会话。
+ */
+export function groupOpsOf(agent, sessionId, folder = null, { parent = false } = {}) {
+  const c = cur();
+  return sessionGroupOps(c.view, { agent, sessionId, space: folder ? spaceOf(agent, folder) : null, placed: placedNow(c.view, c.seed, agent, String(sessionId || '')), parent });
+}
 /** 算时长用的表（毫秒时间戳；视图里有行时每 20 秒一格）。 */
 export function pageNow() { return clock; }
 /**
@@ -450,8 +466,7 @@ export function awayMember(G, sid) { return memberAway(cur().view, G, sid, wsNow
 export function sharedWith(space, agent) { return sharedAgents(space, hub.agents, agent); }
 /** 协作空间此刻的计数 { run, need }（文件夹行收起时用；套着的协作空间不重复数）。 */
 export function statsOf(space) { return statsOfSpace(cur().view, space, wsNow()); }
-/** 输入框上的协作芯片显示什么：{ mode: 'group', gid, goal, segs, done, total } | { mode: 'space', run, need }（见 pagesCore.chipState）。 */
-export function chipOf(agent, sessionId, space) { return chipState(cur().view, { agent, sessionId, space, workspaces: wsNow() }); }
+export function chipOf(agent, sessionId) { return chipState(cur().view, { agent, sessionId }); }
 
 // —— 折叠 ——
 /**

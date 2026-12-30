@@ -2,6 +2,7 @@
 
 import path from 'node:path';
 import { startMultiHeartbeat } from '../../runtime/sse.mjs';
+import { refusePaused } from './paused.mjs';
 import { tryStartGen, genWrite, genSubscribe, genEmit } from '../../runtime/gen.mjs';
 import { makeRetractLedger } from '../../runtime/retract-ledger.mjs';
 import { makeStreamRate, makeRunRates } from '../../runtime/tok-rate.mjs';
@@ -10,6 +11,7 @@ import { noteTurnStart } from '../../users.mjs';
 import { makeCostMeter } from '../../runtime/usage-ledger.mjs';
 import { getPolicy } from '../../runtime/policy.mjs';
 import { peersOn, dropPeerGate, unregisterPeerGate } from '../../runtime/session-peers.mjs';
+import { dropCompactRun } from './retune.mjs';
 import { makeWidgetStream } from '../../mcp/visualize.mjs';
 import { reasonText } from '../../runtime/account-router.mjs';
 import { upstreamEvents } from '../../runtime/claude-upstream.mjs';
@@ -22,40 +24,38 @@ import { pluginTap } from './emit.mjs';
 import { phoneSayTap } from '../../runtime/phone-say.mjs';
 import { armBgWatch } from './bg-hold.mjs';
 import { effortKey } from './controls.mjs';
+import { noteClaudeSide } from './side.mjs';
 
 // 开一轮：建 gen、占并发槽、把这条请求挂上去。返回 false = 没占到位（错误已回给请求）。
 export function seatTurn(run, res) {
-  const { message, attachments, source, limitResume, globalMax, ctx, family, isSpare, ownSid, memberCaps, billTo } = run.plan;
+  const { message, attachments, source, limitResume, ctx, family, isSpare, ownSid, memberCaps, billTo, selfPaid } = run.plan;
   run.gen = newGen(run, message, source, ownSid, attachments);
   run.gen.family = family;   // 会话间发起的轮（session-family.mjs）：收尾时据此给父会话送汇报
   // 服务意外重启后接着跑的那一轮（restart-resume.mjs，origin 'restart'）：被打断那一轮真人插过话就照记，汇报照旧带 driver="user"
   if (family && family.userTouched === true) run.gen.userTouched = true;
   run.gen.autoTurn = !!limitResume || !!(family && family.origin && (family.origin.kind === 'routine' || family.origin.kind === 'idle-compact'));   // 额度重置后的自动续跑 / 定时任务：没人在场，sessions MCP 不替用户开会话（session-tools.mjs）
-  // 全服上限：快照访客（c:）一个通道；注册用户（u:）合计一个通道（策略 maxUserTurns，0 = 不限）。管理员不设。
+  // 全服上限：注册用户（u:）合计一个通道（策略 maxUserTurns，0 = 不限）。管理员不设。
   const userCap = ctx.kind === 'user' ? getPolicy().maxUserTurns : 0;
   // 预热的占位「轮」不占并发槽、不登记——真消息接管时 warmTake 才为新一轮占位。
   // 每人同时在跑的轮数：成员按策略 maxParallelPerUser（0 = 不限），其余身份不限（MAX_PARALLEL_CHATS）。
   const perKeyCap = Math.min(MAX_PARALLEL_CHATS, memberCaps.maxParallel);
+  if (!isSpare && refusePaused(run.plan, res)) return false;
   const slot = isSpare ? { ok: true } : tryStartGen(ctx.key, run.gen, {
     maxPerKey: perKeyCap,
     singleSession: true,
-    ...(ctx.snap && Number.isFinite(globalMax) ? { globalPrefix: 'c:', maxGlobal: globalMax }
-      : userCap ? { globalPrefix: 'u:', maxGlobal: userCap } : {}),
+    ...(userCap ? { globalPrefix: 'u:', maxGlobal: userCap } : {}),
   });
   if (!slot.ok) {
-    const full = slot.reason === 'global';
-    genWrite(res, full && ctx.snap
-      ? { type: 'error', kind: 'busy', title: '快照通道繁忙', message: '当前进行中的快照对话过多，请稍后再发送。' }
-      : full
-        ? { type: 'error', kind: 'busy', title: '服务器正忙', message: '全局并发对话已达上限（' + userCap + ' 个），请稍后重新发送此消息。' }
-        : slot.reason === 'session'
-          ? { type: 'error', kind: 'busy', title: '会话正在启动', message: '该会话刚开始新一轮，请稍后重试。' }
-          : { type: 'error', kind: 'busy', title: '并发对话已达上限', message: '并发对话已达上限（' + perKeyCap + ' 个）。请等待其中一个完成，或在运行中的对话里点击「停止」，然后重新发送此消息。' });
+    genWrite(res, slot.reason === 'global'
+      ? { type: 'error', kind: 'busy', title: '服务器正忙', message: '全局并发对话已达上限（' + userCap + ' 个），请稍后重新发送此消息。' }
+      : slot.reason === 'session'
+        ? { type: 'error', kind: 'busy', title: '会话正在启动', message: '该会话刚开始新一轮，请稍后重试。' }
+        : { type: 'error', kind: 'busy', title: '并发对话已达上限', message: '并发对话已达上限（' + perKeyCap + ' 个）。请等待其中一个完成，或在运行中的对话里点击「停止」，然后重新发送此消息。' });
     res.end();
     return false;
   }
   // 占到了位才记一轮（额度的轮数在开跑时算：并行发几轮也绕不过去）
-  if (billTo) { try { noteTurnStart(billTo); } catch {} }
+  if (billTo && !selfPaid) { try { noteTurnStart(billTo); } catch {} }
   if (!isSpare) genSubscribe(run.gen, res);
   // 定时任务（routines-runner.mjs）经重放发起：真占到位开跑了告诉它一声（收尾见 retireTurn 的 onEnd）
   if (family && typeof family.onStart === 'function') { try { family.onStart(run.gen); } catch {} }
@@ -65,7 +65,7 @@ export function seatTurn(run, res) {
 // 占到位以后搭台：开场广播与落盘、事件出口、各种记账器、心跳与看门狗、换号 / fast 回退的订阅。
 // 这些字段的初值要用到 gen 与 send，所以不在 createRun 里；先后照旧（有的会当场发事件）。
 export function stageRun(run) {
-  const { message, sessionId, model, origin, turnClient, ctx, snap, cpOwner, custom, turnPerm, prOn, routed, customFast, seamless } = run.plan;
+  const { message, sessionId, model, origin, turnClient, ctx, snap, cpOwner, custom, turnPerm, prOn, routed, customFast, seamless, pick } = run.plan;
   announceStart(run);
   recordPrefs(run);
   recordPhoneTools(run);
@@ -80,9 +80,12 @@ export function stageRun(run) {
   // and buffering so a refreshed page can reattach via /api/attach.
   // phoneSayTap：这一轮动过手机时，模型的话推到那台手机的外壳上（runtime/phone-say.mjs）
   run.send = (obj) => { if (!run.userStopped) { genEmit(run.gen, obj); pluginTap(run, obj); phoneSayTap(ctx.key, run.gen.sessionId, obj); } };
-  // 号名是管理员的数据：只告诉主机 admin，沙箱用户 / 快照访客不发。
+  // 号名是管理员的数据：只告诉主机 admin，沙箱用户 / 插件沙箱不发。
   run.showAccounts = !snap && !ctx.sandbox;
   if (routed && run.showAccounts) run.send({ type: 'account_switch', from: routed.fromLabel, to: routed.toLabel, reason: reasonText(routed.reason) });
+  // 成员自己的号之间换了一个；或者按他打开的开关换到了另一边（用谁的变了，一定要在对话里说）
+  if (pick?.switched) run.send({ type: 'account_switch', ...pick.switched });
+  noteClaudeSide(run);
   // 会话中无缝换号：上游代理在两次模型请求之间换了号——这一轮照常往下跑，只给发起端弹个轻提示。
   //（订阅挂在主循环的 try 前面，finally 里摘掉。）
   // 智能分派按会话换号（sw.sid）：只提示被换的那个会话，别的会话照常跑在自己的号上。
@@ -105,6 +108,7 @@ export function stageRun(run) {
   // 工作流 agent 档位的直播来源：本会话的 subagents 目录（worktree 会话的 cwd 以 init 帧为准）+ 按 agent 的读盘缓存
   run.wfLive = {
     cache: new Map(),
+    thirdParty: !!custom,   // 自定义服务会话里点 Claude 名字的 agent 也会落到别的型号上，要一并查实际型号
     dir() {
       const sid = run.gen.sessionId || sessionId;
       const sp = sid ? sessionPaths(sid, (run.gen.mirror && run.gen.mirror.cwd) || ctx.cwd, ctx.configDir) : null;
@@ -138,6 +142,7 @@ export function stageRun(run) {
   run.bgWatch = armBgWatch(run);
   run.runModel = model;
   run.runEffort = effortKey(run.plan.effortOpts);   // 进程起来时的档位 / Ultracode（接力换档时对比，见 controls.mjs handoff）
+  run.compact = run.plan.compact;
   run.runPermMode = turnPerm.mode;
   run.askedPermMode = turnPerm.mode;
   // 这个进程够不着自动模式的原因（第三方模型）：一个进程不会在官方 / 第三方模型之间切，进程起来时定一次
@@ -171,6 +176,7 @@ export function detachRun(run) {
 export function sealRun(run) {
   const { ctx } = run.plan;
   if (run.offLive) run.offLive();
+  dropCompactRun(run);
   // 进程没了：hold 档扣着的跨会话消息随之作废（session-peers.mjs）
   if (run.peerGate && run.gen.sessionId) dropPeerGate(ctx.key, run.gen.sessionId, run.peerGate);
   if (run.peerGate) unregisterPeerGate(ctx.key, run.peerGate);

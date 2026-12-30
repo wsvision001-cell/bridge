@@ -9,6 +9,7 @@
 //   GET  /api/collab/calls?session=&agent=&limit=   和这个会话有关的调用（发出的 dir:'out'、收到的 dir:'in'），精简视图带状态
 //   GET  /api/collab/calls?id=call_xxxxxxxx         一条调用的全文（总线 collab.call 只带精简视图）
 //   GET  /api/collab/family?agent=<id>               { links, inbox }：一端是这一家的父子关系与收件箱条数（agy / Codex 侧栏缩进用）
+//   POST /api/collab/family/remove  { id }           把一个会话移出会话树（升到顶层；会话本身与它名下的不动）；不在自己树里 404
 //   POST /api/collab/seen  { ref, at? } | { refs }    「看过了」（人 × 会话），最近结局的 unread 随之变 false
 //   （第 4 期 G3，工作组；设计《全agent协作-第4期落地方案》第 8.2 节）
 //   GET  /api/collab/groups?path=&archived=1        { groups }：全部组（含不 active 的），archived=1 连归档的一起
@@ -16,11 +17,14 @@
 //   POST /api/collab/board  { group, goal?, plan?, decide?, suggest?, resolveSuggestion?, ifRev? }   用户写（by:'user'）
 //   POST /api/collab/group  { path, goal, agent?, model?, effort?, strict? }   「＋新目标」：建组、以这个用户的身份开规划者会话
 //   POST /api/collab/group/set       { group, goal?, strict?, archived? }
+//   POST /api/collab/group/pause     { group }                                 全组暂停
+//   POST /api/collab/group/resume    { group, text?, notes? }                  全组继续
+//   POST /api/collab/group/member    { group, session: '<agent>:<sid>', on, name? }   已有会话入组 / 退组
 //   POST /api/collab/group/handover  { group, to: '<agent>:<sid>' }
 //   GET  /api/collab/agents；POST /api/collab/agents { hints: { <agent>: string | null } }   擅长表
 //   （第 5 期 M1，共用记忆）/api/collab/memory、/memory/log、/memory/audit 在 routes/collab-memory.mjs，由本文件一并登记；
 //   POST /api/collab/space 多收 memoryDir（不给 = 不改；'' = 清空重新判定；绝对路径 = 钉住），返回的 space 是定完目录之后的样子
-// 快照访客一律 403（分享身份 requireCtx 已 401）。变化经总线推：collab.runs（在跑表；「看过」也经它重推）、collab.space（登记变了，前端重拉总览）、
+// 插件沙箱一律 403（分享身份 requireCtx 已 401）。变化经总线推：collab.runs（在跑表；「看过」也经它重推）、collab.space（登记变了，前端重拉总览）、
 // collab.call（调用台账变了，精简视图）。
 // 实现都在 src/collab/（service.mjs），给 agent 的操作 collab.* 走同一份。
 
@@ -29,7 +33,9 @@ import { readBody } from '../runtime/body.mjs';
 import {
   collabOverview, setCollabSpace, setCollabGlobalLimits, collabSpaces, collabCalls, collabFamily, markCollabSeen,
   collabGroups, collabBoard, collabBoardSet, collabGroupNew, collabGroupSet, collabHandover, collabAgents, collabAgentsSet,
+  collabGroupPause, collabGroupResume, collabGroupMember,
 } from '../collab/service.mjs';
+import { removeFromTree } from '../runtime/session-family.mjs';
 import { registerCollabMemoryRoutes } from './collab-memory.mjs';
 
 const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
@@ -37,7 +43,7 @@ const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'applic
 function collabCtx(identify, req, res) {
   const ctx = requireCtx(identify, req, res);
   if (!ctx) return null;
-  if (ctx.snap || ctx.kind === 'snap') { json(res, 403, { error: '快照访客无法使用协作' }); return null; }
+  if (ctx.snap || ctx.kind === 'snap') { json(res, 403, { error: '此身份无法使用协作' }); return null; }
   return ctx;
 }
 
@@ -94,6 +100,19 @@ export function registerCollabRoutes(router, { identify }) {
     catch (e) { json(res, e?.status || 500, { error: e?.message || String(e) }); }
   });
 
+  // 用户在侧栏手动移出：不查会话还在不在（那一家的扩展可能已经停用，没处可查）
+  router.on('POST', '/api/collab/family/remove', async (req, res) => {
+    const ctx = collabCtx(identify, req, res);
+    if (!ctx) return;
+    const body = await bodyOf(req, res);
+    if (!body) return;
+    if (typeof body.id !== 'string' || !body.id) return json(res, 400, { error: '缺少会话 id' });
+    try {
+      if (!removeFromTree(ctx, body.id).ok) return json(res, 404, { error: '会话树中没有此会话' });
+      json(res, 200, { ok: true });
+    } catch (e) { fail(res, e); }
+  });
+
   router.on('POST', '/api/collab/seen', async (req, res) => {
     const ctx = collabCtx(identify, req, res);
     if (!ctx) return;
@@ -106,9 +125,11 @@ export function registerCollabRoutes(router, { identify }) {
   // —— 第 4 期 G3：工作组 ——
   const fail = (res, e) => json(res, e?.status || 500, { error: e?.message || String(e) });
   // 读 JSON 体：不是对象回 null（已经回过 400）
-  async function bodyOf(req, res) {
+  // 目标按 UTF-16 长度校验，JSON 转义后每个代码单元最多占 6 字节。
+  const goalBytes = 256 * 1024;
+  async function bodyOf(req, res, maxBytes = 64 * 1024) {
     let body;
-    try { body = JSON.parse((await readBody(req, 64 * 1024)) || '{}'); } catch { json(res, 400, { error: '请求体不是 JSON' }); return null; }
+    try { body = JSON.parse((await readBody(req, maxBytes)) || '{}'); } catch { json(res, 400, { error: '请求体不是 JSON' }); return null; }
     if (!body || typeof body !== 'object' || Array.isArray(body)) { json(res, 400, { error: '请求体要是对象' }); return null; }
     return body;
   }
@@ -134,7 +155,7 @@ export function registerCollabRoutes(router, { identify }) {
   router.on('POST', '/api/collab/board', async (req, res) => {
     const ctx = collabCtx(identify, req, res);
     if (!ctx) return;
-    const body = await bodyOf(req, res);
+    const body = await bodyOf(req, res, goalBytes);
     if (!body) return;
     try { json(res, 200, collabBoardSet(ctx, body, 'user')); }
     catch (e) { fail(res, e); }
@@ -143,7 +164,7 @@ export function registerCollabRoutes(router, { identify }) {
   router.on('POST', '/api/collab/group', async (req, res) => {
     const ctx = collabCtx(identify, req, res);
     if (!ctx) return;
-    const body = await bodyOf(req, res);
+    const body = await bodyOf(req, res, goalBytes);
     if (!body) return;
     try { json(res, 200, await collabGroupNew(ctx, body, envOf(req))); }
     catch (e) { fail(res, e); }
@@ -152,11 +173,24 @@ export function registerCollabRoutes(router, { identify }) {
   router.on('POST', '/api/collab/group/set', async (req, res) => {
     const ctx = collabCtx(identify, req, res);
     if (!ctx) return;
-    const body = await bodyOf(req, res);
+    const body = await bodyOf(req, res, goalBytes);
     if (!body) return;
     try { json(res, 200, collabGroupSet(ctx, body)); }
     catch (e) { fail(res, e); }
   });
+
+  // 全组暂停 / 继续、已有会话入组 / 退组：界面上是用户本人
+  const groupAct = (fn) => async (req, res) => {
+    const ctx = collabCtx(identify, req, res);
+    if (!ctx) return;
+    const body = await bodyOf(req, res);
+    if (!body) return;
+    try { json(res, 200, await fn(ctx, body, envOf(req))); }
+    catch (e) { fail(res, e); }
+  };
+  router.on('POST', '/api/collab/group/pause', groupAct((ctx, body) => collabGroupPause(ctx, body, 'user')));
+  router.on('POST', '/api/collab/group/resume', groupAct((ctx, body, env) => collabGroupResume(ctx, body, 'user', env)));
+  router.on('POST', '/api/collab/group/member', groupAct((ctx, body) => collabGroupMember(ctx, body, 'user')));
 
   router.on('POST', '/api/collab/group/handover', async (req, res) => {
     const ctx = collabCtx(identify, req, res);

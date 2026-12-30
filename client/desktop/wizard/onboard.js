@@ -606,7 +606,7 @@ function signinHTML(p) {
   }
   if (s === 'na') {
     const why = (m && (m.error || (m.remote && m.remote.reason))) || L.T('当前版本的 Bridge 未包含此扩展');
-    return head + `<p class="pd">${L.T('无法在此服务器上安装该扩展：{why}。可稍后在「设置 › 扩展」中查看。', { why: esc(L.tr(why)) })}</p><div class="acts"><span class="sp"></span>${later}</div>`;
+    return head + `<p class="pd">${L.T('无法在此服务器上安装该扩展：{why}。可稍后在「设置 › 管理插件」中查看。', { why: esc(L.tr(why)) })}</p><div class="acts"><span class="sp"></span>${later}</div>`;
   }
   if (s === 'none' || s === 'inst') {
     const sz = fmtMB(m && m.remote && m.remote.size);
@@ -1315,7 +1315,7 @@ function claudeNowText() {
   const c = OB.server && OB.server.claude;
   if (!c) return L.T('留空则保留当前的 Claude 认证。');
   if (c.apiKeyTail) return L.T('当前使用 Anthropic API Key（尾号 {tail}）。留空则保持不变。', { tail: c.apiKeyTail });
-  if (c.tokens && c.activeHasToken) return L.T('订阅账号池中已有 {n} 个令牌，当前使用「{label}」。留空则保持不变。', { n: c.tokens, label: c.activeLabel || '—' });
+  if (c.tokens && c.activeHasToken) return L.T('已添加 {n} 个订阅账号令牌，当前使用「{label}」。留空则保持不变。', { n: c.tokens, label: c.activeLabel || '—' });
   if (c.login) return L.T('此电脑已登录 Claude Code，留空时将使用该账号。');
   return L.T('尚未配置 Claude 认证，请输入订阅令牌或 API Key。');
 }

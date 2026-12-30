@@ -319,8 +319,8 @@ copy_tree() { # 源 目标 [tar 的排除项...]
   mkdir -p "$dst"
   (cd "$src" && tar -cf - "${args[@]}" .) | (cd "$dst" && tar -xf -)
 }
-# node_modules 一律不带：包里唯一的第三方代码是下面设备运行时里的 node-pty，由脚本单独放
-copy_tree "$CLIENT_ROOT/desktop" "$RES/app" '*.test.*' node_modules
+# node_modules 与 Windows 原生件（*.node）一律不带：包里唯一的第三方代码是下面设备运行时里的 node-pty，由脚本单独放
+copy_tree "$CLIENT_ROOT/desktop" "$RES/app" '*.test.*' node_modules '*.node'
 mkdir -p "$RES/agent"
 cp "$CLIENT_ROOT/agent/config-store.cjs" "$RES/agent/config-store.cjs"
 copy_tree "$CLIENT_ROOT/web-bridge" "$RES/web-bridge" '*.test.*' node_modules
@@ -337,11 +337,15 @@ while IFS= read -r rel || [ -n "$rel" ]; do
     die "设备运行时清单里的 src/$rel 命中了禁入规则（服务端入口 / agent 驱动 / 模型与媒体驱动一类，Mac 包里不许有）。
   清单被改坏了？在开发机上执行 node client/build/mac-device-runtime.mjs 重新生成。"
   fi
-  [ ! -L "$REPO/src/$rel" ] || die "设备运行时清单里的 src/$rel 是符号链接，不拷。"
-  [ -f "$REPO/src/$rel" ] || die "设备运行时清单里的 src/$rel 不存在。服务端源码变了而清单没更新？
+  src_file="$REPO/src/$rel"
+  if [ -f "$SCRIPT_DIR/mac-stubs/$rel" ]; then
+    src_file="$SCRIPT_DIR/mac-stubs/$rel"
+  fi
+  [ ! -L "$src_file" ] || die "设备运行时清单里的 ${src_file} 是符号链接，不拷。"
+  [ -f "$src_file" ] || die "设备运行时清单里的 src/$rel 不存在。服务端源码变了而清单没更新？
   在开发机上执行 node client/build/mac-device-runtime.mjs 重新生成并提交。"
   mkdir -p "$DR/src/$(dirname "$rel")"
-  cp "$REPO/src/$rel" "$DR/src/$rel"
+  cp "$src_file" "$DR/src/$rel"
   n=$((n + 1))
 done < "$SCRIPT_DIR/mac-device-runtime.txt"
 say "设备运行时：$n 个文件"

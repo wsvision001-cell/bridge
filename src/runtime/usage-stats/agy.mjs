@@ -17,6 +17,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { mapLimited } from '../code-stats.mjs';
+import { readTail } from './tail.mjs';
 import { forEachLine } from '../jsonl-lines.mjs';
 import { cellBook, hourOf, nonNeg } from './cells.mjs';
 
@@ -56,15 +57,16 @@ export const agySource = {
       for (let cur = id, hops = 0; cur && hops < 8; cur = parentOf.get(cur), hops++) if (models[cur]) return String(models[cur]);
       return null;
     };
-    return [...best.values()].map((c) => ({ ...c, sub: parentOf.has(c.id), model: hintOf(c.id) }));
+    return [...best.values()].map((c) => ({ ...c, sub: parentOf.has(c.id), model: hintOf(c.id), noDb: desc.noDb === true }));
   },
-  summarize: (file) => summarizeAgy(file),
+  summarize: (file, cand, state) => summarizeAgy(file, state, cand.side && ((model, ms) => cand.side(cand.id, model, ms)), cand.noDb),
 };
 
-export async function summarizeAgy(file) {
-  const steps = [];
-  const seen = new Set();
-  await forEachLine(file, (text) => {
+// side(型号, 毫秒)：见 claude.mjs（会话 id 已经定好）。noDb = 不去翻会话库：进沙箱的成员，库在他写得到的目录里，不在服务进程里打开
+export async function summarizeAgy(file, state, side = null, noDb = false) {
+  const steps = state?.data.steps || [];
+  const seen = new Set(state?.data.seen);
+  const visit = (text) => {
     if (!text.includes('"PLANNER_RESPONSE"') && !text.includes('"CHECKPOINT"')) return;
     let r;
     try { r = JSON.parse(text); } catch { return; }
@@ -77,22 +79,27 @@ export async function summarizeAgy(file) {
     const key = `${r.step_index}|${r.created_at}|${input}|${cacheRead}|${output}`;
     if (seen.has(key)) return;
     seen.add(key);
-    steps.push({ hour, model, input, cacheRead, output });
-  });
+    const o = side ? side('', Date.parse(r.created_at)) : '';
+    steps.push({ hour, model, input, cacheRead, output, ...(o ? { o } : {}) });
+  };
+  if (state) {
+    await readTail(file, state, visit);
+    state.data = { steps: steps.map(s => ({ ...s })), seen: [...seen] };
+  } else await forEachLine(file, visit);
   // 没写模型的步骤：先找前面最近的，再找后面最近的
   let last = null;
   for (const s of steps) { if (s.model) last = s.model; else s.model = last; }
   last = null;
   for (let i = steps.length - 1; i >= 0; i--) { const s = steps[i]; if (s.model) last = s.model; else s.model = last; }
-  if (steps.some((s) => s.hour != null && !s.model)) {
+  if (!noDb && steps.some((s) => s.hour != null && !s.model)) {
     const m = conversationModel(file);
     if (m) for (const s of steps) s.model = m;
   }
   const book = cellBook();
   for (const s of steps) {
     if (s.hour == null) continue;
-    book.add(s.hour, s.model, s.input, s.cacheRead, 0, s.output, 1);
-    book.start(s.hour, s.model);
+    book.add(s.hour, s.model, s.input, s.cacheRead, 0, s.output, 1, s.o);
+    book.start(s.hour, s.model, s.o);
   }
   return book.done();
 }

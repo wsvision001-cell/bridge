@@ -2,7 +2,7 @@
 // 文案由组件按这里给的记号自己拼（t('{n} 小时', { n }) 之类），这样英文界面也走字典。
 
 /** 线程按项目分组。项目认不出来的（项目被删了、别的号建的）按它自带的 projectName 归成一组，再没有就归「其它」。
- *  返回 [{ key, id, name, branch, path, known, sessions }]：已知项目按 projects 的顺序在前，认不出的按名字排在后。
+ *  返回 [{ key, id, name, branch, path, known, sessions }]：无项目的对话（projectless）在最前，再是已知项目按 projects 的顺序，认不出的按名字排在后。
  *  项目里没有线程也照样列出来（可以在里面开新线程）。 */
 export function groupSessions(projects = [], sessions = []) {
   const byId = new Map();
@@ -13,17 +13,20 @@ export function groupSessions(projects = [], sessions = []) {
     out.push(g);
   }
   const loose = new Map();
+  const chats = [];
   for (const s of sessions) {
+    if (s.projectId === 'projectless') { chats.push(s); continue; }
     if (s.projectId && byId.has(s.projectId)) { byId.get(s.projectId).sessions.push(s); continue; }
     const name = s.projectName || '';
     const k = 'n:' + name;
     if (!loose.has(k)) loose.set(k, { key: k, id: '', name, branch: '', path: '', known: false, sessions: [] });
     loose.get(k).sessions.push(s);
   }
-  const byTime = (a, b) => (b.mtime || 0) - (a.mtime || 0);
+  const byTime = (a, b) => Number(!!b.pinned) - Number(!!a.pinned) || (b.mtime || 0) - (a.mtime || 0);
   for (const g of out) g.sessions.sort(byTime);
   const rest = [...loose.values()].sort((a, b) => (a.name ? 0 : 1) - (b.name ? 0 : 1) || a.name.localeCompare(b.name));
   for (const g of rest) g.sessions.sort(byTime);
+  if (chats.length) out.unshift({ key: 'chats', id: '', name: '', path: '', known: false, projectless: true, sessions: chats.sort(byTime) });
   return [...out, ...rest];
 }
 
@@ -57,6 +60,37 @@ export function arrangeSide(groups = [], plans = [], arrange, { searching = fals
       : g.sessions.map((s) => ({ kind: 'row', key: String(s.id), row: s }));
     return { ...g, space, items };
   });
+}
+
+const FIRST_PAGE = 10;
+export const nextSideLimit = (shown = FIRST_PAGE) => shown + 20;
+
+/** 先排工作组再分页。当前线程可能是另一文件夹里工作组的成员，按组找才能补回整块。 */
+export function sidePage(items, shown = FIRST_PAGE, selected = '', gid = '') {
+  // 最后一条直接显示，避免给它单独留一行按钮。
+  if (items.length <= shown + 1) return { items, rest: 0, canCollapse: items.length > FIRST_PAGE + 1 };
+  const visible = items.slice(0, shown);
+  if (selected) {
+    const current = items.find((it, i) => i >= shown && (it.key === selected || (gid && it.gid === gid)));
+    if (current) visible.push(current);
+  }
+  return { items: visible, rest: items.length - visible.length, canCollapse: false };
+}
+
+const CHATS_PAGE = 5;
+/** 「对话」分组排在项目上面，首屏放得比项目少，免得把项目挤出屏幕。 */
+export const nextChatsLimit = (shown = CHATS_PAGE) => shown + 20;
+
+/**
+ * 「对话」分组列哪几条：展开时列最近 shown 条，折叠时一条不列；keep 为真的（在跑、待处理、未查看、当前打开的）
+ * 两种情况下都留着，排在它原来的位置。rest = 没列出来的条数。
+ */
+export function chatsPage(items, { open = true, shown = CHATS_PAGE, keep = () => false } = {}) {
+  let visible = items.filter((it, i) => (open && i < shown) || keep(it));
+  // 只差一条时直接列出，按钮占的也是一行
+  if (open && items.length - visible.length === 1) visible = items;
+  const rest = items.length - visible.length;
+  return { items: visible, rest, canCollapse: open && !rest && items.length > CHATS_PAGE + 1 };
 }
 
 /** 侧栏搜索：标题或项目名里有关键字就算命中（不分大小写）。q 空 = 全命中。 */
@@ -212,54 +246,5 @@ export function arcFrames(from, to, { n = 24, bend = 0.2, s0 = 1, s1 = 0.25, eas
       s: s0 + (s1 - s0) * easeScale(i / n),
     });
   }
-  return out;
-}
-
-/* ---------------- 窄栏几页 ---------------- */
-
-/** 产物：从各线程的消息里收集助手交出来的附件，按线程分组（每组按出现顺序，同一路径只留一份）。 */
-export function collectArtifacts(threads = []) {
-  const out = [];
-  for (const th of threads) {
-    const seen = new Set();
-    const items = [];
-    for (const m of th?.messages || []) {
-      if (m?.role !== 'assistant') continue;
-      for (const a of m.attachments || []) {
-        if (!a?.path || seen.has(a.path)) continue;
-        seen.add(a.path);
-        items.push({ path: a.path, name: a.name || String(a.path).split(/[\\/]/).pop() || '', kind: a.kind || '' });
-      }
-    }
-    if (items.length) out.push({ id: th.id, title: th.title || '', mtime: th.mtime || 0, items });
-  }
-  return out;
-}
-
-/** 定时任务分两组：工作文件夹落在某个 Codex 项目里的在前（同一个仓库），其余在后。 */
-export function splitRoutines(routines = [], projects = []) {
-  const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-  const roots = projects.map((p) => ({ p, root: norm(p.path) })).filter((x) => x.root);
-  const inProject = [], other = [];
-  for (const r of routines) {
-    const cwd = norm(r.cwd);
-    const hit = cwd ? roots.find((x) => cwd === x.root || cwd.startsWith(x.root + '/')) : null;
-    if (hit) inProject.push({ routine: r, project: hit.p });
-    else other.push({ routine: r, project: null });
-  }
-  return { inProject, other };
-}
-
-/** 并发上限地跑一串异步任务，结果按原顺序（失败的那项是 null）。 */
-export async function pool(items, limit, fn) {
-  const out = new Array(items.length).fill(null);
-  let i = 0;
-  const worker = async () => {
-    while (i < items.length) {
-      const k = i++;
-      try { out[k] = await fn(items[k], k); } catch { out[k] = null; }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
   return out;
 }

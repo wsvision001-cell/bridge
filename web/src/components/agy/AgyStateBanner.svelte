@@ -1,5 +1,5 @@
 <script>
-  // Antigravity 空状态与环境提示横幅：针对网络离线、未安装 CLI、常驻进程连续异常封顶、尚未登录四种情形，
+  // Antigravity 空状态与环境提示横幅：针对网络离线、成员没有能用的账号、未安装 CLI、常驻进程连续异常封顶、尚未登录五种情形，
   // 给出克制清晰的说明与可直达的下一步动作按钮，避免弹满屏红字报错。
   import { ui } from '../../lib/state.svelte.js';
   import { openSettings } from '../../lib/settingsNav.svelte.js';
@@ -15,10 +15,26 @@
     if (ui.offline) return 'offline';
     const d = agy.daemon;
     if (!d) return '';
+    if (d.blocked) return 'blocked';
     if (d.cliInstalled === false) return 'missing_cli';
     if (d.stoppedAfterCrashes) return 'crashed';
     if (d.authState === 'logged_out' || d.account?.authed === false) return 'unauthed';
     return '';
+  });
+
+  // 「尚未登录」可能只是一时的：横幅挂着、页面看得见时隔一会儿重查，切回页面立刻查一次，登录恢复了它自己消失
+  const RECHECK_MS = 15_000;
+  $effect(() => {
+    if (stateKind !== 'unauthed') return;
+    const check = () => {
+      if (document.visibilityState === 'visible' && ui.screen === 'agy' && !busy) refreshAgyStatus(false);
+    };
+    const timer = setInterval(check, RECHECK_MS);
+    document.addEventListener('visibilitychange', check);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', check);
+    };
   });
 
   async function handleRetryOffline() {
@@ -56,9 +72,9 @@
     }
   }
 
-  function gotoAgySettings() {
-    openSettings('ag-agy');
-  }
+  const gotoAgySettings = (page = 'agents/agy') => () => {
+    openSettings(page);
+  };
 </script>
 
 {#if stateKind === 'offline'}
@@ -74,6 +90,20 @@
       </button>
     </div>
   </div>
+{:else if stateKind === 'blocked'}
+  <div class="agy-state-banner" class:compact role="status" data-agy-state="blocked">
+    <span class="msr4 st-ico">shield</span>
+    <div class="st-body">
+      <div class="st-title">{tr(agy.daemon.blocked.title)}</div>
+      <div class="st-desc">{tr(agy.daemon.blocked.message)}</div>
+    </div>
+    <div class="st-acts">
+      <button type="button" class="st-btn primary" onclick={gotoAgySettings('agents/agy/accounts')}>
+        <span class="msr">tune</span>
+        <span>{t('账号设置')}</span>
+      </button>
+    </div>
+  </div>
 {:else if stateKind === 'missing_cli'}
   <div class="agy-state-banner" class:compact role="status" data-agy-state="missing_cli">
     <span class="msr4 st-ico">terminal</span>
@@ -86,7 +116,7 @@
         <span class="msr">refresh</span>
         <span>{busy === 'check' ? t('正在检测…') : t('重新检测')}</span>
       </button>
-      <button type="button" class="st-btn" onclick={gotoAgySettings}>
+      <button type="button" class="st-btn" onclick={gotoAgySettings()}>
         <span class="msr">tune</span>
         <span>{t('打开设置')}</span>
       </button>
@@ -108,7 +138,7 @@
         <span class="msr">replay</span>
         <span>{busy === 'restart' ? t('正在重启…') : t('重启进程')}</span>
       </button>
-      <button type="button" class="st-btn" onclick={gotoAgySettings}>
+      <button type="button" class="st-btn" onclick={gotoAgySettings('agents/agy/advanced')}>
         <span class="msr">tune</span>
         <span>{t('设置与日志')}</span>
       </button>
@@ -126,7 +156,7 @@
         <span class="msr">refresh</span>
         <span>{busy === 'check' ? t('正在刷新…') : t('刷新')}</span>
       </button>
-      <button type="button" class="st-btn" onclick={gotoAgySettings}>
+      <button type="button" class="st-btn" onclick={gotoAgySettings('agents/agy/accounts')}>
         <span class="msr">tune</span>
         <span>{t('账号设置')}</span>
       </button>

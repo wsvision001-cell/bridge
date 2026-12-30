@@ -85,7 +85,19 @@ Electron safeStorage 加密），换服务器再换回来不用重新登记。
   并发写同一个名字各落一份、不会互相顶掉；覆盖时 rename 遇 Windows 的 EPERM / EBUSY 退避重试。
   服务端在远端时，网页里的工作空间是服务器上的，本机文件只能上传过去（`connection.isLocal()` 分流）。
 - **浏览器**：每个页签是主进程创建的 `WebContentsView`；agent 的 CDP 经 broker 转发（`cdp-proxy.cjs`：webContents.debugger +
-  每次启动新秘密 + 方法白名单），不开调试端口。
+  每次启动新秘密 + 方法白名单），不开调试端口。同层模式下页面离屏渲染、画在网页的画布上，画布输入经 `layered-input.cjs`
+  送回页面；离屏窗口的 `sendInputEvent` 到不了独立进程的帧（沙盒、跨站 iframe），由 `oopif-input.cjs` 命中后发到帧自己的 CDP 会话
+  （一段连续滚动只有开头等命中，后面沿用落点、后台核对）；
+  agent 与手机的远端点击经 `cdp-proxy.cjs` 走同一个路由器，子会话的事件不转给 CDP 客户端。
+- **下载**：主窗口与浏览器面板两个会话的下载都由 `desktop/downloads.cjs` 看护——弹系统「另存为」，断线退避续传，
+  2 分钟没有新字节或续不上就取消、删掉未完成的文件并发通知，点通知用原会话重下；退出程序时没下完的一并清掉。
+  离线时不计次，先通知一次在等网络，累计半小时仍无进展按失败处理。
+  内核丢了重连请求的（几个下载同时断线时会有），从头重下到原来的位置，最多三次；重下的应答与断线前对不上
+  （类型、校验信息、总长）就不写盘，按失败通知。已知限制：内核自己发起的重连若被服务端收下却很久不回响应头，
+  与丢了重连分不出来，也会从头下；已收 64 MB 以上的多等半分钟。
+  是否收全要与途中记下的总长比：内核收完时会把总长改写成实收字节数，完成那一刻的两个数恒等。
+  覆盖已有文件时内核先写「名称 (1)」，收齐才替换，所以失败清理只删认得出是本次半成品的文件，认不准的只在通知里报位置。
+  preload 的 `app.verifiedDownloads` 告诉网页壳会核对、网页不必自己收取，它与 `downloads.cjs` 不能只留一个。
 - **长任务**：主进程定时只读轮询服务端，驱动三件事——有轮在跑时不让系统睡、任务栏角标与进度条、跑完 / 等你回答时发 Windows toast
   （窗口正被盯着时不弹）。放主进程是因为窗口一藏，渲染进程就被节流。
 - **边界**：IPC 只认本包自带的页面（`file://` 且在程序目录里）与当前服务端的页面；本机服务端设置向导那几条通道更严，
@@ -205,7 +217,17 @@ IPC（`preload.cjs` 的 `BridgeDesktop.serverSetup`）：
 - 客户端问它连着的服务端（`/d/<设备令牌>/client/version`）；服务端读发版目录 `client-dist\latest.json`，
   没有自己的发版目录（第三方服务器、本机服务端）就问上游公开发布清单（bridge 仓 `src/runtime/client-release.mjs`）。
 - 下载先试清单里的镜像（GitHub Release / OSS），失败再退回服务端；并发分块 + 断点续传（`update-download.cjs`），
-  下完校验 SHA-256，用 Inno `/VERYSILENT` 覆盖安装，装前先把本机服务端的 node 树杀干净（再加安装器自带的 `kill-stale.ps1` 双保险）。
+  下完校验 SHA-256，用 Inno 覆盖安装（用户守在窗口前点的用 `/SILENT`，露出进度；没人看着的用 `/VERYSILENT`），装前先把本机服务端的 node 树杀干净（再加安装器自带的 `kill-stale.ps1` 双保险）。
+- 覆盖安装要么装成，要么回到完整的旧版（`installer/bridge-client.iss`）：
+  - 清场后逐个查随包文件有没有被占用，占着就以退出码 7 退出，什么都没动过；
+  - 装前给随包的每个文件在 `{app}\.previous` 留一个硬链接（Inno 回滚不还原被覆盖和 `[InstallDelete]` 删掉的文件），装成才删；
+    中止、取消、出错由 `DeinitializeSetup` 逐个放回；断电留下的由下次安装先还原，还原不完就不装；
+  - `version.json` 是完成标记：快照做好后先删它，`[Files]` 里最后一个才写它。它在就是完整的一版，所以它必须排在最后；
+  - 安装期间 `kill-stale.ps1 -GuardPid` 收掉用户又点开的旧壳，免得它锁住 exe 逼安装中止。
+  - 回归是 `installer/upgrade.test.mjs`（真编、真装，要 Inno Setup 6），`make-installer.ps1` 出包前自动跑。
+- 更新状态落在 `updates\state.json`，只用于展示；「有没有下载 / 安装在跑」只看主进程内存里的标记（`update-gate.cjs` 的 `updateBusy`）。
+  启动时 `reconcileInstall` 按 `leftoverState` 对账：上个进程留下的「进行中」一律回到静止状态，已下载的分块保留，再点即续传。
+  状态从点下「下载」起就是 `downloading`（含查版本、校验本地主包；手上已有可装的包时保持 `ready`），设置页据此区分「还没开始」与「失败」。
 - 装了本机服务端时，安装器把自己留一份到 `data\client-dist`（只留当前这一版）并写 latest.json：连这台本机服务端的其它电脑
   在局域网里也能拿到同版本更新。`make-installer` 把这一版扩展离线包的清单（文件名、sha256、镜像）写进 staging 的
   `installer\modules.json` 随包走，安装器把它并进这份 latest.json 的 `modules`（S10-2），本机服务端由此知道扩展包去哪下、怎么校验。

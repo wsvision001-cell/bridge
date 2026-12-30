@@ -6,6 +6,8 @@ export default {
   // —— 分组（注册表 CLAUDE_SETTING_GROUPS + 外壳组头）——
   '撞上限额时': 'When a usage limit is reached',
   '达到用量上限时': 'When a usage limit is reached',
+  '服务器意外重启时': 'If the server restarts unexpectedly',
+  '网络中断时': 'If the network connection is lost',
   '服务意外重启时': 'If the service restarts unexpectedly',
   '新会话默认': 'New session defaults',
   '会话协作': 'Session collaboration',
@@ -15,6 +17,7 @@ export default {
   '调试': 'Debug',
   '调试模式': 'Debug mode',
   '让 Claude 批判性地使用 harness：工具报错先查是不是工具的锅，遇到冗余设计、缺的功能、不得不绕的路都记成反馈，存进服务端根目录的 harness-feedback 文件夹。用来改进 harness，开着时任务本身排第二': 'When on, Claude uses the harness critically and records tool defects, redundant design, and missing features as feedback in the harness-feedback folder at the server root. While on, the task itself takes lower priority.',
+  '开启后，Claude 将批判性地使用 harness，把工具缺陷、冗余设计与缺失功能记录为反馈，保存到 Bridge 服务器目录下的 harness-feedback 文件夹。开启期间，任务本身的优先级降低。': 'When on, Claude uses the harness critically and records tool defects, redundant design, and missing features as feedback in the harness-feedback folder inside the Bridge server’s folder. While on, the task itself takes lower priority.',
   '开启后，Claude 将批判性地使用 harness，把工具缺陷、冗余设计与缺失功能记录为反馈，保存到服务端根目录的 harness-feedback 文件夹。开启期间，任务本身的优先级降低。': 'When on, Claude uses the harness critically and records tool defects, redundant design, and missing features as feedback in the harness-feedback folder at the server root. While on, the task itself takes lower priority.',
 
   // —— 注册表：标签 / 说明 / 选项（claudeSettingsView 运行时 t()，静态检查查不到，别删）——
@@ -22,7 +25,10 @@ export default {
   '达到 5 小时用量上限后，在额度恢复时自动继续本轮。': 'After you reach the 5-hour usage limit, Claude continues the turn when the limit resets.',
   '自动继续被中断的对话': 'Resume interrupted conversations',
   '自动恢复中断的对话': 'Resume interrupted conversations',
+  '网络恢复后自动继续': 'Continue when the network is back',
+  '网络中断导致对话停止时，在网络恢复后自动从中断处继续。': 'If a lost network connection stops a conversation, Claude continues from where it stopped once the network is back.',
   'bridge 服务中途崩溃、被结束或电脑重启，打断了正在跑的对话时，服务恢复后自动让 Claude 从中断的地方接着做': 'If a crash, a stopped service, or a computer restart interrupts a conversation, Claude resumes from where it stopped once the service is back.',
+  'Bridge 服务器崩溃、被终止或电脑重启导致对话中断时，在服务器恢复后自动从中断处继续。': 'If a crash, a stopped server, or a computer restart interrupts a conversation, Claude resumes from where it stopped once the server is back.',
   'Bridge 服务崩溃、被终止或电脑重启导致对话中断时，在服务恢复后自动从中断处继续。': 'If a crash, a stopped service, or a computer restart interrupts a conversation, Claude resumes from where it stopped once the service is back.',
   '权限模式': 'Permission mode',
   'Claude 改文件、跑命令前要不要先问你。对新会话生效；在某个文件夹的新会话里手动选过模式的，那个文件夹沿用你上次选的。每个会话可以在输入框里另选': 'Whether Claude asks before editing files or running commands. Applies to new sessions only.',
@@ -71,6 +77,8 @@ export default {
   '动态工作流': 'Dynamic workflows',
   '复杂任务让 Claude 并行调度多个 agent。工作流会很快用掉额度': 'On complex tasks, Claude can orchestrate several agents in parallel. Workflows use up your usage limits quickly.',
   '处理复杂任务时，Claude 可并行调度多个 agent。工作流将快速消耗额度。': 'On complex tasks, Claude can orchestrate several agents in parallel. Workflows use up your usage limits quickly.',
+  '手机操作员步数上限': 'Phone operator step limit',
+  '手机操控 子 agent 轮次 phone operator max turns': 'phone control subagent turns steps operator max turns',
   '子 agent 调度偏好': 'Subagent dispatch preference',
   '派子 agent 时怎么挑模型和推理强度。空着时由 Claude 按任务难度自己定，不再照搬主会话': 'How Claude picks a model and effort for each subagent. Leave empty to let Claude match effort to each task instead of copying the main session.',
   '派子 agent 时怎么挑模型和推理强度，用大白话写就行。空着时由 Claude 按任务难度自己定，不再照搬主会话。': 'How Claude should pick a model and effort for each subagent, in plain words. Leave empty to let Claude match effort to each task instead of copying the main session.',
@@ -122,6 +130,15 @@ export default {
   '不弹出选择卡片，由 Claude 判断后自动开启新会话，并显示可停止的卡片。': 'No prompt. Claude starts a session when appropriate and shows a card where you can stop it.',
   'Claude 不主动提议，只有你明说才开': 'Claude doesn’t suggest new sessions. It starts one only when you ask.',
   '其它会话发来的消息': 'Messages from other sessions',
+  '敏感操作须本人批准': 'Sensitive actions need your own approval',
+  '包括插件标明须由本人批准的操作，以及删除会话、放宽权限。关闭后，助手可以代为批准。':
+    'Covers actions a plugin marks as requiring your approval, plus deleting sessions and loosening permissions. When off, assistants can approve them for you.',
+  'confirm::关闭': 'Turn off',
+  '关闭「敏感操作须本人批准」？': 'Turn off “Sensitive actions need your own approval”?',
+  '允许后台会话': 'Allow background sessions',
+  '助手与插件可以开启后台会话：不进入最近列表，完成后不发送通知，在侧栏「后台」分组中查看。关闭后，后台会话按普通会话处理。':
+    'Assistants and plugins can start background sessions, which stay out of the recent list, send no notification when they finish, and appear under Background in the sidebar. When off, background sessions behave like regular ones.',
+  '审批 代答 代批 本人 助手 插件 approval': 'approval consent assistant plugin only me',
   '其他会话发来的消息': 'Messages from other sessions',
   '同一台机器上别的 Claude 会话（官方 Claude Desktop、终端或这里的其它会话）发给这里的消息': 'Messages from other Claude sessions on the same computer, including Claude Desktop, the terminal, and other sessions in The Bridge',
   '来自同一电脑上其他 Claude 会话的消息，包括 Claude Desktop、终端与 Bridge 中的其他会话。': 'Messages from other Claude sessions on the same computer, including Claude Desktop, the terminal, and other sessions in The Bridge',
@@ -212,12 +229,13 @@ export default {
   '分支前缀保存失败，请重试': 'Couldn’t save the branch prefix. Try again.',
   '你无权修改此设置': 'You can’t change this setting',
   '设置保存失败，请检查网络连接后重试': 'Couldn’t save the setting. Check your connection and try again.',
-  '当前服务端版本不支持此设置，请先更新服务端': 'This server version doesn’t support this setting. Update the server first.',
+  '当前服务器版本不支持此设置，请先更新服务器': 'This server version doesn’t support this setting. Update the server first.',
   '设置保存失败，请重试': 'Couldn’t save the setting. Try again.',
 
   // —— 搜索关键词（中英各搜各的，英文带官方原词）——
   '限额 续跑 auto-continue usage limit': 'limit resume auto-continue usage limit',
   '重启 崩溃 中断 续跑 自动继续 自动恢复 restart crash resume interrupted': 'restart crash resume interrupted auto-continue',
+  '断网 网络 中断 续跑 自动继续 自动恢复 network offline resume': 'network offline connection lost resume auto-continue',
   '手动 接受编辑 计划 自动 permission mode': 'manual accept edits plan auto permission mode',
   '简洁 讲解 学习 主动 output style concise': 'concise explanatory learning proactive output style',
   '图表 示意图 inline visualizations': 'chart diagram inline visualizations',
@@ -259,10 +277,12 @@ export default {
 
   // —— 强度面板 / 安全栅门横条 ——
   'Ultracode 需要动态工作流，请先在「设置 › Claude」中开启。': 'Ultracode needs dynamic workflows. Turn them on in Settings → Claude.',
+  'Ultracode 需要动态工作流，请先在「设置 › Claude Code」中开启。': 'Ultracode needs dynamic workflows. Turn them on in Settings → Claude Code.',
   '关闭自动切换模型': 'Don’t switch models automatically',
   '已关闭自动切换。': 'Automatic switching is off.',
   '打开设置': 'Open settings',
   '关闭失败，请在「设置 › Claude」中修改。': 'Couldn’t turn it off. Change it in Settings → Claude.',
+  '关闭失败，请在「设置 › Claude Code」中修改。': 'Couldn’t turn it off. Change it in Settings → Claude Code.',
 
   // —— 分类型通知（lib/notify.js notifyKind）——
   'Claude · 待批准': 'Claude · Awaiting approval',

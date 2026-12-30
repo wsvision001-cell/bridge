@@ -3,6 +3,7 @@
 //         GET  /api/family/related/:id    一个会话的相关会话（父 / 子 / 兄弟，含 Claude 那边的）
 //   bridge（同机、带令牌直连，modules/dimensio/server/routes/harness.mjs 的 familyCall）：
 //         POST /api/family/spawn | deliver | state | info
+//         POST /api/family/gone     bridge 那边的一个会话删了 { id, agent }：从这边的会话树里摘掉（只认这边表里标着 bridge 那一侧的子会话）
 //         POST /api/family/stop     第 3 期：bridge 那边的父会话停下它开的 dimensio 子会话这一轮 { sid } → { ok, wasRunning }
 //         POST /api/family/configure 老 bridge 用：改一个 dimensio 会话之后的轮用的模型 / 推理强度 { sid, model?, effort? }（null = 回到默认）
 //                                   → { ok, applied:"next", provider, model, effort, running, note }（父会话的 configure_session、bridge 操作 chat.configure）
@@ -10,17 +11,20 @@
 //                                   settings | configure { patch } | pending | read { limit } | rename | archive | unarchive | delete | compact | rewind | answer。
 //                                   确认（放宽、删除）已在 bridge 那边做过，这里只执行；失败 409 + { ok:false, code, error }
 //         POST /api/family/config   第 3 期：bridge 推来的协作配置 { agents, spaces }（harness 起来时自己也拉一次，见 collab-config.ts）
+//         POST /api/family/own-keys  成员实例：服主开关了「成员使用自己的 API Key」{ open }（tenant.ts ownKeysClosed，当场生效）
 //         POST /api/family/routine | routine-status   定时任务用 dimensio 跑（routine-runs.ts）
 // bridge 那几条要求请求头 x-dimensio-family-call: 1——bridge 的反代转发浏览器请求时会把这个头剥掉，所以只有 bridge 服务端自己发得出来：
 // 浏览器里的页面（同样带着令牌经反代进来）冒充不了「Claude 会话发来的消息」。
 // 第 3 期起这几条的回复都带 collabV: 2：bridge 据此知道这个 harness 认回执与「用户插手」通报（老 harness 不带，bridge 就先不送这两样）。
 import type { Express, Request, Response } from "express";
-import { applyCollabConfig, familyView, inboundConfigure, inboundDeliver, inboundInfo, inboundSpawn, inboundState, inboundStop, relatedSessions } from "./session-family.ts";
+import { applyCollabConfig, familyView, inboundConfigure, inboundDeliver, inboundGone, inboundInfo, inboundSpawn, inboundState, inboundStop, relatedSessions } from "./session-family.ts";
 import { routineStatus, startRoutine } from "./routine-runs.ts";
 import { inboundManage } from "./session-manage.ts";
+import { setOwnKeysOpen } from "./tenant.ts";
 
 export const FAMILY_CALL_HEADER = "x-dimensio-family-call";
-export const COLLAB_V = 2;
+// 不认识阶段通知的旧收件箱会把它当成最终回报。
+export const COLLAB_V = 3;
 const ID_RE = /^[A-Za-z0-9_-]{8,100}$/;
 const str = (v: unknown, n: number) => String(v ?? "").slice(0, n);
 
@@ -81,6 +85,7 @@ export function registerFamilyRoutes(app: Express): void {
       kind: b.kind === "note" ? "note" : "message",
       text: str(b.text, 20_000),
       status: str(b.status, 20),
+      ...(b.waitId ? { waitId: str(b.waitId, 64), group: str(b.group, 20) } : {}),
       ...(b.fromAgent ? { fromAgent: str(b.fromAgent, 16) } : {}),
       ...(b.call ? { call: str(b.call, 20) } : {}),
       ...(b.receipt === true ? { receipt: true } : {}),
@@ -100,6 +105,12 @@ export function registerFamilyRoutes(app: Express): void {
     if (!fromBridge(req, res)) return;
     const b = req.body ?? {};
     res.json({ ok: inboundState({ sid: str(b.sid, 100), working: b.working === true }), collabV: COLLAB_V });
+  });
+
+  app.post("/api/family/gone", (req, res) => {
+    if (!fromBridge(req, res)) return;
+    const id = str(req.body?.id, 100);
+    res.json({ ok: ID_RE.test(id) && inboundGone(id), collabV: COLLAB_V });
   });
 
   app.post("/api/family/stop", (req, res) => {
@@ -148,6 +159,12 @@ export function registerFamilyRoutes(app: Express): void {
     if (!fromBridge(req, res)) return;
     const ok = applyCollabConfig(req.body);
     res.status(ok ? 200 : 400).json(ok ? { ok: true, collabV: COLLAB_V } : { ok: false, error: "bad config", collabV: COLLAB_V });
+  });
+
+  app.post("/api/family/own-keys", (req, res) => {
+    if (!fromBridge(req, res)) return;
+    setOwnKeysOpen(req.body?.open !== false);
+    res.json({ ok: true });
   });
 
   app.post("/api/family/info", async (req, res) => {

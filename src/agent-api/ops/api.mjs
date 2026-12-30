@@ -10,18 +10,19 @@
 
 import { defineGroup, defineOp, OpError } from '../registry.mjs';
 import { internalRequest, internalRouter, routeError } from '../internal.mjs';
-import { sessionCaller } from '../caller-origin.mjs';
+import { actorHeaders } from '../caller-origin.mjs';
 
 defineGroup('api', '通用接口',
   '专用操作没覆盖到的 bridge 功能：api.routes 列出全部 /api 路由（带登记它的代码位置），api.get / api.call 以你本人的身份调任意一条。界面上能做的，这里都能做。');
 
 // 路由分组（目录里给每条一个中文归属，方便按功能找）。按前缀最长匹配。
 const ROUTE_GROUPS = [
-  ['/api/admin/claude-account', '控制台 · Claude 订阅号池'],
-  ['/api/admin/user', '控制台 · 用户'],
-  ['/api/admin/invite', '控制台 · 邀请码'],
-  ['/api/admin/public-access', '控制台 · 公网访问'],
-  ['/api/admin/', '控制台'],
+  ['/api/admin/claude-account', '服务器管理 · Claude 订阅账号池'],
+  ['/api/admin/user', '服务器管理 · 用户'],
+  ['/api/admin/invite', '服务器管理 · 邀请码'],
+  ['/api/admin/public-access', '服务器管理 · 公网访问'],
+  ['/api/admin/public-lines', '服务器管理 · 公网线路'],
+  ['/api/admin/', '服务器管理'],
   ['/api/claude/dispatch', '子 agent 调用策略'],
   ['/api/claude/providers', 'Claude · 模型服务（自定义 API）'],
   ['/api/claude/settings', 'Claude · 设置'],
@@ -89,12 +90,6 @@ function targetOf(rawPath, query) {
   return u.pathname + u.search;
 }
 
-function actorHeaders(ctx, env) {
-  let me = null;
-  try { me = sessionCaller(ctx, env); } catch { me = null; }
-  return me ? { 'x-bridge-actor': `${me.agent}:${me.sid}` } : {};
-}
-
 const clip = (s, n) => (s.length > n ? { text: s.slice(0, n), truncated: true, chars: s.length } : { text: s });
 
 async function run(ctx, env, { method, path, query, body, timeoutMs, maxChars, events }) {
@@ -121,6 +116,8 @@ async function run(ctx, env, { method, path, query, body, timeoutMs, maxChars, e
   if (r.timedOut) {
     try { r.res.detach(); } catch {}
     out.timedOut = true;
+    // 连响应头都还没有：成没成还不知道（例如正弹着卡等用户同意），不能报 ok
+    if (r.res?.headersSent === false) out.ok = false;
     out.note = `到 ${timeoutMs} 毫秒还没回完，路由仍在后台跑（没有打断它）；需要结果就调大 timeoutMs 再查`;
   }
   if (r.overflow) out.note = (out.note ? out.note + '；' : '') + '回应超过 8MB，只收了前面一段';
@@ -142,13 +139,13 @@ async function run(ctx, env, { method, path, query, body, timeoutMs, maxChars, e
 defineOp({
   name: 'api.routes', title: '列出 bridge 的全部接口路由',
   desc: [
-    '界面上的每个功能最后都落到一个 /api 路由上。专用操作没覆盖到的事（号池、用户与邀请、设备与端口转发、各分页的设置、壁纸、Codex / Antigravity 的项目与账号……），',
+    '界面上的每个功能最后都落到一个 /api 路由上。专用操作没覆盖到的事（账号池、用户与邀请、设备与端口转发、各分页的设置、壁纸、Codex / Antigravity 的项目与账号……），',
     '先用它找路由：每条 { methods, path, group（归属的功能区）, src（登记这条路由的代码位置「文件:行号」，路径相对 bridge 服务端目录）, prefix?（前缀路由，下面所有路径都归它）}。',
     '参数怎么写：读 src 指的那几行处理函数（有读文件权限时直接读；bridge 服务端目录见 whoami / 手册），或者先空调一次看它回的错误。',
     'q 按路径、归属、代码位置模糊筛（空格分隔多个词，全中才算）；prefix 只看某个前缀下的。只列 /api/ 下的。调用用 api.get（只读）/ api.call（会改东西）。',
   ].join(''),
   params: {
-    q: { type: 'string', max: 200, desc: '关键词，空格分隔，全中才算（如「codex pool」「wallpaper」「控制台 用户」）' },
+    q: { type: 'string', max: 200, desc: '关键词，空格分隔，全中才算（如「codex pool」「wallpaper」「服务器管理 用户」）' },
     prefix: { type: 'string', max: 200, desc: '只看这个前缀下的，如 /api/admin/' },
     limit: { type: 'integer', min: 1, max: 2000, default: 300, desc: '最多几条' },
   },
@@ -194,7 +191,7 @@ defineOp({
 defineOp({
   name: 'api.call', title: '调任意一条 bridge 接口（会改东西）',
   desc: '以你本人的身份调一条 /api 路由（默认 POST，body 是 JSON），和你在界面上点那个按钮是同一个请求：鉴权、额度、路径守卫照常生效，界面上能做的这里都能做，界面上做不了的这里也做不了。'
-    + '主机管理员身份还能调控制台（/api/admin/*：用户、邀请码、额度、Claude 订阅号池、公网访问、服务）。原样回状态码与正文，不因非 2xx 报错。'
+    + '主机管理员身份还能调「服务器管理」的接口（/api/admin/*：用户、邀请码、额度、Claude 订阅账号池、公网访问、服务）。原样回状态码与正文，不因非 2xx 报错。'
     + '路由与参数见 api.routes（读 src 指的处理函数）。改设置、删东西、花钱、对外发消息这类事，先跟用户说清楚再做。',
   access: 'write',
   params: {

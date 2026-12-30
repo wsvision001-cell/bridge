@@ -8,7 +8,6 @@ import { newConversation } from '../chat.svelte.js';
 import { isStarred, toggleStar, titleFor, renameSession, forgetSession } from '../library.svelte.js';
 import { cacheSessions, removeCachedMessages } from '../cache.js';
 import { pointer } from '../layout.svelte.js';
-import { IS_CSNAP } from '../csnap.js';
 import { t, tr } from '../i18n.js';
 import { arch, setArchivedIds, archiveProject, closeArchivedView, dropArchivedRow, markArchivedSeen } from '../sessionArchive.svelte.js';
 import { pushBackLayer } from '../nav.js';
@@ -17,6 +16,11 @@ import { reportUi } from '../uiReport.js';
 import { runPluginUi, pluginUi, workspaceMenuItems } from '../pluginUi.svelte.js';   // 插件的会话动作（ctx.ui.sessionAction）；估菜单有几行
 import { isNewChatKey } from '../quickChat.js';
 import { palette, openPalette } from '../palette.svelte.js';
+import { inGroup } from '../collab/pages.svelte.js';
+import { canAct } from '../collab/groupActs.svelte.js';
+import { removeFromTree } from '../collab/api.js';
+import { peerFamily, reloadPeerFamily } from '../sessionFamily.svelte.js';
+import { removePeer } from './sessionTree/removePeer.js';
 import { spaceSwitch, runSpaceSwitch } from '../collab/spaceSwitch.svelte.js';   // 项目菜单里的「设为 / 取消协作空间」（四个分页共用的判断）
 
 /** @param {any} pc 页面上下文：各区段经它互相取用（getter / setter，见 ClaudePage.svelte） */
@@ -77,7 +81,7 @@ export function createSessionActions(pc) {
 
   // 开着的会话报给服务端（视图上报 /api/ui/state 的 claudeOpen）：自动归档跳过有人正开着的会话（官方 on_screen）
   $effect(() => {
-    if (!pc.who || IS_CSNAP) return;
+    if (!pc.who) return;
     const open = ui.screen === 'claude' ? [session.id, pc.splitOn ? pc.paneId : null].filter(Boolean) : [];
     untrack(() => reportUi({ claudeOpen: open }));
   });
@@ -87,7 +91,7 @@ export function createSessionActions(pc) {
   const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || '');
   function onSearchKey(e) {
     // defaultPrevented：工作台里的编辑器（md 编辑器 Ctrl+K 插链接）已经接住了，不抢
-    if (e.defaultPrevented || ui.screen !== 'claude' || ui.settingsOpen || IS_CSNAP || !pc.who) return;
+    if (e.defaultPrevented || ui.screen !== 'claude' || ui.settingsOpen || !pc.who) return;
     // 新对话（官方同款）：网页 Ctrl/⌘+Shift+O；桌面壳另认 Ctrl/⌘+N（lib/quickChat.js 的 isNewChatKey）
     if (isNewChatKey(e, { desktop: pc.IS_DESKTOP_SHELL })) {
       e.preventDefault();
@@ -97,7 +101,7 @@ export function createSessionActions(pc) {
   }
 
   // 行尾 ⋮ 菜单：会话（收藏/重命名/删除）与项目（重命名/删除）共用一套。
-  // menuFor = { kind: 'session'|'project', id }。
+  // menuFor = { kind: 'session'|'archived'|'project'|'peer', id }（peer：挂在父会话下面的别家子会话，只有「移出会话树」）。
   let menuFor = $state(null);
   let menuPos = $state({ top: null, bottom: null, right: 0, max: 292 });
   let delConfirm = $state(false);
@@ -107,11 +111,12 @@ export function createSessionActions(pc) {
   function menuHeight(kind, id) {
     let rows = 4, extra = 0;
     if (kind === 'archived') rows = 2;
+    else if (kind === 'peer') rows = 1;
     else if (kind === 'project') {
       const p = pc.projects.find((x) => x.id === id);
-      extra = !IS_CSNAP && p?.path ? workspaceMenuItems('claude', { path: p.path }).length : 0;
+      extra = p?.path ? workspaceMenuItems('claude', { path: p.path }).length : 0;
       rows = 3 + (projectSwitch(p) ? 1 : 0);
-    } else extra = IS_CSNAP ? 0 : pluginUi.sessionActions.length;
+    } else extra = (pc.findSession(id)?.background ? 1 : 0) + pluginUi.sessionActions.length + (canAct() && (inGroup('claude', id) || pc.spaceOfProject.get(pc.findSession(id)?.projectId)) ? 2 : 0);   // 协作空间里的多一两项工作组操作
     return Math.min(292, (rows + extra) * (pointer.fine ? 32 : 40) + 10 + (extra ? 18 : 0));
   }
   function openMenu(e, kind, id) {
@@ -143,14 +148,13 @@ export function createSessionActions(pc) {
   // 那是「拿起拖动」的手势，菜单由原地松手补出（sideDnd 的 onStay），不抢。事件带 pointerType 就按它认
   // （触屏笔记本、接了鼠标的平板都对），不带（键盘菜单键 / 老内核）才退回看主指针。
   function rowCtx(e, kind, id) {
-    if (IS_CSNAP) return;
     if (e.pointerType ? e.pointerType !== 'mouse' : !pointer.fine) return;
     openMenu(e, kind, id);
   }
   const menuProject = () => pc.projects.find((x) => x.id === (menuFor && menuFor.id)) || null;
   // 项目菜单里的协作空间开关：这个项目此刻是「设为 / 取消 / 加入」哪一种（响应式，跟着总览变）。
-  // 快照页、临时对话桶、协作没开：没有这一项（回 null）
-  const projectSwitch = (p) => (!IS_CSNAP && p && p.path && !p.quick ? spaceSwitch('claude', { id: p.id, path: p.path, name: tr(p.name || '') }) : null);
+  // 临时对话桶、协作没开：没有这一项（回 null）
+  const projectSwitch = (p) => (p && p.path && !p.quick ? spaceSwitch('claude', { id: p.id, path: p.path, name: tr(p.name || '') }) : null);
   // 点下去：取消之前的确认框在 runSpaceSwitch 里；成了项目行尾的「和谁共用」随总览出现 / 消失，这里不另报；被服务端拒绝说一句原因
   async function doSpaceSwitch(p) {
     closeMenu();
@@ -161,7 +165,7 @@ export function createSessionActions(pc) {
   const menuStyle = $derived(menuFor
     ? (menuPos.top != null ? `top:${menuPos.top}px;` : `bottom:${menuPos.bottom}px;`) + `right:${menuPos.right}px;max-height:${menuPos.max}px;`
     : '');
-  const menuSession = () => pc.sessions.find((x) => x.id === (menuFor && menuFor.id)) || null;
+  const menuSession = () => (menuFor ? pc.findSession(menuFor.id) : null);
 
   // 收藏 / 改名存服务端（跨设备）：乐观上屏，失败由 library 退回原状，这里只提示。
   const libFail = (msg) => (e) => {
@@ -169,6 +173,12 @@ export function createSessionActions(pc) {
     uiAlert(msg, { type: 'error', detail: tr(detail) });
   };
   function doStar(id) { toggleStar(id).catch(libFail(t('收藏失败，请重试'))); closeMenu(); }
+  // 取消后台：转为普通会话，回到列表
+  async function doLeaveBackground(id) {
+    closeMenu();
+    try { await api.setSessionBackground(id, false); pc.leaveBackground(id); }
+    catch (e) { libFail(t('取消后台失败'))(e); }
+  }
   // 会话菜单里插件的动作（ctx.ui.sessionAction）
   function runSessionAction(pa, s) {
     closeMenu();
@@ -211,7 +221,8 @@ export function createSessionActions(pc) {
     // 删除请求后台跑；失败再把条目放回去（不留"删不掉的幽灵"）。
     closeMenu();
     const prev = pc.sessions;
-    const wasQuick = pc.isQuickSession(prev.find((x) => x.id === id));
+    const wasQuick = pc.isQuickSession(pc.findSession(id));
+    pc.background.take(id);
     pc.sessions = pc.sessions.filter((x) => x.id !== id);
     try {
       const r = await api.deleteSession(id);
@@ -223,10 +234,25 @@ export function createSessionActions(pc) {
       if (session.id === id) newConversation(wasQuick && pc.quickProj ? pc.quickProj.id : undefined);
       if (pc.splitOn && pc.paneId === id) pc.closePane();   // 分屏那一格正开着它：那一格也收掉
     } catch (e) {
-      pc.sessions = prev;
+      pc.sessions = prev; pc.refreshSoon();
       const detail = typeof e?.body === 'string' ? e.body : (e?.body?.error || e?.body?.message || e?.message || '');
       uiAlert(t('删除失败，请重试'), { type: 'error', detail: tr(detail) });
     }
+  }
+
+  // 别家的子会话移出会话树：它升到顶层，会话本身不动。不查它还在不在，确认框对哪种都是同一句（见 sessionTree/removePeer.js）
+  function doRemovePeer(id) {
+    closeMenu();
+    const l = peerFamily.links.find((x) => x.child === id);
+    const name = (l && (tr(l.title) || l.name)) || t('无标题');
+    return removePeer(id, {
+      confirm: () => uiConfirm(t('将「{name}」移出会话树？', { name }), {
+        detail: t('会话不会被删除。移出后，它不再向父会话汇报。此操作无法撤销。'), okLabel: t('移出'),
+      }),
+      remove: removeFromTree,
+      reload: reloadPeerFamily,
+      fail: libFail(t('移出失败，请重试')),
+    });
   }
 
   // 项目名默认 = 文件夹名（服务端派生），可在 ⋮ 里改名（见 commitProjectRename）。
@@ -269,6 +295,7 @@ export function createSessionActions(pc) {
     get menuTrigger() { return menuTrigger; },
     get menuSession() { return menuSession; },
     doStar,
+    doLeaveBackground,
     runSessionAction,
     get renameFor() { return renameFor; }, set renameFor(v) { renameFor = v; },
     doRename,
@@ -277,6 +304,7 @@ export function createSessionActions(pc) {
     get renameKey() { return renameKey; },
     get renameFocus() { return renameFocus; },
     doDelete,
+    doRemovePeer,
     doDeleteProject,
   };
 }
